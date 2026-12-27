@@ -39,7 +39,7 @@ use lignin_format::{
         file::{FileHeader, FileKind},
         log::{LogStart, FIRST_ITEM_OFFSET},
         manifest::{Base, FileState, Manifest, Position},
-        Epoch, Identity, Image, NodePlace, PageNumber, Place, PAGE_SIZE,
+        Epoch, Identity, Image, NodePlace, PageKind, PageNumber, Place, PAGE_SIZE,
     },
     FileId,
 };
@@ -122,8 +122,26 @@ pub struct StoreStats {
     /// Images that were read from a file and held against their place and
     /// their number.
     pub brought_in: u64,
+    /// Of those, the images of each kind of page, in the order of the
+    /// kinds' codes ([`Self::brought_in_of`]).
+    brought_in_kinds: [u64; PageKind::ALL.len()],
     /// What the pool counted.
     pub pool: PoolStats,
+}
+
+/// Where the count of a kind of page stands among the counts by kind, for
+/// the first byte of an image: the kind's code.
+fn kind_index(code: u8) -> usize {
+    usize::from(code).wrapping_sub(PageKind::ALL[0] as usize)
+}
+
+impl StoreStats {
+    /// How many of the images that were read from a file are pages of
+    /// `kind`.
+    pub fn brought_in_of(&self, kind: PageKind) -> u64 {
+        let count = self.brought_in_kinds.get(kind_index(kind as u8));
+        count.copied().unwrap_or_default()
+    }
 }
 
 /// What a view reads through: the files and the pool. It lives for as
@@ -137,6 +155,7 @@ pub(super) struct Core {
     files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
     pub(super) pool: Pool,
     brought_in: AtomicU64,
+    brought_in_kinds: [AtomicU64; PageKind::ALL.len()],
     /// One maker of a page file at a time.
     making: Mutex<()>,
     _lock: Box<dyn VfsLock>,
@@ -188,15 +207,16 @@ impl Core {
     }
 
     /// Reads the image of `page` at `place` from its file and holds it
-    /// against both. In the pool it is from then on, unless it was read
-    /// for the background.
+    /// against both. In the pool it is from then on.
     #[cold]
-    fn bring_in(
-        &self,
-        page: PageNumber,
-        place: Place,
-        background: bool,
-    ) -> Result<Arc<Frame>, Error> {
+    fn bring_in(&self, page: PageNumber, place: Place) -> Result<Arc<Frame>, Error> {
+        self.pool.insert(self.read_in(page, place)?)
+    }
+
+    /// Reads the image of `page` at `place` from its file and holds it
+    /// against both, for the one who asks: it does not come into the pool.
+    #[cold]
+    fn read_in(&self, page: PageNumber, place: Place) -> Result<Arc<Frame>, Error> {
         // A number of the store's own is no page for a reader. Its image
         // never comes into the pool, so every read of it comes here.
         if reserved(page) {
@@ -214,11 +234,10 @@ impl Core {
             return Err(Error::Image { page, place, fault });
         }
         self.brought_in.fetch_add(1, Ordering::Relaxed);
-        if background {
-            Ok(frame)
-        } else {
-            self.pool.insert(frame)
+        if let Some(of_its_kind) = self.brought_in_kinds.get(kind_index(image[0])) {
+            of_its_kind.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(frame)
     }
 }
 
@@ -232,18 +251,6 @@ struct ViewInner {
     core: Arc<Core>,
     table: Arc<Table>,
     top: Top,
-    /// Whether what this view reads from a file stays out of the pool,
-    /// and what it finds in the pool is not counted as asked for.
-    background: bool,
-}
-
-impl ViewInner {
-    /// The frame of `page` at `place`, if the pool has it. A view of the
-    /// background leaves the pool as it would be without it.
-    #[inline]
-    fn in_pool(&self, page: PageNumber, place: Place) -> Result<Option<Arc<Frame>>, Error> {
-        self.core.pool.find(page, place, !self.background)
-    }
 }
 
 /// One state of the store to read: a state of the table, and the pages of
@@ -258,14 +265,9 @@ pub struct View {
 }
 
 impl View {
-    fn new(core: Arc<Core>, table: Arc<Table>, top: Top, background: bool) -> Self {
+    fn new(core: Arc<Core>, table: Arc<Table>, top: Top) -> Self {
         Self {
-            inner: Arc::new(ViewInner {
-                core,
-                table,
-                top,
-                background,
-            }),
+            inner: Arc::new(ViewInner { core, table, top }),
         }
     }
 
@@ -273,12 +275,7 @@ impl View {
     /// every page that this view keeps lies where it lay: it keeps the
     /// same pages.
     pub(super) fn over(&self, table: Arc<Table>) -> Self {
-        Self::new(
-            Arc::clone(&self.inner.core),
-            table,
-            self.inner.top.clone(),
-            false,
-        )
+        Self::new(Arc::clone(&self.inner.core), table, self.inner.top.clone())
     }
 
     /// The state of the table this view reads through.
@@ -291,21 +288,10 @@ impl View {
         self.inner.top.len()
     }
 
-    /// The same state for a reader of the background: what it reads from
-    /// a file is held for it alone and does not come into the pool, and
-    /// what it finds in the pool is not counted as asked for. So it takes
-    /// no frame from the readers of the foreground, and the pool evicts
-    /// what it would evict without it.
+    /// The same state for a reader of the background.
     #[must_use]
-    pub fn for_background(&self) -> Self {
-        let inner = &self.inner;
-        let frames = inner.top.frames().cloned().collect();
-        Self::new(
-            Arc::clone(&inner.core),
-            Arc::clone(&inner.table),
-            Top::of(frames),
-            true,
-        )
+    pub fn for_background(&self) -> Background {
+        Background { view: self.clone() }
     }
 
     /// The frame of `page`: from the top, from the pool or from its file.
@@ -314,10 +300,14 @@ impl View {
         if let Some(frame) = inner.top.get(page) {
             return Ok(Arc::clone(frame));
         }
-        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.in_pool(page, place)? {
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
+        match inner.core.pool.find(page, place)? {
             Some(frame) => Ok(frame),
-            None => inner.core.bring_in(page, place, inner.background),
+            None => inner.core.bring_in(page, place),
         }
     }
 }
@@ -335,10 +325,14 @@ impl Pages for View {
         if let Some(frame) = inner.top.get(page) {
             return Ok(Pin::kept(frame.image()));
         }
-        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
-        match inner.in_pool(page, place)? {
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
+        match inner.core.pool.find(page, place)? {
             Some(frame) => Ok(Pin::frame(frame)),
-            None => (inner.core.bring_in(page, place, inner.background)).map(Pin::frame),
+            None => inner.core.bring_in(page, place).map(Pin::frame),
         }
     }
 
@@ -357,8 +351,62 @@ impl std::fmt::Debug for View {
         f.debug_struct("View")
             .field("table", &self.inner.table)
             .field("top", &self.inner.top)
-            .field("background", &self.inner.background)
             .finish()
+    }
+}
+
+/// One state of the store for a reader of the background: the state of
+/// the view it was made of ([`View::for_background`]), with the pages
+/// that view keeps. What it reads from a file is held for it alone and
+/// does not come into the pool, and what it finds in the pool is not
+/// counted as asked for. So it takes no frame from the readers of the
+/// foreground, and the pool evicts what it would evict without it.
+#[derive(Clone, Debug)]
+pub struct Background {
+    view: View,
+}
+
+impl Background {
+    /// The state of the table this view reads through.
+    pub fn table(&self) -> &Arc<Table> {
+        self.view.table()
+    }
+
+    /// How many pages of the top of the spine the view keeps.
+    pub fn kept(&self) -> usize {
+        self.view.kept()
+    }
+}
+
+impl Pages for Background {
+    type Pin<'a> = Pin<'a>;
+
+    fn epoch(&self) -> Epoch {
+        self.view.epoch()
+    }
+
+    fn page(&self, page: PageNumber) -> Result<Pin<'_>, Error> {
+        let inner = &*self.view.inner;
+        if let Some(frame) = inner.top.get(page) {
+            return Ok(Pin::kept(frame.image()));
+        }
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
+        match inner.core.pool.peek(page, place)? {
+            Some(frame) => Ok(Pin::frame(frame)),
+            None => inner.core.read_in(page, place).map(Pin::frame),
+        }
+    }
+
+    fn moved(&self, identity: Identity) -> Option<NodePlace> {
+        self.view.moved(identity)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        self.view.numbers()
     }
 }
 
@@ -529,6 +577,7 @@ impl Store {
             files: slots,
             pool: Pool::new(options.pool_bytes / PAGE_SIZE),
             brought_in: AtomicU64::new(0),
+            brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
             making: Mutex::new(()),
             _lock: lock,
         });
@@ -647,7 +696,7 @@ impl Store {
         .map_err(|_| Error::Damaged {
             what: "a commit of the log adopts a page at a place that is not free",
         })?;
-        let view = View::new(Arc::clone(&core), ledger.latest(), Top::default(), false);
+        let view = View::new(Arc::clone(&core), ledger.latest(), Top::default());
         Ok(Self {
             core,
             state: Mutex::new(State {
@@ -680,7 +729,7 @@ impl Store {
 
     /// A view of `table` that keeps no page yet.
     pub(super) fn view_of(&self, table: Arc<Table>) -> View {
-        View::new(Arc::clone(&self.core), table, Top::default(), false)
+        View::new(Arc::clone(&self.core), table, Top::default())
     }
 
     /// The newest state of the store, to read.
@@ -701,7 +750,6 @@ impl Store {
             Arc::clone(&self.core),
             Arc::clone(view.table()),
             Top::of(frames),
-            false,
         );
         let mut state = self.state();
         if Arc::ptr_eq(state.view.table(), view.table()) {
@@ -729,8 +777,10 @@ impl Store {
 
     /// What the store counted.
     pub fn stats(&self) -> StoreStats {
+        let kinds = &self.core.brought_in_kinds;
         StoreStats {
             brought_in: self.core.brought_in.load(Ordering::Relaxed),
+            brought_in_kinds: std::array::from_fn(|kind| kinds[kind].load(Ordering::Relaxed)),
             pool: self.core.pool.stats(),
         }
     }

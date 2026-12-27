@@ -201,6 +201,7 @@ pub mod batch;
 pub mod checkpoint;
 pub mod commit;
 pub mod db;
+pub mod epoch;
 #[cfg(test)]
 mod models;
 pub mod options;

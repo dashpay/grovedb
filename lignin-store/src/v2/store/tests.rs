@@ -9,8 +9,8 @@ use std::{
 
 use lignin_format::{
     v2::{
-        file::FileKind, long_page, table_page, Counter, Epoch, Identity, LongPage, PageNumber,
-        Place, FREE_MAP_PLACES, PAGE_SIZE, TABLE_ENTRIES,
+        file::FileKind, long_page, table_page, Counter, Epoch, Identity, LongPage, PageKind,
+        PageNumber, Place, FREE_MAP_PLACES, PAGE_SIZE, TABLE_ENTRIES,
     },
     Checksum, CommitVersion,
 };
@@ -211,6 +211,15 @@ fn a_small_pool_evicts_and_a_pin_keeps_its_image() {
     );
     assert!(stats.pool.evicted >= 280, "{stats:?}");
     assert!(stats.pool.frames <= 16, "{stats:?}");
+    // They are counted by their kind as well: every page of this store
+    // is a page of a long value.
+    for kind in PageKind::ALL {
+        let of_the_kind = match kind {
+            PageKind::Long => stats.brought_in,
+            _ => 0,
+        };
+        assert_eq!(stats.brought_in_of(kind), of_the_kind, "{kind:?}");
+    }
     // The pin's image is the one it was given, and its frame was not
     // evicted while it was held: asked again, the page is in the pool.
     assert_eq!(

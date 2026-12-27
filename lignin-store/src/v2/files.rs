@@ -119,6 +119,9 @@ impl Readable {
     fn open_as(vfs: &dyn Vfs, dir: &Path, number: u8, mode: OpenMode) -> Result<Self, Error> {
         let path = page_file_path(dir, number);
         let file = vfs.open(&path, mode).map_err(io("opening a page file"))?;
+        // A page is read where the table says it lies: nothing is gained
+        // by what the system would read ahead of it.
+        file.reads_at_random();
         let mut header = [0; FileHeader::ENCODED_LEN];
         (file.read_exact_at(&mut header, 0)).map_err(io("reading the header of a page file"))?;
         let header = FileHeader::decode_as(&header, FileKind::Pages).map_err(Error::File)?;
@@ -165,6 +168,7 @@ impl Own {
         first[..FileHeader::ENCODED_LEN].copy_from_slice(&header.encode());
         let file =
             (vfs.open(&path, OpenMode::Write(Create::New))).map_err(io("making a page file"))?;
+        file.reads_at_random();
         if let Err(error) = file.write_at(&first, 0) {
             drop(file);
             let _ = vfs.remove_file(&path);

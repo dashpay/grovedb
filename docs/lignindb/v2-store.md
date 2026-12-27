@@ -44,12 +44,14 @@ the punching of holes are not in it yet.
 | `Store::make`, `Making`, `Making::finish` | A store is made in a directory that holds nothing: its pages are written as a load, and the first manifest is the last thing made durable. |
 | `Store::open` | The recovery: the base, the records of the journal behind it, the groups of the log above the covered commit. It writes the files that the session appends to. |
 | `Store::view`, `View`, `Pages` | The newest state, to read; a view that is held reads its own images. |
+| `View::for_background`, `Background` | The same state for the background to read through: a type of its own, so that a reader's path has no branch for it. |
 | `Store::commit` | Appends the one whole group of the next commit, and adopts the pages of a load. Makes nothing durable. |
 | `Store::sync_log` | Makes every commit durable that has happened. |
 | `Store::load`, `LoadSession`, `Loaded` | Numbers and places for pages that a commit adopts; `finish` makes their images durable. |
 | `Store::write_back`, `WriteSession::carry_out`, `Made::hand_over` | Numbers and places for a write-back; the write-back as one call, in the order of W7; its publication. |
 | `Store::base` | Writes the table as its last record left it, with its free map, and replaces the manifest. |
 | `Store::cut_log` | Turns the log to another file and names no file of it that a durable record covers. Whoever makes the write-backs calls it behind each. |
+| `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), and what the pool counted. |
 | `Store::verify` | The store's check of itself: the base is read again and its free map held to what its table and its own pages leave free, and every page of the newest state is read at its place and held to its number. |
 
 ## 3. The rules, with their code and their tests
@@ -71,7 +73,7 @@ planted defect that takes the rule out, which the campaign has to find.
 | S5 | A page number is in a write-back once, and a place has one image. | `seam`: `a_page_number_is_in_a_write_back_once`, `an_image_is_one_of_its_place_and_a_place_has_one_image` |
 | S6 | A node is in the moved list once, in a page that the write-back writes. | `seam`: `a_node_is_moved_once_and_into_a_page_that_is_written`; `table`: `a_table_answers_for_the_nodes_its_hand_over_gave_a_place`; the campaign compares the list of the last hand-over |
 | S7 | The top is named whole in every write-back, and none of it is given up. | `seam`: `the_top_names_a_page_once_at_one_of_its_levels`, `a_number_that_is_given_up_is_no_page_that_stays`; `store`: `the_top_is_kept_in_memory_and_read_with_no_frame_of_the_pool` |
-| S8 | A pin keeps its image and its place. | `store`: `a_small_pool_evicts_and_a_pin_keeps_its_image`; `pool`: `a_full_pool_evicts_what_was_not_asked_for_and_nothing_that_is_held`, `a_pool_whose_every_frame_is_held_grows` |
+| S8 | A pin keeps its image and its place. | `store`: `a_small_pool_evicts_and_a_pin_keeps_its_image` (with the count of the images read by kind); `pool`: `a_full_pool_evicts_what_was_not_asked_for_and_nothing_that_is_held`, `a_pool_whose_every_frame_is_held_grows` |
 | S9 | A place that a write-back replaced is used again only once the record is durable and no state that is held names it. | `ledger`: `a_replaced_place_is_free_after_the_hand_over_where_no_state_is_held`, `a_replaced_place_is_held_while_a_held_state_names_it`, `a_place_that_two_held_states_name_is_free_when_both_are_let_go_of`, `no_place_is_both_free_and_named_and_none_is_lost`, `a_ledger_that_does_not_keep_a_rule_is_found_out`; the campaign: `held-tables`, `free-places` |
 | S10 | A load writes each of its numbers and each of its places once, and what it wrote is in no state of the table before a commit adopts it. | `seam`: `a_load_writes_a_number_once_a_place_once_and_only_what_it_was_given`, `what_a_load_wrote_is_in_no_table_before_a_commit_adopts_it`; `ledger`: `a_load_writes_what_it_was_given_once`, `what_a_load_wrote_is_held_until_a_write_back_covers_its_commit` |
 | S11 | The lists of a record are the store's to write. | `seam`: `a_write_back_gives_back_what_it_was_given`; `ledger`: `a_write_back_is_held_against_the_ledger_before_anything_changes`; `recover`: `a_record_that_fits_makes_the_table_of_its_epoch` |
@@ -98,7 +100,7 @@ exists only once the record is durable.
 | --- | --- | --- |
 | O1 | An open that refuses a directory leaves it as it was, makes no lock file, and looks again under the lock. | `store`: `a_store_of_another_version_is_refused_by_name_with_nothing_written`, `a_store_is_open_once`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused` |
 | O2 | The base is what its table and its own pages say, and a free map that says otherwise is damage. | `base`: `a_base_is_laid_out_and_read_back`, `a_free_map_that_says_otherwise_than_the_table_is_damage`, `a_base_that_does_not_read_is_refused`, `the_free_map_has_a_page_for_every_32672_places_of_each_file`; `store`: `a_store_at_the_last_entry_of_a_table_page_opens`, `a_store_at_the_last_place_of_a_page_of_the_free_map_opens`; the campaign: `clean-free-map` |
-| O3 | A view reads its own images. | `store`: `a_store_is_made_opened_and_read`, `a_page_whose_image_is_damaged_is_refused_by_the_name_of_its_place`, `a_page_file_that_is_shorter_than_the_manifest_says_is_damage`; `write`: `a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them` (a view that was taken before); the campaign: views that are held are read back. A view of the background takes no frame of the pool and counts none as asked for, so a reader's pool is what it is without it: `store`: `a_view_of_the_background_takes_no_frame_of_the_pool`, `a_background_view_beside_a_reader_changes_nothing_of_a_small_pool` (a pool of a twentieth and of a fifth of the pages) |
+| O3 | A view reads its own images. | `store`: `a_store_is_made_opened_and_read`, `a_page_whose_image_is_damaged_is_refused_by_the_name_of_its_place`, `a_page_file_that_is_shorter_than_the_manifest_says_is_damage`; `write`: `a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them` (a view that was taken before); the campaign: views that are held are read back. A view of the background (`Background`) takes no frame of the pool and counts none as asked for, so a reader's pool is what it is without it: `store`: `a_view_of_the_background_takes_no_frame_of_the_pool`, `a_background_view_beside_a_reader_changes_nothing_of_a_small_pool` (a pool of a twentieth and of a fifth of the pages) |
 
 ### 3.4 The log (`log`)
 
@@ -418,6 +420,13 @@ nobody, so the file layer forbids removing it.
 - **A refused rename of the manifest is in doubt,** like the refused
   sync of its name (W13), because the file layer does not promise that a
   rename which answered an error renamed nothing.
+- **The page files are read with nothing ahead.** A page is read where
+  the table says it lies, and the page next to it in its file is as a
+  rule no page the read needs. Each page file is told so when it is
+  opened or made (`lignin_io::VfsFile::reads_at_random`, a hint that
+  changes no byte: on Linux `posix_fadvise(POSIX_FADV_RANDOM)`, elsewhere
+  nothing). What it saved a cold read is in
+  [`v2-reader.md`](v2-reader.md), section 7.
 - **Only the directory and the manifest are synced again after a
   refusal.** A sync of a file that failed is never made again (L5, JL5,
   W5); a sync of a directory may be, by the file layer's contract, and

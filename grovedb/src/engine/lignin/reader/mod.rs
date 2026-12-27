@@ -62,19 +62,19 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
     },
 };
 
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
 use grovedb_merk::store::lignin::{
-    reader::{Keyed, Lower, Pages, Rule},
+    reader::{Keyed, Lower, Pages, Rule, Spine, SpineBase, Stop},
     LigninSnapshot,
 };
 use grovedb_path::SubtreePath;
 use grovedb_storage::flat::pending_prefix_drops_namespace;
 use grovedb_version::version::GroveVersion;
-use lignindb::snapshot::Operation;
+use lignindb::{epoch::EpochView, snapshot::Operation};
 
 use self::{
     prove::{Follow, Proving},
@@ -106,6 +106,25 @@ pub(super) struct Reader {
     queries: AtomicU64,
     proofs: AtomicU64,
     passed: Mutex<BTreeMap<&'static str, u64>>,
+    /// Whether a view of the new store of pages is joined, and the view
+    /// ([`LigninEngine::read_from_epoch`]).
+    joins: AtomicBool,
+    joined: Mutex<Option<Arc<Joined>>>,
+}
+
+/// A view of the new store of pages that is joined to an engine, and what
+/// the lower halves on it keep of its root Merk.
+#[derive(Debug)]
+struct Joined {
+    epoch: EpochView,
+    base: SpineBase,
+}
+
+impl Joined {
+    /// The lower half on the pages of the view.
+    fn lower(&self) -> Spine<'_, lignindb::epoch::Pages> {
+        Spine::on(self.epoch.pages(), self.epoch.flat_root(), &self.base)
+    }
 }
 
 impl Default for Reader {
@@ -121,6 +140,8 @@ impl Default for Reader {
             queries: AtomicU64::default(),
             proofs: AtomicU64::default(),
             passed: Mutex::default(),
+            joins: AtomicBool::new(false),
+            joined: Mutex::default(),
         }
     }
 }
@@ -222,33 +243,60 @@ struct KeptOperation<'a, 't> {
     engine: &'a LigninEngine,
     snapshot: &'a LigninSnapshot<'t>,
     operation: OnceCell<Operation<'a>>,
+    /// The view of the new store of pages that the reads of the loop are
+    /// made from, where one is joined that holds the snapshot's commit.
+    epoch: Option<Arc<Joined>>,
 }
 
 impl KeptView for KeptOperation<'_, '_> {
     fn reads<'v>(&'v self, grove_version: &'v GroveVersion) -> Box<dyn KeptReads + 'v> {
-        Box::new(Kept {
-            held: self,
-            grove_version,
-            walk: None,
-            opened: Vec::new(),
-        })
+        let engine = self.engine;
+        match &self.epoch {
+            Some(epoch) => {
+                let lower = move || Ok(epoch.lower());
+                Box::new(Kept::new(engine, grove_version, lower))
+            }
+            None => {
+                let lower = move || {
+                    let operation =
+                        (self.operation).get_or_init(|| self.snapshot.snapshot().operation());
+                    let lower = Pages::new(self.snapshot, operation)?;
+                    Ok(lower.left_behind_in(*pending_prefix_drops_namespace()))
+                };
+                Box::new(Kept::new(engine, grove_version, lower))
+            }
+        }
     }
 }
 
-/// The reads of one loop in its kept operation.
-struct Kept<'v, 'a, 't> {
-    held: &'v KeptOperation<'a, 't>,
+/// The reads of one loop in its kept operation, on the lower half that
+/// the loop has: the pages of the snapshot, or the pages of the epoch
+/// that is joined to the engine.
+struct Kept<'v, L: Lower, M> {
+    engine: &'v LigninEngine,
     grove_version: &'v GroveVersion,
+    /// Makes the lower half, when the first read asks for the walk.
+    lower: M,
     /// The walk of the reads, made when the first asks for it.
-    walk: Option<Walk<'v, Pages<'v, 'a>>>,
+    walk: Option<Walk<'v, L>>,
     /// The Merks that the reads opened, each with its path and with what
     /// its open is charged, the latest last. A snapshot reads one state,
     /// in which a second open of a Merk finds what the first found and
     /// is charged what the first was.
-    opened: Vec<(Vec<Vec<u8>>, OpenMerk<Pages<'v, 'a>>, OperationCost)>,
+    opened: Vec<(Vec<Vec<u8>>, OpenMerk<L>, OperationCost)>,
 }
 
-impl<'v, 'a> Kept<'v, 'a, '_> {
+impl<'v, L: Lower, M: Fn() -> Result<L, Stop>> Kept<'v, L, M> {
+    const fn new(engine: &'v LigninEngine, grove_version: &'v GroveVersion, lower: M) -> Self {
+        Self {
+            engine,
+            grove_version,
+            lower,
+            walk: None,
+            opened: Vec::new(),
+        }
+    }
+
     /// `Walk::get`, with the open of a Merk that an earlier read opened
     /// taken from that read.
     fn get(
@@ -258,16 +306,9 @@ impl<'v, 'a> Kept<'v, 'a, '_> {
         allow_cache: bool,
         cost: &mut OperationCost,
     ) -> Walked<Element> {
-        let held: &'v KeptOperation<'a, '_> = self.held;
         let walk = match &mut self.walk {
             Some(walk) => walk,
-            unmade => {
-                let operation =
-                    (held.operation).get_or_init(|| held.snapshot.snapshot().operation());
-                let lower = Pages::new(held.snapshot, operation)?;
-                let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
-                unmade.insert(Walk::new(lower, self.grove_version))
-            }
+            unmade => unmade.insert(Walk::new((self.lower)()?, self.grove_version)),
         };
         let opened = &mut self.opened;
         let at = match opened
@@ -297,14 +338,14 @@ impl<'v, 'a> Kept<'v, 'a, '_> {
     }
 }
 
-impl KeptReads for Kept<'_, '_, '_> {
+impl<L: Lower, M: Fn() -> Result<L, Stop>> KeptReads for Kept<'_, L, M> {
     fn read_element(
         &mut self,
         path: &[Vec<u8>],
         key: &[u8],
         allow_cache: bool,
     ) -> Option<CostResult<Element, Error>> {
-        let engine = self.held.engine;
+        let engine = self.engine;
         if !engine.reader.on.load(Ordering::Relaxed) {
             return None;
         }
@@ -365,6 +406,45 @@ impl LigninEngine {
         self.reader.on.store(on, Ordering::Relaxed);
     }
 
+    /// Joins `epoch`, a view of the new store of pages, to this engine,
+    /// or takes the one that is joined away with `None`. Nothing is joined
+    /// to a new engine.
+    ///
+    /// The reader then makes a read of a snapshot of the commit that the
+    /// view holds from the pages of the epoch. A read that it passes on
+    /// there is made through Merk on the engine's own store, as every
+    /// read that is passed on, so the caller answers for the two holding
+    /// one state. A snapshot of another commit, a write transaction and a
+    /// scope read as before.
+    pub fn read_from_epoch(&self, epoch: Option<EpochView>) {
+        let mut joined = self.reader.joined.lock();
+        let joined = joined
+            .as_mut()
+            .unwrap_or_else(|poisoned| poisoned.get_mut());
+        self.reader.joins.store(epoch.is_some(), Ordering::Relaxed);
+        **joined = epoch.map(|epoch| {
+            Arc::new(Joined {
+                epoch,
+                base: SpineBase::default(),
+            })
+        });
+    }
+
+    /// The view of the new store of pages that a read of `snapshot` is
+    /// made from: the one that is joined, where it holds the commit that
+    /// the snapshot reads. This is the one place where the lower half of
+    /// a snapshot's read is chosen.
+    fn joined_to(&self, snapshot: &LigninSnapshot<'_>) -> Option<Arc<Joined>> {
+        if !self.reader.joins.load(Ordering::Relaxed) {
+            return None;
+        }
+        let joined = self.reader.joined.lock();
+        let joined = joined.unwrap_or_else(PoisonError::into_inner);
+        (joined.as_ref())
+            .filter(|joined| joined.epoch.holds() == snapshot.snapshot().version())
+            .cloned()
+    }
+
     /// How many reads the reader of this engine answered and how many it
     /// passed on, since the engine was made.
     pub fn reader_counts(&self) -> ReaderCounts {
@@ -408,16 +488,19 @@ impl LigninEngine {
             Kind::Write(_) | Kind::Scope(_) => None,
         };
         let answer = match pages {
-            Some(snapshot) => {
-                let operation = snapshot.snapshot().operation();
-                match Pages::new(snapshot, &operation) {
-                    Ok(lower) => {
-                        let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
-                        read.run(&mut Walk::new(lower, grove_version), &mut cost)
+            Some(snapshot) => match self.joined_to(snapshot) {
+                Some(epoch) => read.run(&mut Walk::new(epoch.lower(), grove_version), &mut cost),
+                None => {
+                    let operation = snapshot.snapshot().operation();
+                    match Pages::new(snapshot, &operation) {
+                        Ok(lower) => {
+                            let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
+                            read.run(&mut Walk::new(lower, grove_version), &mut cost)
+                        }
+                        Err(stop) => Err(stop.into()),
                     }
-                    Err(stop) => Err(stop.into()),
                 }
-            }
+            },
             None => {
                 let lower = Keyed::new(transaction.view());
                 let lower = lower.left_behind_in(*pending_prefix_drops_namespace());
@@ -468,6 +551,7 @@ impl LigninEngine {
                     engine: self,
                     snapshot,
                     operation: OnceCell::new(),
+                    epoch: self.joined_to(snapshot),
                 }))
             }
             Kind::Write(_) | Kind::Scope(_) => None,
