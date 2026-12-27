@@ -6190,10 +6190,11 @@ impl<'s> Txn<'s> {
     /// out: those that a change of this batch asked the put for
     /// (`asked`, [`Self::plan_host`]), and those that the node's record
     /// named `before` and that hang there still. Each with its
-    /// generation and its tree type, in the order of their places, and
-    /// only where the element as the put writes it has the place
-    /// ([`Session::with_places`]) and the place is the next behind
-    /// those that the record states.
+    /// generation and its tree type, in the order of the places they
+    /// hang at now, which a batch that states a Merk anew may have
+    /// changed, and only where the element as the put writes it has the
+    /// place ([`Session::with_places`]) and the place is the next
+    /// behind those that the record states.
     ///
     /// An element is written as one that hosts nothing where its Merks
     /// are to be emptied: its node names no root. The Merks stay
@@ -6201,7 +6202,10 @@ impl<'s> Txn<'s> {
     /// root, and with its mark. A Merk that has a root once the batch
     /// is applied holds nodes that its tree, by the word of its host,
     /// does not reach: it is marked with this batch, and a later batch
-    /// that removes those nodes by their keys finds it marked.
+    /// that removes those nodes by their keys finds it marked. So is a
+    /// Merk under whose prefix the record named another one before,
+    /// with a root or a mark: the batch stated it anew, and what that
+    /// one held may lie there still.
     ///
     /// A Merk at a place that the element has not, as a secondary under
     /// what is written as a tree of one Merk, is named by no record: no
@@ -6222,52 +6226,62 @@ impl<'s> Txn<'s> {
         if planted(Fault::LeftOutUnnamed) {
             return Ok(Vec::new());
         }
-        let mut hang: Vec<(u8, Subtree)> = (asked.iter())
+        let mut asked: Vec<Subtree> = (asked.iter())
             .filter(|(put, ..)| *put == at)
-            .map(|(_, subtree, position)| (*position, *subtree))
+            .map(|(_, subtree, _)| *subtree)
             .collect();
-        if let Hosts::These(before) = before {
-            for (position, merk) in before.iter().enumerate() {
-                let subtree = Subtree::new(merk.subtree);
-                let position = u8::try_from(position).unwrap_or(u8::MAX);
-                if hang.iter().all(|(_, known)| *known != subtree) {
-                    hang.push((position, subtree));
-                }
+        let before: &[HostedMerk] = match before {
+            Hosts::These(before) => before,
+            Hosts::Cell => &[],
+        };
+        for merk in before {
+            let subtree = Subtree::new(merk.subtree);
+            if !asked.contains(&subtree) {
+                asked.push(subtree);
             }
         }
-        if hang.is_empty() {
+        asked.retain(|subtree| !named.contains(subtree));
+        if asked.is_empty() {
             return Ok(Vec::new());
         }
-        hang.sort_by_key(|(position, _)| *position);
         let (above, _, entry, _) = &planned.put[at];
         let (above, host_key) = (*above, Key::new(entry.key()));
         let Some(value) = entry.record().map(|record| record.value.clone()) else {
             return Ok(Vec::new());
         };
-        let mut left = Vec::new();
-        for (position, subtree) in hang {
-            if named.contains(&subtree) || usize::from(position) != named.len() + left.len() {
-                continue;
-            }
-            if !self.session.has_place(&value, position) {
-                continue;
-            }
+        // Those that stand and hang under this node, each at the place
+        // it hangs at now.
+        let mut hang: Vec<(u8, Subtree, Generation, Option<Small>)> = Vec::new();
+        for subtree in asked {
             self.session
                 .of_pages(subtree, &OfBase(base, Asker::Write))?;
             let Some((generation, tree_type, _)) = state.hosted(self.session, subtree)? else {
                 continue;
             };
-            // It hangs under this node, at this place.
             let Some(host) = state.host_of(self.session, subtree)? else {
                 continue;
             };
             let here = *host.key == *host_key
-                && host.position == position
                 && self.written_under(state, base, host.subtree, told)?.own == above;
-            if !here {
+            if here {
+                hang.push((host.position, subtree, generation, tree_type));
+            }
+        }
+        hang.sort_by_key(|(position, ..)| *position);
+        let mut left = Vec::new();
+        for (position, subtree, generation, tree_type) in hang {
+            let next = usize::from(position) == named.len() + left.len();
+            if !next || !self.session.has_place(&value, position) {
                 continue;
             }
-            if self.rooted_after(state, base, subtree, told)?
+            // What another Merk left under the prefix, which the record
+            // named with nodes or with a mark.
+            let held_before = before.iter().any(|merk| {
+                merk.subtree == *subtree.as_bytes()
+                    && merk.generation != generation
+                    && (merk.unreached || merk.root != HostedRoot::Empty)
+            });
+            if (held_before || self.rooted_after(state, base, subtree, told)?)
                 && !planned.unreached.contains(&generation)
             {
                 planned.unreached.push(generation);

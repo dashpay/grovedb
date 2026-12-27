@@ -10,9 +10,9 @@
 
 use lignin_tree::{hash::Stale, layer::HostedRoot};
 
-use super::{cell, put, Pages, FEATURE, X, Z};
+use super::{cell, looks::host, put, Pages, FEATURE, X, Y, Z};
 use crate::{
-    txn::{Batch, Hosted, MerkWrite, NodePut, RootPut, Subtree, ValuePut},
+    txn::{Batch, Hosted, MerkWrite, NodePut, RootPut, Subtree, SubtreeWrite, ValuePut},
     writer::{
         fault::{plant, Fault},
         Committed, Session, Staged, Txn, WriterError,
@@ -55,6 +55,19 @@ type Host = (&'static [u8; 32], Option<&'static [u8]>, &'static [Subtree]);
 /// `tight` marks the Merk it writes as one that may hold a record which
 /// its tree does not reach.
 fn apply(txn: &Txn<'_>, pages: &Pages, host: Option<Host>, below: Option<Below>, tight: bool) {
+    apply_with(txn, pages, &[], host, below.map(|below| (Z, below)), tight);
+}
+
+/// The same with the subtree writes `subtrees`, and with the change set
+/// of the subtree that `below` names.
+fn apply_with(
+    txn: &Txn<'_>,
+    pages: &Pages,
+    subtrees: &[SubtreeWrite<'_>],
+    host: Option<Host>,
+    below: Option<(Subtree, Below)>,
+    tight: bool,
+) {
     let node = host.map(|(hash, value, names)| {
         let value = value.map_or(ValuePut::Keep, ValuePut::Value);
         let mut node = put(b"h", hash, value, Some(cell(1)));
@@ -73,10 +86,12 @@ fn apply(txn: &Txn<'_>, pages: &Pages, host: Option<Host>, below: Option<Below>,
     let above = node
         .as_ref()
         .map(|node| merk(X, &node[..], &[][..], RootPut::Keep));
-    let below = below.map(|(nodes, removed, root)| merk(Z, nodes, removed, RootPut::Set(root)));
+    let below = below
+        .map(|(under, (nodes, removed, root))| merk(under, nodes, removed, RootPut::Set(root)));
     let merks: Vec<MerkWrite<'_>> = above.into_iter().chain(below).collect();
     let batch = Batch {
         merks: &merks,
+        subtrees,
         ..Batch::default()
     };
     let staged = Staged {
@@ -90,9 +105,14 @@ fn apply(txn: &Txn<'_>, pages: &Pages, host: Option<Host>, below: Option<Below>,
 /// What the record of `h` says of `Z`: its root and its mark, or `None`
 /// where it does not name the Merk.
 fn named(txn: &Txn<'_>) -> Option<(HostedRoot, bool)> {
-    let root = txn.hosted_root(X, b"h", Z).expect("the record is read");
-    let mark = txn.hosted_mark(X, b"h", Z).expect("the record is read");
-    root.zip(mark)
+    named_of(txn, Z)
+}
+
+/// The same of the Merk under `subtree`.
+fn named_of(txn: &Txn<'_>, subtree: Subtree) -> Option<(HostedRoot, bool)> {
+    let root = txn.hosted_root(X, b"h", subtree);
+    let mark = txn.hosted_mark(X, b"h", subtree);
+    (root.expect("the record is read")).zip(mark.expect("the record is read"))
 }
 
 fn pages() -> Pages {
@@ -243,6 +263,85 @@ fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
     assert!(
         matches!(unsaid, Ok(Committed::Published(_))),
         "with the condition taken out the commit is taken: {unsaid:?}"
+    );
+}
+
+/// A batch can state a Merk anew at another place than the record of
+/// its host named it at: here `Y` hangs at the second place, the batch
+/// drops `Z`, which had the first, states `Y` anew at the first, and
+/// writes the element as one that hosts nothing. The record names `Y`
+/// at the place it hangs at now, the first, with no root; `Y` still has
+/// its node, so the put marks it, and the batch that removes the node
+/// by its key afterwards leaves nothing unsaid.
+#[test]
+fn a_merk_that_a_batch_states_anew_at_another_place_is_named_at_that_place() {
+    let (session, pages) = (Session::over(2).unwrap(), pages());
+    let txn = session.begin();
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: host(b"h", 1),
+    }];
+    let both: Host = (&[2; 32], None, &[Z, Y]);
+    apply_with(&txn, &pages, &enter, Some(both), Some((Y, FILLS)), true);
+    let filled = named_of(&txn, Y);
+    assert!(
+        matches!(filled, Some((HostedRoot::Node(_), false))),
+        "{filled:?}"
+    );
+    let anew = [
+        SubtreeWrite::Drop { subtree: Z },
+        SubtreeWrite::Convert {
+            subtree: Y,
+            tree_type: &[0],
+            position: Some(0),
+        },
+    ];
+    let empty: Host = (&[3; 32], Some(b"empty"), &[]);
+    apply_with(&txn, &pages, &anew, Some(empty), None, true);
+    assert_eq!(named_of(&txn, Y), Some((HostedRoot::Empty, true)));
+    assert_eq!(named_of(&txn, Z), None, "the Merk that was dropped");
+    apply_with(&txn, &pages, &[], None, Some((Y, EMPTIES)), false);
+    let committed = txn.commit();
+    assert!(
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
+    );
+}
+
+/// A Merk that a batch makes again under a prefix whose Merk the record
+/// named with a node is another Merk, with no node of its own. What the
+/// one before held may lie under the prefix still, so the put that
+/// writes the element as one that hosts nothing names the new Merk with
+/// its mark, and a later batch that removes by key is not the first to
+/// mark it.
+#[test]
+fn a_merk_that_is_made_again_where_another_held_nodes_is_named_with_its_mark() {
+    let (session, pages) = (Session::over(2).unwrap(), pages());
+    let txn = session.begin();
+    apply(
+        &txn,
+        &pages,
+        Some((&[2; 32], None, &[Z])),
+        Some(FILLS),
+        true,
+    );
+    let again = [
+        SubtreeWrite::Drop { subtree: Z },
+        SubtreeWrite::Enter {
+            subtree: Z,
+            tree_type: &[1],
+            host: host(b"h", 0),
+        },
+    ];
+    let empty: Host = (&[3; 32], Some(b"empty"), &[]);
+    apply_with(&txn, &pages, &again, Some(empty), None, true);
+    assert_eq!(named(&txn), Some((HostedRoot::Empty, true)));
+    apply(&txn, &pages, None, Some(EMPTIES), false);
+    let committed = txn.commit();
+    assert!(
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
     );
 }
 
