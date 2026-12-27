@@ -578,6 +578,12 @@ impl Query {
         }
     }
 
+    fn selects_none_of_keys(&self, items: &[QueryItem]) -> bool {
+        items.iter().all(|item| {
+            matches!(item, QueryItem::Key(key) if !self.items.iter().any(|own| own.contains(key)))
+        })
+    }
+
     fn merge_default_subquery_branch_for_remaining_items(
         &mut self,
         old_items: Vec<QueryItem>,
@@ -733,6 +739,15 @@ impl Query {
             // Preserve add_parent_tree_on_subquery if any query requests it
             if add_parent_tree_on_subquery {
                 merged_query.add_parent_tree_on_subquery = true;
+            }
+
+            if conditional_subquery_branches.is_none()
+                && default_subquery_branch.subquery.is_none()
+                && default_subquery_branch.subquery_path.is_none()
+                && merged_query.selects_none_of_keys(&items)
+            {
+                merged_query.insert_items(items);
+                continue;
             }
 
             // Save pre-merge items so we can detect overlapping items later
@@ -993,7 +1008,7 @@ impl Query {
         if let Some(branches) = conditional_subquery_branches.as_mut() {
             let can_merge_in_place = matches!(query_item_merging_in, QueryItem::Key(_))
                 && branches.keys().all(|item| {
-                    item == &query_item_merging_in || !item.collides_with(&query_item_merging_in)
+                    matches!(item, QueryItem::Key(_)) || !item.collides_with(&query_item_merging_in)
                 });
             if can_merge_in_place {
                 if let Some(branch) = branches.get_mut(&query_item_merging_in) {

@@ -857,6 +857,9 @@ impl QueryItem {
 
     /// Returns `true` if the given key falls within this query item's bounds.
     pub fn contains(&self, key: &[u8]) -> bool {
+        if let QueryItem::Key(own) = self {
+            return own.as_slice() == key;
+        }
         let (lower_bound, lower_bound_non_inclusive) = self.lower_bound();
         let (upper_bound, upper_bound_inclusive) = self.upper_bound();
         (self.lower_unbounded()

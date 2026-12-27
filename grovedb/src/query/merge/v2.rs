@@ -156,9 +156,15 @@ pub(super) fn merge_v2(path_queries: Vec<&PathQuery>) -> Result<PathQuery, Error
             .into_iter()
             .partition(&branch_stays_exclusive);
 
-    for sub_path_query in free_branches.into_iter().chain(exclusive_branches) {
-        let use_free_merge =
-            !(branch_stays_exclusive(&sub_path_query) || stays_exclusive(&merged_query));
+    // Free merges leave a free root free, and every exclusive branch comes after them.
+    let root_stays_exclusive = stays_exclusive(&merged_query);
+
+    for (sub_path_query, is_exclusive) in free_branches
+        .into_iter()
+        .map(|branch| (branch, false))
+        .chain(exclusive_branches.into_iter().map(|branch| (branch, true)))
+    {
+        let use_free_merge = !(root_stays_exclusive || is_exclusive);
         let SubqueryBranch {
             subquery_path,
             subquery,

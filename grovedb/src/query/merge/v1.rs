@@ -172,9 +172,15 @@ pub(super) fn merge_v1(path_queries: Vec<&PathQuery>) -> Result<PathQuery, Error
             .into_iter()
             .partition(&carries_limits);
 
-    for sub_path_query in unlimited_branches.into_iter().chain(limited_branches) {
-        let use_limit_free_merge =
-            !carries_limits(&sub_path_query) && !merged_query.has_instance_limit_anywhere();
+    // Limit-free merges leave a limit-free root limit-free, and every limited branch comes after them.
+    let root_carries_limits = merged_query.has_instance_limit_anywhere();
+
+    for (sub_path_query, is_limited) in unlimited_branches
+        .into_iter()
+        .map(|branch| (branch, false))
+        .chain(limited_branches.into_iter().map(|branch| (branch, true)))
+    {
+        let use_limit_free_merge = !root_carries_limits && !is_limited;
         let SubqueryBranch {
             subquery_path,
             subquery,
