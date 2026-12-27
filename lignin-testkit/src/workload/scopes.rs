@@ -36,14 +36,16 @@ pub fn writes_the_block(op: &Op) -> bool {
 }
 
 /// Puts stretches of the writes of `ops` into undo scopes, and says how
-/// many it opened.
+/// many it opened. `ops` is a stream with no step on an undo scope: one
+/// that it holds is passed on as it is, and what is said here is of the
+/// scopes that are put in.
 ///
 /// Before a write of the block a scope is opened one time in five, up to
 /// [`SCOPE_DEPTH`] inside one another. After a write the innermost open
 /// scope is closed one time in three, rolled back or finished by an even
-/// draw. After a rollback, half the time, the last read the block made
-/// inside its transaction is made again: what a caller reads by key and
-/// by cursor after a rewind.
+/// draw. After such a rollback, half the time, the last read the block
+/// made inside its transaction, if it made one, is made again: what a
+/// caller reads by key and by cursor after a rewind.
 ///
 /// A commit refuses an open scope, a savepoint that is asked for inside
 /// one poisons the transaction, and a rollback to a savepoint is refused
@@ -64,8 +66,18 @@ pub fn writes_the_block(op: &Op) -> bool {
 /// holds no write, so a scope is open there only where a case put it
 /// behind a block that another of its streams left open, or where the
 /// stream is damaged ([`commits_beside_an_open_scope`]).
+///
+/// In the transaction of such an operation no scope is rolled back
+/// before it: where the draw says so, the scope is finished. The storage
+/// of the RocksDB engine undoes a scope by writes of its transaction,
+/// which stay there: "the undone writes and the writes compensating them
+/// all remain in it" (`Tx::rollback_undo_scope`). With them its
+/// transaction can answer a root hash from before a commit beside it
+/// (`docs/lignindb/engine.md`, "Undo scopes", "What differs between the
+/// engines"), and a stream that made such a commit there would break
+/// the same rule ([`commits_behind_a_rolled_back_scope`]).
 pub fn scoped(ops: Vec<Op>, rng: &mut Rng) -> (Vec<Op>, usize) {
-    scoped_with(ops, rng, true)
+    scoped_with(ops, rng, None)
 }
 
 /// The places of the operations of `ops` that commit beside the block
@@ -93,16 +105,66 @@ pub fn commits_beside_an_open_scope(ops: &[Op]) -> Vec<usize> {
     places
 }
 
-/// [`scoped`], which closes the open scopes before an operation that
-/// commits beside the block; a test takes that rule out to see that it
-/// is the rule that keeps a stream from holding a scope open there.
-pub(crate) fn scoped_with(
-    ops: Vec<Op>,
-    rng: &mut Rng,
-    closed_before_a_commit_beside: bool,
-) -> (Vec<Op>, usize) {
-    let close = |rng: &mut Rng| {
-        Op::Transaction(match rng.chance(1, 2) {
+/// The places of the operations of `ops` that commit beside the block
+/// ([`Op::commits_beside_the_block`]) behind an undo scope that the
+/// stream rolled back in their transaction: none, in a stream of
+/// [`scoped`]. A stream of [`rewound_and_made_again`] is not held to it.
+///
+/// A scope is rolled back where the stream has a rollback of a scope
+/// while one that it opened is open, as [`commits_beside_an_open_scope`]
+/// counts the open ones. A transaction reaches up to the operation that
+/// ends it.
+pub fn commits_behind_a_rolled_back_scope(ops: &[Op]) -> Vec<usize> {
+    let (mut open, mut rolled_back) = (0usize, false);
+    let mut places = Vec::new();
+    for (at, op) in ops.iter().enumerate() {
+        match op {
+            Op::Transaction(TransactionOp::BeginUndoScope) => open += 1,
+            Op::Transaction(TransactionOp::FinishUndoScope) => open = open.saturating_sub(1),
+            Op::Transaction(TransactionOp::RollbackUndoScope) => {
+                rolled_back |= open > 0;
+                open = open.saturating_sub(1);
+            }
+            op if op.ends_transaction() => (open, rolled_back) = (0, false),
+            op if op.commits_beside_the_block() && rolled_back => places.push(at),
+            _ => {}
+        }
+    }
+    places
+}
+
+/// A rule of [`scoped`] for the operations that commit beside the block.
+/// A test takes one out, to see that it is the rule that keeps a stream
+/// from what its check finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// Every open scope is closed before such an operation
+    /// ([`commits_beside_an_open_scope`]).
+    Closed,
+    /// No scope is rolled back before such an operation in its
+    /// transaction ([`commits_behind_a_rolled_back_scope`]).
+    Finished,
+}
+
+/// [`scoped`] without the rule `without`, where one is named.
+pub(crate) fn scoped_with(ops: Vec<Op>, rng: &mut Rng, without: Option<Rule>) -> (Vec<Op>, usize) {
+    // Whether an operation that commits beside the block stands at a
+    // place, or behind it in the transaction of that place.
+    let mut beside_ahead = vec![false; ops.len() + 1];
+    for (at, op) in ops.iter().enumerate().rev() {
+        beside_ahead[at] = match op {
+            op if op.ends_transaction() => false,
+            op if op.commits_beside_the_block() => true,
+            _ => beside_ahead[at + 1],
+        };
+    }
+    let finished = |at: usize| without != Some(Rule::Finished) && beside_ahead[at];
+    // A close by an even draw. Where it has to be a finish the draw is
+    // made all the same: a stream in which no draw is turned is the
+    // stream as it was drawn before there was the rule.
+    let close = |rng: &mut Rng, finished: bool| {
+        let rolled_back = rng.chance(1, 2);
+        Op::Transaction(match rolled_back && !finished {
             true => TransactionOp::RollbackUndoScope,
             false => TransactionOp::FinishUndoScope,
         })
@@ -110,7 +172,7 @@ pub(crate) fn scoped_with(
     let mut out = Vec::with_capacity(ops.len() + ops.len() / 2);
     let (mut open, mut opened) = (0, 0);
     let mut last_read: Option<Op> = None;
-    for op in ops {
+    for (at, op) in ops.into_iter().enumerate() {
         let ends = op.ends_transaction();
         let on_savepoints = matches!(
             op,
@@ -118,13 +180,13 @@ pub(crate) fn scoped_with(
         );
         if (ends || on_savepoints) && open > 0 && rng.chance(39, 40) {
             for _ in 0..open {
-                out.push(close(rng));
+                out.push(close(rng, finished(at)));
             }
             open = 0;
         }
-        if closed_before_a_commit_beside && open > 0 && op.commits_beside_the_block() {
+        if without != Some(Rule::Closed) && open > 0 && op.commits_beside_the_block() {
             for _ in 0..open {
-                out.push(close(rng));
+                out.push(close(rng, finished(at)));
             }
             open = 0;
         }
@@ -144,7 +206,7 @@ pub(crate) fn scoped_with(
             last_read = None;
         }
         if writes && open > 0 && rng.chance(1, 3) {
-            let close = close(rng);
+            let close = close(rng, finished(at + 1));
             let rewound = close == Op::Transaction(TransactionOp::RollbackUndoScope);
             out.push(close);
             open -= 1;
@@ -542,7 +604,7 @@ mod tests {
 
             // The same draws with the rule taken out.
             let mut rng = Rng::derive(seed, SCOPES, 3);
-            let (without, _) = scoped_with(plain.clone(), &mut rng, false);
+            let (without, _) = scoped_with(plain.clone(), &mut rng, Some(Rule::Closed));
             let found = commits_beside_an_open_scope(&without);
             assert!(
                 found.len() > 20,
@@ -565,17 +627,184 @@ mod tests {
         assert!(nested > 100, "{nested}");
     }
 
+    /// What [`commits_behind_a_rolled_back_scope`] finds: an operation
+    /// that commits beside the block behind a rollback of a scope that
+    /// was open, with no end of the transaction between, and no other.
+    #[test]
+    fn a_commit_behind_a_rolled_back_scope_is_found_where_it_stands() {
+        let step = Op::Transaction;
+        let (begin, finish, rewind) = (
+            step(TransactionOp::BeginUndoScope),
+            step(TransactionOp::FinishUndoScope),
+            step(TransactionOp::RollbackUndoScope),
+        );
+        let write = insert(vec![vec![1]]);
+        let convert = Op::Write(Write::ConvertToBigSumTree {
+            path: vec![vec![1]],
+            key: b"sums".to_vec(),
+            own_transaction: true,
+        });
+        let flush = Op::FlushPendingDrops;
+        let found = |ops: &[&Op]| {
+            let ops: Vec<Op> = ops.iter().map(|op| (*op).clone()).collect();
+            commits_behind_a_rolled_back_scope(&ops)
+        };
+        assert_eq!(found(&[&begin, &write, &rewind, &convert]), [3]);
+        assert_eq!(
+            found(&[&begin, &write, &rewind, &write, &flush, &convert]),
+            [4, 5]
+        );
+        // The scope inside another is rolled back and the one around it
+        // finished.
+        assert_eq!(
+            found(&[&begin, &begin, &write, &rewind, &finish, &convert]),
+            [5]
+        );
+        let none: [usize; 0] = [];
+        assert_eq!(found(&[&write, &convert, &flush]), none);
+        assert_eq!(found(&[&begin, &write, &finish, &convert]), none);
+        // A rollback with no scope open rolls nothing back.
+        assert_eq!(found(&[&write, &rewind, &convert]), none);
+        // The scope was rolled back in another transaction.
+        assert_eq!(
+            found(&[&begin, &write, &rewind, &Op::Commit, &convert]),
+            none
+        );
+        assert_eq!(
+            found(&[
+                &begin,
+                &write,
+                &rewind,
+                &step(TransactionOp::Rollback),
+                &flush
+            ]),
+            none
+        );
+        // It is rolled back behind the operation.
+        assert_eq!(found(&[&convert, &begin, &write, &rewind]), none);
+        // A scope that is open there is of the other check.
+        assert_eq!(found(&[&begin, &write, &convert]), none);
+    }
+
+    /// No stream of [`scoped`] rolls a scope back before an operation
+    /// that commits beside the block, in the transaction of that
+    /// operation, and it still rolls scopes back elsewhere. The rule is
+    /// what keeps it so: the same draws without it have a rolled back
+    /// scope before hundreds of such operations, and the two streams are
+    /// one up to a rollback of the second that the first finishes. With
+    /// that rule taken out the other holds: no scope is open at such an
+    /// operation.
+    #[test]
+    fn no_scope_is_rolled_back_before_an_operation_that_commits_beside_the_block() {
+        let plain = blocks_with_commits_beside();
+        let none: [usize; 0] = [];
+        let (rewind, finish) = (
+            Op::Transaction(TransactionOp::RollbackUndoScope),
+            Op::Transaction(TransactionOp::FinishUndoScope),
+        );
+        let (mut behind_a_rollback, mut rolled_back) = (0, 0);
+        for seed in 0..20 {
+            let (ops, _) = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 5));
+            assert_eq!(
+                commits_behind_a_rolled_back_scope(&ops),
+                none,
+                "seed {seed}"
+            );
+            assert_eq!(commits_beside_an_open_scope(&ops), none, "seed {seed}");
+            rolled_back += ops.iter().filter(|op| **op == rewind).count();
+
+            // The same draws with the rule taken out.
+            let mut rng = Rng::derive(seed, SCOPES, 5);
+            let (without, _) = scoped_with(plain.clone(), &mut rng, Some(Rule::Finished));
+            let found = commits_behind_a_rolled_back_scope(&without);
+            assert!(
+                found.len() > 100,
+                "seed {seed}: {} operations behind a rolled back scope are found",
+                found.len()
+            );
+            behind_a_rollback += found.len();
+            assert_eq!(commits_beside_an_open_scope(&without), none, "seed {seed}");
+            let part = (ops.iter().zip(&without))
+                .position(|(with, without)| with != without)
+                .expect("the rule turns a draw");
+            assert_eq!(
+                (&without[part], &ops[part]),
+                (&rewind, &finish),
+                "seed {seed}"
+            );
+            assert!(part < found[0], "seed {seed}: {part} {}", found[0]);
+        }
+        assert!(behind_a_rollback > 4_000, "{behind_a_rollback}");
+        assert!(rolled_back > 100, "{rolled_back}");
+    }
+
+    /// A scope is closed at three places: after a write, before a step on
+    /// savepoints, and before an operation that commits beside the block.
+    /// At each of them the same draws with the rule taken out roll a scope
+    /// back before such an operation, and with the rule no scope is
+    /// rolled back. The stream is one transaction with a read between
+    /// each write and the step behind it, so that a close right behind a
+    /// write is the close after that write.
+    #[test]
+    fn a_rollback_is_turned_at_each_place_a_scope_is_closed() {
+        let step = Op::Transaction;
+        let read = |key: u8| step(TransactionOp::BlockRead(Read::GetAux { key: vec![key] }));
+        let (rewind, finish) = (
+            step(TransactionOp::RollbackUndoScope),
+            step(TransactionOp::FinishUndoScope),
+        );
+        let (savepoint, flush) = (step(TransactionOp::SetSavepoint), Op::FlushPendingDrops);
+        let plain = vec![
+            insert(vec![vec![1]]),
+            read(1),
+            savepoint.clone(),
+            insert(vec![vec![2]]),
+            read(2),
+            flush.clone(),
+        ];
+        let (mut after_a_write, mut before_the_savepoint, mut before_the_flush) = (0, 0, 0);
+        for seed in 0..400 {
+            let (ops, _) = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 6));
+            assert!(!ops.contains(&rewind), "seed {seed}: {ops:?}");
+
+            let mut rng = Rng::derive(seed, SCOPES, 6);
+            let (without, _) = scoped_with(plain.clone(), &mut rng, Some(Rule::Finished));
+            for (at, op) in without.iter().enumerate() {
+                if *op != rewind {
+                    continue;
+                }
+                // The operation behind the closes that this one is among.
+                let behind = (without[at..].iter()).find(|op| **op != rewind && **op != finish);
+                if writes_the_block(&without[at - 1]) {
+                    after_a_write += 1;
+                } else if behind == Some(&savepoint) {
+                    before_the_savepoint += 1;
+                } else if behind == Some(&flush) {
+                    before_the_flush += 1;
+                } else {
+                    panic!("seed {seed}: the rollback at {at} of {without:?}");
+                }
+            }
+        }
+        assert!(
+            after_a_write > 5 && before_the_savepoint > 5 && before_the_flush > 5,
+            "{after_a_write} {before_the_savepoint} {before_the_flush}"
+        );
+    }
+
     /// A stream with no operation that commits beside the block is made
-    /// as it was before the scopes were closed there: the rule draws
-    /// nothing where it closes nothing.
+    /// as it was before there were rules for such an operation: neither
+    /// rule draws or turns anything there.
     #[test]
     fn a_stream_with_no_commit_beside_the_block_is_made_as_before() {
         let plain = blocks();
         for seed in 0..20 {
             let with = scoped(plain.clone(), &mut Rng::derive(seed, SCOPES, 1));
-            let mut rng = Rng::derive(seed, SCOPES, 1);
-            let without = scoped_with(plain.clone(), &mut rng, false);
-            assert_eq!(with, without, "seed {seed}");
+            for rule in [Rule::Closed, Rule::Finished] {
+                let mut rng = Rng::derive(seed, SCOPES, 1);
+                let without = scoped_with(plain.clone(), &mut rng, Some(rule));
+                assert_eq!(with, without, "seed {seed}, without {rule:?}");
+            }
         }
     }
 

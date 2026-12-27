@@ -846,19 +846,14 @@ mod tests {
     /// scopes"), so the engines can answer such a stream differently,
     /// each as it should.
     ///
-    /// The case of the seed that is named had one, and its stream as it
-    /// was made then is made here: the case with no scopes, and the scopes
-    /// put in by the same draws with the rule taken out. It holds a scope
-    /// open across a conversion in a transaction of its own, which stands
-    /// right behind a write of the block: there the root hash that the
-    /// RocksDB engine answered in the block was the one from before the
-    /// conversion. The case is that stream up to there, then the close of
-    /// the scope, then the conversion.
+    /// The case of the seed that is named is the one in which it was met.
+    /// Its scopes are put in here by the same draws with the rule taken
+    /// out: that stream holds a scope open across a conversion in a
+    /// transaction of its own. The case is that stream up to there, then
+    /// the close of every scope that was open, then the conversion.
     #[test]
     fn no_case_holds_a_scope_open_across_a_commit_beside_the_block() {
-        use crate::workload::scopes::{
-            commits_beside_an_open_scope, scoped_with, writes_the_block,
-        };
+        use crate::workload::scopes::{commits_beside_an_open_scope, scoped_with, Rule};
 
         let none: [usize; 0] = [];
         let (mut commits, mut scoped_cases) = (0, 0);
@@ -885,15 +880,10 @@ mod tests {
         let plain = Case::generate(seed, &unscoped).ops;
         let draws = || Rng::derive(seed, SCOPES, 1);
         assert!(scoped(plain.clone(), &mut draws()).0 == case.ops);
-        let (without, _) = scoped_with(plain, &mut draws(), false);
+        let (without, _) = scoped_with(plain, &mut draws(), Some(Rule::Closed));
         let held = commits_beside_an_open_scope(&without);
         let first = *held.first().expect("a scope is open there with no rule");
         assert!(without[first].commits_by_itself(), "{:?}", without[first]);
-        assert!(
-            writes_the_block(&without[first - 1]),
-            "{:?}",
-            without[first - 1]
-        );
         // The case is that stream up to there, then the close of every
         // scope that was open, then the conversion.
         assert!(
@@ -909,6 +899,80 @@ mod tests {
         let closes = case.ops[first..].iter().take_while(is_close).count();
         assert!(closes > 0, "no scope is closed at {first}");
         assert!(case.ops[first + closes] == without[first]);
+    }
+
+    /// No case rolls an undo scope back before an operation that commits
+    /// beside the block, in the transaction of that operation. The
+    /// storage of the RocksDB engine undoes a scope by writes that stay
+    /// in its transaction, and with them the transaction can answer a
+    /// root hash from before a commit beside it (`docs/lignindb/engine.md`,
+    /// "Undo scopes"), so the engines can answer such a stream
+    /// differently, each as it should.
+    ///
+    /// The case of the seed that is named had one, and its stream as it
+    /// was made then is made here: the case with no scopes, and the
+    /// scopes put in by the same draws with the rule taken out. It rolls
+    /// a scope back before a conversion in a transaction of its own, in
+    /// the transaction of that conversion, and holds no scope open
+    /// there. The case is that stream up to a rollback of it, which the
+    /// case finishes.
+    #[test]
+    fn no_case_rolls_a_scope_back_before_a_commit_beside_the_block() {
+        use crate::workload::scopes::{
+            commits_behind_a_rolled_back_scope, commits_beside_an_open_scope, scoped_with, Rule,
+        };
+
+        let none: [usize; 0] = [];
+        let rewind = Op::Transaction(TransactionOp::RollbackUndoScope);
+        let (mut commits, mut rolled_back) = (0, 0);
+        for seed in 0..120 {
+            let case = Case::generate(seed, &Shape::default());
+            assert_eq!(
+                commits_behind_a_rolled_back_scope(&case.ops),
+                none,
+                "seed {seed}"
+            );
+            let beside = |op: &&Op| op.commits_beside_the_block();
+            commits += case.ops.iter().filter(beside).count();
+            rolled_back += case.ops.iter().filter(|op| **op == rewind).count();
+        }
+        assert!(commits > 150, "{commits} operations commit beside a block");
+        assert!(rolled_back > 1_000, "{rolled_back} scopes are rolled back");
+
+        let seed = 0xe6f0_5fb1_78fd_d989;
+        let shape = Shape::default()
+            .for_grove_version(5)
+            .expect("a grove version");
+        let case = Case::generate(seed, &shape);
+        assert!(case.scopes > 0);
+        assert_eq!(commits_behind_a_rolled_back_scope(&case.ops), none);
+        assert_eq!(commits_beside_an_open_scope(&case.ops), none);
+        // The stream with no scopes, and the scopes of the case's own
+        // draws with the rule and without it.
+        let unscoped = Shape { scoped: 0, ..shape };
+        let plain = Case::generate(seed, &unscoped).ops;
+        let draws = || Rng::derive(seed, SCOPES, 1);
+        assert!(scoped(plain.clone(), &mut draws()).0 == case.ops);
+        let (without, _) = scoped_with(plain, &mut draws(), Some(Rule::Finished));
+        assert_eq!(commits_beside_an_open_scope(&without), none);
+        let behind = commits_behind_a_rolled_back_scope(&without);
+        assert!(
+            behind.iter().any(|at| without[*at].commits_by_itself()),
+            "no conversion in a transaction of its own stands behind a rolled back scope"
+        );
+        // The case is that stream up to a rollback, which it finishes:
+        // the first that such an operation stands behind.
+        let part = (without.iter().zip(&case.ops))
+            .position(|(without, with)| without != with)
+            .expect("the streams part");
+        assert!(without[part] == rewind);
+        assert!(case.ops[part] == Op::Transaction(TransactionOp::FinishUndoScope));
+        let first = behind[0];
+        assert!(part < first, "{part} {first}");
+        assert!(
+            !without[part..first].iter().any(Op::ends_transaction),
+            "a transaction ends between {part} and {first}"
+        );
     }
 
     /// The streams of three seeds, pinned: the same seed gives the same case
