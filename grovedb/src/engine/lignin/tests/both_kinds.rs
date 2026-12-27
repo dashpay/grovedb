@@ -6,11 +6,14 @@
 //! The histories that hold every answer to RocksDB's are in
 //! [`append_only`](super::append_only). Here: the store at a close while
 //! both kinds are there, the child and the appends in one transaction,
-//! a child whose key is the key of one of the tree's own records, and
+//! a child whose key is the key of one of the tree's own records,
 //! two children beside the tree's records, the second made in a
-//! transaction, with what the cursors of that transaction show.
+//! transaction, with what the cursors of that transaction show, and a
+//! clear of a tree that keeps flat records and has keyed children, with
+//! what is written after it.
 
 use grovedb_costs::OperationCost;
+use grovedb_merk::proofs::Query;
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
@@ -21,7 +24,7 @@ use super::{
 };
 use crate::{
     batch::QualifiedGroveDbOp, engine::Engine, operations::delete::DeleteOptions, Element, GroveDb,
-    TransactionArg,
+    PathQuery, TransactionArg,
 };
 
 const ROOT: &[&[u8]] = &[];
@@ -655,5 +658,248 @@ fn a_dump_through_the_transaction_that_made_a_keyed_child_is_refused_and_damages
         case::<Bulk>(number + 1, v);
         case::<Dense>(number + 1, v);
         case::<Commitment>(number + 1, v);
+    }
+}
+
+/// What a tree has under it where it is cleared, and what is committed
+/// around the clear.
+#[derive(Clone, Copy, Debug)]
+struct Cleared {
+    /// How many records of its own the tree holds.
+    records: usize,
+    /// Its keyed children: one item, two items, or a tree, with an
+    /// insert below it that GroveDB refuses.
+    children: Children,
+    /// Whether the set-up is committed before the clear.
+    committed_before: bool,
+    /// Whether the clear is committed before the next write.
+    committed_after: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Children {
+    One,
+    Two,
+    ATree,
+}
+
+const CLEARED: [Cleared; 5] = [
+    // The shortest: one child, the clear, and a write beside the tree
+    // in the same transaction.
+    Cleared {
+        records: 0,
+        children: Children::One,
+        committed_before: false,
+        committed_after: false,
+    },
+    Cleared {
+        records: 1,
+        children: Children::Two,
+        committed_before: true,
+        committed_after: false,
+    },
+    Cleared {
+        records: 0,
+        children: Children::ATree,
+        committed_before: false,
+        committed_after: true,
+    },
+    Cleared {
+        records: 1,
+        children: Children::One,
+        committed_before: true,
+        committed_after: true,
+    },
+    Cleared {
+        records: 2,
+        children: Children::ATree,
+        committed_before: true,
+        committed_after: false,
+    },
+];
+
+/// A tree that keeps flat records in a tree `host` beside an item, with
+/// records of its own and keyed children under it, each child made by
+/// the dedicated insert; the clear of the tree; and then, in the
+/// transaction of the clear or after its commit as `shape` says: the
+/// tree's own reads, an item put beside the tree by an insert and one
+/// by a batch, an append to the tree, a child under it again, and a
+/// second clear; the commit; and in a transaction after it another item
+/// beside the tree and the reads of what was put, with the grove's own
+/// check. The items beside the tree are proved after each commit.
+fn cleared<'db, T: Appended, E: Engine>(
+    db: &'db GroveDb<E>,
+    v: &'db GroveVersion,
+    shape: Cleared,
+) -> Vec<Answer> {
+    let tree = T::NAME.as_bytes();
+    let host: &[&[u8]] = &[b"host"];
+    let at_tree: &[&[u8]] = &[b"host", tree];
+    let item = |n: u8| Element::new_item(vec![n; 6]);
+    let mut h = History::new(db, v);
+    let root = |h: &mut History<'db, E>, through: TransactionArg<'db, '_, E>| {
+        let root = db.root_hash(through, v);
+        h.read("root", root);
+    };
+    // The proof of the items under `keys` beside the tree, as they are
+    // committed.
+    let proved = |h: &mut History<'db, E>, keys: &[&[u8]]| {
+        let mut beside = Query::new();
+        for key in keys {
+            beside.insert_key(key.to_vec());
+        }
+        let query = PathQuery::new_unsized(vec![b"host".to_vec()], beside);
+        h.read("proof", db.prove_query(&query, None, v));
+    };
+
+    let tx = db.start_transaction();
+    {
+        let through = Some(&tx);
+        let made = db.insert(ROOT, b"host", Element::empty_tree(), None, through, v);
+        h.write_in("tree", made, through);
+        let made = db.insert(host, tree, T::empty(None), None, through, v);
+        h.write_in("made", made, through);
+        let put = db.insert(host, b"first", item(0), None, through, v);
+        h.write_in("first", put, through);
+        for n in 0..shape.records {
+            h.write_in("append", T::append(db, host, tree, n, through, v), through);
+        }
+        let child = |h: &mut History<'db, E>, key: &[u8], element: Element| {
+            let put = db.insert(at_tree, key, element, None, through, v);
+            h.write_in("child", put, through);
+        };
+        match shape.children {
+            Children::One => child(&mut h, b"key-0", item(1)),
+            Children::Two => {
+                child(&mut h, b"key-0", item(1));
+                child(&mut h, b"key-1", item(2));
+            }
+            Children::ATree => {
+                child(&mut h, b"key-0", Element::empty_tree());
+                let below: &[&[u8]] = &[b"host", tree, b"key-0"];
+                let put = db.insert(below, b"below", item(3), None, through, v);
+                h.write_in("below", put, through);
+            }
+        }
+    }
+    let tx = match shape.committed_before {
+        true => {
+            h.write("commit", db.commit_transaction(tx));
+            proved(&mut h, &[b"first"]);
+            db.start_transaction()
+        }
+        false => tx,
+    };
+    {
+        let through = Some(&tx);
+        h.plain("clear", db.clear_subtree(at_tree, None, through, v));
+        root(&mut h, through);
+        T::reads(&mut h, host, tree, 0, through);
+    }
+    let tx = match shape.committed_after {
+        true => {
+            h.write("commit", db.commit_transaction(tx));
+            proved(&mut h, &[b"first"]);
+            db.start_transaction()
+        }
+        false => tx,
+    };
+    {
+        let through = Some(&tx);
+        let put = db.insert(host, b"beside", item(4), None, through, v);
+        h.write_in("beside", put, through);
+        let by_a_batch = QualifiedGroveDbOp::insert_or_replace_op(
+            vec![b"host".to_vec()],
+            b"second".to_vec(),
+            item(5),
+        );
+        let batch = db.apply_batch(vec![by_a_batch], None, through, v);
+        h.write_in("batch", batch, through);
+        let appended = T::append(db, host, tree, shape.records, through, v);
+        h.write_in("append", appended, through);
+        let put = db.insert(at_tree, b"key-0", item(6), None, through, v);
+        h.write_in("child", put, through);
+        h.plain("clear", db.clear_subtree(at_tree, None, through, v));
+        root(&mut h, through);
+        let put = db.insert(host, b"third", item(7), None, through, v);
+        h.write_in("beside", put, through);
+    }
+    h.write("commit", db.commit_transaction(tx));
+    proved(&mut h, &[b"first", b"beside", b"second", b"third"]);
+
+    let tx = db.start_transaction();
+    {
+        let through = Some(&tx);
+        let put = db.insert(host, b"fourth", item(8), None, through, v);
+        h.write_in("beside", put, through);
+        for key in [b"beside".as_slice(), b"second", b"third", b"fourth", tree] {
+            h.element("get", db.get(host, key, through, v));
+        }
+        T::reads(&mut h, host, tree, 0, through);
+    }
+    h.write("commit", db.commit_transaction(tx));
+    proved(
+        &mut h,
+        &[b"first", b"beside", b"second", b"third", b"fourth"],
+    );
+    verified(&mut h);
+    h.answers
+}
+
+/// A clear of a tree that keeps flat records and has keyed children
+/// removes the nodes of the children's level and leaves the element of
+/// the tree as it is, on the grove versions on which such a clear
+/// writes nothing above the tree. The node of that element then names
+/// no root, in the transaction of the clear and after its commit: every
+/// answer, cost, root hash and proof of [`cleared`] is RocksDB's, for the four
+/// kinds of tree on every grove version, the writes beside the tree
+/// after the clear are taken, in the transaction and after it, and the
+/// store is sound at its close.
+#[cfg(feature = "rocksdb_storage")]
+#[test]
+fn a_clear_of_a_tree_that_keeps_flat_records_and_has_keyed_children_is_written_on_after() {
+    fn case<T: Appended>(number: usize, v: &GroveVersion, shape: Cleared) {
+        let case = format!("{}, grove version {number}, {shape:?}", T::NAME);
+        let on_rocksdb = {
+            let dir = tempfile::tempdir().expect("a directory");
+            let db = GroveDb::<crate::RocksDbEngine>::open_with_engine(dir.path());
+            cleared::<T, _>(&db.expect("a database on RocksDB"), v, shape)
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let on_lignin = {
+            let db = Lignin::open_with_engine(dir.path()).expect("a database");
+            let answers = cleared::<T, _>(&db, v, shape);
+            db.flush().expect("a flush");
+            answers
+        };
+        check(dir.path(), v);
+        assert_eq!(on_lignin.len(), on_rocksdb.len(), "{case}");
+        for (at, (lignin, rocks)) in on_lignin.iter().zip(&on_rocksdb).enumerate() {
+            assert_eq!(lignin, rocks, "{case}: step {at}");
+        }
+        // The history is the one it says: both clears are taken, and so
+        // is every element put beside the tree after the first.
+        let commits = 2 + usize::from(shape.committed_before) + usize::from(shape.committed_after);
+        let writes = [
+            ("tree", 1),
+            ("made", 1),
+            ("first", 1),
+            ("proof", commits),
+            ("clear", 2),
+            ("beside", 3),
+            ("batch", 1),
+            ("commit", commits),
+        ];
+        for (call, times) in writes {
+            assert_eq!(taken(&on_lignin, call), times, "{case}: {call}");
+        }
+    }
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        for shape in CLEARED {
+            case::<Mmr>(number + 1, v, shape);
+            case::<Bulk>(number + 1, v, shape);
+            case::<Dense>(number + 1, v, shape);
+            case::<Commitment>(number + 1, v, shape);
+        }
     }
 }
