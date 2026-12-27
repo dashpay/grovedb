@@ -551,6 +551,17 @@ fn a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes() {
         for entry in page.nodes() {
             let (slot_was, node) = entry.expect("a node");
             let record = page.record(slot_was).expect("a slot").expect("a record");
+            // The places that the record names, read in one pass, are
+            // those that its node has.
+            let mut names = [None; 2 + MAX_HOSTED];
+            names[0] = node.left.map(|link| link.child);
+            names[1] = node.right.map(|link| link.child);
+            if let Hosting::Merks(held) = node.hosting {
+                for (position, merk) in held.iter().enumerate() {
+                    names[2 + position] = merk.root;
+                }
+            }
+            assert_eq!(record.places(), Ok(names), "{node:?}");
             // The page that the record goes into, which may be its own,
             // its slot there, and for each record that it names a place:
             // in that page or in another.

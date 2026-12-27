@@ -1089,6 +1089,63 @@ impl<'a> SpineRecord<'a> {
             .map(NodePlace::slot))
     }
 
+    /// The place of each record that this one names: of the left child,
+    /// of the right child, and behind them of the root of each Merk that
+    /// the record hosts, by the Merk's position; `None` where the record
+    /// names none. They are what [`Patch::places`] gives anew.
+    ///
+    /// The record is passed once, and of its other fields only the
+    /// lengths are read that say where these lie. A link or a root in the
+    /// form for another page that names the record's own page is refused
+    /// ([`Fault::OwnPage`]), and so is a record that names its own slot
+    /// ([`Fault::NoRecord`]): whoever follows the places of records that
+    /// were read so is not led back to the record it stands at.
+    pub fn places(&self) -> Result<[Option<NodePlace>; 2 + MAX_HOSTED], Error> {
+        (|| {
+            let mut places = [None; 2 + MAX_HOSTED];
+            let shape = self.shape()?;
+            places[0] = self.place(shape.links_at, shape.forms[0])?;
+            let right = self.link_end(&shape, shape.links_at, shape.forms[0])?;
+            places[1] = self.place(right, shape.forms[1])?;
+            for (place, form) in places.iter().zip(shape.forms) {
+                if form == LINK_AWAY && place.is_some_and(|place| place.page() == self.own) {
+                    return Err(Fault::OwnPage);
+                }
+            }
+            let here = NodePlace::new(self.own, self.slot);
+            if self.flags() & HOSTING == 0 {
+                return match places.contains(&Some(here)) {
+                    true => Err(Fault::NoRecord),
+                    false => Ok(places),
+                };
+            }
+            // Behind the links: the feature where it is written out, the
+            // value hash where it is kept, and then what hangs under the
+            // node.
+            let mut at = self.link_end(&shape, right, shape.forms[1])?;
+            if self.explicit() {
+                let &len = self.body.get(at).ok_or(Fault::Cut)?;
+                at += 1 + usize::from(len);
+            }
+            if self.flags() & NO_VALUE_HASH == 0 {
+                at += 32;
+            }
+            let (&first, bytes) = (self.body.get(at..))
+                .and_then(|hosting| hosting.split_first())
+                .ok_or(Fault::Cut)?;
+            if first != HANGS {
+                read_hosted(first, bytes, self.own, |position, merk| {
+                    places[2 + position] = merk.root;
+                })?;
+            }
+            match places.contains(&Some(here)) {
+                true => Err(Fault::NoRecord),
+                false => Ok(places),
+            }
+        })()
+        .map_err(|fault| self.fail(fault))
+    }
+
     /// The node's identity.
     #[inline]
     pub fn identity(&self) -> Result<Identity, Error> {
