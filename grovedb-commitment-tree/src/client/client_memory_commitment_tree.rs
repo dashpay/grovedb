@@ -27,12 +27,14 @@ const PENDING_FLUSH_THRESHOLD: usize = 16_384;
 
 type Leaf = (MerkleHashOrchard, Retention<u32>);
 
+type Inner = ShardTree<
+    MemoryShardStore<MerkleHashOrchard, u32>,
+    { NOTE_COMMITMENT_TREE_DEPTH as u8 },
+    SHARD_HEIGHT,
+>;
+
 struct State {
-    inner: ShardTree<
-        MemoryShardStore<MerkleHashOrchard, u32>,
-        { NOTE_COMMITMENT_TREE_DEPTH as u8 },
-        SHARD_HEIGHT,
-    >,
+    inner: Inner,
     pending: Vec<Leaf>,
     next_pos: u64,
     pending_max_checkpoint: Option<u32>,
@@ -50,12 +52,17 @@ fn hash_shard(leaves: &[Leaf]) -> MerkleHashOrchard {
 
 /// The roots of the full shards that start at `starts`. Works on this thread if
 /// the system cannot start others.
-fn hash_shards(pending: &[Leaf], starts: &[usize], max_threads: usize) -> Vec<MerkleHashOrchard> {
+fn hash_shards(
+    pending: &[Leaf],
+    starts: &[usize],
+    max_threads: usize,
+    hash: impl Fn(&[Leaf]) -> MerkleHashOrchard + Sync,
+) -> Vec<MerkleHashOrchard> {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
         while let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) {
-            done.push((start, hash_shard(&pending[start..])));
+            done.push((start, hash(&pending[start..])));
         }
         done
     };
@@ -73,54 +80,75 @@ fn hash_shards(pending: &[Leaf], starts: &[usize], max_threads: usize) -> Vec<Me
     roots.into_iter().map(|(_, root)| root).collect()
 }
 
-impl State {
-    fn insert_slice(&mut self, pos: u64, slice: &[Leaf]) -> Result<(), CommitmentTreeError> {
-        self.inner
-            .batch_insert(Position::from(pos), slice.iter().cloned())
-            .map_err(|e| CommitmentTreeError::InvalidData(format!("append failed: {e}")))?;
+/// Inserts `leaves` at `pos` and counts in `done` those that are in the tree.
+/// `roots` has the start and the root of each whole shard of ephemeral leaves.
+fn insert_leaves(
+    inner: &mut Inner,
+    pos: u64,
+    leaves: &[Leaf],
+    roots: impl Iterator<Item = (usize, MerkleHashOrchard)>,
+    done: &mut usize,
+) -> Result<(), CommitmentTreeError> {
+    let insert_until = |inner: &mut Inner, done: &mut usize, end: usize| {
+        if *done < end {
+            let start = Position::from(pos + *done as u64);
+            inner
+                .batch_insert(start, leaves[*done..end].iter().cloned())
+                .map_err(|e| CommitmentTreeError::InvalidData(format!("append failed: {e}")))?;
+            *done = end;
+        }
         Ok(())
+    };
+    for (start, root) in roots {
+        insert_until(inner, done, start)?;
+        let addr = Address::above_position(SHARD_HEIGHT.into(), Position::from(pos + start as u64));
+        let shard = LocatedTree::with_root_value(addr, (root, RetentionFlags::EPHEMERAL));
+        let Ok(()) = inner.store_mut().put_shard(shard);
+        *done = start + SHARD_LEAVES;
     }
+    insert_until(inner, done, leaves.len())
+}
 
+impl State {
     fn flush(&mut self) -> Result<(), CommitmentTreeError> {
         self.flush_with_threads(available_parallelism().map_or(1, usize::from).min(16))
     }
 
     fn flush_with_threads(&mut self, max_threads: usize) -> Result<(), CommitmentTreeError> {
+        self.flush_with(max_threads, hash_shard)
+    }
+
+    /// Leaves stay in `pending` until they are in the tree, so an error or a
+    /// panic on the way loses none of them.
+    fn flush_with(
+        &mut self,
+        max_threads: usize,
+        hash: impl Fn(&[Leaf]) -> MerkleHashOrchard + Sync,
+    ) -> Result<(), CommitmentTreeError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut pending = std::mem::take(&mut self.pending);
-        self.pending_max_checkpoint = None;
-        let pos = self.next_pos - pending.len() as u64;
+        let pos = self.next_pos - self.pending.len() as u64;
         let align = (SHARD_LEAVES - (pos as usize & (SHARD_LEAVES - 1))) & (SHARD_LEAVES - 1);
-        let eph: Vec<usize> = (align..pending.len().saturating_sub(SHARD_LEAVES - 1))
+        let starts: Vec<usize> = (align..self.pending.len().saturating_sub(SHARD_LEAVES - 1))
             .step_by(SHARD_LEAVES)
             .filter(|&s| {
-                pending[s..s + SHARD_LEAVES]
+                self.pending[s..s + SHARD_LEAVES]
                     .iter()
                     .all(|(_, r)| matches!(r, Retention::Ephemeral))
             })
             .collect();
-        let mut cur = 0;
-        for (&start, root) in eph.iter().zip(hash_shards(&pending, &eph, max_threads)) {
-            if cur < start {
-                self.insert_slice(pos + cur as u64, &pending[cur..start])?;
-            }
-            let addr =
-                Address::from_parts(SHARD_HEIGHT.into(), (pos + start as u64) >> SHARD_HEIGHT);
-            let shard = LocatedTree::with_root_value(addr, (root, RetentionFlags::EPHEMERAL));
-            let Ok(()) = self.inner.store_mut().put_shard(shard);
-            cur = start + SHARD_LEAVES;
+        let roots = hash_shards(&self.pending, &starts, max_threads, hash);
+        let roots = starts.into_iter().zip(roots);
+        let mut done = 0;
+        let result = insert_leaves(&mut self.inner, pos, &self.pending, roots, &mut done);
+        self.pending.drain(..done);
+        if self.pending.is_empty() {
+            self.pending_max_checkpoint = None;
+            // Keep a small buffer, for callers that query after every append.
+            self.pending.shrink_to(SHARD_LEAVES);
         }
-        if cur < pending.len() {
-            self.insert_slice(pos + cur as u64, &pending[cur..])?;
-        }
-        // Keep a small buffer, for callers that query after every append.
-        if pending.capacity() <= SHARD_LEAVES {
-            pending.clear();
-            self.pending = pending;
-        }
-        Ok(())
+        result
     }
 }
 
@@ -710,6 +738,49 @@ mod unit_tests {
         );
         tree.state.get_mut().unwrap().flush().unwrap();
         assert_trees_equal(&tree.state.get_mut().unwrap().inner, &reference);
+    }
+
+    #[test]
+    fn test_a_panic_while_hashing_loses_no_leaves() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut tree = ClientMemoryCommitmentTree::new(4);
+        let mut reference = RefTree::new(MemoryShardStore::empty(), 4);
+        for i in 0..200u64 {
+            let retention = match i {
+                70 => Retention::Marked,
+                130 => Retention::Checkpoint {
+                    id: 1,
+                    marking: Marking::None,
+                },
+                _ => Retention::Ephemeral,
+            };
+            tree.append(test_leaf(i), retention).unwrap();
+            ref_append(&mut reference, test_leaf(i), retention);
+            if i == 99 || i == 150 {
+                let state = tree.state.get_mut().unwrap();
+                for threads in [1, 4] {
+                    let panic = catch_unwind(AssertUnwindSafe(|| {
+                        state.flush_with(threads, |_| panic!("no hash today"))
+                    }))
+                    .unwrap_err();
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"no hash today"));
+                }
+                assert_eq!(state.pending.len() as u64, i + 1);
+            }
+        }
+        tree.state.get_mut().unwrap().flush().unwrap();
+        assert_trees_equal(&tree.state.get_mut().unwrap().inner, &reference);
+        assert!(matches!(
+            tree.append(
+                test_leaf(200),
+                Retention::Checkpoint {
+                    id: 1,
+                    marking: Marking::None,
+                },
+            ),
+            Err(CommitmentTreeError::CheckpointOutOfOrder { .. })
+        ));
     }
 
     #[test]
