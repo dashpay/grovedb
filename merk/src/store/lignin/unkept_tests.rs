@@ -482,7 +482,7 @@ fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
                 let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
                 Side::Writer(LigninUnkept::new(base, session.begin()))
             }
-            false => Side::Engine(&lignin, path.begin()),
+            false => Side::Engine(&lignin, Box::new(path.begin())),
         };
         let mut shown = Vec::new();
         let first = begin();
@@ -545,7 +545,7 @@ fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
 /// A transaction of the engine, or one of the writer that keeps nothing:
 /// a sequence of several transactions is made on either.
 enum Side<'a> {
-    Engine(&'a Lignin, WriteTxn<'a>),
+    Engine(&'a Lignin, Box<WriteTxn<'a>>),
     Writer(LigninUnkept<'a>),
 }
 
@@ -560,7 +560,7 @@ enum Ended {
 impl Side<'_> {
     fn view(&self) -> LigninView<'_> {
         match self {
-            Self::Engine(_, transaction) => transaction.into(),
+            Self::Engine(_, transaction) => (&**transaction).into(),
             Self::Writer(unkept) => unkept.into(),
         }
     }
@@ -693,7 +693,10 @@ fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
     for stated in [true, false] {
         let engine = Lignin::new();
         one_node(&engine);
-        let wanted = moved_twice(&|| Side::Engine(&engine, engine.path().begin()), stated);
+        let wanted = moved_twice(
+            &|| Side::Engine(&engine, Box::new(engine.path().begin())),
+            stated,
+        );
 
         let lignin = Lignin::new();
         one_node(&lignin);
@@ -835,8 +838,10 @@ fn three_nodes(lignin: &Lignin) {
 fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
     let engine = Lignin::new();
     three_nodes(&engine);
-    let (wanted, by_the_engine) =
-        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()), false);
+    let (wanted, by_the_engine) = removed_and_linked(
+        &|| Side::Engine(&engine, Box::new(engine.path().begin())),
+        false,
+    );
     assert!(
         by_the_engine.contains("which the write removes"),
         "{by_the_engine}"
@@ -879,8 +884,10 @@ fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
 fn a_batch_that_removes_a_node_and_links_it_in_a_transaction_that_a_commit_met() {
     let engine = Lignin::new();
     three_nodes(&engine);
-    let (wanted, by_the_engine) =
-        removed_and_linked(&|| Side::Engine(&engine, engine.path().begin()), true);
+    let (wanted, by_the_engine) = removed_and_linked(
+        &|| Side::Engine(&engine, Box::new(engine.path().begin())),
+        true,
+    );
 
     let lignin = Lignin::new();
     three_nodes(&lignin);
@@ -1032,7 +1039,7 @@ fn hosted_merk<'a>(begin: &dyn Fn() -> Side<'a>) -> UnderAnElement {
 #[test]
 fn a_merk_under_an_element_is_opened_through_the_record_of_its_host() {
     let engine = Lignin::new();
-    let wanted = hosted_merk(&|| Side::Engine(&engine, engine.path().begin()));
+    let wanted = hosted_merk(&|| Side::Engine(&engine, Box::new(engine.path().begin())));
 
     let lignin = Lignin::new();
     let path = lignin.path();
@@ -1195,7 +1202,11 @@ fn a_snapshot_of_a_later_version_reads_nothing_that_an_earlier_one_kept() {
 fn an_answer_of_nothing_for_a_host_that_does_not_say_is_caught_by_the_directory_asked_beside() {
     use super::view::NoneForUnsaid;
 
-    assert!(cfg!(debug_assertions));
+    // A build without debug assertions asks no directory beside, and
+    // has nothing to catch the fault with.
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let lignin = Lignin::new();
     let (_, below) = hosted_in_the_pages(&lignin);
     let child = hosted();
@@ -1408,7 +1419,7 @@ fn a_merk_of_the_pages_with_no_root_and_a_record_that_no_node_links_is_one_of_th
     let engine = Lignin::new();
     let (above, below) = hosted_in_the_pages(&engine);
     let (record, above) = a_record_no_node_links_in_the_pages(&engine, above, below);
-    let begin = || Side::Engine(&engine, engine.path().begin());
+    let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
     let wanted = dropped_with_its_record(&begin, &record, above);
 
     let lignin = Lignin::new();
@@ -1649,7 +1660,7 @@ fn a_subtree_of_the_pages_that_is_dropped_and_made_again_is_read_as_the_new_one(
     for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
         let engine = Lignin::new();
         let (above, below) = hosted_in_the_pages(&engine);
-        let begin = || Side::Engine(&engine, engine.path().begin());
+        let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
         let wanted = made_again(&begin, how, above, below);
 
         let lignin = Lignin::new();
@@ -1894,7 +1905,7 @@ fn a_subtree_that_is_moved_onto_the_prefix_of_a_dropped_one_is_read_there() {
     for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
         let engine = Lignin::new();
         let (above, below) = hosted_in_the_pages(&engine);
-        let begin = || Side::Engine(&engine, engine.path().begin());
+        let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
         let wanted = moved_onto(&begin, how, above, below);
 
         let lignin = Lignin::new();
@@ -2061,7 +2072,7 @@ fn second_of_two<'a>(begin: &dyn Fn() -> Side<'a>) -> SecondOfTwo {
 #[test]
 fn the_second_merk_of_an_element_that_is_written_alone_is_opened_at_its_new_root() {
     let engine = Lignin::new();
-    let wanted = second_of_two(&|| Side::Engine(&engine, engine.path().begin()));
+    let wanted = second_of_two(&|| Side::Engine(&engine, Box::new(engine.path().begin())));
 
     let lignin = Lignin::new();
     let path = lignin.path();
@@ -2125,7 +2136,7 @@ fn a_handle_that_is_kept_across_a_rollback_to_a_savepoint_is_charged_as_on_rocks
                 let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
                 Side::Writer(LigninUnkept::new(base, session.begin()))
             }
-            false => Side::Engine(&lignin, path.begin()),
+            false => Side::Engine(&lignin, Box::new(path.begin())),
         };
         let handle = LigninNodeStore::deferred(side.view(), ROOT, None);
         let mut reads = vec![charged(&handle)];
