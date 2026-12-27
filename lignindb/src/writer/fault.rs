@@ -95,6 +95,28 @@ pub(super) enum Fault {
     /// a subtree that only the transaction or a commit of its view
     /// wrote a record under is passed.
     BesideAsksThePagesAlone,
+    /// A step of a cursor from no key counts, in the data column, the
+    /// nodes of the Merks beside its subtree alone, as the cursor of
+    /// the nodes comes to them: a flat record of that column which the
+    /// layer holds is not counted, and one of the pages which the layer
+    /// removed is.
+    BesideCountsNodesAlone,
+    /// A move leaves under the old prefix what the transaction wrote by
+    /// key into the Merk that goes: its newest write of each key.
+    MoveLeavesOwnWrites,
+    /// A move takes with the Merk the transaction's flat records of its
+    /// data column alone.
+    MoveLeavesFlatRecords,
+    /// A move leaves under the prefix that it brings a Merk to what
+    /// the transaction held there of a Merk that stood there before:
+    /// its newest writes by key and its flat records.
+    MoveKeepsWhatStoodThere,
+    /// A Merk is looked for in the record of its host under the prefix
+    /// that the record names, and not by its generation alone.
+    HostedByThePrefixOfTheRecord,
+    /// A move leaves under the old prefix the mark of a Merk that the
+    /// record of no host says yet.
+    MoveLeavesUnsaidMarks,
     /// The committed read of a key shows what the transaction wrote
     /// under it.
     CommittedReadShowsItsWrites,

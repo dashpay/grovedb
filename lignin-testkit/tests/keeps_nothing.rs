@@ -1379,3 +1379,428 @@ fn a_met_movers_clear_is_answered_alike_once_a_rewind_took_the_move_back() {
         "the cases on the grove versions that take a move: {ran}"
     );
 }
+
+/// The key a cursor stands on, where it stands on one of its subtree.
+macro_rules! stands_on {
+    ($cursor:expr) => {
+        match $cursor.valid().unwrap() {
+            true => $cursor.key().unwrap().map(<[u8]>::to_vec),
+            false => None,
+        }
+    };
+}
+
+/// What a cursor over the nodes of the subtree at `path` stands on
+/// after each of four moves, in the committed state: a seek past the
+/// last key and the step back from there, then a seek back to before
+/// the first key and the step on from there. RocksDB keeps the records
+/// of every subtree in one column, so each step comes back into the
+/// subtree where a record of another subtree lies on that side, and
+/// does nothing where none does.
+fn off_both_ends<E: Engine>(db: &GroveDb<E>, path: &[&[u8]]) -> [Option<Vec<u8>>; 4] {
+    let engine = db.engine();
+    let transaction = engine.start_read_transaction();
+    let handle = engine.subtree(path.into(), None, &transaction).unwrap();
+    let mut cursor = NodeStore::cursor(&handle);
+    cursor.seek([0xff; 8]).unwrap();
+    let past = stands_on!(cursor);
+    cursor.prev().unwrap();
+    let back_in = stands_on!(cursor);
+    cursor.seek_for_prev([]).unwrap();
+    let before = stands_on!(cursor);
+    cursor.next().unwrap();
+    let on_in = stands_on!(cursor);
+    [past, back_in, before, on_in]
+}
+
+/// The rows and the cost of a descending read of a range that holds
+/// every key of the tree at `path`: it seeks to the range's end and
+/// steps back.
+fn read_descending<E: Engine>(db: &GroveDb<E>, path: &[&[u8]], version: &GroveVersion) -> String {
+    let mut query = grovedb::Query::new_with_direction(false);
+    query.insert_item(grovedb::QueryItem::RangeAfterTo(vec![0]..vec![0xfe]));
+    let path = path.iter().map(|segment| segment.to_vec()).collect();
+    let path_query = grovedb::PathQuery::new(path, grovedb::SizedQuery::new(query, None, None));
+    let rows = grovedb::query_result_type::QueryResultType::QueryPathKeyElementTrioResultType;
+    let read = db.query_raw(&path_query, true, true, true, rows, None, version);
+    format!("{:?} at {:?}", read.value, read.cost)
+}
+
+/// What lies in the tree beside the one that is read.
+#[derive(Debug, Clone, Copy)]
+enum Neighbour {
+    /// A tree with an item: a node.
+    Node,
+    /// A tree that keeps flat records, with a value appended.
+    Flat(FlatKind),
+}
+
+impl Neighbour {
+    const ALL: [Self; 4] = [
+        Self::Node,
+        Self::Flat(FlatKind::Mmr),
+        Self::Flat(FlatKind::Bulk),
+        Self::Flat(FlatKind::Dense),
+    ];
+
+    fn filled(self, db: &dyn Filled, key: &[u8], version: &GroveVersion) {
+        let nowhere: &[&[u8]] = &[];
+        match self {
+            Self::Node => {
+                db.tree(nowhere, key, grovedb::Element::empty_tree(), version);
+                db.item(&[key], b"x", version);
+            }
+            Self::Flat(kind) => {
+                db.tree(nowhere, key, kind.empty(), version);
+                db.appended(kind, &[key], 7, version);
+            }
+        }
+    }
+}
+
+/// Names for the tree that is read and for its neighbour, both under
+/// the root, such that the neighbour's records follow the read tree's
+/// in the order of the prefixes. The root's own prefix is the least:
+/// its nodes, which are the elements of the two trees, lie before
+/// both, and no other subtree has a record.
+fn named_one_after_the_other() -> (Vec<u8>, Vec<u8>) {
+    let prefix = |path: &[&[u8]]| grovedb_storage::prefix::build_prefix(path.into()).unwrap();
+    assert!(
+        prefix(&[]) < prefix(&[b"r"]),
+        "the root's prefix is the least"
+    );
+    for read in 0..40u8 {
+        for neighbour in 0..40u8 {
+            let (read, neighbour) = (vec![b'r', read], vec![b'n', neighbour]);
+            if prefix(&[&read]) < prefix(&[&neighbour]) {
+                return (read, neighbour);
+            }
+        }
+    }
+    panic!("no two names give the order of prefixes that is looked for");
+}
+
+/// How the neighbour is taken away again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Taken {
+    /// Deleted as a tree, with what it holds.
+    Deleted,
+    /// Removed by the plain delete of a batch, which removes no record
+    /// under the tree's prefix on RocksDB.
+    ByAPlainDelete,
+}
+
+/// A cursor that leaves its subtree stands as RocksDB's does, and a
+/// descending read gives RocksDB's rows at RocksDB's cost, whatever
+/// kind of record the column holds after the subtree: a node of a
+/// tree, or a flat record of a tree that keeps its data flat, of each
+/// such kind, written through the writer or standing in the pages that
+/// the writer was opened over. Before the subtree the nodes of the
+/// root lie, in every case: the step on from before the first key
+/// comes in.
+///
+/// Then the neighbour is taken away. Deleted with what it holds, its
+/// records are gone on every engine: nothing follows the read tree,
+/// the step back from past its last key does nothing, and the
+/// descending read gives no row, on RocksDB too. Removed by the plain
+/// delete of a batch, its records stay on RocksDB, which steps back in
+/// and answers the rows; today's engine and the writer drop the subtree
+/// and answer none, alike: the stated difference of the plain delete
+/// (`engine.md`, "A plain delete of a batch removes a tree with what it
+/// holds"). There the writer is held to today's engine, and everywhere
+/// else to RocksDB as well.
+///
+/// The read tree holds two items.
+#[test]
+fn a_cursor_that_leaves_its_subtree_stands_as_on_rocksdb_whatever_lies_beside() {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let version = &grovedb_version::version::GROVE_VERSIONS[0];
+    let nowhere: &[&[u8]] = &[];
+    let with_its_records = Some(DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: false,
+        ..Default::default()
+    });
+    let (read, neighbour) = named_one_after_the_other();
+    let (first, last) = (Some(vec![1, 1]), Some(vec![1, 2]));
+    let cases = (Neighbour::ALL
+        .map(|kind| (kind, Taken::Deleted))
+        .into_iter())
+    .chain([(Neighbour::Node, Taken::ByAPlainDelete)]);
+    let mut ran = 0;
+    for (kind, taken) in cases {
+        for in_the_pages in [false, true] {
+            let case = format!(
+                "{kind:?}, {}, then {taken:?}",
+                match in_the_pages {
+                    true => "in the pages",
+                    false => "written through the writer",
+                }
+            );
+            let fill = |db: &dyn Filled| {
+                db.tree(nowhere, &read, grovedb::Element::empty_tree(), version);
+                db.item(&[&read], &[1, 1], version);
+                db.item(&[&read], &[1, 2], version);
+                kind.filled(db, &neighbour, version);
+            };
+            let scratch = tempfile::tempdir().expect("a directory");
+            let (rocks, kept, over) = on_three_engines(scratch.path(), fill);
+            let unkept = match in_the_pages {
+                true => over,
+                false => {
+                    drop(over);
+                    let fresh = scratch.path().join("fresh");
+                    let fresh = LigninEngine::open_keeping_nothing(&fresh, &Options::default());
+                    let fresh = Grove::from_engine(fresh.expect("a new database"));
+                    fill(&fresh);
+                    fresh
+                }
+            };
+            let at: &[&[u8]] = &[&read];
+            // With the neighbour: every engine alike.
+            let wanted = off_both_ends(&rocks, at);
+            assert_eq!(wanted, [None, last.clone(), None, first.clone()], "{case}");
+            assert_eq!(off_both_ends(&kept, at), wanted, "today's engine, {case}");
+            assert_eq!(off_both_ends(&unkept, at), wanted, "the writer, {case}");
+            let rows = read_descending(&rocks, at, version);
+            assert!(
+                rows.contains("[1, 2]"),
+                "{case}: the last item is read: {rows}"
+            );
+            assert_eq!(
+                read_descending(&kept, at, version),
+                rows,
+                "today's engine, {case}"
+            );
+            assert_eq!(
+                read_descending(&unkept, at, version),
+                rows,
+                "the writer, {case}"
+            );
+
+            // The neighbour is taken away.
+            match taken {
+                Taken::Deleted => {
+                    let options = || with_its_records.clone();
+                    (rocks.delete(nowhere, &neighbour, options(), None, version))
+                        .unwrap()
+                        .expect("the neighbour is deleted on RocksDB");
+                    (kept.delete(nowhere, &neighbour, options(), None, version))
+                        .unwrap()
+                        .expect("the neighbour is deleted on today's engine");
+                    (unkept.delete(nowhere, &neighbour, options(), None, version))
+                        .unwrap()
+                        .expect("the neighbour is deleted on the writer");
+                }
+                Taken::ByAPlainDelete => {
+                    let plain =
+                        || vec![QualifiedGroveDbOp::delete_op(Vec::new(), neighbour.clone())];
+                    (rocks.apply_batch(plain(), None, None, version))
+                        .unwrap()
+                        .expect("a plain delete on RocksDB");
+                    (kept.apply_batch(plain(), None, None, version))
+                        .unwrap()
+                        .expect("a plain delete on today's engine");
+                    (unkept.apply_batch(plain(), None, None, version))
+                        .unwrap()
+                        .expect("a plain delete on the writer");
+                }
+            }
+            let gone = [None, None, None, first.clone()];
+            let on_todays_engine = off_both_ends(&kept, at);
+            assert_eq!(on_todays_engine, gone, "today's engine, {case}, taken away");
+            assert_eq!(
+                off_both_ends(&unkept, at),
+                gone,
+                "the writer, {case}, taken away"
+            );
+            let rows = read_descending(&kept, at, version);
+            assert!(!rows.contains("[1, 2]"), "{case}: no row is read: {rows}");
+            assert_eq!(
+                read_descending(&unkept, at, version),
+                rows,
+                "the writer, {case}"
+            );
+            let on_rocksdb = (
+                off_both_ends(&rocks, at),
+                read_descending(&rocks, at, version),
+            );
+            match taken {
+                Taken::Deleted => assert_eq!(on_rocksdb, (gone, rows), "RocksDB, {case}"),
+                Taken::ByAPlainDelete => {
+                    assert_eq!(on_rocksdb.0, wanted, "RocksDB keeps the records, {case}");
+                    assert!(on_rocksdb.1.contains("[1, 2]"), "RocksDB, {case}");
+                }
+            }
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 10, "the cases");
+}
+
+/// What a transaction answers where two trees under the tree `h`
+/// change places by one batch of moves and an item is then put under
+/// the tree that came to `x`: each batch with its cost, the reads of
+/// what came with theirs, the root hash, and the commit. `commits`
+/// says where the transaction commits and another begins: after `x`
+/// is made, after `y` is made, and after the moves. `x` has a tree
+/// with nothing in it under the key `under_x`, and `y` a tree with an
+/// item under the key `00`. With `made`, the database holds the two
+/// trees already, and the transaction begins with the moves.
+fn two_trees_change_places<E: Engine>(
+    db: &GroveDb<E>,
+    commits: [bool; 3],
+    under_x: u8,
+    made: bool,
+    version: &GroveVersion,
+) -> Vec<String> {
+    use grovedb::{batch::QualifiedGroveDbOp, Element};
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let tree = |at: &[&[u8]], key: &[u8]| {
+        let element = Element::empty_tree();
+        QualifiedGroveDbOp::insert_only_known_to_not_already_exist_op(
+            path(at),
+            key.to_vec(),
+            element,
+        )
+    };
+    let item = |at: &[&[u8]], key: &[u8], byte: u8| {
+        let element = Element::new_item(vec![byte; 40]);
+        QualifiedGroveDbOp::insert_only_known_to_not_already_exist_op(
+            path(at),
+            key.to_vec(),
+            element,
+        )
+    };
+    let moved = |from: &[u8], to: &[u8]| {
+        QualifiedGroveDbOp::move_op(path(&[b"h"]), from.to_vec(), to.to_vec())
+    };
+    let batches = [
+        (
+            vec![tree(&[b"h"], b"x"), tree(&[b"h", b"x"], &[under_x])],
+            commits[0],
+            "x is made",
+        ),
+        (
+            vec![
+                tree(&[b"h"], b"y"),
+                tree(&[b"h", b"y"], &[0]),
+                item(&[b"h", b"y", &[0]], b"k", 7),
+            ],
+            commits[1],
+            "y is made",
+        ),
+        (
+            vec![moved(b"x", b"y"), moved(b"y", b"x")],
+            commits[2],
+            "the trees change places",
+        ),
+        (
+            vec![item(&[b"h", b"x", &[0]], b"m", 9)],
+            false,
+            "an item is put beside the one that came",
+        ),
+    ];
+    let mut said = Vec::new();
+    let mut transaction = db.start_transaction();
+    let first = match made {
+        true => 2,
+        false => 0,
+    };
+    for (ops, commits, what) in batches.into_iter().skip(first) {
+        let applied = db.apply_batch(ops, None, Some(&transaction), version);
+        let taken = applied.value.is_ok();
+        said.push(format!("{what}: taken: {taken}, {:?}", applied.cost));
+        // The item that came with the tree, and the tree it is under.
+        for (at, key) in [(&[b"h", b"x", &[0]][..], &b"k"[..]), (&[b"h", b"x"], &[0])] {
+            let read = db.get(at, key, Some(&transaction), version);
+            let found = read.value.map_err(|error| error.to_string());
+            said.push(format!("  the read of {key:?}: {found:?}, {:?}", read.cost));
+        }
+        if commits {
+            let committed = db.commit_transaction(transaction).unwrap();
+            committed.expect("a commit");
+            transaction = db.start_transaction();
+        }
+    }
+    let root = db.root_hash(Some(&transaction), version).unwrap();
+    said.push(format!("the root hash: {root:?}"));
+    let committed = db.commit_transaction(transaction).unwrap();
+    said.push(format!("the commit is taken: {}", committed.is_ok()));
+    said
+}
+
+/// Two trees under one tree change places by one batch of moves, and
+/// an item is then put under the tree that one of them holds: on
+/// RocksDB, on today's engine and on the writer that keeps nothing
+/// every batch has the same cost, the item that came with its tree is
+/// read beside the new one, and the root hash and the commit are the
+/// same. Each of the two trees is made by the transaction that moves
+/// it, or committed before, or both are in the database when it is
+/// opened, which for the writer is in its pages; the item is put by
+/// the transaction of the moves, or by the next. On the grove versions
+/// that take a move.
+#[test]
+fn two_trees_that_change_places_are_written_and_read_as_on_rocksdb() {
+    let nowhere: &[&[u8]] = &[];
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for version in grovedb_version::version::GROVE_VERSIONS.iter() {
+        if !takes_moves(version) {
+            continue;
+        }
+        for case in 0..14_u8 {
+            // Every place of a commit with the two trees under one key,
+            // and the two ends with them under two; then the two trees
+            // in the database from the start, under one key and under
+            // two, with a commit after the moves and without.
+            let (commits, under_x, made) = match case {
+                0..8 => ([case & 1 != 0, case & 2 != 0, case & 4 != 0], 0, false),
+                8 => ([false; 3], 1, false),
+                9 => ([true; 3], 1, false),
+                _ => ([false, false, case & 1 != 0], (case - 10) / 2, true),
+            };
+            let named = format!(
+                "grove version {}, commits after x, after y and after the moves: {commits:?}, \
+                 the tree under x has the key {under_x}, the trees are there from the start: {made}",
+                version.protocol_version
+            );
+            let scratch = tempfile::tempdir().expect("a directory");
+            let (rocks, kept, unkept) = on_three_engines(scratch.path(), |db| {
+                let tree = grovedb::Element::empty_tree;
+                db.tree(nowhere, b"h", tree(), version);
+                if made {
+                    db.tree(&[b"h"], b"x", tree(), version);
+                    db.tree(&[b"h", b"x"], &[under_x], tree(), version);
+                    db.tree(&[b"h"], b"y", tree(), version);
+                    db.tree(&[b"h", b"y"], &[0], tree(), version);
+                    db.item(&[b"h", b"y", &[0]], b"k", version);
+                }
+            });
+            let on_rocksdb = two_trees_change_places(&rocks, commits, under_x, made, version);
+            let last = on_rocksdb.len() - 1;
+            assert_eq!(
+                on_rocksdb[last], "the commit is taken: true",
+                "RocksDB, {named}"
+            );
+            let came = &on_rocksdb[last - 3];
+            assert!(
+                came.contains("the read of [107]: Ok("),
+                "RocksDB reads the item that came with its tree, {named}: {came}"
+            );
+            let on_todays_engine = two_trees_change_places(&kept, commits, under_x, made, version);
+            assert_eq!(on_todays_engine, on_rocksdb, "today's engine, {named}");
+            let on_the_writer = two_trees_change_places(&unkept, commits, under_x, made, version);
+            assert_eq!(on_the_writer, on_rocksdb, "the writer, {named}");
+            ran += 1;
+        }
+    }
+    assert!(
+        ran >= 28,
+        "the cases on the grove versions that take a move: {ran}"
+    );
+}

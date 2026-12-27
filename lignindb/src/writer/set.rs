@@ -48,6 +48,12 @@ pub(super) enum Held {
     Removed,
     /// A flat record, put or removed.
     Flat,
+    /// A write into a Merk that stands under the prefix no more: a move
+    /// took that Merk to another prefix, or brought another Merk to
+    /// this one. The key keeps its date and its marks, which are of the
+    /// place (CF1 to CF4); into the Merk that stands under the prefix
+    /// now, the transaction wrote nothing under the key.
+    Before,
 }
 
 /// The record keys that a transaction wrote: by unit, and in a unit in

@@ -7,6 +7,7 @@ mod hosts;
 mod left_out;
 mod looks;
 mod model;
+mod moves;
 mod pending;
 mod scopes;
 
@@ -289,8 +290,17 @@ impl super::Pages for Asked<'_> {
         from: std::ops::Bound<&[u8]>,
         back: bool,
     ) -> Result<Option<Vec<u8>>, WriterError> {
-        let of = self.0.nodes.keys().filter(|(of, _)| *of == subtree);
-        Ok(nearest(of.map(|(_, key)| key.as_slice()), from, back))
+        // The pages keep the flat records of the data column among
+        // the nodes, and their cursor of the nodes comes to both.
+        let nodes = self.0.nodes.keys().filter(|(of, _)| *of == subtree);
+        let flat = self.0.flat.keys();
+        let flat = flat.filter(|(of, _)| *of == Unit::data(subtree));
+        let mut keys: Vec<&[u8]> = (nodes.map(|(_, key)| key.as_slice()))
+            .chain(flat.map(|(_, key)| key.as_slice()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(nearest(keys.into_iter(), from, back))
     }
 
     fn flat_beside(
