@@ -368,6 +368,115 @@ fn what_was_read_writes_back_to_the_same_bytes() {
 }
 
 #[test]
+fn a_record_that_was_read_goes_into_another_image_of_its_page_by_its_bytes() {
+    let mut rng = SplitMix64::new(0xC0B1);
+    let mut copied = 0;
+    for round in 0..300 {
+        let own = number(1 + below(&mut rng, 1000) as u32);
+        let (_, mut nodes) = any_page(&mut rng, own);
+        let here = place(2, 1 + round);
+        let image = settle(own, &mut nodes).finish(here).expect("a page");
+        let page = SpinePage::open(&image, own, here).expect("the page");
+        // Every record by its bytes, and every second one: the image is
+        // the one that the nodes gave, wherever it will lie.
+        for every in [1, 2] {
+            let there = place(3, 7 + round);
+            let mut again = SpineBuilder::new(own);
+            let mut given = SpineBuilder::new(own);
+            for (at, entry) in page.nodes().enumerate() {
+                let (slot, node) = entry.expect("a node");
+                let record = page.record(slot).expect("a slot").expect("a record");
+                assert_eq!(record.bytes().len(), node.encoded_len(own).unwrap());
+                match at % every {
+                    0 => again.push_record(slot, &record).expect("it fitted before"),
+                    _ => again.push(slot, &node).expect("it fitted before"),
+                }
+                given.push(slot, &node).expect("it fitted before");
+                copied += 1;
+            }
+            assert_eq!(again.used(), given.used());
+            assert_eq!(again.finish(there), given.finish(there));
+        }
+        // A record of a page with another number is no record of this one.
+        let other = number(own.get() + 1);
+        let (slot, _) = page.nodes().next().expect("a record").expect("a node");
+        let record = page.record(slot).expect("a slot").expect("a record");
+        let mut builder = SpineBuilder::new(other);
+        assert_eq!(
+            builder.push_record(slot, &record),
+            Err(Error::WrongNumber {
+                found: own.get(),
+                expected: other.get()
+            })
+        );
+        assert_eq!((builder.slots(), builder.used()), (0, 0));
+        // A slot is given once, above those given before.
+        let mut builder = SpineBuilder::new(own);
+        builder
+            .push_record(slot, &record)
+            .expect("the first record");
+        let before = (builder.slots(), builder.used());
+        assert!(matches!(
+            builder.push_record(slot, &record),
+            Err(Error::Record {
+                fault: Fault::Order,
+                ..
+            })
+        ));
+        assert_eq!((builder.slots(), builder.used()), before);
+    }
+    assert!(copied > 4000, "{copied} records were copied");
+
+    // A record that names a slot of its page: the page is refused where
+    // that slot was given no record, as for a node that is put, and a
+    // record is not put into the slot that it names.
+    let own = number(7);
+    let (first, second) = (slot(0), slot(1));
+    let hash = [9; 32];
+    let child = Link {
+        child: NodePlace::new(own, first),
+        heights: Heights { left: 0, right: 0 },
+        key_len: 1,
+        hash: &hash,
+        aggregate: SHORT_FEATURE,
+    };
+    let leaf = Node {
+        identity: Identity::new(1).expect("an identity"),
+        key: b"a",
+        left: None,
+        right: None,
+        feature: SHORT_FEATURE,
+        value_hash: None,
+        hosting: Hosting::Nothing,
+        value: Value::Inline(b"v"),
+    };
+    let mut builder = SpineBuilder::new(own);
+    builder.push(first, &leaf).expect("a leaf");
+    let above = Node {
+        identity: Identity::new(2).expect("an identity"),
+        key: b"b",
+        left: Some(child),
+        ..leaf
+    };
+    builder.push(second, &above).expect("a node above it");
+    let here = place(1, 9);
+    let image = builder.finish(here).expect("a page");
+    let page = SpinePage::open(&image, own, here).expect("the page");
+    let record = page.record(second).expect("a slot").expect("a record");
+    let mut alone = SpineBuilder::new(own);
+    alone.push_record(second, &record).expect("the record");
+    assert_eq!(alone.finish(here), Err(Error::Page(Fault::NoRecord)));
+    let mut into_its_name = SpineBuilder::new(own);
+    assert!(matches!(
+        into_its_name.push_record(first, &record),
+        Err(Error::Record {
+            fault: Fault::NoRecord,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_record_is_as_long_as_its_fields_say() {
     let own = number(7);
     let mut node = Owned::leaf(1, b"key", b"value");

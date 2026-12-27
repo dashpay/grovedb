@@ -1060,6 +1060,35 @@ impl<'a> SpineRecord<'a> {
         }))
     }
 
+    /// The record's bytes, as they lie in its page.
+    ///
+    /// A record names a record of its own page by the slot alone. So the
+    /// bytes are the record in another image of the same page for as long
+    /// as every record of the page that this one names has there the slot
+    /// it has here ([`SpineBuilder::push_record`]).
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.body
+    }
+
+    /// The slots of the record's page that it names: those of its
+    /// children and of the roots it hosts that lie in the page.
+    fn places_here(&self) -> Result<impl Iterator<Item = Slot> + 'a, Error> {
+        let own = self.own;
+        let children = [self.left_child()?, self.right_child()?];
+        let roots = match self.hosting()? {
+            Hosting::Merks(merks) => Some(merks),
+            _ => None,
+        };
+        let roots = (roots.into_iter())
+            .flat_map(|merks| (0..merks.len()).filter_map(move |at| merks.get(at)))
+            .filter_map(|merk| merk.root);
+        Ok((children.into_iter().flatten())
+            .chain(roots)
+            .filter(move |place| place.page() == own)
+            .map(NodePlace::slot))
+    }
+
     /// The node's identity.
     #[inline]
     pub fn identity(&self) -> Result<Identity, Error> {
@@ -1762,6 +1791,54 @@ impl SpineBuilder {
         self.slots = slot.index() + 1;
         self.used.insert(slot);
         for target in node.places_here(self.number) {
+            self.named.insert(target);
+        }
+        Ok(())
+    }
+
+    /// Puts into `slot` a record of another image of this page, by its
+    /// bytes ([`SpineRecord::bytes`]).
+    ///
+    /// The record is not taken apart and not held to its form again: it is
+    /// the record that was read. Whoever puts it says that every record of
+    /// the page that it names by a slot gets that slot in this image;
+    /// [`Self::finish`] holds each such slot to having a record, as for a
+    /// node that is put. A record of a page with another number is refused
+    /// ([`Error::WrongNumber`]). The slot and the room are held as in
+    /// [`Self::push`], and the builder is as it was after a refusal.
+    pub fn push_record(&mut self, slot: Slot, record: &SpineRecord<'_>) -> Result<(), Error> {
+        let fail = |fault| Error::Record {
+            at: slot.encode(),
+            fault,
+        };
+        if record.own != self.number {
+            return Err(Error::WrongNumber {
+                found: record.own.get(),
+                expected: self.number.get(),
+            });
+        }
+        let room = self.room_at(slot).ok_or(fail(Fault::Order))?;
+        let mut named = [None; 2 + MAX_HOSTED];
+        for (at, target) in record.places_here()?.enumerate() {
+            if target == slot {
+                return Err(fail(Fault::NoRecord));
+            }
+            if let Some(entry) = named.get_mut(at) {
+                *entry = Some(target);
+            }
+        }
+        let len = record.body.len();
+        if len > room {
+            return Err(Error::PageFull);
+        }
+        let start = self.low - len;
+        self.image[start..self.low].copy_from_slice(record.body);
+        let entry = HEADER + SLOT_ENTRY * slot.index();
+        self.image[entry..entry + SLOT_ENTRY].copy_from_slice(&(start as u16).to_le_bytes());
+        self.low = start;
+        self.slots = slot.index() + 1;
+        self.used.insert(slot);
+        for target in named.into_iter().flatten() {
             self.named.insert(target);
         }
         Ok(())
