@@ -41,7 +41,7 @@
 //! when such pages share out what they hold, and when a Merk gets pages
 //! of its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lignin_format::v2::{
     flat,
@@ -64,7 +64,10 @@ use super::{
 };
 
 mod outside;
+mod relay;
 mod rows;
+
+pub use relay::Pass;
 
 use outside::{Mrk, Next, Vop, Vp};
 use rows::{Fe, Fk, Fp, Fref};
@@ -153,8 +156,11 @@ struct Rec {
     above: Option<usize>,
     /// A root of the group names it.
     rooted: bool,
-    /// The group changed it or made it.
+    /// The group changed it or made it, or the relayout gave it another
+    /// page: it is written anew, and so is the record that names it.
     at_hand: bool,
+    /// The relayout took a record from under it: it is written again.
+    relinked: bool,
     /// It is in no page any more.
     gone: bool,
     /// The bytes of the record with everything it names in other pages.
@@ -244,8 +250,10 @@ struct Pg {
     recs: Vec<usize>,
     /// It is made again.
     dirty: bool,
-    /// It lost a record.
-    lost: bool,
+    /// The relayout made it, for the pass that goes on.
+    relaid: bool,
+    /// It is among the pages that lost a record to the relayout.
+    listed: bool,
 }
 
 /// What a layout counted.
@@ -321,6 +329,96 @@ pub struct MakeReport {
     /// moved from under a record of theirs. The rule of the record at
     /// hand leaves none.
     pub parents_outside: u64,
+    /// The pages that the relayout made, the records that it gave
+    /// another page, those of a page that went whole into another among
+    /// them, and the spine pages that it read.
+    pub relaid: u64,
+    /// See [`Self::relaid`].
+    pub relay_moved: u64,
+    /// See [`Self::relaid`].
+    pub relay_read: u64,
+    /// The spine pages that are made for nothing but a record that the
+    /// relayout took from under a record of theirs.
+    pub relay_parents: u64,
+    /// The pages that lost records to the relayout and went whole into
+    /// another such page.
+    pub relay_joined: u64,
+}
+
+impl MakeReport {
+    /// Adds what another layout counted.
+    pub fn add(&mut self, other: &Self) {
+        let Self {
+            value_read,
+            value_made,
+            value_new,
+            value_given_up,
+            value_shared,
+            value_split,
+            value_joined,
+            promoted,
+            before_by_spine,
+            values_moved,
+            spine_for_values,
+            long_made,
+            long_given_up,
+            flat_read,
+            flat_made,
+            flat_new,
+            flat_given_up,
+            flat_split,
+            flat_joined,
+            read,
+            made,
+            new,
+            given_up,
+            shared,
+            split,
+            joined,
+            moved,
+            held_back,
+            parents_outside,
+            relaid,
+            relay_moved,
+            relay_read,
+            relay_parents,
+            relay_joined,
+        } = *other;
+        self.value_read += value_read;
+        self.value_made += value_made;
+        self.value_new += value_new;
+        self.value_given_up += value_given_up;
+        self.value_shared += value_shared;
+        self.value_split += value_split;
+        self.value_joined += value_joined;
+        self.promoted += promoted;
+        self.before_by_spine += before_by_spine;
+        self.values_moved += values_moved;
+        self.spine_for_values += spine_for_values;
+        self.long_made += long_made;
+        self.long_given_up += long_given_up;
+        self.flat_read += flat_read;
+        self.flat_made += flat_made;
+        self.flat_new += flat_new;
+        self.flat_given_up += flat_given_up;
+        self.flat_split += flat_split;
+        self.flat_joined += flat_joined;
+        self.read += read;
+        self.made += made;
+        self.new += new;
+        self.given_up += given_up;
+        self.shared += shared;
+        self.split += split;
+        self.joined += joined;
+        self.moved += moved;
+        self.held_back += held_back;
+        self.parents_outside += parents_outside;
+        self.relaid += relaid;
+        self.relay_moved += relay_moved;
+        self.relay_read += relay_read;
+        self.relay_parents += relay_parents;
+        self.relay_joined += relay_joined;
+    }
 }
 
 /// A root of the group.
@@ -347,8 +445,18 @@ pub struct Layout {
     by_place: HashMap<NodePlace, usize>,
     /// The records that the group made, by their identity.
     fresh: HashMap<Identity, usize>,
+    /// Once every record is told which record names it: the records
+    /// that name a place whose record is not in memory, by that place.
+    naming: bool,
+    dangling: HashMap<NodePlace, usize>,
     /// The pages that were read, by their number.
     by_number: HashMap<PageNumber, usize>,
+    /// The pages that may hold too much: every page that a record came
+    /// into or whose record was stated, until it is found to hold no
+    /// more than it may. And the pages that lost a record, until they
+    /// are looked at. Each is looked at lowest first.
+    suspect: BTreeSet<usize>,
+    sparse: BTreeSet<usize>,
     /// The roots of the group, as it named them.
     roots: Vec<Rooted>,
     /// The flat pages in memory, those that were read by their number,
@@ -367,6 +475,8 @@ pub struct Layout {
     long_gone: Vec<PageNumber>,
     covers: lignin_format::CommitVersion,
     counter: lignin_format::v2::Counter,
+    /// How far a pass of the relayout came.
+    doing: Option<relay::Doing>,
     report: MakeReport,
 }
 
@@ -442,6 +552,7 @@ impl Layout {
                 above: None,
                 rooted: false,
                 at_hand: false,
+                relinked: false,
                 gone: false,
                 alone: 0,
             };
@@ -456,21 +567,53 @@ impl Layout {
         self.report.read += 1;
         // The records that name one another across this page and those
         // read before it.
-        self.name_above();
+        if self.naming {
+            for position in 0..self.pages[index].recs.len() {
+                let rec = self.pages[index].recs[position];
+                self.name(rec);
+                if let Some(above) = (self.recs[rec].was).and_then(|was| self.dangling.remove(&was))
+                {
+                    self.recs[rec].above = Some(above);
+                }
+            }
+        }
         Ok(index)
     }
 
     /// Says of every record in memory which record in memory names it.
+    /// From then on a page that is read is told the same of its records.
     fn name_above(&mut self) {
+        self.naming = true;
+        self.dangling.clear();
         for index in 0..self.recs.len() {
-            if self.recs[index].gone {
-                continue;
+            if !self.recs[index].gone {
+                self.name(index);
             }
-            let named: Vec<To> = self.recs[index].names().collect();
-            for to in named {
-                if let Some(below) = self.rec_of(to) {
-                    self.recs[below].above = Some(index);
+        }
+    }
+
+    /// Whether every record in memory that a record in memory names is
+    /// told so: what a pass over all of them would say.
+    fn named_right(&self) -> bool {
+        self.recs.iter().enumerate().all(|(index, rec)| {
+            rec.gone
+                || (rec.names())
+                    .filter_map(|to| self.rec_of(to))
+                    .all(|below| self.recs[below].above == Some(index))
+        })
+    }
+
+    /// Says of the records that the record `index` names that it names
+    /// them: of those in memory, and of the others when they are read.
+    fn name(&mut self, index: usize) {
+        let named: Vec<To> = self.recs[index].names().collect();
+        for to in named {
+            match (self.rec_of(to), to) {
+                (Some(below), _) => self.recs[below].above = Some(index),
+                (None, To::Page(place)) => {
+                    self.dangling.insert(place, index);
                 }
+                (None, To::New(_)) => {}
             }
         }
     }
@@ -543,21 +686,25 @@ impl Layout {
         self.recs[index].slot = None;
         self.pages[page].recs.push(index);
         self.pages[page].dirty = true;
+        self.suspect.insert(page);
     }
 
-    /// Takes the record out of its page.
+    /// Takes the record out of its page. The page then holds less: the
+    /// record that named it there is longer by a place, and the record
+    /// is gone with its slot.
     fn take(&mut self, index: usize) {
         let page = self.recs[index].page;
         let held = &mut self.pages[page];
         held.recs.retain(|&other| other != index);
         held.dirty = true;
-        held.lost = true;
+        self.sparse.insert(page);
     }
 
-    /// The record's page is made again.
+    /// The record's page is made again: the record may be longer.
     fn touch(&mut self, index: usize) {
         let page = self.recs[index].page;
         self.pages[page].dirty = true;
+        self.suspect.insert(page);
     }
 
     /// The records of `page` at and under `top` that the page holds, and
@@ -590,7 +737,7 @@ impl Layout {
             return false;
         };
         let above = &self.recs[above];
-        rec.at_hand || above.page == rec.page || above.at_hand
+        rec.at_hand || above.page == rec.page || above.at_hand || above.relinked
     }
 
     /// Whether the subtree under `top` stays for the rule of the record
@@ -783,16 +930,23 @@ impl Layout {
     /// lost a record and hold little are joined.
     fn settle<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
         loop {
-            let over = (0..self.pages.len()).find(|&page| self.over(page));
-            if let Some(page) = over {
+            // The lowest page that holds too much: a page that no record
+            // came into and whose records are as they were holds no
+            // more than it did.
+            while let Some(&page) = self.suspect.first() {
+                if self.over(page) {
+                    break;
+                }
+                self.suspect.remove(&page);
+            }
+            if let Some(&page) = self.suspect.first() {
                 self.split(pages, page)?;
                 continue;
             }
-            let sparse = (0..self.pages.len()).find(|&page| self.pages[page].lost);
-            let Some(page) = sparse else {
+            let Some(page) = self.sparse.pop_first() else {
+                debug_assert!((0..self.pages.len()).all(|page| !self.over(page)));
                 return Ok(());
             };
-            self.pages[page].lost = false;
             self.join(pages, page)?;
         }
     }
@@ -837,12 +991,42 @@ pub fn lay_out<P: Pages, G: Group>(
     flat_root: Option<PageNumber>,
     group: &G,
 ) -> Result<Layout, MakeError> {
+    lay_out_with(pages, flat_root, group, None)
+}
+
+/// As [`lay_out`], and makes the next `count` pages of the relayout
+/// whose pass `pass` is: the records of the tree from the top, level by
+/// level, in new pages that are nine tenths full (the module `relay` of
+/// this one has the rules).
+///
+/// The pass is not changed: when the write-back of the layout is
+/// carried out, the caller tells it with [`Pass::taken`].
+pub fn lay_out_relaying<P: Pages, G: Group>(
+    pages: &P,
+    flat_root: Option<PageNumber>,
+    group: &G,
+    pass: &Pass,
+    count: u32,
+) -> Result<Layout, MakeError> {
+    lay_out_with(pages, flat_root, group, Some((pass, count)))
+}
+
+fn lay_out_with<P: Pages, G: Group>(
+    pages: &P,
+    flat_root: Option<PageNumber>,
+    group: &G,
+    relay: Option<(&Pass, u32)>,
+) -> Result<Layout, MakeError> {
     let mut layout = Layout {
         recs: Vec::new(),
         pages: Vec::new(),
         by_place: HashMap::new(),
         fresh: HashMap::new(),
+        naming: false,
+        dangling: HashMap::new(),
         by_number: HashMap::new(),
+        suspect: BTreeSet::new(),
+        sparse: BTreeSet::new(),
         roots: Vec::new(),
         merks: Vec::new(),
         by_generation: HashMap::new(),
@@ -854,6 +1038,7 @@ pub fn lay_out<P: Pages, G: Group>(
         flat_root: flat_root.map(Fref::At),
         covers: group.covers(),
         counter: group.counter(),
+        doing: None,
         report: MakeReport::default(),
     };
     // The entries by the place of their record, for the links of an
@@ -1136,7 +1321,13 @@ pub fn lay_out<P: Pages, G: Group>(
         return Err(GroupFault::Removed { identity }.into());
     }
     layout.name_above();
+    // The relayout takes its records before the layout is restored: a
+    // page that it leaves under half is joined like any other.
+    if let Some((pass, count)) = relay {
+        layout.relay(pages, pass, count)?;
+    }
     layout.settle(pages)?;
+    debug_assert!(layout.named_right());
     // A record is as long whichever page its value lies in, so the
     // values are laid out when the records lie where they stay.
     layout.lay_values(pages)?;
@@ -1300,6 +1491,7 @@ impl Layout {
                     above: from,
                     rooted: false,
                     at_hand: true,
+                    relinked: false,
                     gone: false,
                     alone: 0,
                 });
@@ -1608,11 +1800,13 @@ impl Layout {
                 own_value_pages: self.merks[rooted.merk].own,
             });
         }
+        let step = self.doing.as_ref().map(|doing| doing.step(&self.pages));
         Ok(Written {
             made: Made {
                 back,
                 roots,
                 report: self.report,
+                step,
             },
         })
     }
@@ -1812,6 +2006,8 @@ pub struct Made {
     back: WriteBack,
     roots: Vec<RootMade>,
     report: MakeReport,
+    /// How far a pass of the relayout came.
+    step: Option<relay::Step>,
 }
 
 /// What a layout wrote, before the top of the spine is named in it: a
