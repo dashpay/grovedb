@@ -804,7 +804,10 @@ fn add_worst_case_backward_references_fan_out(
 #[derive(Default)]
 pub(in crate::batch) struct WorstCaseTreeCacheKnownPaths {
     paths: HashMap<KeyInfoPath, WorstCaseLayerInformation>,
-    cached_merks: HashSet<KeyInfoPath>,
+    /// Trees this batch inserts: they are empty, so opening them is not
+    /// charged. Every other path is opened once, because each is visited once.
+    inserted_merks: HashSet<KeyInfoPath>,
+    base_merk_loaded: bool,
 }
 
 #[cfg(feature = "minimal")]
@@ -815,7 +818,8 @@ impl WorstCaseTreeCacheKnownPaths {
     ) -> Self {
         WorstCaseTreeCacheKnownPaths {
             paths,
-            cached_merks: HashSet::default(),
+            inserted_merks: HashSet::default(),
+            base_merk_loaded: false,
         }
     }
 }
@@ -829,6 +833,8 @@ impl fmt::Debug for WorstCaseTreeCacheKnownPaths {
 
 #[cfg(feature = "minimal")]
 impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
+    type QualifiedPaths = ();
+
     fn insert(
         &mut self,
         path: &KeyInfoPath,
@@ -842,7 +848,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         // empty at this point.
         // There is however a hash call that creates the prefix
         worst_case_cost.hash_node_calls += 1;
-        self.cached_merks.insert(inserted_path);
+        self.inserted_merks.insert(inserted_path);
         Ok(None).wrap_with_cost(worst_case_cost)
     }
 
@@ -854,7 +860,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         &mut self,
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
-        _ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
+        _ops_by_qualified_paths: &(),
         _batch_apply_options: &BatchApplyOptions,
         _flags_update: &mut G,
         _split_removal_bytes: &mut SR,
@@ -873,7 +879,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         );
 
         // Then we have to get the tree
-        if !self.cached_merks.contains(path) {
+        if !self.inserted_merks.contains(path) {
             cost_return_on_error_no_add!(
                 cost,
                 GroveDb::add_worst_case_get_merk_at_path::<RocksDbStorage>(
@@ -883,7 +889,9 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                     grove_version,
                 )
             );
-            self.cached_merks.insert(path.clone());
+            if path.0.is_empty() {
+                self.base_merk_loaded = true;
+            }
         }
 
         for (key, op) in ops_at_path_by_key.into_iter() {
@@ -932,9 +940,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
         let mut cost = OperationCost::default();
         cost.seek_count += 1;
         let base_path = KeyInfoPath(vec![]);
-        if let Some(_estimated_layer_info) = self.paths.get(&base_path)
-            && !self.cached_merks.contains(&base_path)
-        {
+        if !self.base_merk_loaded && self.paths.contains_key(&base_path) {
             // Then we have to get the tree
             cost_return_on_error_no_add!(
                 cost,
@@ -945,7 +951,7 @@ impl<G, SR> TreeCache<G, SR> for WorstCaseTreeCacheKnownPaths {
                     grove_version,
                 )
             );
-            self.cached_merks.insert(base_path);
+            self.base_merk_loaded = true;
         }
         Ok(()).wrap_with_cost(cost)
     }

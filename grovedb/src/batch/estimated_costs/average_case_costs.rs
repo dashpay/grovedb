@@ -953,13 +953,15 @@ fn indexed_mirror_entry_read_node_fetches_v1(levels: u32) -> u32 {
 #[derive(Default)]
 pub(in crate::batch) struct AverageCaseTreeCacheKnownPaths {
     paths: HashMap<KeyInfoPath, EstimatedLayerInformation>,
-    cached_merks: HashMap<KeyInfoPath, TreeType>,
-    /// Paths whose layer is an indexed primary, so the bubble-up emits the
-    /// same `ReplaceAggregateIndexedTreeRootKeys` op a real apply produces.
-    pending_cidx_secondary: HashSet<Vec<Vec<u8>>>,
-    /// The axes each pending path maintains, so the emitted op carries one
-    /// entry per axis exactly as a real apply would.
-    pending_cidx_axes: HashMap<Vec<Vec<u8>>, Vec<grovedb_element::indexed::IndexAxis>>,
+    /// Trees this batch inserts: they are empty, so opening them is not
+    /// charged. Every other path is opened once, because each is visited once.
+    inserted_merks: HashSet<KeyInfoPath>,
+    base_merk_loaded: bool,
+    /// Set when the layer just visited is an indexed primary: the axes it
+    /// maintains, so that the bubble-up emits the same
+    /// `ReplaceAggregateIndexedTreeRootKeys` op a real apply produces, with one
+    /// entry per axis. Taken right after the visit.
+    pending_cidx_axes: Option<Vec<grovedb_element::indexed::IndexAxis>>,
 }
 
 #[cfg(feature = "minimal")]
@@ -970,9 +972,9 @@ impl AverageCaseTreeCacheKnownPaths {
     ) -> Self {
         AverageCaseTreeCacheKnownPaths {
             paths,
-            cached_merks: HashMap::default(),
-            pending_cidx_secondary: HashSet::default(),
-            pending_cidx_axes: HashMap::default(),
+            inserted_merks: HashSet::default(),
+            base_merk_loaded: false,
+            pending_cidx_axes: None,
         }
     }
 }
@@ -986,6 +988,8 @@ impl fmt::Debug for AverageCaseTreeCacheKnownPaths {
 
 #[cfg(feature = "minimal")]
 impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
+    type QualifiedPaths = ();
+
     /// Report a secondary mirror for layers that are indexed primaries, so the
     /// bubble-up emits `ReplaceAggregateIndexedTreeRootKeys` — the op a real
     /// `apply_batch` produces — instead of a plain `ReplaceTreeRootKey`. The
@@ -993,30 +997,20 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
     /// SHAPE to charge the right parent-node update.
     fn take_cidx_secondary_after_apply(
         &mut self,
-        path: &[Vec<u8>],
+        _path: &KeyInfoPath,
     ) -> Option<Vec<(u8, grovedb_merk::CryptoHash, Option<Vec<u8>>)>> {
-        if self.pending_cidx_secondary.remove(path) {
-            // Placeholder per-axis state: the estimator only needs the op SHAPE
-            // to charge the right parent-node update, not real hashes. One
-            // entry per axis so the shape matches what a real apply produces.
-            Some(
-                self.pending_cidx_axes
-                    .remove(path)
-                    .unwrap_or_else(|| vec![grovedb_element::indexed::IndexAxis::Count])
-                    .into_iter()
-                    .map(|axis| (axis.tag(), [0u8; 32], None))
-                    .collect(),
-            )
-        } else {
-            None
-        }
+        self.pending_cidx_axes.take().map(|axes| {
+            axes.into_iter()
+                .map(|axis| (axis.tag(), [0u8; 32], None))
+                .collect()
+        })
     }
 
     fn insert(
         &mut self,
         path: &KeyInfoPath,
         key: &KeyInfo,
-        tree_type: TreeType,
+        _tree_type: TreeType,
     ) -> CostResult<Option<TreeType>, Error> {
         let mut average_case_cost = OperationCost::default();
         let mut inserted_path = path.clone();
@@ -1025,7 +1019,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         // empty at this point.
         // There is however a hash call that creates the prefix
         average_case_cost.hash_node_calls += 1;
-        self.cached_merks.insert(inserted_path, tree_type);
+        self.inserted_merks.insert(inserted_path);
         Ok(None).wrap_with_cost(average_case_cost)
     }
 
@@ -1037,7 +1031,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         &mut self,
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
-        _ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
+        _ops_by_qualified_paths: &(),
         _batch_apply_options: &BatchApplyOptions,
         _flags_update: &mut G,
         _split_removal_bytes: &mut SR,
@@ -1066,33 +1060,20 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
             .estimated_to_be_empty();
 
         // Then we have to get the tree
-        if !self.cached_merks.contains_key(path) {
-            let layer_info = cost_return_on_error_no_add!(
-                cost,
-                self.paths.get(path).ok_or_else(|| {
-                    let paths = self
-                        .paths
-                        .keys()
-                        .map(|k| k.0.iter().map(|k| hex::encode(k.as_slice())).join("/"))
-                        .join(" | ");
-                    Error::PathNotFoundInCacheForEstimatedCosts(format!(
-                        "required path for estimated merk caching {} not found in paths {}",
-                        path.0.iter().map(|k| hex::encode(k.as_slice())).join("/"),
-                        paths
-                    ))
-                })
-            );
+        if !self.inserted_merks.contains(path) {
             cost_return_on_error_no_add!(
                 cost,
                 GroveDb::add_average_case_get_merk_at_path::<RocksDbStorage>(
                     &mut cost,
                     path,
                     layer_should_be_empty,
-                    layer_info.tree_type,
+                    layer_element_estimates.tree_type,
                     grove_version,
                 )
             );
-            self.cached_merks.insert(path.clone(), layer_info.tree_type);
+            if path.0.is_empty() {
+                self.base_merk_loaded = true;
+            }
         }
 
         // How many keys at this level the mirror will actually rewrite. The
@@ -1293,8 +1274,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                     )
                 );
             }
-            self.pending_cidx_secondary.insert(path.to_path());
-            self.pending_cidx_axes.insert(path.to_path(), axes.clone());
+            self.pending_cidx_axes = Some(axes);
         }
 
         // Return an aggregate whose KIND matches the layer's tree type, so
@@ -1335,8 +1315,6 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         Ok(([0u8; 32], None, aggregate_kind)).wrap_with_cost(cost)
     }
 
-    // Clippy's suggestion doesn't respect ownership in this case
-    #[allow(clippy::map_entry)]
     fn update_base_merk_root_key(
         &mut self,
         _root_key: Option<Vec<u8>>,
@@ -1345,8 +1323,8 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         let mut cost = OperationCost::default();
         cost.seek_count += 1;
         let base_path = KeyInfoPath(vec![]);
-        if let Some(estimated_layer_info) = self.paths.get(&base_path)
-            && !self.cached_merks.contains_key(&base_path)
+        if !self.base_merk_loaded
+            && let Some(estimated_layer_info) = self.paths.get(&base_path)
         {
             // Then we have to get the tree
             cost_return_on_error_no_add!(
@@ -1361,8 +1339,7 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
                     grove_version
                 )
             );
-            self.cached_merks
-                .insert(base_path, estimated_layer_info.tree_type);
+            self.base_merk_loaded = true;
         }
         Ok(()).wrap_with_cost(cost)
     }

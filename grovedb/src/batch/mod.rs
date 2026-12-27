@@ -2365,6 +2365,10 @@ fn classify_captured_delete_trees(
 
 #[allow(dead_code)] // get_batch_run_mode is defined for future use
 trait TreeCache<G, SR> {
+    /// The batch's operations by path and key, `()` for caches that never
+    /// read them.
+    type QualifiedPaths: batch_structure::QualifiedPathMap;
+
     /// Called for every tree element the batch inserts at `path`/`key`,
     /// while its operations are scanned. Returns the tree type an earlier
     /// insert of this batch asked for at that key, when the cache keeps
@@ -2399,7 +2403,7 @@ trait TreeCache<G, SR> {
         &mut self,
         path: &KeyInfoPath,
         ops_at_path_by_key: BTreeMap<KeyInfo, GroveOp>,
-        ops_by_qualified_paths: &BTreeMap<Vec<Vec<u8>>, GroveOp>,
+        ops_by_qualified_paths: &Self::QualifiedPaths,
         batch_apply_options: &BatchApplyOptions,
         flags_update: &mut G,
         split_removal_bytes: &mut SR,
@@ -2418,7 +2422,7 @@ trait TreeCache<G, SR> {
     /// `None` for caches that do not support cidx primary mutations.
     fn take_cidx_secondary_after_apply(
         &mut self,
-        _path: &[Vec<u8>],
+        _path: &KeyInfoPath,
     ) -> Option<Vec<(u8, CryptoHash, Option<Vec<u8>>)>> {
         None
     }
@@ -3440,6 +3444,8 @@ where
     ) -> CostResult<Vec<(grovedb_element::indexed::IndexAxis, Merk<S>)>, Error>,
     S: StorageContext<'db>,
 {
+    type QualifiedPaths = BTreeMap<Vec<Vec<u8>>, GroveOp>;
+
     fn insert(
         &mut self,
         path: &KeyInfoPath,
@@ -3468,9 +3474,12 @@ where
 
     fn take_cidx_secondary_after_apply(
         &mut self,
-        path: &[Vec<u8>],
+        path: &KeyInfoPath,
     ) -> Option<Vec<(u8, CryptoHash, Option<Vec<u8>>)>> {
-        self.indexed_secondary_after_apply.remove(path)
+        if self.indexed_secondary_after_apply.is_empty() {
+            return None;
+        }
+        self.indexed_secondary_after_apply.remove(&path.to_path())
     }
 
     fn remember_move(&mut self, path: &KeyInfoPath, key: &KeyInfo, new_key: &[u8]) {
@@ -5747,7 +5756,7 @@ impl GroveDb {
     ///     tree type so cleanup namespaces follow the truth rather than
     ///     the op's declaration. Both are empty on V1..V3.
     fn apply_batch_structure<C: TreeCache<F, SR>, F, SR>(
-        batch_structure: BatchStructure<C, F, SR>,
+        batch_structure: BatchStructure<C, F, SR, C::QualifiedPaths>,
         batch_apply_options: Option<BatchApplyOptions>,
         grove_version: &GroveVersion,
     ) -> CostResult<
@@ -5755,7 +5764,7 @@ impl GroveDb {
             Option<OpsByLevelPath>,
             BatchApplyCaptures,
             C,
-            BTreeMap<Vec<Vec<u8>>, GroveOp>,
+            C::QualifiedPaths,
         ),
         Error,
     >
@@ -5794,7 +5803,7 @@ impl GroveDb {
 
         // We will update up the tree
         while let Some(ops_at_level) = ops_by_level_paths.remove(current_level) {
-            for (path, ops_at_path) in ops_at_level.into_iter() {
+            for (mut path, ops_at_path) in ops_at_level.into_iter() {
                 if current_level == 0 {
                     // execute the ops at this path
                     // ignoring sum as root tree cannot be summed
@@ -5846,19 +5855,16 @@ impl GroveDb {
                     // side-channel set by execute_ops_on_path so the
                     // bubble-up can carry it.
                     let cidx_secondary_state =
-                        merk_tree_cache.take_cidx_secondary_after_apply(&path.to_path());
+                        merk_tree_cache.take_cidx_secondary_after_apply(&path);
                     if current_level > 0 {
                         // We need to propagate up this root hash, this means adding grove_db
                         // operations up for the level above
-                        if let Some((key, parent_path)) = path.split_last() {
+                        if let Some(key) = path.0.pop() {
                             if let Some(ops_at_level_above) =
                                 ops_by_level_paths.get_mut(current_level - 1)
                             {
-                                // todo: fix this hack
-                                let parent_path = KeyInfoPath(parent_path.to_vec());
-                                if let Some(ops_on_path) = ops_at_level_above.get_mut(&parent_path)
-                                {
-                                    match ops_on_path.entry(key.clone()) {
+                                if let Some(ops_on_path) = ops_at_level_above.get_mut(&path) {
+                                    match ops_on_path.entry(key) {
                                         Entry::Vacant(vacant_entry) => {
                                             if let Some(axes) = cidx_secondary_state {
                                                 vacant_entry.insert(
@@ -6063,8 +6069,8 @@ impl GroveDb {
                                             aggregate_data,
                                         }
                                     };
-                                    ops_on_path.insert(key.clone(), new_op);
-                                    ops_at_level_above.insert(parent_path, ops_on_path);
+                                    ops_on_path.insert(key, new_op);
+                                    ops_at_level_above.insert(path, ops_on_path);
                                 }
                             } else {
                                 let mut ops_on_path: BTreeMap<KeyInfo, GroveOp> = BTreeMap::new();
@@ -6082,12 +6088,12 @@ impl GroveDb {
                                         aggregate_data,
                                     }
                                 };
-                                ops_on_path.insert(key.clone(), new_op);
+                                ops_on_path.insert(key, new_op);
                                 let mut ops_on_level: BTreeMap<
                                     KeyInfoPath,
                                     BTreeMap<KeyInfo, GroveOp>,
                                 > = BTreeMap::new();
-                                ops_on_level.insert(KeyInfoPath(parent_path.to_vec()), ops_on_path);
+                                ops_on_level.insert(path, ops_on_path);
                                 ops_by_level_paths.insert(current_level - 1, ops_on_level);
                             }
                         }

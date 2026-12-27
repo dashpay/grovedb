@@ -93,13 +93,34 @@ pub(in crate::batch) fn keyless_op_tree_key(key: &KeyInfo) -> Option<&[u8]> {
     }
 }
 
+/// Qualified-path operation map: real execution populates a `BTreeMap`,
+/// while cost estimators use `()` so no map is built or readable.
+#[cfg(feature = "minimal")]
+pub(super) trait QualifiedPathMap: Default {
+    fn record(&mut self, path: &KeyInfoPath, key: &KeyInfo, op: &GroveOp);
+}
+
+#[cfg(feature = "minimal")]
+impl QualifiedPathMap for BTreeMap<Vec<Vec<u8>>, GroveOp> {
+    fn record(&mut self, path: &KeyInfoPath, key: &KeyInfo, op: &GroveOp) {
+        let mut qualified_path = path.clone();
+        qualified_path.push(key.clone());
+        self.insert(qualified_path.to_path_consume(), op.clone());
+    }
+}
+
+#[cfg(feature = "minimal")]
+impl QualifiedPathMap for () {
+    fn record(&mut self, _path: &KeyInfoPath, _key: &KeyInfo, _op: &GroveOp) {}
+}
+
 /// Batch structure
 #[cfg(feature = "minimal")]
-pub(super) struct BatchStructure<C, F, SR> {
+pub(super) struct BatchStructure<C, F, SR, Q = BTreeMap<Vec<Vec<u8>>, GroveOp>> {
     /// Operations by level path
     pub(super) ops_by_level_paths: OpsByLevelPath,
     /// This is for references
-    pub(super) ops_by_qualified_paths: BTreeMap<Vec<Vec<u8>>, GroveOp>,
+    pub(super) ops_by_qualified_paths: Q,
     /// Merk trees
     /// Very important: the type of run mode we are in is contained in this
     /// cache
@@ -113,7 +134,7 @@ pub(super) struct BatchStructure<C, F, SR> {
 }
 
 #[cfg(feature = "minimal")]
-impl<F, SR, S: fmt::Debug> fmt::Debug for BatchStructure<S, F, SR> {
+impl<F, SR, S: fmt::Debug, Q> fmt::Debug for BatchStructure<S, F, SR, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut fmt_int_map = IntMap::default();
         for (level, path_map) in self.ops_by_level_paths.iter() {
@@ -139,7 +160,7 @@ impl<F, SR, S: fmt::Debug> fmt::Debug for BatchStructure<S, F, SR> {
 }
 
 #[cfg(feature = "minimal")]
-impl<C, F, SR> BatchStructure<C, F, SR>
+impl<C, F, SR> BatchStructure<C, F, SR, C::QualifiedPaths>
 where
     C: TreeCache<F, SR>,
     F: FnMut(
@@ -160,7 +181,7 @@ where
         split_remove_bytes_function: SR,
         merk_tree_cache: C,
         grove_version: &GroveVersion,
-    ) -> CostResult<BatchStructure<C, F, SR>, Error> {
+    ) -> CostResult<BatchStructure<C, F, SR, C::QualifiedPaths>, Error> {
         Self::continue_from_ops(
             None,
             None,
@@ -184,13 +205,13 @@ where
     /// elements cannot shadow the values that actually remain stored.
     pub(super) fn continue_from_ops(
         previous_ops: Option<OpsByLevelPath>,
-        previous_ops_by_qualified_paths: Option<BTreeMap<Vec<Vec<u8>>, GroveOp>>,
+        previous_ops_by_qualified_paths: Option<C::QualifiedPaths>,
         ops: Vec<QualifiedGroveDbOp>,
         update_element_flags_function: F,
         split_remove_bytes_function: SR,
         mut merk_tree_cache: C,
         grove_version: &GroveVersion,
-    ) -> CostResult<BatchStructure<C, F, SR>, Error> {
+    ) -> CostResult<BatchStructure<C, F, SR, C::QualifiedPaths>, Error> {
         let keyless_ops_reach_cost_dispatch = grove_version
             .grovedb_versions
             .apply_batch
@@ -223,7 +244,7 @@ where
             ops_by_level_paths.iter().map(|(k, _)| k).max().unwrap_or(0);
 
         // qualified paths meaning path + key
-        let mut ops_by_qualified_paths: BTreeMap<Vec<Vec<u8>>, GroveOp> =
+        let mut ops_by_qualified_paths: C::QualifiedPaths =
             previous_ops_by_qualified_paths.unwrap_or_default();
 
         for (op_index, op) in ops.into_iter().enumerate() {
@@ -331,9 +352,7 @@ where
             // reference can target, and their synthetic keys must not
             // shadow the tree element itself.
             if !is_keyless_append {
-                let mut qualified_path = op_path.clone();
-                qualified_path.push(key.clone());
-                ops_by_qualified_paths.insert(qualified_path.to_path_consume(), grove_op.clone());
+                ops_by_qualified_paths.record(&op_path, &key, &grove_op);
             }
 
             let op_cost = OperationCost::default();
