@@ -1877,4 +1877,31 @@ mod storage_tests {
             "Sinsemilla anchor for the fixed cmx vector changed — frontier was perturbed"
         );
     }
+
+    #[test]
+    fn append_many_raw_cost_unchanged_on_memo_hit() {
+        let entries: Vec<CommitmentEntry> = (0..6u8)
+            .map(|i| CommitmentEntry {
+                cmx: test_leaf(60_000 + i as u64),
+                rho: test_rho(i),
+                cv_net: test_cv_net(i),
+                payload: seed_payload(i),
+            })
+            .collect();
+
+        let mut ct1 =
+            CommitmentTree::<_, DashMemo>::new(TEST_CHUNK_POWER, MockDataStorageContext::new())
+                .expect("new ct1");
+        let mut ct2 =
+            CommitmentTree::<_, DashMemo>::new(TEST_CHUNK_POWER, MockDataStorageContext::new())
+                .expect("new ct2");
+
+        let r1 = ct1.append_many_raw(entries.clone(), GroveVersion::latest());
+        let r2 = ct2.append_many_raw(entries, GroveVersion::latest());
+        assert_eq!(
+            r1.value.expect("ct1").sinsemilla_root,
+            r2.value.expect("ct2").sinsemilla_root
+        );
+        assert_eq!(r1.cost, r2.cost);
+    }
 }

@@ -1,4 +1,9 @@
+#[cfg(feature = "server")]
+use std::sync::{Mutex, PoisonError};
+
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
+#[cfg(feature = "server")]
+use incrementalmerkletree::frontier::NonEmptyFrontier;
 use incrementalmerkletree::{frontier::Frontier, Hashable, Level, Position};
 use orchard::{tree::MerkleHashOrchard, Anchor, NOTE_COMMITMENT_TREE_DEPTH};
 
@@ -113,7 +118,36 @@ impl CommitmentFrontier {
     ///
     /// Returns the empty tree root if no leaves have been appended.
     pub fn root_hash(&self) -> [u8; 32] {
-        self.frontier.root().to_bytes()
+        self.root().to_bytes()
+    }
+
+    // The root is a pure function of the frontier and takes 32 Sinsemilla
+    // hashes, so the last few are remembered with the full frontier they came from.
+    fn root(&self) -> MerkleHashOrchard {
+        type Known = Vec<(NonEmptyFrontier<MerkleHashOrchard>, MerkleHashOrchard)>;
+        static KNOWN: Mutex<Known> = Mutex::new(Vec::new());
+        const REMEMBERED: usize = 8;
+
+        let Some(frontier) = self.frontier.value() else {
+            return self.frontier.root();
+        };
+
+        let lock = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut known = lock();
+            if let Some(idx) = known.iter().position(|(f, _)| f == frontier) {
+                let root = known[idx].1;
+                known[..=idx].rotate_right(1);
+                return root;
+            }
+        }
+
+        let root = self.frontier.root();
+        let mut known = lock();
+        known.retain(|(f, _)| f != frontier);
+        known.truncate(REMEMBERED - 1);
+        known.insert(0, (frontier.clone(), root));
+        root
     }
 
     /// Same as [`root_hash`](Self::root_hash) but attributes the depth-32
@@ -131,7 +165,7 @@ impl CommitmentFrontier {
 
     /// Get the current root as an Orchard `Anchor`.
     pub fn anchor(&self) -> Anchor {
-        Anchor::from(self.frontier.root())
+        Anchor::from(self.root())
     }
 
     /// Get the position of the most recently appended leaf.
