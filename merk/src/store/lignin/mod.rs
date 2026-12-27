@@ -313,8 +313,10 @@ struct Held<'db> {
     /// node as it was first loaded.
     reads: RefCell<HashMap<NodeKey, Option<Location>>>,
     /// The keys of the nodes that the handle loaded with the element of a
-    /// tree as their value. A write that states another value for one of
-    /// them is told to the batch that takes it
+    /// tree as their value, and of those it found with one under a key
+    /// that a writer which began with no node puts
+    /// ([`LigninNodeStore::note_trees_under`]). A write that states
+    /// another value for one of them is told to the batch that takes it
     /// ([`LigninSettled::over_trees`]).
     trees: RefCell<HashSet<NodeKey>>,
     /// Whether the writer of the handle's Merk began with no node, once
@@ -911,6 +913,43 @@ impl<'db> LigninNodeStore<'db> {
         }
     }
 
+    /// Keeps the keys of the nodes that `change_set` puts with a stated
+    /// value where the subtree holds, under such a key, a node with the
+    /// element of a tree as its value that the handle has not loaded.
+    ///
+    /// It is asked for a change set of a writer that began with no node
+    /// ([`Self::began_empty`]), and reads only a subtree that is entered
+    /// as that of a tree which keeps flat records and has a node. The
+    /// element of such a tree names no root, so the writer of its keyed
+    /// children begins with no node at every write and loads none of the
+    /// nodes that the subtree holds. A node that it puts under the key of
+    /// one of them takes that node's cell, and what the cell hosted is
+    /// the engine's to look at, as under a node that the handle loaded
+    /// ([`LigninSettled::over_trees`]). The reads are of what the
+    /// handle's transaction shows where the change set is staged: a node
+    /// that a commit beside the transaction puts under the key after
+    /// that is not looked for. They are charged nothing: they have no
+    /// counterpart in the cost rules. A read that fails, or that the
+    /// transaction refuses, fails the write: one that went on could
+    /// leave a cell hosting what its element does not.
+    fn note_trees_under(&self, change_set: &LigninChangeSet) -> Result<(), Error> {
+        let holds_nodes =
+            |entry: &LigninEntry| entry.root_key.is_some() && keeps_flat_records(&entry.tree_type);
+        if !self.entry()?.as_ref().is_some_and(holds_nodes) {
+            return Ok(());
+        }
+        let prefix = &self.held.subtree.prefix;
+        for key in change_set.stated_keys() {
+            if self.held.reads.borrow().contains_key(key) {
+                continue;
+            }
+            let stored = self.held.access.node(prefix, key, None, true)?;
+            let value = stored.and_then(|stored| stored.value);
+            self.note_tree(key, value.as_deref());
+        }
+        Ok(())
+    }
+
     /// Charges a read: the record length of what it found, and a read that
     /// failed as one that found nothing.
     fn charged<T>(&self, read: Result<(T, Option<usize>), Error>) -> CostResult<T, Error> {
@@ -1011,6 +1050,14 @@ impl<'db> LigninNodeStore<'db> {
         // another subtree gets none of it from this handle, and decides
         // nothing of it.
         let own = change_set.is_of(&self.held.subtree.prefix);
+        if own
+            && matches!(self.held.mode, Mode::Deferred(Some(_)))
+            && change_set.writes_nodes()
+            && self.began_empty(&change_set)
+            && let Err(error) = self.note_trees_under(&change_set)
+        {
+            return Err(error).wrap_with_cost(MODEL.refused_write());
+        }
         if own {
             change_set.hint(
                 &self.held.hints.borrow(),

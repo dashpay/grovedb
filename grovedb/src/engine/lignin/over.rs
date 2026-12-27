@@ -9,7 +9,9 @@
 //! what leaves, for GroveDB, where a batch is applied.
 //!
 //! It is said of a **write over a tree**: a node that the group puts
-//! with a stated value where its writer had loaded the element of a tree
+//! with a stated value where its writer had loaded the element of a tree,
+//! or where its handle found one under the node's key in the subtree of
+//! a tree that keeps flat records, whose writer loads no node
 //! ([`LigninSettled::over_trees`]), in a subtree whose path the engine
 //! knows because a handle by path wrote into it with the group
 //! ([`LigninSettled::path`]). The subtree looked at is the one of the
