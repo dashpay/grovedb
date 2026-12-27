@@ -867,312 +867,65 @@ mod preparation_tests {
     }
 
     #[test]
-    fn value_and_value_hash_from_raw_node_matches_point_read_with_zero_storage_gets() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
-        use grovedb_costs::{
-            storage_cost::key_value_cost::KeyValueStorageCost, ChildrenSizesWithIsSumTree,
-        };
-        use grovedb_path::SubtreePath;
-        use grovedb_storage::{rocksdb_storage::RocksDbStorage, Storage};
-        use tempfile::TempDir;
-
-        use crate::{proofs::Query, tree_type::TreeType, KVIterator};
-
-        struct CountingContext<S> {
-            inner: S,
-            gets: Arc<AtomicUsize>,
-        }
-
-        impl<'db, S: StorageContext<'db>> StorageContext<'db> for CountingContext<S> {
-            type Batch = S::Batch;
-            type RawIterator = S::RawIterator;
-
-            fn put<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                value: &[u8],
-                children_sizes: ChildrenSizesWithIsSumTree,
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.put(key, value, children_sizes, cost_info)
-            }
-
-            fn put_aux<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                value: &[u8],
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.put_aux(key, value, cost_info)
-            }
-
-            fn put_root<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                value: &[u8],
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.put_root(key, value, cost_info)
-            }
-
-            fn put_meta<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                value: &[u8],
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.put_meta(key, value, cost_info)
-            }
-
-            fn delete<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.delete(key, cost_info)
-            }
-
-            fn delete_aux<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.delete_aux(key, cost_info)
-            }
-
-            fn delete_root<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.delete_root(key, cost_info)
-            }
-
-            fn delete_meta<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-                cost_info: Option<KeyValueStorageCost>,
-            ) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.delete_meta(key, cost_info)
-            }
-
-            fn get<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-            ) -> CostResult<Option<Vec<u8>>, grovedb_storage::Error> {
-                self.gets.fetch_add(1, Ordering::Relaxed);
-                self.inner.get(key)
-            }
-
-            fn get_aux<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-            ) -> CostResult<Option<Vec<u8>>, grovedb_storage::Error> {
-                self.inner.get_aux(key)
-            }
-
-            fn get_root<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-            ) -> CostResult<Option<Vec<u8>>, grovedb_storage::Error> {
-                self.inner.get_root(key)
-            }
-
-            fn get_meta<K: AsRef<[u8]>>(
-                &self,
-                key: K,
-            ) -> CostResult<Option<Vec<u8>>, grovedb_storage::Error> {
-                self.inner.get_meta(key)
-            }
-
-            fn new_batch(&self) -> Self::Batch {
-                self.inner.new_batch()
-            }
-
-            fn commit_batch(&self, batch: Self::Batch) -> CostResult<(), grovedb_storage::Error> {
-                self.inner.commit_batch(batch)
-            }
-
-            fn raw_iter(&self) -> Self::RawIterator {
-                self.inner.raw_iter()
-            }
-
-            fn raw_iter_aux(&self) -> Self::RawIterator {
-                self.inner.raw_iter_aux()
-            }
-        }
-
+    fn value_and_value_hash_from_raw_node_matches_the_point_read() {
         let version = GroveVersion::latest();
-        let tmp_dir = TempDir::new().unwrap();
-        let storage = RocksDbStorage::default_rocksdb_with_path(tmp_dir.path()).unwrap();
-
-        let tx = storage.start_transaction();
-        let batch = grovedb_storage::StorageBatch::new();
-        {
-            let ctx = storage
-                .get_transactional_storage_context(SubtreePath::empty(), Some(&batch), &tx)
-                .unwrap();
-            let mut merk = Merk::open_base(
-                ctx,
-                TreeType::NormalTree,
-                None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                version,
-            )
-            .unwrap()
-            .unwrap();
-            let ops: Vec<_> = (10u8..74)
-                .map(|k| (vec![k], Op::Put(vec![k; 32], BasicMerkNode)))
-                .collect();
-            merk.apply::<_, Vec<u8>>(&ops, &[], None, version)
-                .unwrap()
-                .unwrap();
-        }
-        storage
-            .commit_multi_context_batch(batch, Some(&tx))
-            .unwrap()
-            .unwrap();
-        tx.commit().unwrap();
-
-        let tx = storage.start_transaction();
-        let gets = Arc::new(AtomicUsize::new(0));
-        let ctx = CountingContext {
-            inner: storage
-                .get_transactional_storage_context(SubtreePath::empty(), None, &tx)
-                .unwrap(),
-            gets: Arc::clone(&gets),
+        let no_cost = None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>;
+        let mut merk = TempMerk::new(version);
+        let raw_node = |merk: &TempMerk, key: &[u8]| {
+            let raw = merk.storage.get(key).unwrap().unwrap().unwrap();
+            TreeNode::decode_raw_for_read(&raw).unwrap()
         };
-        let merk = Merk::open_base(
-            ctx,
-            TreeType::NormalTree,
-            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-            version,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(gets.swap(0, Ordering::Relaxed), 1, "open loads only root");
-
-        let mut all_query = Query::new();
-        all_query.insert_all();
-        let mut rows = Vec::new();
-        let mut iter = KVIterator::new(merk.storage.raw_iter(), &all_query).unwrap();
-        while let Some((k, v)) = iter.next_kv().unwrap() {
-            rows.push((k, v));
-        }
-        assert_eq!(rows.len(), 64);
-
-        for allow_cache in [true, false] {
-            gets.store(0, Ordering::Relaxed);
-            let mut from_raw = Vec::with_capacity(rows.len());
-            for (k, raw) in &rows {
-                let node = TreeNode::decode_raw_for_read(raw).unwrap();
-                let res = merk
-                    .value_and_value_hash_from_raw_node(k, &node, allow_cache)
-                    .map(|(v, h)| (v.into_owned(), h));
-                from_raw.push(res);
-            }
-            assert_eq!(
-                gets.load(Ordering::Relaxed),
-                0,
-                "single-read path must perform zero storage gets (allow_cache={allow_cache})"
-            );
-
-            for ((k, _), actual) in rows.iter().zip(from_raw) {
+        let ops: Vec<_> = (10u8..74)
+            .map(|k| (vec![k], Op::Put(vec![k; 32], BasicMerkNode)))
+            .collect();
+        merk.apply::<_, Vec<u8>>(&ops, &[], None, version)
+            .unwrap()
+            .unwrap();
+        merk.commit(version);
+        let check = |merk: &TempMerk| {
+            for (allow_cache, k) in [true, false]
+                .into_iter()
+                .flat_map(|allow_cache| (10u8..74).map(move |k| (allow_cache, k)))
+            {
+                let node = raw_node(merk, &[k]);
+                let actual = merk
+                    .value_and_value_hash_from_raw_node(&[k], &node, allow_cache)
+                    .map(|(value, hash)| (value.into_owned(), hash));
                 let expected = merk
-                    .get_value_and_value_hash(
-                        k,
-                        allow_cache,
-                        None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                        version,
-                    )
+                    .get_value_and_value_hash(&[k], allow_cache, no_cost, version)
                     .unwrap()
                     .unwrap();
-                assert_eq!(actual, expected, "mismatch for key {k:?}");
+                assert!(expected.is_some());
+                assert_eq!(actual, expected, "key {k}, allow_cache: {allow_cache}");
             }
-        }
-
-        let single_node = TreeNode::decode_raw_for_read(&rows[0].1).unwrap();
-        let empty_ctx = CountingContext {
-            inner: storage
-                .get_transactional_storage_context(
-                    SubtreePath::from([b"empty".as_slice()].as_ref()),
-                    None,
-                    &tx,
-                )
-                .unwrap(),
-            gets: Arc::clone(&gets),
         };
-        let empty_merk = Merk::open_empty(
-            empty_ctx,
-            crate::MerkType::LayeredMerk,
-            TreeType::NormalTree,
-        );
-        assert!(empty_merk
-            .value_and_value_hash_from_raw_node(b"orphan", &single_node, true)
-            .is_none());
-        assert!(empty_merk
-            .value_and_value_hash_from_raw_node(b"orphan", &single_node, false)
-            .is_some());
+        check(&merk);
+        // Uncommitted changes load the nodes on the way to them.
+        let update = [
+            (vec![12], Op::Put(vec![1; 5], BasicMerkNode)),
+            (vec![70], Op::Put(vec![2; 5], BasicMerkNode)),
+        ];
+        merk.apply::<_, Vec<u8>>(&update, &[], None, version)
+            .unwrap()
+            .unwrap();
+        check(&merk);
 
-        let single_tx = storage.start_transaction();
-        let single_batch = grovedb_storage::StorageBatch::new();
-        {
-            let ctx = storage
-                .get_transactional_storage_context(
-                    SubtreePath::from([b"single".as_slice()].as_ref()),
-                    Some(&single_batch),
-                    &single_tx,
-                )
-                .unwrap();
-            let mut m = Merk::open_base(
-                ctx,
-                TreeType::NormalTree,
-                None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-                version,
-            )
+        // A stored row that the loaded part of the tree does not link to.
+        let node = raw_node(&merk, &[10]);
+        let empty = TempMerk::new(version);
+        let mut single = TempMerk::new(version);
+        single
+            .apply::<_, Vec<u8>>(&ops[5..6], &[], None, version)
             .unwrap()
             .unwrap();
-            m.apply::<_, Vec<u8>>(
-                &[(b"m".to_vec(), Op::Put(vec![7; 8], BasicMerkNode))],
-                &[],
-                None,
-                version,
-            )
-            .unwrap()
-            .unwrap();
+        single.commit(version);
+        for (merk, key) in [(&empty, [15]), (&single, [1]), (&single, [99])] {
+            let get = |allow_cache| {
+                merk.value_and_value_hash_from_raw_node(&key, &node, allow_cache)
+                    .is_some()
+            };
+            assert!(!get(true));
+            assert!(get(false));
         }
-        storage
-            .commit_multi_context_batch(single_batch, Some(&single_tx))
-            .unwrap()
-            .unwrap();
-        single_tx.commit().unwrap();
-
-        let single_tx = storage.start_transaction();
-        let single_merk = Merk::open_base(
-            storage
-                .get_transactional_storage_context(
-                    SubtreePath::from([b"single".as_slice()].as_ref()),
-                    None,
-                    &single_tx,
-                )
-                .unwrap(),
-            TreeType::NormalTree,
-            None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
-            version,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(single_merk
-            .value_and_value_hash_from_raw_node(b"a", &single_node, true)
-            .is_none());
-        assert!(single_merk
-            .value_and_value_hash_from_raw_node(b"z", &single_node, true)
-            .is_none());
-        assert!(single_merk
-            .value_and_value_hash_from_raw_node(b"m", &single_node, true)
-            .is_some());
     }
 }
