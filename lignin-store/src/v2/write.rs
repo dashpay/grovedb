@@ -137,6 +137,7 @@
 use std::{
     cell::Cell,
     collections::BTreeSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
@@ -155,13 +156,14 @@ use lignin_format::{
 use lignin_io::SyncItem;
 
 use super::{
-    base::extents_of,
+    base::{extents_of, Lies},
     error::{Error, Refusal},
     files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{Entry, NotRecorded, PinRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, LogFile, NotAppended},
+    make::{Making, StandsOn},
     pool::{Frame, Pin},
     rules::Rule,
     seam::{Load, Pages, Places, WriteBack},
@@ -1427,6 +1429,93 @@ impl Store {
         let durable = self.options().rules.holds(Rule::ReleaseDurable);
         (self.record_entry(&entry, durable)).map_err(|(error, _)| error)?;
         self.state().ledger.pin_released(id, &freed)
+    }
+
+    /// Makes the store of a checkpoint in `dir`, which holds nothing or
+    /// is not there: a store of the state that `view` reads, which stands
+    /// on `pin`, the pin of that state. It is answered open.
+    ///
+    /// Every page file of this store is linked into it under its number
+    /// (`Vfs::hard_link`) and is inherited there: the checkpoint reads
+    /// it and never writes, truncates or punches it, and what it writes
+    /// goes to page files of its own, which have the numbers that are
+    /// left. The table of the pin is the table of its base, and its
+    /// manifest names the pin, so that it is told from a store of copied
+    /// files. It is made as a store is (MK7): until its manifest is
+    /// durable the directory is no store.
+    ///
+    /// The state has to be one that the records cover whole: the view
+    /// that a hand-over answered or that an open found, with no page
+    /// that a commit above the covered one adopted. The checkpoint is at
+    /// the commit that the state covers; the groups of the commits above
+    /// it are the log's, and are no part of it. The pin has to be the
+    /// one that this session made of that state: of what a state stands
+    /// for, a pin keeps the epoch alone across an open.
+    ///
+    /// The pin is this store's to keep: while the checkpoint is there,
+    /// this store neither writes nor punches a place that the state
+    /// names. Whoever releases the pin says that the checkpoint is gone.
+    ///
+    /// An error does not say that there is no checkpoint. What goes
+    /// wrong before the manifest of the checkpoint is given its name
+    /// leaves a directory that is no store, which a making clears. From
+    /// there on `dir` may be a store whatever is answered: the rename of
+    /// the manifest or the sync of its name was refused, or the open of
+    /// the store that was made failed. So the pin is not released behind
+    /// an error before `dir` is known to hold no store, or was removed.
+    /// The call made again asks: where the store is there it answers
+    /// [`Error::Exists`], and an open then reads it. Where it is not, it
+    /// makes the checkpoint, and can fail as any making can: with the
+    /// file layer's error, or with a refusal of the directory, which is
+    /// [`Error::Locked`] while another holds its lock and
+    /// [`Error::NotAMaking`] where it holds what no making wrote. Such
+    /// an answer says no more of the directory than the first, and the
+    /// pin stays.
+    pub fn checkpoint(&self, view: &View, pin: &EpochPin, dir: &Path) -> Result<Store, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let (table, lies, owners) = {
+            let state = self.state();
+            let standing = state.ledger.standing();
+            let Some((_, table, lies)) = standing.into_iter().find(|(id, ..)| *id == pin.id) else {
+                return Err(Error::NoPin { id: pin.id });
+            };
+            if !Arc::ptr_eq(&table, view.table()) {
+                return Err(Error::NotReady {
+                    why: "the pin is not one that this session made of the state the view reads",
+                });
+            }
+            if !state.ledger.covered_whole(&table) {
+                return Err(Error::NotReady {
+                    why: "a commit above the covered one adopted a page of the state: a \
+                          write-back has to cover it first",
+                });
+            }
+            let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
+                .filter(|file| file.kind() == FileKind::Pages)
+                .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
+                .collect();
+            (table, lies, owners)
+        };
+        // Of each file, what the state and the pages of its table need:
+        // that much is durable.
+        let own = Lies {
+            free_map: Vec::new(),
+            ..lies
+        };
+        let extents = extents_of(&table, &own, &[], &owners, self.core.file_places())?;
+        let files: Vec<(u8, u64)> = (extents.iter())
+            .map(|(file, extent)| (*file, (u64::from(*extent) + 1) * PAGE_SIZE as u64))
+            .collect();
+        let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
+        making.finish_on(&StandsOn {
+            from: &self.core.dir,
+            pin: pin.id,
+            table: &table,
+            directory: &own.directory,
+            files: &files,
+        })
     }
 
     /// The pages of the state that the pin `id` holds.

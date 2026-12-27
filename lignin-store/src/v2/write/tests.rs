@@ -23,6 +23,7 @@ use lignin_io::{
 mod flight;
 mod held;
 mod holes;
+mod inherit;
 mod pins;
 
 use flight::{Flight, Meeting};

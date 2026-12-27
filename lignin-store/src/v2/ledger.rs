@@ -137,6 +137,10 @@ pub(crate) struct Ledger {
     pending: Option<Pending>,
     /// The pins that stand, by their ids.
     pins: BTreeMap<u64, Pinned>,
+    /// The states of the table that the records cover whole, by their
+    /// order: those in which no page is one that a commit above the
+    /// covered one adopted.
+    whole: BTreeSet<u64>,
 }
 
 fn misplaced(result: Result<(), super::space::Misplaced>) -> Result<(), Error> {
@@ -188,6 +192,10 @@ impl Ledger {
         }
         let latest = Arc::new(latest);
         alive.insert(latest.order(), Arc::downgrade(&latest));
+        let whole = (adoptions.is_empty())
+            .then_some(latest.order())
+            .into_iter()
+            .collect();
         Ok(Self {
             rules,
             space,
@@ -203,6 +211,7 @@ impl Ledger {
             adopted: adoptions,
             pending: None,
             pins,
+            whole,
         })
     }
 
@@ -650,6 +659,9 @@ impl Ledger {
         }
         let table = edit.finish(prepared.head, Arc::from(prepared.moved), after);
         self.publish(table);
+        if self.adopted.is_empty() {
+            self.whole.insert(after);
+        }
         drop(before);
         self.released()?;
         for place in retired {
@@ -694,6 +706,7 @@ impl Ledger {
     pub(crate) fn released(&mut self) -> Result<(), Error> {
         for order in self.lineage.take_released() {
             self.alive.remove(&order);
+            self.whole.remove(&order);
             for retired in self.blocked.remove(&order).unwrap_or_default() {
                 self.settle(retired, Some(order))?;
             }
@@ -802,6 +815,13 @@ impl Ledger {
     #[cfg(test)]
     pub(crate) fn pins(&self) -> impl Iterator<Item = u64> + '_ {
         self.pins.keys().copied()
+    }
+
+    /// Whether the records cover `table`, a state of this store, whole:
+    /// it has no page that only the group of a commit above the covered
+    /// one brings.
+    pub(crate) fn covered_whole(&self, table: &Table) -> bool {
+        self.whole.contains(&table.order())
     }
 
     /// The state that the pin `id` holds.
