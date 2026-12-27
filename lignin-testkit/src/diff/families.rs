@@ -228,9 +228,11 @@
 //!   engines took, or, where it lists plain deletes alone, both refused
 //!   with their root hashes as they were and in the same words, for no
 //!   element above the subtree of an operation that the batch lists
-//!   after every such removal ([`Known::refused_after_the_look`]: the
+//!   after such a removal ([`Known::refused_after_the_look`]: the
 //!   batch looks at its operations in the order listed, so both looked
-//!   through the trees before they refused), the candidate reads at the path, before it, a tree
+//!   through the trees whose removal it lists before that operation,
+//!   which alone count, and neither through one whose removal it lists
+//!   after it), the candidate reads at the path, before it, a tree
 //!   that keeps a Merk and whose element names a root, which is the
 //!   tree GroveDB looks through, and every record that the reference
 //!   holds more is in a subtree at or below such a place, on the walk
@@ -562,6 +564,32 @@ pub struct KeptBelow {
     /// Merk: for each such subtree what `build_prefix` charges for its
     /// path, one call for every 64 bytes begun of the path's message.
     pub path_hashes: u64,
+    /// Those node records, each with the tree that it is at or below
+    /// and the hash calls of the path of the subtree under it. A record
+    /// at or below two of the trees is listed with each.
+    pub opened: Vec<(Path, NodeKey, u64)>,
+}
+
+impl KeptBelow {
+    /// Those of the trees that `listed` holds, with the node records at
+    /// or below them and what the paths under those cost: a record at
+    /// or below two of them counts once.
+    fn of(&self, listed: impl Fn(&Path) -> bool) -> KeptBelow {
+        let trees: Vec<Path> = (self.trees.iter())
+            .filter(|tree| listed(tree))
+            .cloned()
+            .collect();
+        let below = |(tree, ..): &&(Path, NodeKey, u64)| trees.contains(tree);
+        let opened: Vec<(Path, NodeKey, u64)> = self.opened.iter().filter(below).cloned().collect();
+        let records: BTreeSet<(&NodeKey, u64)> = (opened.iter())
+            .map(|(_, record, hashes)| (record, *hashes))
+            .collect();
+        KeptBelow {
+            path_hashes: records.iter().map(|(_, hashes)| hashes).sum(),
+            trees,
+            opened,
+        }
+    }
 }
 
 /// The first grove version on which a batch looks through a tree that
@@ -1600,9 +1628,8 @@ impl Known {
             places.any(|place| subtree.starts_with(place))
         };
         // The records the reference alone holds that are the element of
-        // a tree that keeps a Merk, each once though two of the trees
-        // hold it.
-        let mut merks = BTreeSet::new();
+        // a tree that keeps a Merk, each with the tree that holds it.
+        let mut merks: Vec<(Path, NodeKey)> = Vec::new();
         trees.retain(|tree| {
             let most = MOST_LISTED_BELOW;
             let was = node_records_below(reference.0, reference.1, tree, most, grove_version);
@@ -1612,23 +1639,31 @@ impl Known {
                     let more: Vec<&NodeKey> = was.keys().filter(|key| !is.contains(*key)).collect();
                     let counts = !more.is_empty() && more.iter().all(kept);
                     if counts {
-                        merks.extend(more.into_iter().filter(|key| was[*key]).cloned());
+                        let merk = more.into_iter().filter(|key| was[*key]);
+                        merks.extend(merk.map(|key| (tree.clone(), key.clone())));
                     }
                     counts
                 }
                 _ => false,
             }
         });
-        let path_hashes = merks.iter().map(|(subtree, key)| {
+        let path_hashes = |(subtree, key): &NodeKey| {
             let opened = joined(subtree, key);
             let segments: Vec<&[u8]> = opened.iter().map(Vec::as_slice).collect();
             let prefix = build_prefix(SubtreePath::from(segments.as_slice()));
             u64::from(prefix.cost.hash_node_calls)
+        };
+        let opened = merks.into_iter().map(|(tree, record)| {
+            let hashes = path_hashes(&record);
+            (tree, record, hashes)
         });
-        KeptBelow {
-            path_hashes: path_hashes.sum(),
+        // Each record once, though two of the trees hold it.
+        let all = KeptBelow {
+            path_hashes: 0,
+            opened: opened.collect(),
             trees,
-        }
+        };
+        all.of(|_| true)
     }
 
     /// The family of a differing answer to a batch that removes the
@@ -1637,8 +1672,9 @@ impl Known {
     /// in `parts`: [`Family::KeptRecordsCost`] where there is such a
     /// tree, both engines took the batch, or both refused it with the
     /// same error and with `refused_after_the_look` each has the root
-    /// hash it had and refused at an operation that the batch lists
-    /// after the removals ([`Known::refused_after_the_look`]),
+    /// hash it had and `kept` are the trees that both looked through
+    /// before the operation they refused at
+    /// ([`Known::refused_after_the_look`]),
     /// they differ in the cost and in
     /// no other part, and the costs differ in the seeks, the bytes
     /// loaded and the hash calls alone, the reference's being no smaller
@@ -1673,50 +1709,54 @@ impl Known {
             .then_some(Family::KeptRecordsCost)
     }
 
-    /// Whether a batch `op` that both engines refused looked through the
-    /// trees `kept` ([`Known::kept_below_a_removed_tree`]) on both
-    /// engines before it was refused, as far as the refusals show it.
+    /// Those of the trees `kept` ([`Known::kept_below_a_removed_tree`])
+    /// that a batch `op` which both engines refused looked through on
+    /// both engines before it was refused, as far as the refusals show
+    /// it, with what the paths under their records cost. None where it
+    /// looked through none of them.
     ///
     /// On grove versions 4 and 5 a batch of plain deletes looks at its
     /// operations in the order they are listed, before it applies any:
     /// it opens the subtree of each, and looks through the tree that
-    /// the operation removes. So both engines looked through every
-    /// such tree where: `op` is a whole batch that lists plain deletes
+    /// the operation removes. So both engines looked through such a
+    /// tree where: `op` is a whole batch that lists plain deletes
     /// and nothing else; the case has met no element that takes part
     /// in backward references; both engines said the same words,
     /// GroveDB's for no element above a subtree
     /// ([`refuses_for_no_element_above`]), which no other path of the
     /// batch prints so ([`says_no_element_above_alone`]); and the
     /// first operation of the batch into that subtree is listed after
-    /// the delete of each of the trees. A batch that is refused at an
-    /// operation before such a delete, or by the engines at different
-    /// operations, has not looked on both.
+    /// the delete of the tree. A tree whose delete the batch lists
+    /// after that operation was looked through by neither engine: it
+    /// is none of the answer, and neither are the paths under its
+    /// records. A batch that is refused at an operation before every
+    /// such delete, or by the engines at different operations, has not
+    /// looked on both.
     pub fn refused_after_the_look(
         &self,
         op: &Op,
         kept: &KeptBelow,
         reference_said: &[String],
         candidate_said: &[String],
-    ) -> bool {
+    ) -> Option<KeptBelow> {
         let deletes_alone = matches!(op, Op::Batch(_))
             && (op.batch_ops()).all(|batch_op| matches!(batch_op, BatchOp::Delete { .. }));
         if !deletes_alone || self.backward_references || kept.trees.is_empty() {
-            return false;
+            return None;
         }
         let refused_at = op.batch_ops().position(|batch_op| {
             let subtree = batch_op.path();
             says_no_element_above_alone(op, reference_said, subtree)
                 && says_no_element_above_alone(op, candidate_said, subtree)
-        });
+        })?;
         let removed_at = |tree: &Path| {
             op.batch_ops().position(|batch_op| match batch_op {
                 BatchOp::Delete { path, key } => joined(path, key) == *tree,
                 _ => false,
             })
         };
-        refused_at.is_some_and(|refused_at| {
-            (kept.trees.iter()).all(|tree| removed_at(tree).is_some_and(|at| at < refused_at))
-        })
+        let looked = kept.of(|tree| removed_at(tree).is_some_and(|at| at < refused_at));
+        (!looked.trees.is_empty()).then_some(looked)
     }
 
     /// The subtree that `op` writes into and whose own element is a
@@ -5217,6 +5257,7 @@ mod tests {
         let kept = KeptBelow {
             trees: vec![path(&[b"p", b"t"])],
             path_hashes: 0,
+            opened: Vec::new(),
         };
         let family = Some(Family::KeptRecordsCost);
         let cost = [Part::Cost];
@@ -5283,9 +5324,9 @@ mod tests {
         assert_eq!(of(&kept, &was_refused, &otherwise, &cost, true), None);
         assert_eq!(of(&kept, &was_refused, &is, &cost, true), None);
         assert_eq!(of(&kept, &was, &is_refused, &cost, true), None);
-        // Whether a refused batch looked: plain deletes alone, both
-        // refusals in GroveDB's words for no element above the subtree
-        // of an operation that is listed after the removal.
+        // The trees that a refused batch looked through: plain deletes
+        // alone, both refusals in GroveDB's words for no element above
+        // the subtree of an operation that is listed after the removal.
         let delete = |at: &[&[u8]], key: &[u8]| BatchOp::Delete {
             path: path(at),
             key: key.to_vec(),
@@ -5300,29 +5341,70 @@ mod tests {
         let looked = |op: &Op, kept: &KeptBelow, was: &[String], is: &[String]| {
             known.refused_after_the_look(op, kept, was, is)
         };
-        assert!(looked(&after, &kept, &never, &never));
-        // Refused before the removal; at an operation between two
-        // removals; in different words, in other words, or with a
-        // remark on one side alone; with no such tree; with a put in
-        // the batch; and a batch of another kind.
+        assert_eq!(looked(&after, &kept, &never, &never), Some(kept.clone()));
+        // Refused before the removal; in different words, in other
+        // words, or with a remark on one side alone; with no such tree;
+        // with a put in the batch; and a batch of another kind.
         let before = Op::Batch(vec![delete(&[b"p", b"never"], &[1]), delete(&[b"p"], b"t")]);
-        assert!(!looked(&before, &kept, &never, &never));
+        assert_eq!(looked(&before, &kept, &never, &never), None);
         let two = KeptBelow {
             trees: vec![path(&[b"p", b"t"]), path(&[b"p", b"u"])],
             path_hashes: 0,
+            opened: Vec::new(),
         };
         let between = Op::Batch(vec![
             delete(&[b"p"], b"t"),
             delete(&[b"p", b"never"], &[1]),
             delete(&[b"p"], b"u"),
         ]);
-        assert!(!looked(&between, &two, &never, &never));
-        assert!(looked(&between, &kept, &never, &never));
+        // Refused at an operation between two removals: the batch
+        // looked through the first of the trees, and that one alone
+        // counts, with the paths under its records.
+        assert_eq!(looked(&between, &two, &never, &never), Some(kept.clone()));
+        assert_eq!(looked(&between, &kept, &never, &never), Some(kept.clone()));
+        let record = |subtree: &[&[u8]], key: &[u8]| (path(subtree), key.to_vec());
+        let with_paths = KeptBelow {
+            trees: two.trees.clone(),
+            path_hashes: 3,
+            opened: vec![
+                (path(&[b"p", b"t"]), record(&[b"p", b"t"], &[1]), 1),
+                (path(&[b"p", b"u"]), record(&[b"p", b"u"], &[1]), 2),
+            ],
+        };
+        let first = looked(&between, &with_paths, &never, &never).expect("the first tree");
+        assert_eq!(first.trees, [path(&[b"p", b"t"])]);
+        assert_eq!(first.path_hashes, 1);
+        assert_eq!(first.opened, with_paths.opened[..1]);
+        let after_both = Op::Batch(vec![
+            delete(&[b"p"], b"t"),
+            delete(&[b"p"], b"u"),
+            delete(&[b"p", b"never"], &[1]),
+        ]);
+        let both = looked(&after_both, &with_paths, &never, &never);
+        assert_eq!(both, Some(with_paths.clone()));
+        // A record at or below two trees that the batch looked through
+        // counts once.
+        let below_both = KeptBelow {
+            trees: vec![path(&[b"p"]), path(&[b"p", b"t"])],
+            path_hashes: 1,
+            opened: vec![
+                (path(&[b"p"]), record(&[b"p", b"t"], &[1]), 1),
+                (path(&[b"p", b"t"]), record(&[b"p", b"t"], &[1]), 1),
+            ],
+        };
+        let nested = Op::Batch(vec![
+            delete(&[], b"p"),
+            delete(&[b"p"], b"t"),
+            delete(&[b"q", b"never"], &[1]),
+        ]);
+        let never_in_q = words("q", "never");
+        let both = known.refused_after_the_look(&nested, &below_both, &never_in_q, &never_in_q);
+        assert_eq!(both, Some(below_both.clone()));
         let elsewhere = words("p/t", "0x01");
-        assert!(!looked(&after, &kept, &never, &elsewhere));
-        assert!(!looked(&after, &kept, &elsewhere, &elsewhere));
-        assert!(!looked(&after, &kept, &never, &[]));
-        assert!(!looked(&after, &KeptBelow::default(), &never, &never));
+        assert_eq!(looked(&after, &kept, &never, &elsewhere), None);
+        assert_eq!(looked(&after, &kept, &elsewhere, &elsewhere), None);
+        assert_eq!(looked(&after, &kept, &never, &[]), None);
+        assert_eq!(looked(&after, &KeptBelow::default(), &never, &never), None);
         let with_a_put = Op::Batch(vec![
             delete(&[b"p"], b"t"),
             delete(&[b"p", b"never"], &[1]),
@@ -5332,9 +5414,9 @@ mod tests {
                 element: Element::new_item(vec![1]),
             },
         ]);
-        assert!(!looked(&with_a_put, &kept, &never, &never));
+        assert_eq!(looked(&with_a_put, &kept, &never, &never), None);
         let flags = Op::FlagsBatch(vec![delete(&[b"p"], b"t"), delete(&[b"p", b"never"], &[1])]);
-        assert!(!looked(&flags, &kept, &never, &never));
+        assert_eq!(looked(&flags, &kept, &never, &never), None);
         // And a case that has met an element with backward references.
         let mut met = Known::default();
         let item = Element::new_item_allowing_bidirectional_references(vec![1]);
@@ -5344,7 +5426,10 @@ mod tests {
             element: item,
         });
         met.forgets(&carries, Answer::Refused, false);
-        assert!(!met.refused_after_the_look(&after, &kept, &never, &never));
+        assert_eq!(
+            met.refused_after_the_look(&after, &kept, &never, &never),
+            None
+        );
         let mut known = Known::default();
         known.passed_an_answer(Family::KeptRecordsCost, 5);
         assert_eq!(
