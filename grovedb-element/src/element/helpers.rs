@@ -2713,11 +2713,7 @@ impl Element {
     /// proofs, and is returned from result sets. For every other element
     /// this is a plain clone.
     pub fn stripped_of_backward_references(&self) -> Element {
-        let mut stripped = self.clone();
-        if let Some(refs) = stripped.backward_references_mut() {
-            refs.clear();
-        }
-        stripped
+        self.clone().into_stripped_of_backward_references()
     }
 
     /// Consuming version of [`Self::stripped_of_backward_references`]: avoids
