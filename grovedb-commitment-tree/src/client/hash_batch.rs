@@ -21,6 +21,7 @@ use pasta_curves::{
 };
 use sinsemilla::{Q_PERSONALIZATION, SINSEMILLA_S};
 
+use super::SHARD_HEIGHT;
 use crate::commitment_frontier::merkle_hash_from_bytes;
 
 const MAX_BATCH: usize = 256;
@@ -33,12 +34,25 @@ static S: [(Base, Base); 1 << 10] = SINSEMILLA_S;
 
 type Pair = [MerkleHashOrchard; 2];
 
+/// The root of every group of `1 << SHARD_HEIGHT` leaves.
+pub(super) fn shard_roots(
+    leaves: Vec<MerkleHashOrchard>,
+    threads: usize,
+) -> Vec<MerkleHashOrchard> {
+    (0..SHARD_HEIGHT).fold(leaves, |hashes, level| {
+        combine_pairs(level.into(), hashes.as_chunks().0, threads)
+    })
+}
+
 /// `MerkleHashOrchard::combine` for every pair, on up to `threads` threads.
 pub(super) fn combine_pairs(
     level: Level,
     pairs: &[Pair],
     threads: usize,
 ) -> Vec<MerkleHashOrchard> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
     let size = pairs.len().div_ceil(threads.max(1));
     let size = size.clamp(2 * MIN_BATCH, MAX_BATCH);
     let q = start();

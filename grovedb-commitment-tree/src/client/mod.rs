@@ -19,7 +19,6 @@ pub(crate) const SHARD_HEIGHT: u8 = 4;
 mod client_memory_commitment_tree;
 pub use client_memory_commitment_tree::ClientMemoryCommitmentTree;
 
-#[cfg(feature = "sqlite")]
 mod hash_batch;
 #[cfg(feature = "sqlite")]
 mod sqlite_store;

@@ -1,23 +1,22 @@
 use std::{
-    panic::resume_unwind,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        RwLock, RwLockReadGuard,
-    },
-    thread::{available_parallelism, Builder},
+    sync::{Arc, RwLock, RwLockReadGuard},
+    thread::available_parallelism,
 };
 
-use incrementalmerkletree::{Address, Hashable, Level, Position, Retention};
+use incrementalmerkletree::{Address, Position, Retention};
 use orchard::{
     tree::{MerkleHashOrchard, MerklePath},
     Anchor, NOTE_COMMITMENT_TREE_DEPTH,
 };
 use shardtree::{
     store::{memory::MemoryShardStore, ShardStore},
-    LocatedTree, RetentionFlags, ShardTree,
+    LocatedTree, PrunableTree, RetentionFlags, ShardTree, Tree,
 };
 
-use super::SHARD_HEIGHT;
+use super::{
+    hash_batch::{combine_pairs, shard_roots},
+    SHARD_HEIGHT,
+};
 use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 
 const SHARD_LEAVES: usize = 1 << SHARD_HEIGHT;
@@ -38,46 +37,12 @@ struct State {
     pending: Vec<Leaf>,
     next_pos: u64,
     pending_max_checkpoint: Option<u32>,
-}
-
-fn hash_shard(leaves: &[Leaf]) -> MerkleHashOrchard {
-    let mut n: [_; SHARD_LEAVES] = std::array::from_fn(|i| leaves[i].0);
-    for level in 0..SHARD_HEIGHT {
-        for i in 0..(SHARD_LEAVES >> (level + 1)) {
-            n[i] = MerkleHashOrchard::combine(Level::from(level), &n[2 * i], &n[2 * i + 1]);
-        }
-    }
-    n[0]
-}
-
-/// The roots of the full shards that start at `starts`. Works on this thread if
-/// the system cannot start others.
-fn hash_shards(
-    pending: &[Leaf],
-    starts: &[usize],
-    max_threads: usize,
-    hash: impl Fn(&[Leaf]) -> MerkleHashOrchard + Sync,
-) -> Vec<MerkleHashOrchard> {
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) {
-            done.push((start, hash(&pending[start..])));
-        }
-        done
-    };
-    let mut roots = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..max_threads.min(starts.len()))
-            .map_while(|_| Builder::new().spawn_scoped(scope, work).ok())
-            .collect();
-        let mut roots = work();
-        for other in others {
-            roots.extend(other.join().unwrap_or_else(|panic| resume_unwind(panic)));
-        }
-        roots
-    });
-    roots.sort_unstable_by_key(|(start, _)| *start);
-    roots.into_iter().map(|(_, root)| root).collect()
+    /// The roots of the complete subtrees that start `0..` levels above the
+    /// shards, in order. Leaves are only ever appended, so these never change.
+    /// A rewind would have to clear them, `cap_shards` and the cap of `inner`.
+    roots: Vec<Vec<MerkleHashOrchard>>,
+    /// The number of shards whose roots are in the cap of `inner`.
+    cap_shards: usize,
 }
 
 /// Inserts `leaves` at `pos` and counts in `done` those that are in the tree.
@@ -109,13 +74,78 @@ fn insert_leaves(
     insert_until(inner, done, leaves.len())
 }
 
+/// The subtree `index` at `height` levels above the shards, with the roots of
+/// what lies in the first `shards` shards.
+fn cap(
+    roots: &[Vec<MerkleHashOrchard>],
+    shards: usize,
+    height: usize,
+    index: usize,
+) -> PrunableTree<MerkleHashOrchard> {
+    if index << height >= shards {
+        return Tree::empty();
+    }
+    if height == 0 {
+        return Tree::leaf((roots[0][index], RetentionFlags::EPHEMERAL));
+    }
+    let complete = (index + 1) << height <= shards;
+    let child = |i| cap(roots, shards, height - 1, 2 * index + i);
+    Tree::parent(
+        complete.then(|| Arc::new(roots[height][index])),
+        child(0),
+        child(1),
+    )
+}
+
+fn threads() -> usize {
+    available_parallelism().map_or(1, usize::from).min(16)
+}
+
 impl State {
+    /// How many complete shards the checkpoint covers. The tip if it is `None`.
+    fn shards_at(&self, checkpoint_depth: Option<usize>) -> usize {
+        let last = self.inner.max_leaf_position(checkpoint_depth);
+        last.ok()
+            .flatten()
+            .map_or(0, |last| (u64::from(last) + 1) >> SHARD_HEIGHT) as usize
+    }
+
+    /// Hashes the subtrees completed since the last query.
+    fn update_roots(&mut self, max_threads: usize) {
+        for index in self.roots[0].len()..self.shards_at(None) {
+            let addr = Address::from_parts(SHARD_HEIGHT.into(), index as u64);
+            let Ok(shard) = self.inner.store().get_shard(addr);
+            let root = shard.and_then(|s| s.root_hash(addr.position_range_end()).ok());
+            let Some(root) = root else { break };
+            self.roots[0].push(root);
+        }
+        for height in 1..self.roots.len() {
+            let (children, parents) = self.roots.split_at_mut(height);
+            let (children, parents) = (&children[height - 1], &mut parents[0]);
+            let pairs = children[2 * parents.len()..].as_chunks().0;
+            let level = SHARD_HEIGHT + height as u8 - 1;
+            parents.extend(combine_pairs(level.into(), pairs, max_threads));
+        }
+    }
+
+    /// Gives `ShardTree` the roots of the first `shards` shards. Any number
+    /// leads to the same answers. The fastest is what the checkpoint covers,
+    /// because a query also visits every node after it.
+    fn set_cap(&mut self, shards: usize) {
+        let shards = shards.min(self.roots[0].len());
+        if shards != self.cap_shards {
+            let cap = cap(&self.roots, shards, self.roots.len() - 1, 0);
+            let Ok(()) = self.inner.store_mut().put_cap(cap);
+            self.cap_shards = shards;
+        }
+    }
+
     fn flush(&mut self) -> Result<(), CommitmentTreeError> {
-        self.flush_with_threads(available_parallelism().map_or(1, usize::from).min(16))
+        self.flush_with_threads(threads())
     }
 
     fn flush_with_threads(&mut self, max_threads: usize) -> Result<(), CommitmentTreeError> {
-        self.flush_with(max_threads, hash_shard)
+        self.flush_with(max_threads, shard_roots)
     }
 
     /// Leaves stay in `pending` until they are in the tree, so an error or a
@@ -123,7 +153,7 @@ impl State {
     fn flush_with(
         &mut self,
         max_threads: usize,
-        hash: impl Fn(&[Leaf]) -> MerkleHashOrchard + Sync,
+        hash: impl FnOnce(Vec<MerkleHashOrchard>, usize) -> Vec<MerkleHashOrchard>,
     ) -> Result<(), CommitmentTreeError> {
         if self.pending.is_empty() {
             return Ok(());
@@ -138,7 +168,12 @@ impl State {
                     .all(|(_, r)| matches!(r, Retention::Ephemeral))
             })
             .collect();
-        let roots = hash_shards(&self.pending, &starts, max_threads, hash);
+        let leaves = starts
+            .iter()
+            .flat_map(|&s| &self.pending[s..s + SHARD_LEAVES])
+            .map(|(leaf, _)| *leaf)
+            .collect();
+        let roots = hash(leaves, max_threads);
         let roots = starts.into_iter().zip(roots);
         let mut done = 0;
         let result = insert_leaves(&mut self.inner, pos, &self.pending, roots, &mut done);
@@ -180,6 +215,8 @@ impl ClientMemoryCommitmentTree {
                 pending: Vec::new(),
                 next_pos: 0,
                 pending_max_checkpoint: None,
+                roots: vec![Vec::new(); NOTE_COMMITMENT_TREE_DEPTH + 1 - SHARD_HEIGHT as usize],
+                cap_shards: 0,
             }),
         }
     }
@@ -267,7 +304,7 @@ impl ClientMemoryCommitmentTree {
         position: Position,
         checkpoint_depth: usize,
     ) -> Result<Option<MerklePath>, CommitmentTreeError> {
-        self.read_flushed()?
+        self.read_flushed(Some(checkpoint_depth))?
             .inner
             .witness_at_checkpoint_depth(position, checkpoint_depth)
             .map(|opt| opt.map(MerklePath::from))
@@ -279,7 +316,7 @@ impl ClientMemoryCommitmentTree {
     /// Returns the empty tree anchor if no leaves have been appended.
     pub fn anchor(&self) -> Result<Anchor, CommitmentTreeError> {
         match self
-            .read_flushed()?
+            .read_flushed(None)?
             .inner
             .root_at_checkpoint_depth(None)
             .map_err(|e| CommitmentTreeError::InvalidData(format!("root failed: {e}")))?
@@ -289,16 +326,22 @@ impl ClientMemoryCommitmentTree {
         }
     }
 
-    fn read_flushed(&self) -> Result<RwLockReadGuard<'_, State>, CommitmentTreeError> {
+    /// The tree with every leaf in it, ready for a query at the checkpoint.
+    fn read_flushed(
+        &self,
+        checkpoint_depth: Option<usize>,
+    ) -> Result<RwLockReadGuard<'_, State>, CommitmentTreeError> {
         let state = self.state.read().expect("commitment tree lock poisoned");
-        if state.pending.is_empty() {
+        if state.pending.is_empty() && state.cap_shards == state.shards_at(checkpoint_depth) {
             return Ok(state);
         }
         drop(state);
-        self.state
-            .write()
-            .expect("commitment tree lock poisoned")
-            .flush()?;
+        let mut state = self.state.write().expect("commitment tree lock poisoned");
+        state.flush()?;
+        state.update_roots(threads());
+        let shards = state.shards_at(checkpoint_depth);
+        state.set_cap(shards);
+        drop(state);
         Ok(self.state.read().expect("commitment tree lock poisoned"))
     }
 }
@@ -312,7 +355,7 @@ mod unit_tests {
     use rand::{rngs::StdRng, RngExt, SeedableRng};
     use shardtree::{
         store::{memory::MemoryShardStore, Checkpoint, ShardStore},
-        ShardTree,
+        Node, ShardTree,
     };
 
     use super::*;
@@ -334,6 +377,27 @@ mod unit_tests {
         out
     }
 
+    fn assert_cap_is_right(
+        cap: &PrunableTree<MerkleHashOrchard>,
+        addr: Address,
+        expected: &RefTree,
+    ) {
+        let root = match &**cap {
+            Node::Nil => return,
+            Node::Leaf { value } => Some(value.0),
+            Node::Parent { ann, left, right } => {
+                let (l, r) = addr.children().unwrap();
+                assert_cap_is_right(left, l, expected);
+                assert_cap_is_right(right, r, expected);
+                ann.as_deref().copied()
+            }
+        };
+        if let Some(root) = root {
+            let expected = expected.root(addr, addr.position_range_end());
+            assert_eq!(expected, Ok(root), "cap differs at {addr:?}");
+        }
+    }
+
     fn assert_trees_equal(got: &RefTree, expected: &RefTree) {
         let Ok(got_roots) = got.store().get_shard_roots();
         let Ok(exp_roots) = expected.store().get_shard_roots();
@@ -343,9 +407,8 @@ mod unit_tests {
             let Ok(e) = expected.store().get_shard(*addr);
             assert_eq!(g, e, "shard at {addr:?} differs");
         }
-        let Ok(g_cap) = got.store().get_cap();
-        let Ok(e_cap) = expected.store().get_cap();
-        assert_eq!(g_cap, e_cap, "cap differs");
+        let Ok(cap) = got.store().get_cap();
+        assert_cap_is_right(&cap, RefTree::root_addr(), expected);
         let got_ckpts: Vec<_> = collect_checkpoints(got)
             .into_iter()
             .map(|(id, c)| (id, c.position(), c.marks_removed().clone()))
@@ -386,6 +449,8 @@ mod unit_tests {
         }
     }
 
+    /// Without the cap: `ShardTree` can keep wrong roots in it after a rewind,
+    /// which `ClientMemoryCommitmentTree` does not offer.
     fn clone_shard_tree(src: &RefTree) -> RefTree {
         let mut store = MemoryShardStore::empty();
         let Ok(roots) = src.store().get_shard_roots();
@@ -394,8 +459,6 @@ mod unit_tests {
                 let Ok(()) = store.put_shard(shard);
             }
         }
-        let Ok(cap) = src.store().get_cap();
-        let Ok(()) = store.put_cap(cap);
         for (id, ckpt) in collect_checkpoints(src) {
             let Ok(()) = store.add_checkpoint(id, ckpt);
         }
@@ -761,7 +824,7 @@ mod unit_tests {
                 let state = tree.state.get_mut().unwrap();
                 for threads in [1, 4] {
                     let panic = catch_unwind(AssertUnwindSafe(|| {
-                        state.flush_with(threads, |_| panic!("no hash today"))
+                        state.flush_with(threads, |_, _| panic!("no hash today"))
                     }))
                     .unwrap_err();
                     assert_eq!(panic.downcast_ref::<&str>(), Some(&"no hash today"));
@@ -802,6 +865,54 @@ mod unit_tests {
         }
         tree.state.get_mut().unwrap().flush().unwrap();
         assert_trees_equal(&tree.state.get_mut().unwrap().inner, &reference);
+    }
+
+    #[test]
+    fn test_queries_keep_the_roots_their_checkpoint_covers() {
+        let mut tree = ClientMemoryCommitmentTree::new(4);
+        let mut reference = RefTree::new(MemoryShardStore::empty(), 4);
+        let marked = [0, 16, 17, 30, 69, 137, 299, 310];
+        let mut next = 0;
+        // Leaves, and the complete shards at each checkpoint, the last one first.
+        let rounds: [(u64, &[usize]); 3] = [(70, &[4]), (300, &[18, 4]), (432, &[27, 18, 4])];
+        for (id, (leaves, covered)) in (1..).zip(rounds) {
+            for i in next..leaves {
+                let retention = match marked.contains(&i) {
+                    true => Retention::Marked,
+                    false => Retention::Ephemeral,
+                };
+                tree.append(test_leaf(i), retention).unwrap();
+                ref_append(&mut reference, test_leaf(i), retention);
+            }
+            next = leaves;
+            assert!(tree.checkpoint(id).unwrap() && reference.checkpoint(id).unwrap());
+
+            for (depth, &shards) in covered.iter().enumerate() {
+                for position in marked.map(Position::from) {
+                    let expected = reference.witness_at_checkpoint_depth(position, depth);
+                    let expected = expected.ok().flatten().map(MerklePath::from);
+                    let path = tree.witness(position, depth).ok().flatten();
+                    assert_eq!(
+                        path.map(|p| p.auth_path()),
+                        expected.map(|p| p.auth_path()),
+                        "{position:?} at depth {depth}"
+                    );
+                    let state = tree.state.get_mut().unwrap();
+                    assert_eq!(state.cap_shards, shards);
+                    let Ok(cap) = state.inner.store().get_cap();
+                    assert_cap_is_right(&cap, RefTree::root_addr(), &reference);
+                    let left = Address::from_parts((SHARD_HEIGHT + 2).into(), 0);
+                    let root = reference.root(left, left.position_range_end()).unwrap();
+                    assert!(format!("{cap:?}").contains(&format!("{root:?}")));
+                }
+            }
+            let expected = reference.root_at_checkpoint_depth(None).unwrap().unwrap();
+            assert_eq!(tree.anchor().unwrap(), Anchor::from(expected));
+            assert_eq!(tree.state.get_mut().unwrap().cap_shards, covered[0]);
+        }
+        let error = tree.witness(Position::from(0), 9).map(|p| p.is_some());
+        let expected = reference.witness_at_checkpoint_depth(0.into(), 9);
+        assert_eq!(error.ok(), expected.map(|p| p.is_some()).ok());
     }
 
     #[test]

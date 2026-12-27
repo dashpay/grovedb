@@ -23,7 +23,10 @@ use super::{
     sql_helpers::{sql_get_cap, sql_get_checkpoint_at_depth, sql_get_shard, sql_last_shard},
     SqliteShardStore, SqliteShardStoreError, SHARD_HEIGHT,
 };
-use crate::{client::hash_batch::combine_pairs, commitment_frontier::merkle_hash_from_bytes};
+use crate::{
+    client::hash_batch::{combine_pairs, shard_roots},
+    commitment_frontier::merkle_hash_from_bytes,
+};
 
 /// Fewer shards are hashed one by one.
 const MIN_COLD_SHARDS: usize = 8;
@@ -148,10 +151,8 @@ impl Roots {
             }
             !whole
         });
-        for level in 0..SHARD_HEIGHT {
-            hashes = combine_pairs(level.into(), hashes.as_chunks().0, threads);
-        }
-        let mut nodes: Vec<_> = indices.into_iter().zip(hashes).collect();
+        let roots = shard_roots(hashes, threads);
+        let mut nodes: Vec<_> = indices.into_iter().zip(roots).collect();
         for level in SHARD_HEIGHT..DEPTH {
             let level = level.into();
             self.hashed.extend(

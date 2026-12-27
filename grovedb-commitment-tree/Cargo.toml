@@ -13,8 +13,8 @@ documentation = "https://docs.rs/grovedb"
 [features]
 default = []
 server = ["grovedb-storage", "grovedb-bulk-append-tree/storage"]
-client = ["shardtree"]
-sqlite = ["client", "dep:ff", "dep:group", "dep:pasta_curves", "dep:sinsemilla", "rusqlite"]
+client = ["shardtree", "dep:ff", "dep:group", "dep:pasta_curves", "dep:sinsemilla"]
+sqlite = ["client", "rusqlite"]
 
 [dependencies]
 orchard = { git = "https://github.com/dashpay/orchard.git", tag = "dashified-0.14.1", features = ["circuit"] }
