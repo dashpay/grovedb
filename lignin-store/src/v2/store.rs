@@ -39,7 +39,7 @@ use lignin_format::{
         file::{FileHeader, FileKind},
         log::{LogStart, FIRST_ITEM_OFFSET},
         manifest::{Base, FileState, Manifest, Position},
-        Epoch, Identity, Image, NodePlace, PageNumber, Place, PAGE_SIZE,
+        Epoch, Identity, Image, NodePlace, PageKind, PageNumber, Place, PAGE_SIZE,
     },
     FileId,
 };
@@ -122,8 +122,26 @@ pub struct StoreStats {
     /// Images that were read from a file and held against their place and
     /// their number.
     pub brought_in: u64,
+    /// Of those, the images of each kind of page, in the order of the
+    /// kinds' codes ([`Self::brought_in_of`]).
+    brought_in_kinds: [u64; PageKind::ALL.len()],
     /// What the pool counted.
     pub pool: PoolStats,
+}
+
+/// Where the count of a kind of page stands among the counts by kind, for
+/// the first byte of an image: the kind's code.
+fn kind_index(code: u8) -> usize {
+    usize::from(code).wrapping_sub(PageKind::ALL[0] as usize)
+}
+
+impl StoreStats {
+    /// How many of the images that were read from a file are pages of
+    /// `kind`.
+    pub fn brought_in_of(&self, kind: PageKind) -> u64 {
+        let count = self.brought_in_kinds.get(kind_index(kind as u8));
+        count.copied().unwrap_or_default()
+    }
 }
 
 /// What a view reads through: the files and the pool. It lives for as
@@ -137,6 +155,7 @@ pub(super) struct Core {
     files: [OnceLock<FileSlot>; Place::MAX_FILE as usize + 1],
     pub(super) pool: Pool,
     brought_in: AtomicU64,
+    brought_in_kinds: [AtomicU64; PageKind::ALL.len()],
     /// One maker of a page file at a time.
     making: Mutex<()>,
     _lock: Box<dyn VfsLock>,
@@ -215,6 +234,9 @@ impl Core {
             return Err(Error::Image { page, place, fault });
         }
         self.brought_in.fetch_add(1, Ordering::Relaxed);
+        if let Some(of_its_kind) = self.brought_in_kinds.get(kind_index(image[0])) {
+            of_its_kind.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(frame)
     }
 }
@@ -555,6 +577,7 @@ impl Store {
             files: slots,
             pool: Pool::new(options.pool_bytes / PAGE_SIZE),
             brought_in: AtomicU64::new(0),
+            brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
             making: Mutex::new(()),
             _lock: lock,
         });
@@ -754,8 +777,10 @@ impl Store {
 
     /// What the store counted.
     pub fn stats(&self) -> StoreStats {
+        let kinds = &self.core.brought_in_kinds;
         StoreStats {
             brought_in: self.core.brought_in.load(Ordering::Relaxed),
+            brought_in_kinds: std::array::from_fn(|kind| kinds[kind].load(Ordering::Relaxed)),
             pool: self.core.pool.stats(),
         }
     }
