@@ -250,6 +250,14 @@ impl Space {
         }
     }
 
+    /// The files that are known, in ascending order of their numbers,
+    /// each with whether the store writes it.
+    pub fn files(&self) -> impl Iterator<Item = (u8, bool)> + '_ {
+        (1..self.files.len())
+            .filter(|file| self.files[*file].owner != Owner::Nobody)
+            .map(|file| (file as u8, self.files[file].owner == Owner::Own))
+    }
+
     /// The numbers of the files the store writes, in ascending order.
     pub fn own_files(&self) -> impl Iterator<Item = u8> + '_ {
         (1..self.files.len())
@@ -482,6 +490,7 @@ mod tests {
         space.change(place(1, 7), Taken, Held).expect("taken");
         // An inherited file has no place for a hole.
         space.add_file(2, false);
+        assert_eq!(space.files().collect::<Vec<_>>(), [(1, true), (2, false)]);
         let free = [place(1, 3), place(1, 64), place(1, 65), place(1, 130)];
         assert_eq!(space.unpunched(usize::MAX), free);
         assert_eq!(space.unpunched(2), free[..2]);

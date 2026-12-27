@@ -262,6 +262,36 @@ fn the_free_map_has_a_page_for_every_32672_places_of_each_file() {
 }
 
 #[test]
+fn the_free_map_has_no_page_for_a_file_that_the_store_inherited() {
+    // The pages of the table lie in a file that the store inherited: the
+    // pages of its base go to a file of its own, and the map is of that
+    // file alone.
+    let mut edit = Edit::of(&Table::empty(Arc::default()));
+    let mut space = Space::new(Place::MAX_INDEX);
+    space.add_file(1, false);
+    for (number, at) in [(1, place(1, 3)), (2, place(1, 9))] {
+        edit.set(page(number), Some(at));
+        space
+            .change(at, PlaceState::Free, PlaceState::Taken)
+            .expect("a free place");
+    }
+    let table = edit.finish(head(), Arc::from([]), 0);
+    let (lies, own) = lay_out(&table, &mut space, None).expect("a base");
+    assert!(own.iter().all(|page| page.place.file() == 2));
+    assert_eq!(lies.free_map.len(), 1);
+    assert_eq!(space.files().collect::<Vec<_>>(), [(1, false), (2, true)]);
+
+    let disk = Disk::default();
+    disk.write(&own);
+    let (read, read_lies) =
+        read_table(&base_of(&table, &lies), &disk, Arc::default()).expect("the base");
+    let files = [(1, false), (2, true)];
+    let again = space_of(&read, &read_lies, &[], &files, Place::MAX_INDEX).expect("an account");
+    let extents = extents(&again, &[2]);
+    check_free_map(&again, &lies.free_map, &extents, &disk, true).expect("the free map");
+}
+
+#[test]
 fn a_place_that_is_held_above_the_last_taken_one_is_no_place_of_the_base() {
     // Places are held just above the last one that is taken and where a
     // second page of the free map would have its bits, and one is held

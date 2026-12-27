@@ -115,7 +115,9 @@ pub(crate) fn lay_out_with(
     // and of nothing else that the store holds or has taken while it
     // runs. It has a page for every 32,672 places up to the last one that
     // is taken so, and its own pages are among those places.
-    let files: Vec<(u8, bool)> = space.own_files().map(|file| (file, true)).collect();
+    // A file that the store inherited has no page of the map: the account
+    // of the base has to know it as one.
+    let files: Vec<(u8, bool)> = space.files().collect();
     let clean = loop {
         let clean = space_of(table, &lies, pins, &files, space.limit())?;
         let needed: u32 = clean
