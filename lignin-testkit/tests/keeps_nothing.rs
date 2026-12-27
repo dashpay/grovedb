@@ -406,6 +406,35 @@ fn a_wipe_is_refused_by_name_and_what_was_written_is_read_after_it() {
     assert_eq!(read.expect("the item is read after the refusal"), item);
 }
 
+/// A checkpoint is refused by name. It is made of the pages, and the
+/// writer writes none of them: a checkpoint under it would hold nothing
+/// of what the writer took. A flush answers and syncs nothing. What was
+/// written is read after both.
+#[test]
+fn a_checkpoint_is_refused_by_name_and_a_flush_answers() {
+    let version = GroveVersion::latest();
+    let scratch = tempfile::tempdir().expect("a directory");
+    let beside = tempfile::tempdir().expect("a directory");
+    let unkept = LigninEngine::open_keeping_nothing(scratch.path(), &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database"));
+    let nowhere: &[&[u8]] = &[];
+    let item = grovedb::Element::new_item(b"v".to_vec());
+    (unkept.insert(nowhere, b"k", item.clone(), None, None, version))
+        .unwrap()
+        .expect("an item");
+    let target = beside.path().join("checkpoint");
+    let refused = unkept.create_checkpoint(&target);
+    let refused = refused.expect_err("a checkpoint is not taken");
+    assert!(
+        refused.to_string().contains("does not take a checkpoint"),
+        "{refused}"
+    );
+    assert!(!target.exists(), "nothing is made at the target");
+    unkept.flush().expect("a flush answers");
+    let read = unkept.get(nowhere, b"k", None, version).unwrap();
+    assert_eq!(read.expect("the item is read after both"), item);
+}
+
 /// What the node cursor of the subtree at `path` shows from its first
 /// record to its last: each key with its bytes.
 fn walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {

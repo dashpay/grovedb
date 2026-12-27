@@ -212,6 +212,9 @@ impl LigninEngine {
     /// as `grove_version` reads them.
     ///
     /// It does nothing in a release build, which checks nothing at a
+    /// close. Of an engine that keeps nothing
+    /// ([`Self::open_keeping_nothing`]) the close checks the pages,
+    /// which are what it leaves: what its writer took is checked by no
     /// close.
     pub fn check_closes_with_no_left_hashes(&self, grove_version: &'static GroveVersion) {
         if cfg!(debug_assertions) {
@@ -231,7 +234,10 @@ impl LigninEngine {
     /// the writer that keeps nothing (`lignindb::writer`): **what is
     /// written is in memory alone and is gone when the engine is
     /// dropped.** The database's pages are read and not written: a
-    /// wipe, which would write them, is refused by name.
+    /// wipe, which would write them, is refused by name, and so is a
+    /// checkpoint, which would be one of the pages alone. A flush
+    /// syncs nothing, and the check that a close makes in a debug
+    /// build is of the pages, which are what the close leaves.
     ///
     /// **No API of this crate.** It is for the tests and the bench of
     /// that writer, and nothing else opens an engine this way: no
@@ -1863,6 +1869,12 @@ impl Engine for LigninEngine {
     }
 
     fn flush(&self) -> Result<(), Error> {
+        // The writer that keeps nothing has nothing that a sync would
+        // make durable, and the pages under it are not written: the
+        // call answers and syncs nothing.
+        if self.unkept.is_some() {
+            return Ok(());
+        }
         self.db.flush().map(|_| ()).map_err(failed)
     }
 
