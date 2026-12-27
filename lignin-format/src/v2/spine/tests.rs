@@ -2386,6 +2386,14 @@ fn a_search_ends_in_a_page_whose_links_go_round() {
     let page = SpinePage::open(&image, own, here).expect("the page opens");
     assert_eq!(page.find(slot(0), b"z"), Err(Error::Page(Fault::Cycle)));
     assert_eq!(page.find(slot(0), b"m"), Ok(Found::Here(slot(0))));
+    // A record whose link names its own slot is the round of one record,
+    // and no record under the key that the search is for.
+    let own_slot = encoded(&linked(1, b"m", None, Some(at(7, 0))), own);
+    let image = raw_page(own, here, &[Some(&own_slot)]);
+    let page = SpinePage::open(&image, own, here).expect("the page opens");
+    assert_eq!(page.find(slot(0), b"z"), Err(Error::Page(Fault::Cycle)));
+    assert_eq!(page.find(slot(0), b"m"), Ok(Found::Here(slot(0))));
+    assert_eq!(page.find(slot(0), b"a"), Ok(Found::Nowhere(slot(0))));
     // A link form that is none of the three, on the side the search takes.
     let mut bad = encoded(&linked(1, b"m", None, None), own);
     bad[0] |= 0b11 << RIGHT_SHIFT;

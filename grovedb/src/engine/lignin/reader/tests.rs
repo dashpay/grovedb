@@ -13,14 +13,20 @@
 //! reads one state, with the value of one row replaced by bytes that hold
 //! no element: the range passes the read on, whether the row is in its
 //! first pass or in a later one, whose rows it takes as it visits them.
+//!
+//! A fourth hands it each lower half with one row that a walk cannot
+//! show, as a row whose page cannot be read. A range whose last row lies
+//! before that row is passed on, whether its limit ends it or its bound:
+//! the cursor of Merk's path moves to the row behind the last, and Merk's
+//! path fails the range where its cursor cannot make that move.
 
 use std::cell::Cell;
 
 use grovedb_costs::OperationCost;
 use grovedb_merk::{
     proofs::Query,
-    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Pages, Record, Span, Stop, Visit},
-    CryptoHash,
+    store::lignin::reader::{Answer, HashOf, Keyed, Lower, Pages, Span, Stop, Visit},
+    CryptoHash, Error as MerkError,
 };
 use grovedb_version::version::GroveVersion;
 
@@ -36,21 +42,27 @@ use crate::{
         Engine,
     },
     query_result_type::{QueryResultElement, QueryResultType},
-    Element, GroveDb, PathQuery, SizedQuery,
+    Element, GroveDb, PathQuery, QueryItem, SizedQuery,
 };
 
 /// The lower half `lower`, with `before` called before each read of the
 /// values of a walk, with `None`, and of a node by its key, with the key.
 /// Where `garbled` names a key, a walk is shown the row under it with
-/// bytes that hold no element for its value.
+/// bytes that hold no element for its value. Where `unread` names a key,
+/// a walk fails at the row under it and shows nothing of it, as a walk
+/// does whose page of that row cannot be read.
 struct Told<'t, L: Lower> {
     lower: L,
     before: &'t dyn Fn(Option<&[u8]>),
     garbled: Option<&'t [u8]>,
+    unread: Option<&'t [u8]>,
 }
 
 /// Bytes that no element decodes from.
 const NO_ELEMENT: &[u8] = &[0xff, 0xff];
+
+/// What a walk fails with at a row that it cannot show.
+const NO_PAGE: &str = "the page of the row cannot be read";
 
 impl<L: Lower> Lower for Told<'_, L> {
     type Keys = L::Keys;
@@ -125,16 +137,19 @@ impl<L: Lower> Lower for Told<'_, L> {
         &mut self,
         keys: &mut L::Keys,
         span: Span<'_>,
-        visit: &mut Visit<'_, L::Record>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         (self.before)(None);
         let garbled = self.garbled;
-        self.lower.values(keys, span, &mut |record, value| {
-            let value = match garbled {
-                Some(key) if record.key() == key => value.map(|_| NO_ELEMENT),
-                _ => value,
-            };
-            visit(record, value)
+        let unread = self.unread;
+        self.lower.values(keys, span, &mut |mut row| {
+            if unread.is_some_and(|key| row.key == key) {
+                return Err(Stop::Failed(MerkError::CorruptedState(NO_PAGE)));
+            }
+            if garbled.is_some_and(|key| row.key == key) {
+                row.value = row.value.map(|_| NO_ELEMENT);
+            }
+            visit(row)
         })
     }
 
@@ -182,6 +197,7 @@ fn through_the_reader(
         lower: Keyed::new(transaction.view()),
         before,
         garbled: None,
+        unread: None,
     };
     let mut walk = Walk::new(lower, v);
     let asked = Asked {
@@ -330,6 +346,7 @@ fn a_range_passes_on_at_a_record_that_holds_no_element_in_any_pass() {
             lower: Pages::new(snapshot, &operation).expect("the pages of the snapshot"),
             before: &|_| {},
             garbled,
+            unread: None,
         };
         assert!(lower.reads_one_state());
         let mut walk = Walk::new(lower, v);
@@ -358,6 +375,177 @@ fn a_range_passes_on_at_a_record_that_holds_no_element_in_any_pass() {
                 "the row {} garbled, ascending {ascending}",
                 garbled[0] as char,
             );
+        }
+    }
+}
+
+/// What a range of the tree answers through the upper half on `lower`:
+/// its keys and its cost, or the rule it is passed on by.
+fn ranged<L: Lower>(
+    lower: L,
+    item: &QueryItem,
+    limit: Option<u16>,
+    ascending: bool,
+    v: &GroveVersion,
+) -> Result<(Vec<Vec<u8>>, OperationCost), &'static str> {
+    let mut walk = Walk::new(lower, v);
+    let asked = Asked {
+        options: options(),
+        result_type: QueryResultType::QueryKeyElementPairResultType,
+    };
+    let query = Query::new_single_query_item_with_direction(item.clone(), ascending);
+    let sized = SizedQuery::new(query, limit, None);
+    let mut cost = OperationCost::default();
+    let rows = match walk.query(TREE, &sized, None, asked, None, &mut cost) {
+        Ok((rows, ..)) => rows,
+        Err(Halt::Passed(rule)) => return Err(rule.0),
+        Err(Halt::Failed(error)) => panic!("the query failed: {error}"),
+    };
+    let keys = rows.into_iter().map(|row| match row {
+        QueryResultElement::KeyElementPairResultItem((key, _)) => key,
+        other => panic!("a row with no key: {other:?}"),
+    });
+    Ok((keys.collect(), cost))
+}
+
+/// A range reads the row behind its last row, and is passed on where
+/// that row cannot be read. The loop of Merk's path moves its cursor from
+/// each row it takes, from the last one too, and when the range has
+/// ended it asks the cursor how the walk ended: a move that the storage
+/// could not make fails the range. Where the limit of the query ends the
+/// range, nothing of the answer and nothing of its cost is from the row
+/// behind the last; the reader reads it all the same, so that a range
+/// fails through it where it fails through Merk.
+///
+/// Here a walk of the lower half fails at one row, as it does where the
+/// page of the row cannot be read. A range whose last row is the one
+/// before it is passed on: where its limit is spent at that row, where
+/// it ends there at its own bound with no limit and with a limit above
+/// its rows, and where both end it. With a limit one below, the row
+/// behind the last is one that reads, and the range answers at the cost
+/// of Merk's path. It is so on the lower half by key and on that of a
+/// snapshot, in both orders, with the last row in the first pass of the
+/// range and in a later one.
+///
+/// Merk's path on the same grove makes one move for each row and one
+/// from the last, and fails each of these ranges with the storage's
+/// error where any one of its moves is refused.
+#[test]
+fn a_range_reads_the_row_behind_its_last_and_is_passed_on_where_that_row_cannot_be_read() {
+    use crate::tests::faultable_reads::{
+        with_one_refused_move, RefusedReads, INJECTED_READ_FAILURE,
+    };
+
+    let v = GroveVersion::latest();
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = GroveDb::<RefusedReads<LigninEngine>>::open_with_engine(dir.path())
+        .expect("a database is made");
+    let root: &[&[u8]] = &[];
+    (db.insert(root, b"tree", Element::empty_tree(), None, None, v)
+        .unwrap())
+    .expect("a tree");
+    let keys: Vec<Vec<u8>> = (b'a'..=b'l').map(|byte| vec![byte]).collect();
+    for key in &keys {
+        let item = Element::new_item(key.clone());
+        (db.insert(TREE, key, item, None, None, v).unwrap()).expect("an item");
+    }
+    let engine = &db.engine().0;
+    let transaction = engine.start_read_transaction();
+    let Kind::Snapshot(snapshot, _) = &transaction.kind else {
+        panic!("a read transaction of the engine is a snapshot");
+    };
+    let snapshot = snapshot.pages().expect("a snapshot of the pages");
+    let writer = db.start_transaction();
+    // The range through Merk's path: how many rows it answers, its cost,
+    // and how many moves its cursor makes, each of which fails the range
+    // where it is refused.
+    let on_merks_path = |item: &QueryItem, limit: Option<u16>, ascending: bool| {
+        let query = Query::new_single_query_item_with_direction(item.clone(), ascending);
+        let query = PathQuery::new(vec![b"tree".to_vec()], SizedQuery::new(query, limit, None));
+        let pairs = QueryResultType::QueryKeyElementPairResultType;
+        let read = || Element::get_path_query(db.engine(), &query, options(), pairs, None, v);
+        let whole = read();
+        let (rows, _) = whole.value.expect("a query through Merk");
+        let mut moves = 0;
+        loop {
+            let (refused, fired) = with_one_refused_move(moves, read);
+            if !fired {
+                refused.value.expect("no move was refused");
+                break;
+            }
+            let error = refused.value.expect_err("a move was refused");
+            assert!(
+                error.to_string().contains(INJECTED_READ_FAILURE),
+                "move {moves} of {item:?}, limit {limit:?}, ascending {ascending}: {error}"
+            );
+            moves += 1;
+        }
+        (rows.len(), whole.cost, moves)
+    };
+    let read = |by_key: bool,
+                unread: Option<&[u8]>,
+                item: &QueryItem,
+                limit: Option<u16>,
+                ascending: bool| {
+        if by_key {
+            let lower = Told {
+                lower: Keyed::new(writer.view()),
+                before: &|_| {},
+                garbled: None,
+                unread,
+            };
+            assert!(!lower.reads_one_state());
+            return ranged(lower, item, limit, ascending, v);
+        }
+        let operation = snapshot.snapshot().operation();
+        let lower = Told {
+            lower: Pages::new(snapshot, &operation).expect("the pages of the snapshot"),
+            before: &|_| {},
+            garbled: None,
+            unread,
+        };
+        assert!(lower.reads_one_state());
+        ranged(lower, item, limit, ascending, v)
+    };
+    let all = QueryItem::RangeFull(..);
+    for by_key in [true, false] {
+        for ascending in [true, false] {
+            let order: Vec<&[u8]> = match ascending {
+                true => keys.iter().map(Vec::as_slice).collect(),
+                false => keys.iter().rev().map(Vec::as_slice).collect(),
+            };
+            // The third row of either order is in the first pass of the
+            // lower half that reads ahead, and the tenth in the pass
+            // after it.
+            for taken in [3_usize, 10] {
+                let what = format!("by key {by_key}, ascending {ascending}, {taken} rows");
+                let behind = order[taken];
+                let rows: Vec<Vec<u8>> = order[..taken].iter().map(|key| key.to_vec()).collect();
+                let (first, last) = (order[0].to_vec(), order[taken - 1].to_vec());
+                let bound = match ascending {
+                    true => QueryItem::RangeInclusive(first..=last),
+                    false => QueryItem::RangeInclusive(last..=first),
+                };
+                let at = Some(taken as u16);
+                let above = Some(taken as u16 + 1);
+                for (item, limit) in [(&all, at), (&bound, None), (&bound, above), (&bound, at)] {
+                    let what = format!("{what}, {item:?} with {limit:?}");
+                    let (answered, cost, moves) = on_merks_path(item, limit, ascending);
+                    // A seek, a step to each further row, and the step
+                    // from the last.
+                    assert_eq!((answered, moves), (taken, taken + 1), "{what}");
+                    let whole = read(by_key, None, item, limit, ascending);
+                    assert_eq!(whole, Ok((rows.clone(), cost)), "{what}");
+                    let ended = read(by_key, Some(behind), item, limit, ascending);
+                    assert_eq!(ended, Err(FAILED.0), "{what}, the row behind unread");
+                }
+                // One below: the row behind the last is one that reads.
+                let below = Some(taken as u16 - 1);
+                let (answered, cost, moves) = on_merks_path(&all, below, ascending);
+                assert_eq!((answered, moves), (taken - 1, taken), "{what}");
+                let short = read(by_key, Some(behind), &all, below, ascending);
+                assert_eq!(short, Ok((rows[..taken - 1].to_vec(), cost)), "{what}");
+            }
         }
     }
 }

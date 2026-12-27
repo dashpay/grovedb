@@ -299,6 +299,10 @@ The checksum of the page at its place is `09 f6 7d 66`.
 - **S4. A link or a root that stays in the page names a slot that holds
   another record.** No record names its own slot. A search that follows the
   links of a page from record to record passes each record once at most.
+  On a page that breaks this, a search by key (`SpinePage::find`) whose
+  way follows such a link ends with `Cycle`: at once at a link that names
+  its own record, and otherwise when it has passed one record more than
+  the page has slots.
 
 ### 4.2 The record
 

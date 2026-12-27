@@ -30,7 +30,7 @@ use super::{
         record_len, refused, LigninView,
     },
     pages::FLAT_RECORDS,
-    seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
 };
 use crate::{
     cost_model::Keyspace, merk::defaults::ROOT_KEY_KEY, tree::AggregateData, CryptoHash, Error,
@@ -339,7 +339,7 @@ impl<'v> Lower for Keyed<'v> {
         &mut self,
         keys: &mut KeyedKeys<'v>,
         span: Span<'_>,
-        visit: &mut Visit<'_, KeyedRecord>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         let walk = &mut keys.walk;
         let mut key = Vec::new();
@@ -368,12 +368,21 @@ impl<'v> Lower for Keyed<'v> {
             refuse_stale(node.stale)?;
             let record = KeyedRecord::new(&key, node);
             if span.is_past(&key) {
-                visit(&record, None)?;
+                visit(Row {
+                    key: &key,
+                    value: None,
+                    record_len: 0,
+                })?;
                 return Ok(false);
             }
             let value = (record.0.node.value.as_deref())
                 .ok_or(Error::CorruptedState("a node was read with no value"))?;
-            if !visit(&record, Some(value))? {
+            let row = Row {
+                key: &key,
+                value: Some(value),
+                record_len: record.record_len()?,
+            };
+            if !visit(row)? {
                 return Ok(false);
             }
         }

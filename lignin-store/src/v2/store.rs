@@ -805,6 +805,12 @@ impl Store {
     /// Holds the store to what can be read of it: the free map of the
     /// base is what its table and its own pages leave free (O2), and every
     /// page of the newest state is the image of its number at its place.
+    ///
+    /// It is not the check of a whole store. The store knows no tree: it
+    /// reads no record of a page, and so sees no link that names no
+    /// record, no value that lies elsewhere than its record says and no
+    /// links that lead in a round. The walk over the records of a store
+    /// holds it to those (`lignin_tree::maker::check::Walk`).
     pub fn verify(&self) -> Result<(), Error> {
         let (manifest, opened_at, view) = {
             let state = self.state();

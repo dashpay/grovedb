@@ -24,7 +24,7 @@ use grovedb_merk::{
         query::{Path, QueryItem},
         Query,
     },
-    store::lignin::reader::{Line, Lower, Place as CursorPlace, Record, Rule, Seek, Span},
+    store::lignin::reader::{Line, Lower, Place as CursorPlace, Rule, Seek, Span},
     Error as MerkError,
 };
 use grovedb_storage::RawIterator;
@@ -216,7 +216,6 @@ fn pass<L: Lower>(
     mut take: Option<&mut Take<'_>>,
 ) -> Walked<(VecDeque<Row>, bool, Option<Vec<u8>>)> {
     let mut rows = VecDeque::new();
-    let mut unmeasured = false;
     let mut seen = false;
     let mut taken: Option<Vec<u8>> = None;
     let mut last = false;
@@ -225,27 +224,19 @@ fn pass<L: Lower>(
         to: end,
         ascending,
     };
-    let through = lower.values(keys, span, &mut |record, value| {
-        if after && !seen && Some(record.key()) == from {
+    let through = lower.values(keys, span, &mut |shown| {
+        if after && !seen && Some(shown.key) == from {
             return Ok(true);
         }
         seen = true;
-        let record_len = match (value, record.record_len()) {
-            (None, _) => 0,
-            (Some(_), Ok(len)) => len,
-            (Some(_), Err(_)) => {
-                unmeasured = true;
-                return Ok(false);
-            }
-        };
         if rows.is_empty()
             && let Some(take) = take.as_deref_mut()
         {
-            match take(record.key(), value, record_len, taken.is_some()) {
+            match take(shown.key, shown.value, shown.record_len, taken.is_some()) {
                 Took::Taken => {
                     let key = taken.get_or_insert_with(Vec::new);
                     key.clear();
-                    key.extend_from_slice(record.key());
+                    key.extend_from_slice(shown.key);
                     return Ok(true);
                 }
                 Took::Kept => {}
@@ -253,16 +244,13 @@ fn pass<L: Lower>(
             }
         }
         rows.push_back(Row {
-            key: record.key().to_vec(),
-            value: value.map(<[u8]>::to_vec),
-            record_len,
+            key: shown.key.to_vec(),
+            value: shown.value.map(<[u8]>::to_vec),
+            record_len: shown.record_len,
         });
         Ok(!last && rows.len() < most)
     })?;
-    match unmeasured {
-        true => Err(Halt::Passed(FAILED)),
-        false => Ok((rows, !through, taken)),
-    }
+    Ok((rows, !through, taken))
 }
 
 /// A row that a pass shows its caller, as the cursor that the check of a

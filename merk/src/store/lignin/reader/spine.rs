@@ -16,6 +16,14 @@
 //!   lies, the places of its children, the length of Merk's record of the
 //!   node and where its value is. What a proof or an aggregate asks beside
 //!   that is read from the record when it is asked for.
+//! - **The rows of a range from the value pages.** Where every value of a
+//!   Merk lies in value pages of the Merk's own, a walk of its values
+//!   reads the way to its first row in the spine and then the entries of
+//!   those pages, one behind the other: an entry holds the key, the value
+//!   and the length of Merk's record of its node. No record of a row is
+//!   read, but where an entry does not hold the length. A range that is
+//!   read in passes goes on in the value page where the pass before
+//!   ended.
 //!
 //! A Merk is reached from the root Merk, whose root the entry of its
 //! namespace names (`v2-flat-page.md`, 8.1), and a Merk that an element
@@ -37,16 +45,17 @@ use lignin_format::v2::{
     long::{LongIndexPage, LongPage, PageList},
     page::PageKind,
     rows::{Column, NamespaceEntry},
-    spine::{Found, Hosting, SpinePage, SpineRecord, Value, SHORT_FEATURE},
+    spine::{Found, Hosting, SpinePage, SpineRecord, Value, DEEPEST, SHORT_FEATURE},
     value::{EntryValue, ValuePage},
-    Generation, Identity, Image, NodePlace, PageNumber, Slot,
+    Epoch, Generation, Identity, Image, NodePlace, PageNumber, Slot,
 };
-use lignin_store::v2::Pages;
+use lignin_store::v2::{Error as StoreError, Pages};
 
 use super::{
     super::refused,
     pages::{FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED},
-    seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
+    too_deep,
 };
 use crate::{
     merk::defaults::ROOT_KEY_KEY,
@@ -62,6 +71,11 @@ const BASE: [u8; 32] = [0; 32];
 
 /// A cursor that left the keys of its Merk: what lies beside them.
 pub const BESIDE: Rule = Rule("a cursor that left the keys of its Merk");
+
+/// What a record says that keeps its value, in a Merk whose host says
+/// that every value lies in value pages of the Merk's own.
+const IN_ITS_RECORD: &str =
+    "a value lies in its record in a Merk whose values all lie in value pages of its own";
 
 fn unread(error: impl std::fmt::Display) -> Stop {
     Stop::Failed(refused(&error.to_string()))
@@ -79,12 +93,47 @@ pub struct SpineMerk {
     root: Option<NodePlace>,
     /// The Merk holds a record that no node links.
     unlinked: bool,
+    /// Every value of the Merk lies in value pages of the Merk's own.
+    own_value_pages: bool,
+}
+
+impl SpineMerk {
+    /// Whether the rows of a walk of the Merk's values are read from
+    /// value pages of the Merk's own: its host, or the entry of its
+    /// namespace, says that every value of the Merk lies in such pages
+    /// (`v2-spine-page.md`, 2.5).
+    pub fn rows_from_value_pages(&self) -> bool {
+        self.own_value_pages
+    }
 }
 
 /// A walk of the keys of a Merk on the pages of the new store.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SpineKeys {
     root: Option<NodePlace>,
+    /// Every value of the Merk lies in value pages of the Merk's own: its
+    /// rows are read from those pages.
+    own_value_pages: bool,
+    /// Where the last pass of the walk ended, in such a Merk.
+    left_at: Option<LeftAt>,
+}
+
+/// The place of a walk of the keys of a Merk whose rows are read from its
+/// value pages: the last row that a pass showed, the value page that the
+/// row's entry lies in and its position there, and the state of the table
+/// that the page was read of.
+///
+/// It is good for the walk it was left by and for that state. A pass goes
+/// on at it only where its span begins at the row's key, the pages are of
+/// that state still, and the entry at the position is the row's: where
+/// the page is another image now, the place is dropped and the pass
+/// begins with the read by key.
+#[derive(Debug, Clone)]
+struct LeftAt {
+    key: Vec<u8>,
+    page: PageNumber,
+    position: usize,
+    epoch: Epoch,
 }
 
 /// Where the value of a record is.
@@ -421,16 +470,26 @@ where
         let mut key = key;
         // The page whose rows follow those of the page the way goes down
         // to: the child behind the one taken, at the lowest branch that
-        // has one.
+        // has one, with that branch's level.
         let mut behind = None;
+        // The level of the branch that named the page the way is at. A
+        // branch lies below the one that names it, so a way ends.
+        let mut above = None;
         loop {
             let pin = self.pages.page(number).map_err(unread)?;
             match PageKind::from_code(pin[0]).map_err(unread)? {
                 PageKind::FlatBranch => {
                     let branch = FlatBranch::from_opened(&pin).map_err(unread)?;
+                    let level = branch.level();
+                    if above.is_some_and(|above| level >= above) {
+                        return Err(unread(
+                            "a branch of the flat tree is not below the branch that names it",
+                        ));
+                    }
+                    above = Some(level);
                     let index = branch.child_index(key).map_err(unread)?;
                     if let Some(next) = branch.child(index + 1).map_err(unread)? {
-                        behind = Some(next);
+                        behind = Some((next, level));
                     }
                     number = (branch.child(index).map_err(unread)?)
                         .ok_or_else(|| unread("a branch of the flat tree names no child"))?;
@@ -447,8 +506,9 @@ where
                         }
                         // Every row of the page behind is above the key:
                         // its first row is the one.
-                        (None, Some(next)) => {
+                        (None, Some((next, level))) => {
                             number = next;
+                            above = Some(level);
                             key = &[];
                         }
                         (None, None) => return Ok(None),
@@ -497,6 +557,334 @@ where
         base.ok_or(Stop::Passed(NO_BASE))
     }
 
+    /// The record of the node under `key` among the nodes from `root`
+    /// down, where one of them has the key.
+    fn under(
+        &mut self,
+        root: Option<NodePlace>,
+        key: &[u8],
+    ) -> Result<Option<SpineNode<P::Pin<'v>>>, Stop> {
+        let mut at = root;
+        // A way passes a record in every page it comes to, so it comes
+        // to no more pages than a Merk is deep.
+        let mut pages = 0;
+        while let Some(place) = at {
+            pages += 1;
+            if pages > DEEPEST {
+                return Err(too_deep());
+            }
+            self.turn_to(place.page())?;
+            let Some((_, pin)) = &self.page else {
+                return Err(unread("no page is kept"));
+            };
+            let page = SpinePage::from_opened(pin).map_err(unread)?;
+            match page.find(place.slot(), key).map_err(unread)? {
+                Found::Here(slot) => {
+                    let record = (page.record(slot).map_err(unread)?)
+                        .ok_or_else(|| unread("a search ended at a slot that holds no record"))?;
+                    return Ok(Some(SpineNode::read(pin, &record, slot)?));
+                }
+                Found::Elsewhere(next) => at = Some(next),
+                Found::Nowhere(_) => at = None,
+            }
+        }
+        Ok(None)
+    }
+
+    /// The record of the first node in the order of `span` among the
+    /// nodes from `root` down whose keys are at the start of the span or
+    /// behind it in that order, or behind it alone with `past`. With no
+    /// start it is the first node in that order.
+    fn first_of(
+        &mut self,
+        root: NodePlace,
+        span: &Span<'_>,
+        past: bool,
+    ) -> Result<Option<SpineNode<P::Pin<'v>>>, Stop> {
+        let mut at = Some(root);
+        let mut first = None;
+        // As in a descent by key, a way comes to no more pages than a
+        // Merk is deep.
+        let mut pages = 0;
+        'pages: while let Some(mut place) = at.take() {
+            pages += 1;
+            if pages > DEEPEST {
+                return Err(too_deep());
+            }
+            self.turn_to(place.page())?;
+            let Some((_, pin)) = &self.page else {
+                return Err(unread("no page is kept"));
+            };
+            let page = SpinePage::from_opened(pin).map_err(unread)?;
+            // A way that passes more records than the page has slots goes
+            // round.
+            for _ in 0..=page.slots() {
+                let record = (page.record(place.slot()).map_err(unread)?)
+                    .ok_or_else(|| unread("a link names a slot that holds no record"))?;
+                let own = match span.from {
+                    Some(from) => record.key().map_err(unread)?.cmp(from),
+                    // With no start every key is behind it.
+                    None if span.ascending => Ordering::Greater,
+                    None => Ordering::Less,
+                };
+                let within = match own {
+                    Ordering::Equal => !past,
+                    _ => (own == Ordering::Greater) == span.ascending,
+                };
+                if within {
+                    first = Some(place);
+                    if own == Ordering::Equal {
+                        break 'pages;
+                    }
+                }
+                // From a node within, the first is that node or one
+                // before it in the walk's order; from any other, one
+                // behind it.
+                let child = match within == span.ascending {
+                    true => record.left_child(),
+                    false => record.right_child(),
+                };
+                match child.map_err(unread)? {
+                    None => break 'pages,
+                    Some(child) if child.page() != page.number() => {
+                        at = Some(child);
+                        continue 'pages;
+                    }
+                    Some(child) => place = child,
+                }
+            }
+            return Err(unread("the links of a spine page go round"));
+        }
+        first.map(|place| self.node(place)).transpose()
+    }
+
+    /// A pin of the value page `number`, which is the value page that is
+    /// kept from then on.
+    fn value_pin(&mut self, number: PageNumber) -> Result<P::Pin<'v>, Stop> {
+        if !matches!(&self.value_page, Some((kept, _)) if *kept == number) {
+            self.value_page = Some((number, self.pages.page(number).map_err(unread)?));
+        }
+        match &self.value_page {
+            Some((_, pin)) => Ok(pin.clone()),
+            None => Err(unread("no value page is kept")),
+        }
+    }
+
+    /// The number of the page before `page` among the value pages of the
+    /// Merk whose root is at `root`, or `None` where `page` is the first
+    /// of them (`v2-value-page.md`, V5). The page that `page` names as the
+    /// one before is taken where its next page is `page`. Where it is not,
+    /// its next page is asked the same, which is the page before after one
+    /// split. Where neither holds, the page before is the one that holds
+    /// the value of the last node before the first key of `page`, which
+    /// is found through the spine.
+    fn page_before(
+        &mut self,
+        root: NodePlace,
+        page: &ValuePage<'_>,
+    ) -> Result<Option<PageNumber>, Stop> {
+        let own = page.number();
+        let mut hint = page.before();
+        for _ in 0..2 {
+            let Some(number) = hint.filter(|number| *number != own) else {
+                break;
+            };
+            match self.pages.page(number) {
+                Ok(pin) if matches!(PageKind::from_code(pin[0]), Ok(PageKind::ValueOwn)) => {
+                    let hinted = ValuePage::from_opened(&pin).map_err(unread)?;
+                    if hinted.is_before(own) {
+                        // The walk goes on in it: it is the value page
+                        // that is kept.
+                        self.value_page = Some((number, pin));
+                        return Ok(Some(number));
+                    }
+                    hint = hinted.next();
+                }
+                // The number was given to a page of another kind, or the
+                // state has no page of it.
+                Ok(_) | Err(StoreError::NoPage { .. }) => break,
+                Err(error) => return Err(unread(error)),
+            }
+        }
+        let first = (page.entry(0).map_err(unread)?)
+            .ok_or_else(|| unread("a value page holds no entry"))?;
+        let back = Span {
+            from: Some(first.key),
+            to: None,
+            ascending: false,
+        };
+        match self.first_of(root, &back, true)? {
+            None => Ok(None),
+            Some(node) => match node.value {
+                Kept::Outside { page, .. } => Ok(Some(page)),
+                Kept::Here { .. } => Err(unread(IN_ITS_RECORD)),
+            },
+        }
+    }
+
+    /// Shows `visit` the rows of `span` of the Merk whose root is at
+    /// `root` and whose values all lie in value pages of its own
+    /// (`v2-spine-page.md`, 2.5), from those pages, and answers whether
+    /// the walk went through. An entry of such a page holds the key, the
+    /// value and the length of Merk's record of its node, and the entries
+    /// of a page and the pages one behind the other are in the order of
+    /// the keys (`v2-value-page.md`, V2, V4, V12, R13).
+    ///
+    /// The walk relies on V4, as a read by key relies on the links of
+    /// the records: a value page does not say which Merk it is of, so no
+    /// entry is held to its node but that of the first row and one whose
+    /// length the record gives.
+    ///
+    /// The spine is read for the way to the first row, whose record names
+    /// the page of its value; for the record of a node whose entry does
+    /// not hold the length (`FF FF`); and, in a descending walk, where the
+    /// hint at the page before does not hold ([`Self::page_before`]).
+    ///
+    /// `left_at` is the place of the walk ([`LeftAt`]). A pass whose span
+    /// begins at the key of the place goes on there and reads no way
+    /// through the spine. Every other pass begins with the read by key.
+    /// A pass that the visit ends at a row with a value leaves the place
+    /// of that row, and any other pass leaves none.
+    fn rows_of_value_pages(
+        &mut self,
+        root: NodePlace,
+        span: &Span<'_>,
+        left_at: &mut Option<LeftAt>,
+        visit: &mut Visit<'_>,
+    ) -> Result<bool, Stop> {
+        let epoch = self.pages.epoch();
+        let before = left_at.take();
+        let mut at = None;
+        if let (Some(left), Some(from)) = (&before, span.from)
+            && left.epoch == epoch
+            && left.key == from
+            && let Ok(pin) = self.value_pin(left.page)
+        {
+            let kept = (ValuePage::from_opened(&pin).ok())
+                .filter(|page| page.is_own())
+                .and_then(|page| page.entry(left.position).ok().flatten());
+            if kept.is_some_and(|entry| entry.key == from) {
+                at = Some((left.page, left.position));
+            }
+        }
+        let (mut number, mut position) = match at {
+            Some(at) => at,
+            None => {
+                let Some(first) = self.first_of(root, span, false)? else {
+                    return Ok(true);
+                };
+                let (number, identity) = match first.value {
+                    Kept::Outside { page, identity, .. } => (page, identity),
+                    Kept::Here { .. } => return Err(unread(IN_ITS_RECORD)),
+                };
+                drop(first);
+                let pin = self.value_pin(number)?;
+                let page = ValuePage::from_opened(&pin).map_err(unread)?;
+                match page.find(identity).map_err(unread)? {
+                    Some((position, _)) => (number, position),
+                    None => {
+                        return Err(unread(
+                            "a value page holds no value of the node that names it",
+                        ))
+                    }
+                }
+            }
+        };
+        // The key of the place, in the buffer of the place before.
+        let mut key = before.map(|left| left.key).unwrap_or_default();
+        // The key of the last row of the page that the walk left, and
+        // whether the walk enters the next page at its last entry.
+        let mut crossed = Vec::new();
+        let (mut entered, mut from_the_end) = (false, false);
+        loop {
+            let pin = self.value_pin(number)?;
+            let page = ValuePage::from_opened(&pin).map_err(unread)?;
+            if !page.is_own() {
+                return Err(unread(
+                    "a value of a Merk whose values lie in pages of its own lies in a shared page",
+                ));
+            }
+            let count = page.count();
+            if from_the_end {
+                position = count.saturating_sub(1);
+            }
+            loop {
+                let entry = (page.entry(position).map_err(unread)?)
+                    .ok_or_else(|| unread("a value page holds no entry at a position it has"))?;
+                // The pages of a Merk follow each other in the order of
+                // its keys: one that does not is no page of this walk.
+                if entered {
+                    let behind = match span.ascending {
+                        true => entry.key > crossed.as_slice(),
+                        false => entry.key < crossed.as_slice(),
+                    };
+                    if !behind {
+                        return Err(unread(
+                            "the value pages of a Merk are not in the order of its keys",
+                        ));
+                    }
+                    entered = false;
+                }
+                if span.is_past(entry.key) {
+                    visit(Row {
+                        key: entry.key,
+                        value: None,
+                        record_len: 0,
+                    })?;
+                    return Ok(false);
+                }
+                let record_len = match entry.merk_len.get() {
+                    Some(len) => len as usize,
+                    // The entry says that the record holds the length.
+                    None => match self.under(Some(root), entry.key)? {
+                        Some(node) => node.merk_len as usize,
+                        None => return Err(unread(
+                            "a value page holds a value under a key that its Merk has no node of",
+                        )),
+                    },
+                };
+                let value = Self::whole(self.pages, entry.value, &mut self.long)?;
+                let row = Row {
+                    key: entry.key,
+                    value: Some(value),
+                    record_len,
+                };
+                if !visit(row)? {
+                    key.clear();
+                    key.extend_from_slice(entry.key);
+                    *left_at = Some(LeftAt {
+                        key,
+                        page: number,
+                        position,
+                        epoch,
+                    });
+                    return Ok(false);
+                }
+                position = match span.ascending {
+                    true if position + 1 < count => position + 1,
+                    false if position > 0 => position - 1,
+                    _ => {
+                        crossed.clear();
+                        crossed.extend_from_slice(entry.key);
+                        break;
+                    }
+                };
+            }
+            let other = match span.ascending {
+                true => page.next(),
+                false => self.page_before(root, &page)?,
+            };
+            match other {
+                Some(other) => {
+                    number = other;
+                    position = 0;
+                    (entered, from_the_end) = (true, !span.ascending);
+                }
+                None => return Ok(true),
+            }
+        }
+    }
+
     /// The value of `node`.
     fn value_of<'r>(&'r mut self, node: &'r SpineNode<P::Pin<'v>>) -> Result<&'r [u8], Stop> {
         let (number, len, identity) = match node.value {
@@ -528,16 +916,24 @@ where
 
     /// Shows `visit` the node in `slot` of `page`, which `pin` holds, and
     /// the nodes below it that are at or after `from` in the order of
-    /// `span`, and answers whether the walk goes on.
+    /// `span`, and answers whether the walk goes on. The node is the
+    /// `depth`th record on its way from the root of its Merk, the root's
+    /// being the first: a way of more records than a Merk is deep fails
+    /// the read.
+    #[allow(clippy::too_many_arguments)]
     fn visit_from(
         &mut self,
         pin: &P::Pin<'v>,
         page: &SpinePage<'_>,
         slot: Slot,
+        depth: usize,
         from: Option<&[u8]>,
         span: &Span<'_>,
-        visit: &mut Visit<'_, SpineNode<P::Pin<'v>>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
+        if depth > DEEPEST {
+            return Err(too_deep());
+        }
         let record = (page.record(slot).map_err(unread)?)
             .ok_or_else(|| unread("a link names a slot that holds no record"))?;
         let key = record.key().map_err(unread)?;
@@ -559,17 +955,26 @@ where
             // `from`, and none is where this key is `from`.
             let exact = from.is_some() && own == Ordering::Equal;
             if let (false, Some(child)) = (exact, before)
-                && !self.visit_child(pin, page, child, from, span, visit)?
+                && !self.visit_child(pin, page, child, depth + 1, from, span, visit)?
             {
                 return Ok(false);
             }
-            let node = SpineNode::with(pin, &record, slot, key, [left, right])?;
             if span.is_past(key) {
-                visit(&node, None)?;
+                visit(Row {
+                    key,
+                    value: None,
+                    record_len: 0,
+                })?;
                 return Ok(false);
             }
-            let value = self.value_of(&node)?;
-            if !visit(&node, Some(value))? {
+            let node = SpineNode::with(pin, &record, slot, key, [left, right])?;
+            let record_len = node.merk_len as usize;
+            let row = Row {
+                key,
+                value: Some(self.value_of(&node)?),
+                record_len,
+            };
+            if !visit(row)? {
                 return Ok(false);
             }
         }
@@ -577,30 +982,33 @@ where
             // Every key after a node within the walk is within it.
             Some(child) => {
                 let from = if within { None } else { from };
-                self.visit_child(pin, page, child, from, span, visit)
+                self.visit_child(pin, page, child, depth + 1, from, span, visit)
             }
             None => Ok(true),
         }
     }
 
-    /// [`Self::visit_from`] of the child at `child` of a record of `page`:
-    /// in that page where the child lies in it, and in the child's own
-    /// page, held for as long as the walk is in it or below it, otherwise.
+    /// [`Self::visit_from`] of the child at `child` of a record of `page`,
+    /// the `depth`th record on its way: in that page where the child lies
+    /// in it, and in the child's own page, held for as long as the walk
+    /// is in it or below it, otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn visit_child(
         &mut self,
         pin: &P::Pin<'v>,
         page: &SpinePage<'_>,
         child: NodePlace,
+        depth: usize,
         from: Option<&[u8]>,
         span: &Span<'_>,
-        visit: &mut Visit<'_, SpineNode<P::Pin<'v>>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         if child.page() == page.number() {
-            return self.visit_from(pin, page, child.slot(), from, span, visit);
+            return self.visit_from(pin, page, child.slot(), depth, from, span, visit);
         }
         let pin = self.pin_of(child.page())?;
         let page = SpinePage::from_opened(&pin).map_err(unread)?;
-        self.visit_from(&pin, &page, child.slot(), from, span, visit)
+        self.visit_from(&pin, &page, child.slot(), depth, from, span, visit)
     }
 }
 
@@ -625,6 +1033,7 @@ where
         Ok(SpineMerk {
             root: entry.unhosted.and_then(|merk| merk.root),
             unlinked: entry.unlinked,
+            own_value_pages: entry.unhosted.is_some_and(|merk| merk.own_value_pages),
         })
     }
 
@@ -664,6 +1073,7 @@ where
         Ok(SpineMerk {
             root: hosted.and_then(|merk| merk.root),
             unlinked: hosted.is_some_and(|merk| merk.unlinked),
+            own_value_pages: hosted.is_some_and(|merk| merk.own_value_pages),
         })
     }
 
@@ -685,22 +1095,8 @@ where
         _path: &[S],
         key: &[u8],
     ) -> Result<Option<Self::Record>, Stop> {
-        let mut at = merk.root;
-        while let Some(place) = at {
-            self.turn_to(place.page())?;
-            let Some((_, pin)) = &self.page else {
-                return Err(unread("no page is kept"));
-            };
-            let page = SpinePage::from_opened(pin).map_err(unread)?;
-            match page.find(place.slot(), key).map_err(unread)? {
-                Found::Here(slot) => {
-                    let record = (page.record(slot).map_err(unread)?)
-                        .ok_or_else(|| unread("a search ended at a slot that holds no record"))?;
-                    return Ok(Some(SpineNode::read(pin, &record, slot)?));
-                }
-                Found::Elsewhere(next) => at = Some(next),
-                Found::Nowhere(_) => at = None,
-            }
+        if let Some(record) = self.under(merk.root, key)? {
+            return Ok(Some(record));
         }
         // A read by key shows a record that no node links where the tree
         // has no node under the key.
@@ -768,6 +1164,8 @@ where
         }
         Ok(SpineKeys {
             root: merk.and_then(|merk| merk.root),
+            own_value_pages: merk.is_some_and(|merk| merk.own_value_pages),
+            left_at: None,
         })
     }
 
@@ -775,14 +1173,17 @@ where
         &mut self,
         keys: &mut SpineKeys,
         span: Span<'_>,
-        visit: &mut Visit<'_, Self::Record>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         let Some(root) = keys.root else {
             return Ok(true);
         };
+        if keys.own_value_pages {
+            return self.rows_of_value_pages(root, &span, &mut keys.left_at, visit);
+        }
         let pin = self.pin_of(root.page())?;
         let page = SpinePage::from_opened(&pin).map_err(unread)?;
-        self.visit_from(&pin, &page, root.slot(), span.from, &span, visit)
+        self.visit_from(&pin, &page, root.slot(), 1, span.from, &span, visit)
     }
 
     fn beside(&mut self, _keys: &mut SpineKeys, _back: bool, _limit: usize) -> Result<usize, Stop> {

@@ -890,13 +890,14 @@ fn a_read_through_an_element_of_every_kind_is_as_through_merk() {
 
 /// The source files of the reader's upper half, and the seam they are
 /// written against, from the root of the workspace.
-const UPPER_HALF: [&str; 6] = [
+const UPPER_HALF: [&str; 7] = [
     "grovedb/src/engine/lignin/reader/walk.rs",
     "grovedb/src/engine/lignin/reader/charge.rs",
     "grovedb/src/engine/lignin/reader/query.rs",
     "grovedb/src/engine/lignin/reader/prove.rs",
     "merk/src/store/lignin/reader/seam.rs",
     "merk/src/store/lignin/reader/prove.rs",
+    "merk/src/store/lignin/reader/aggregate.rs",
 ];
 
 /// What no file of the upper half names: the crates of the store, and

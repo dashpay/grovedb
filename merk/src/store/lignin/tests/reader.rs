@@ -26,8 +26,13 @@
 //! A third holds the proof that the reader makes of a list of query items
 //! in one Merk ([`prove`]) to the one a Merk makes on a handle of the same
 //! view: the same operations, the same limit left and the same cost.
+//!
+//! The last holds how deep the two walks of proofs go. They go down a
+//! Merk of the greatest depth on the stack of an ordinary thread, and
+//! where the links of a Merk lead in a round they fail the read there
+//! and do not go on.
 
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 use grovedb_costs::OperationCost;
 use grovedb_element::{
@@ -35,6 +40,7 @@ use grovedb_element::{
 };
 use grovedb_storage::{prefix::build_prefix, FlatStore};
 use grovedb_version::version::GROVE_VERSIONS;
+use lignin_format::v2::spine::DEEPEST;
 
 use super::{
     apply, basic, be, commit, feature, key, open, proof::elements, random_batch, version,
@@ -46,15 +52,15 @@ use crate::{
         lignin::{
             reader::{
                 prove, prove_aggregate, root_hash, Answer, HashOf, Keyed, Lower, Over, Pages, Paid,
-                Record, Rule, Span, Stop, FLAT_RECORDS, NOT_HOSTED, NO_BASE, NO_PROOF, SECONDARY,
-                UNLINKED,
+                Record, Rule, Span, Stop, Visit, FLAT_RECORDS, NOT_HOSTED, NO_BASE, NO_PROOF,
+                SECONDARY, UNLINKED,
             },
             LigninNodeStore, LigninSnapshot, LigninSubtree, LigninView, LigninWriter,
         },
         NodeChange, NodeStore,
     },
-    tree::TreeNode,
-    Merk, Op, TreeFeatureType, TreeType,
+    tree::{AggregateData, TreeNode},
+    CryptoHash, Error, Merk, Op, TreeFeatureType, TreeType,
 };
 
 const NO_PATH: &[&[u8]] = &[];
@@ -230,11 +236,11 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
             }
         }
         let mut seen: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut shown: Vec<L::Record> = Vec::new();
+        let mut lengths: Vec<usize> = Vec::new();
         let went_through = lower
-            .values(&mut keys, span, &mut |record, value| {
-                seen.push((record.key().to_vec(), value.map(<[u8]>::to_vec)));
-                shown.push(record.clone());
+            .values(&mut keys, span, &mut |row| {
+                seen.push((row.key.to_vec(), row.value.map(<[u8]>::to_vec)));
+                lengths.push(row.record_len);
                 Ok(seen.len() < most)
             })
             .expect("the values");
@@ -242,8 +248,17 @@ fn held_to<L: Lower>(lower: &mut L, nodes: &[TreeNode], random: &mut Random, at:
         assert_eq!(seen, expected, "{asked}");
         assert_eq!(went_through, through, "{asked}");
 
-        // A record that the walk showed names its children.
-        for record in shown.iter().take(3) {
+        // A row states the length of Merk's record of its node where it
+        // has a value, and the record under its key names the node's
+        // children.
+        for ((key, value), stated) in seen.iter().zip(&lengths).take(3) {
+            let record = lower.find(&merk, NO_PATH, key).expect("a read by key");
+            let record = record.expect("the record of a row");
+            let record_len = match value {
+                Some(_) => record.record_len().expect("a length"),
+                None => 0,
+            };
+            assert_eq!(*stated, record_len, "{asked}");
             let node = nodes.binary_search_by(|node| node.key().cmp(record.key()));
             let node = &nodes[node.expect("a node of the tree")];
             for left in [true, false] {
@@ -379,7 +394,7 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     let by_key = keyed.find(&merk, NO_PATH, b"a record");
     assert_eq!(passed(by_key, "a flat record by its key"), FLAT_RECORDS);
     let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
-    let range = keyed.values(&mut keys, WHOLE, &mut |_, _| Ok(true));
+    let range = keyed.values(&mut keys, WHOLE, &mut |_| Ok(true));
     assert_eq!(passed(range, "a range over a flat record"), FLAT_RECORDS);
     assert_eq!(format!("{keys:?}"), "KeyedKeys { .. }");
     drop(keys);
@@ -467,8 +482,8 @@ fn the_lower_halves_pass_on_what_they_do_not_read() {
     assert_eq!(value, unlinked.value_as_slice());
     let mut shown = Vec::new();
     let mut keys = keyed.keys(Some(&merk), NO_PATH).expect("a walk");
-    let through = keyed.values(&mut keys, WHOLE, &mut |record, _| {
-        shown.push(record.key().to_vec());
+    let through = keyed.values(&mut keys, WHOLE, &mut |row| {
+        shown.push(row.key.to_vec());
         Ok(true)
     });
     assert!(through.expect("the values"));
@@ -1052,4 +1067,281 @@ fn the_reader_proves_an_aggregate_over_a_range_as_a_merk_does() {
     assert!(made.iter().all(|made| *made > 60), "{made:?} proofs made");
     assert!(made[0] > 300, "{made:?} proofs made");
     assert!(passed_on > 3_000, "{passed_on} proofs passed on");
+}
+
+/// The stack of an ordinary thread: what a thread is given that asks for
+/// no other.
+const ORDINARY_STACK: usize = 2 << 20;
+
+/// Whether a walk that took `stack` bytes of the stack of an ordinary
+/// thread left its callers theirs: half of it in a release build, and an
+/// eighth in a debug build, whose frames are several times as large.
+fn leaves_room(stack: usize) -> bool {
+    match cfg!(debug_assertions) {
+        true => stack < ORDINARY_STACK / 8 * 7,
+        false => stack < ORDINARY_STACK / 2,
+    }
+}
+
+/// The address of `here`, which lies on the stack of its thread.
+fn on_the_stack(here: &u8) -> usize {
+    std::ptr::from_ref(here) as usize
+}
+
+/// The record of a node of [`OneWay`].
+#[derive(Debug, Clone)]
+struct Rung {
+    at: usize,
+    key: [u8; 4],
+    /// The child on the right.
+    below: Option<usize>,
+    /// The nodes of the subtree, the node among them.
+    under: u64,
+}
+
+impl Record for Rung {
+    type Link = usize;
+
+    fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    fn value_len(&self) -> u32 {
+        3
+    }
+
+    fn record_len(&self) -> Result<usize, Error> {
+        Ok(100)
+    }
+
+    fn feature(&self) -> Result<TreeFeatureType, Error> {
+        Ok(TreeFeatureType::ProvableCountedMerkNode(self.under))
+    }
+
+    fn is_plain(&self) -> bool {
+        false
+    }
+
+    fn child(&self, left: bool) -> Option<usize> {
+        self.below.filter(|_| !left)
+    }
+
+    fn has_child(&self, left: bool) -> bool {
+        self.child(left).is_some()
+    }
+
+    fn child_aggregate(&self, left: bool) -> Result<Option<AggregateData>, Error> {
+        let below = self.child(left);
+        Ok(below.map(|_| AggregateData::ProvableCount(self.under.saturating_sub(1))))
+    }
+}
+
+/// A lower half on a Merk that is one way down: each of its `deep` nodes
+/// hangs from the one before on the right, the keys ascending, and with
+/// `round` the last names the first as its child on the right. The nodes
+/// count their subtrees, as those of a provable count tree do. It notes the lowest
+/// address of the stack that a call of it was made at.
+struct OneWay {
+    deep: usize,
+    round: bool,
+    value: Vec<u8>,
+    lowest: Cell<usize>,
+}
+
+impl OneWay {
+    fn rung(&self, at: usize) -> Rung {
+        let below = match (at + 1 == self.deep, self.round) {
+            (false, _) => Some(at + 1),
+            (true, true) => Some(0),
+            (true, false) => None,
+        };
+        Rung {
+            at,
+            key: (at as u32).to_be_bytes(),
+            below,
+            under: (self.deep - at) as u64,
+        }
+    }
+
+    fn called(&self) {
+        let here = 0;
+        let lowest = self.lowest.get().min(on_the_stack(&here));
+        self.lowest.set(lowest);
+    }
+}
+
+impl Lower for OneWay {
+    type Keys = ();
+    type Link = usize;
+    type Merk = ();
+    type Record = Rung;
+
+    fn base(&mut self) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn base_root_key(&mut self) -> Result<Option<Vec<u8>>, Stop> {
+        Ok(None)
+    }
+
+    fn hosted<S: AsRef<[u8]>>(&mut self, _: &Rung, _: usize, _: &[S]) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn root(&mut self, (): &()) -> Result<Option<usize>, Stop> {
+        Ok(Some(0))
+    }
+
+    fn record(&mut self, (): &(), link: &usize) -> Result<Answer<Rung>, Stop> {
+        self.called();
+        Ok(Answer::Record(self.rung(*link)))
+    }
+
+    fn find<S: AsRef<[u8]>>(&mut self, (): &(), _: &[S], _: &[u8]) -> Result<Option<Rung>, Stop> {
+        Ok(None)
+    }
+
+    fn hash(&mut self, (): &(), record: &Rung, _: HashOf) -> Result<CryptoHash, Stop> {
+        self.called();
+        Ok([record.at as u8; 32])
+    }
+
+    fn value<'r>(&'r mut self, (): &(), _: &'r Rung) -> Result<&'r [u8], Stop> {
+        self.called();
+        Ok(&self.value)
+    }
+
+    fn keys<S: AsRef<[u8]>>(&mut self, _: Option<&()>, _: &[S]) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn values(&mut self, (): &mut (), _: Span<'_>, _: &mut Visit<'_>) -> Result<bool, Stop> {
+        Ok(true)
+    }
+
+    fn beside(&mut self, (): &mut (), _: bool, _: usize) -> Result<usize, Stop> {
+        Ok(0)
+    }
+}
+
+/// Makes `walk` on a Merk that is one way down, of `deep` nodes and with
+/// `round`, on a thread with the stack of an ordinary thread: whether the
+/// walk answered, or failed the read, and how many bytes of the stack lay
+/// between the call of the walk and the lowest call of the lower half.
+fn on_an_ordinary_thread(
+    deep: usize,
+    round: bool,
+    walk: fn(&mut OneWay, &Rung, &QueryItem) -> Result<usize, Stop>,
+) -> (Result<usize, String>, usize) {
+    let walked = move || {
+        let top = 0;
+        let item = Element::new_item(vec![7]);
+        let mut way = OneWay {
+            deep,
+            round,
+            value: item.serialize(version()).expect("an item has its bytes"),
+            lowest: Cell::new(on_the_stack(&top)),
+        };
+        let root = way.rung(0);
+        // A key behind every key of the Merk: a walk for it goes down to
+        // the last node.
+        let behind = QueryItem::RangeFrom((deep as u32).to_be_bytes().to_vec()..);
+        let answer = match walk(&mut way, &root, &behind) {
+            Ok(ops) => Ok(ops),
+            Err(Stop::Failed(error)) => Err(error.to_string()),
+            Err(Stop::Passed(rule)) => panic!("the walk is passed on: {rule}"),
+        };
+        (answer, on_the_stack(&top) - way.lowest.get())
+    };
+    let thread = std::thread::Builder::new().stack_size(ORDINARY_STACK);
+    let thread = thread.spawn(walked).expect("a thread");
+    thread.join().expect("the walk overflowed no stack")
+}
+
+/// The walk of a proof and the walk of an aggregate's proof go down a
+/// Merk whose last node is the 257th on its way, which is as deep as a
+/// Merk can be (`lignin_format::v2::spine::DEEPEST`), on a thread with
+/// the stack of an ordinary thread, in both orders of a proof, and leave
+/// room on it for their callers. Where the links of a Merk lead in a
+/// round, the walk fails the read at that depth, and does not go on
+/// until the stack is used up. A way of one record more fails the read
+/// as well.
+#[test]
+fn the_walks_of_proofs_go_as_deep_as_a_merk_is_and_fail_the_read_on_a_round() {
+    const TOO_DEEP: &str = "the links of a Merk lead deeper than a Merk is";
+    fn proof(
+        ascending: bool,
+        way: &mut OneWay,
+        root: &Rung,
+        item: &QueryItem,
+    ) -> Result<usize, Stop> {
+        let mut cost = OperationCost::default();
+        let items = std::slice::from_ref(item);
+        let proved = prove(
+            way,
+            &(),
+            root,
+            items,
+            None,
+            ascending,
+            None,
+            version(),
+            &mut cost,
+        );
+        proved.map(|proof| proof.ops.len())
+    }
+    fn forward(way: &mut OneWay, root: &Rung, item: &QueryItem) -> Result<usize, Stop> {
+        proof(true, way, root, item)
+    }
+    fn backward(way: &mut OneWay, root: &Rung, item: &QueryItem) -> Result<usize, Stop> {
+        proof(false, way, root, item)
+    }
+    fn count(way: &mut OneWay, root: &Rung, item: &QueryItem) -> Result<usize, Stop> {
+        let mut cost = OperationCost::default();
+        let tree_type = TreeType::ProvableCountTree;
+        let proved = prove_aggregate(
+            way,
+            &(),
+            Some(root),
+            item,
+            Over::Count,
+            tree_type,
+            &mut cost,
+        );
+        proved.map(|ops| ops.len())
+    }
+    type Walk = fn(&mut OneWay, &Rung, &QueryItem) -> Result<usize, Stop>;
+    let walks: [(&str, Walk); 3] = [
+        ("a proof, forward", forward),
+        ("a proof, backward", backward),
+        ("an aggregate's proof", count),
+    ];
+    for (name, walk) in walks {
+        let (sound, full) = on_an_ordinary_thread(DEEPEST, false, walk);
+        let ops = sound.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(ops >= DEEPEST, "{name}: {ops} operations");
+        println!("{name}: {DEEPEST} records deep on {full} bytes of stack");
+        assert!(leaves_room(full), "{name}: {full} bytes");
+        // Whether a walk that failed went as deep as that one and no
+        // deeper: to within the frames of two records.
+        let as_deep = |stack: usize| stack.abs_diff(full) <= 2 * full / DEEPEST;
+
+        let (deeper, stack) = on_an_ordinary_thread(DEEPEST + 1, false, walk);
+        let error = deeper.expect_err("a Merk of one record more");
+        assert!(error.contains(TOO_DEEP), "{name}: {error}");
+        assert!(as_deep(stack), "{name}: {stack} bytes for {full}");
+
+        for deep in [1, 2, 7, DEEPEST] {
+            let (round, stack) = on_an_ordinary_thread(deep, true, walk);
+            let error = round.expect_err("a round");
+            assert!(
+                error.contains(TOO_DEEP),
+                "{name}, a round of {deep}: {error}"
+            );
+            assert!(
+                as_deep(stack),
+                "{name}, a round of {deep}: {stack} bytes for {full}"
+            );
+        }
+    }
 }

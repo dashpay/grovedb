@@ -42,7 +42,7 @@ use super::{
         left::Left,
         refused, LigninSnapshot, MODEL,
     },
-    seam::{Answer, HashOf, Lower, Record, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
 };
 use crate::{
     cost_model, merk::defaults::ROOT_KEY_KEY, tree::AggregateData, CryptoHash, Error, Link,
@@ -345,7 +345,7 @@ impl<'a, 'o> Pages<'a, 'o> {
         address: CellAddress,
         from: Option<&[u8]>,
         span: &Span<'_>,
-        visit: &mut Visit<'_, PageRecord<'a>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         let node = self.node(address)?;
         // The side the walk comes from, and the side it goes on to.
@@ -368,12 +368,21 @@ impl<'a, 'o> Pages<'a, 'o> {
                 return Ok(false);
             }
             if span.is_past(node.node().key()) {
-                visit(&PageRecord(node), None)?;
+                visit(Row {
+                    key: node.node().key(),
+                    value: None,
+                    record_len: 0,
+                })?;
                 return Ok(false);
             }
+            let record_len = PageRecord(node.clone()).record_len()?;
             let value = Self::value_of(self.base.as_ref(), &node, &mut self.value)?;
-            let record = PageRecord(node.clone());
-            if !visit(&record, Some(value))? {
+            let row = Row {
+                key: node.node().key(),
+                value: Some(value),
+                record_len,
+            };
+            if !visit(row)? {
                 return Ok(false);
             }
         }
@@ -535,7 +544,7 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
         &mut self,
         keys: &mut PageKeys,
         span: Span<'_>,
-        visit: &mut Visit<'_, PageRecord<'a>>,
+        visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         match keys.root {
             Some(root) => self.visit_from(root, span.from, &span, visit),

@@ -26,6 +26,7 @@ use super::{
     super::MODEL,
     prove::{as_node, GONE},
     seam::{Answer, HashOf, Lower, Record, Rule, Stop},
+    too_deep, DEEPEST,
 };
 use crate::{
     proofs::{Node, Op},
@@ -241,6 +242,17 @@ impl With {
     }
 }
 
+/// What the walk found at a node it came to.
+enum Arrived {
+    /// The node's subtree lies whole inside the range or whole outside
+    /// it: the walk showed its hashes, and this is what the subtree adds
+    /// to the sum.
+    Whole(i128),
+    /// The subtree lies across an end of the range: the form the node
+    /// answers in, and what its subtree has.
+    Across(With, i128),
+}
+
 struct Walk<'p, L: Lower> {
     lower: &'p mut L,
     merk: &'p L::Merk,
@@ -249,6 +261,9 @@ struct Walk<'p, L: Lower> {
     tree_type: TreeType,
     ops: Vec<Op>,
     cost: OperationCost,
+    /// The records on the way from the root to the node the walk is at,
+    /// the root's being one.
+    depth: usize,
 }
 
 impl<L: Lower> Walk<'_, L> {
@@ -262,12 +277,43 @@ impl<L: Lower> Walk<'_, L> {
     /// `after` and before `before` and no others: its operations, and the
     /// sum of the keys of the subtree that are in the range, for a walk
     /// that adds one up.
+    ///
+    /// The walk is in this function for as long as it is below the node,
+    /// so what it does at the node before and between the node's children
+    /// are functions of their own ([`Self::arrive`], [`Self::own`]): the
+    /// frame that stays on the stack holds what the walk keeps of the
+    /// node, and a walk as deep as a Merk is fits the stack of a thread.
     fn node(
         &mut self,
         record: &L::Record,
         after: Option<&[u8]>,
         before: Option<&[u8]>,
     ) -> Result<i128, Stop> {
+        let (with, sum) = match self.arrive(record, after, before)? {
+            Arrived::Whole(sum) => return Ok(sum),
+            Arrived::Across(with, sum) => (with, sum),
+        };
+        let key = record.key().to_vec();
+        let on_the_left = self.child(record, true, after, Some(&key))?;
+        let total = self.own(record, &key, with, sum, on_the_left)?;
+        let Some(below) = self.child(record, false, Some(&key), before)? else {
+            return Ok(total);
+        };
+        let total = Self::added(total, below)?;
+        self.ops.push(Op::Child);
+        Ok(total)
+    }
+
+    /// What the walk does when it comes to the node of `record`: a node
+    /// whose subtree lies across an end of the range is walked, in the
+    /// form it answers with what its subtree has; of any other the walk
+    /// shows the hashes, and it is through with the subtree.
+    fn arrive(
+        &mut self,
+        record: &L::Record,
+        after: Option<&[u8]>,
+        before: Option<&[u8]>,
+    ) -> Result<Arrived, Stop> {
         let aggregate = as_node(record, record.feature()?, None)?.aggregate_data();
         let with = aggregate
             .ok()
@@ -280,34 +326,46 @@ impl<L: Lower> Walk<'_, L> {
             false => 0,
         };
         let lies = lies(after, before, self.range);
-        if lies != Lies::Across {
-            let kv_hash = self.lower.hash(self.merk, record, HashOf::KeyValue)?;
-            let mut child = |left: bool| match record.has_child(left) {
-                true => self.lower.hash(self.merk, record, HashOf::Child { left }),
-                false => Ok(NULL_HASH),
-            };
-            let (left, right) = (child(true)?, child(false)?);
-            self.ops
-                .push(Op::Push(with.by_hashes(kv_hash, left, right)));
-            return Ok(match lies {
-                Lies::Inside => sum,
-                Lies::Outside | Lies::Across => 0,
-            });
+        if lies == Lies::Across {
+            return Ok(Arrived::Across(with, sum));
         }
+        let kv_hash = self.lower.hash(self.merk, record, HashOf::KeyValue)?;
+        let mut child = |left: bool| match record.has_child(left) {
+            true => self.lower.hash(self.merk, record, HashOf::Child { left }),
+            false => Ok(NULL_HASH),
+        };
+        let (left, right) = (child(true)?, child(false)?);
+        self.ops
+            .push(Op::Push(with.by_hashes(kv_hash, left, right)));
+        Ok(Arrived::Whole(match lies {
+            Lies::Inside => sum,
+            Lies::Outside | Lies::Across => 0,
+        }))
+    }
 
-        let key = record.key().to_vec();
+    /// The node's own operation, which comes between those of its
+    /// children, and the sum so far: what the child on the left gave,
+    /// `on_the_left`, and the node's own where its key is in the range.
+    /// `sum` is what the node's subtree has.
+    fn own(
+        &mut self,
+        record: &L::Record,
+        key: &[u8],
+        with: With,
+        sum: i128,
+        on_the_left: Option<i128>,
+    ) -> Result<i128, Stop> {
         let mut total = 0;
-        let on_the_left = self.child(record, true, after, Some(&key))?;
         if let Some(below) = on_the_left {
             total = Self::added(total, below)?;
         }
         let value_hash = self.lower.hash(self.merk, record, HashOf::Value)?;
         self.ops
-            .push(Op::Push(with.by_key(key.clone(), value_hash)));
+            .push(Op::Push(with.by_key(key.to_vec(), value_hash)));
         if on_the_left.is_some() {
             self.ops.push(Op::Parent);
         }
-        if self.over.sums() && self.range.contains(&key) {
+        if self.over.sums() && self.range.contains(key) {
             // The node's own: what its subtree has less what its
             // children's have.
             let below = |left: bool| -> Result<i128, Stop> {
@@ -316,10 +374,6 @@ impl<L: Lower> Walk<'_, L> {
             };
             let own = sum.wrapping_sub(below(true)?).wrapping_sub(below(false)?);
             total = Self::added(total, own)?;
-        }
-        if let Some(below) = self.child(record, false, Some(&key), before)? {
-            total = Self::added(total, below)?;
-            self.ops.push(Op::Child);
         }
         Ok(total)
     }
@@ -337,11 +391,18 @@ impl<L: Lower> Walk<'_, L> {
         let Some(link) = record.child(left) else {
             return Ok(None);
         };
+        // A way of more records than a Merk is deep goes round.
+        if self.depth == DEEPEST {
+            return Err(too_deep());
+        }
         let Answer::Record(child) = self.lower.record(self.merk, &link)? else {
             return Err(Stop::Passed(GONE));
         };
         self.cost += MODEL.read(Some(child.record_len()?));
-        self.node(&child, after, before).map(Some)
+        self.depth += 1;
+        let below = self.node(&child, after, before);
+        self.depth -= 1;
+        below.map(Some)
     }
 }
 
@@ -374,6 +435,7 @@ pub fn prove_aggregate<L: Lower>(
         tree_type,
         ops: Vec::new(),
         cost: OperationCost::default(),
+        depth: 1,
     };
     let walked = walk.node(root, None, None);
     // A walk that ends early is charged what it read until then.

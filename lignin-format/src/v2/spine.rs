@@ -62,6 +62,14 @@ const WRITTEN_OUT: u8 = 0b11;
 /// a record: the one byte zero.
 pub const SHORT_FEATURE: &[u8] = &[0];
 
+/// The records on a way from the root of a Merk to a leaf at most, the
+/// root's being one. A link states the heights of the two subtrees under
+/// its child in one byte each, so a child is at most 256 levels and the
+/// root over it 257: no deeper Merk can be written down, on any engine.
+/// A way that passes more records follows links that lead in a round, or
+/// that are of no Merk: a walk gives up there.
+pub const DEEPEST: usize = u8::MAX as usize + 2;
+
 /// The heights of the two subtrees under a child, as its parent's link
 /// holds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1717,7 +1725,7 @@ impl<'a> SpinePage<'a> {
             match child {
                 None => return Ok(Found::Nowhere(slot)),
                 Some(child) if child.page() != self.number => return Ok(Found::Elsewhere(child)),
-                Some(child) if child.slot() == slot => return Ok(Found::Here(slot)),
+                Some(child) if child.slot() == slot => return Err(Error::Page(Fault::Cycle)),
                 Some(child) => slot = child.slot(),
             }
         }
