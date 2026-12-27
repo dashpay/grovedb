@@ -29,7 +29,10 @@ use std::{
     sync::Arc,
 };
 
-use lignin_tree::layer::{Generation, Identity, Key, Ordered, Small};
+use lignin_tree::{
+    layer::{Generation, Identity, Key, Ordered, Small},
+    node::NodeHandle,
+};
 
 use crate::txn::{HostName, Subtree, Unit};
 
@@ -236,6 +239,11 @@ pub(super) struct Subtrees {
     /// key, or a batch that was not tight. A node that a handle made
     /// in such a Merk is looked for by its key.
     pub(super) unreached: Ordered<()>,
+    /// The node of the pages that is the root of a Merk, by the Merk's
+    /// generation, as a commit kept it: its key, the node and where its
+    /// cell lies, where that was read ([`Own::page_roots`]). It answers
+    /// while the key of the Merk's root is that key.
+    pub(super) page_roots: Ordered<(Key, Identity, Option<NodeHandle>)>,
 }
 
 impl Subtrees {
@@ -296,13 +304,16 @@ pub(super) struct Own {
     /// subtrees of its host, where the statement gives one: said of
     /// what stands under the prefix, whoever entered it.
     pub(super) anew: BTreeMap<Subtree, (Small, Option<u8>)>,
-    /// The nodes of the pages that a change set stated as the root of
-    /// a Merk which nothing hosts, and that no write named: the
-    /// generation of the Merk, the key and the node. The entry of
-    /// such a Merk names its root by the node, and the commit reads no
-    /// page. The pages do not change while the session lives, so none
-    /// of these is taken back.
-    pub(super) page_roots: Vec<(Generation, Key, Identity)>,
+    /// The node of the pages that is the root of a Merk, by the Merk's
+    /// generation: its key, the node and where its cell lies, where
+    /// that was read. A node of the pages that keeps its value has no
+    /// note of its key, so it is kept here where a change set names a
+    /// root whose node no write wrote, and where a commit is the first
+    /// to name the root of a Merk by such a node. Whoever asks for the
+    /// root of the Merk has the node from here while the key of the
+    /// root is that key, and the commit reads no page. The pages do not
+    /// change while the session lives, so none of these is taken back.
+    pub(super) page_roots: BTreeMap<Generation, (Key, Identity, Option<NodeHandle>)>,
 }
 
 impl Own {

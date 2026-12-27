@@ -50,10 +50,6 @@ pub(super) enum Fault {
     /// A link to a child that the same change set removes is taken as
     /// the node had it before.
     RemovedChildLinked,
-    /// The root that the record of a host names is taken for the Merk's
-    /// root whatever the layer holds of that node: where the node is
-    /// gone, the key is read as one with no node.
-    RootByHostUnchecked,
     /// What the pages hold under a prefix answers whatever stands
     /// there: a Merk that was dropped, cleared or moved away is read
     /// still, under one that was made again too.
@@ -180,6 +176,18 @@ pub(super) enum Fault {
     /// that hosts it from here on, where the element of that node names
     /// no Merk. The tests of the moves plant it.
     MoveSaysNothingOfWhatHangs,
+    /// A flat record that takes the node under the key of its Merk's
+    /// root leaves the root as it was stated. A test of the flat
+    /// records plants it.
+    RecordOverTheRootSaysNothing,
+    /// A change set that removes the node under the key of its Merk's
+    /// root and puts none there leaves the root as it was stated. A
+    /// test of the commits plants it.
+    RemovalOfTheRootSaysNothing,
+    /// A commit that moved the root of a Merk and holds no entry of the
+    /// node which hosts it brings no entry of that node into its group.
+    /// A test of the commits plants it.
+    HostNotBrought,
     /// The namespaces of the pages are not asked: a subtree that no
     /// host's record answers for is found only where a host's record
     /// answers for it, which is nowhere.
@@ -235,7 +243,7 @@ pub(super) fn plant(fault: Option<Fault>) {
 #[cfg(test)]
 impl Fault {
     /// Every fault that takes a rule out.
-    pub(super) const ALL: [Self; 28] = [
+    pub(super) const ALL: [Self; 27] = [
         Self::StampIgnored,
         Self::KeepTakesWhatIsThere,
         Self::MetReadsByIdentity,
@@ -253,7 +261,6 @@ impl Fault {
         Self::MadeWhateverTheStamp,
         Self::MadeWhateverCameBefore,
         Self::RemovedChildLinked,
-        Self::RootByHostUnchecked,
         Self::MergeForgetsItsWrites,
         Self::ChangeOfTheNewestWriteAlone,
         Self::RewindForgetsWhatChanged,

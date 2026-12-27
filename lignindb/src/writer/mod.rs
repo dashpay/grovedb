@@ -29,8 +29,9 @@ mod txn;
 
 pub use base::Base;
 pub use error::WriterError;
+pub use group::GroupNamed;
 pub use namespaces::Namespaces;
 pub use read::{Flat, Pages, Read};
 pub use session::{Asker, Counts, Session, View};
 pub use stands::{Entered, Name, PagesEntry, PagesHosted};
-pub use txn::{Applied, Committed, Kept, Scope, Staged, Txn};
+pub use txn::{Applied, Committed, Kept, RootSaid, Scope, Staged, Txn};

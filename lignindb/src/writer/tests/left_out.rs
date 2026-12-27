@@ -4,9 +4,10 @@
 //! An element is written as one that hosts nothing where the Merks
 //! under its key are to be emptied: its node names no root. The Merks
 //! stay entered under it. The record of the node names each of them at
-//! its place all the same, with no root and with its mark, where the
-//! element as it is written has that place. In these tests the node `h`
-//! of `X` hosts the Merk under `Z`, which the pages have with no node.
+//! its place all the same, with its mark, where the element as it is
+//! written has that place, and each is stated as a Merk with no root.
+//! In these tests the node `h` of `X` hosts the Merk under `Z`, which
+//! the pages have with no node.
 
 use lignin_tree::{hash::Stale, layer::HostedRoot};
 
@@ -102,8 +103,9 @@ fn apply_with(
         .expect("the batch is taken");
 }
 
-/// What the record of `h` says of `Z`: its root and its mark, or `None`
-/// where it does not name the Merk.
+/// The root of `Z` as it is read through the record of `h`, and the
+/// mark that the record says of it, or `None` where the record does not
+/// name the Merk.
 fn named(txn: &Txn<'_>) -> Option<(HostedRoot, bool)> {
     named_of(txn, Z)
 }
@@ -123,8 +125,8 @@ fn pages() -> Pages {
 
 /// The batch that writes the element as one that hosts nothing also
 /// removes the last node of the Merk, which a batch before marked: the
-/// record names the Merk with no root and its mark, and the commit is
-/// taken. With the rule taken out the record names nothing.
+/// record names the Merk with its mark, the Merk has no root, and the
+/// commit is taken. With the rule taken out the record names nothing.
 #[test]
 fn a_marked_merk_that_its_host_leaves_out_while_it_is_emptied_is_named_with_no_root() {
     let through = |fault: Option<Fault>| {
@@ -165,7 +167,8 @@ fn a_marked_merk_that_its_host_leaves_out_while_it_is_emptied_is_named_with_no_r
 
 /// The element is written as one that hosts nothing while the Merk
 /// still has its node, and a later batch removes the node by its key.
-/// The put of the element names the Merk with no root, and marks it:
+/// The put of the element names the Merk, which has no root from then
+/// on, and marks it:
 /// its node is one that its tree, by the word of its host, does not
 /// reach. The later batch finds it marked and leaves nothing unsaid,
 /// and the commit is taken. With the rule taken out the later batch is
@@ -270,9 +273,9 @@ fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
 /// its host named it at: here `Y` hangs at the second place, the batch
 /// drops `Z`, which had the first, states `Y` anew at the first, and
 /// writes the element as one that hosts nothing. The record names `Y`
-/// at the place it hangs at now, the first, with no root; `Y` still has
-/// its node, so the put marks it, and the batch that removes the node
-/// by its key afterwards leaves nothing unsaid.
+/// at the place it hangs at now, the first, and `Y` has no root; it
+/// still has its node, so the put marks it, and the batch that removes
+/// the node by its key afterwards leaves nothing unsaid.
 #[test]
 fn a_merk_that_a_batch_states_anew_at_another_place_is_named_at_that_place() {
     let (session, pages) = (Session::over(2).unwrap(), pages());

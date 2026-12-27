@@ -19,6 +19,7 @@ use super::{
     base::Base,
     error::WriterError,
     fault::{planted, Fault},
+    group::GroupNamed,
     namespaces::Namespaces,
     read::Pages,
     set::{holds, Wrote},
@@ -151,6 +152,11 @@ pub struct Counts {
     /// Of those, the commits with a move or a clear, whose group leaves
     /// out the rows of it.
     pub groups_without_rows: AtomicU64,
+    /// Of those, the commits that stated the root of a Merk under an
+    /// element whose node names no Merk in the layer: a host that the
+    /// pages alone hold, or one whose record keeps the hosts of its
+    /// cell. The group cannot state the root there.
+    pub groups_without_hosts: AtomicU64,
     /// The bytes of those groups.
     pub group_bytes: AtomicU64,
     /// Asks of the pages' directory for what they hold of a prefix, by
@@ -183,6 +189,11 @@ pub struct Counts {
     /// Of those, the asks whose answer was worked out. The others were
     /// answered as the last one was: the transaction stood as it was.
     pub nodes_worked_out: AtomicU64,
+    /// The hosts that a commit brought into its group: the commit moved
+    /// the root of a Merk and held no entry of the node that hosts it,
+    /// and the log has the root of a hosted Merk in the record of its
+    /// host.
+    pub hosts_brought: AtomicU64,
 }
 
 /// Who asks what the pages hold of a prefix.
@@ -376,7 +387,7 @@ pub struct Session {
     namespaces: Option<Namespaces>,
     known: Mutex<HashMap<Subtree, Known>>,
     seen: Mutex<Seen>,
-    /// Whether a commit holds the record of each host to the root of
+    /// Whether a commit holds the record of each host to the mark of
     /// the Merk it hosts, in a debug build (`Txn::commit`).
     pub(super) hosts_held: bool,
     published: Mutex<Published>,
@@ -447,7 +458,7 @@ impl Session {
 
     /// The session, for a caller of a test that writes the Merk under an
     /// element and leaves the element's node as it was: no commit holds
-    /// the record of a host to the root of its Merk.
+    /// the record of a host to the mark of its Merk.
     #[cfg(test)]
     pub(crate) fn with_hosts_left_behind(mut self) -> Self {
         self.hosts_held = false;
@@ -605,14 +616,28 @@ impl Session {
     }
 
     /// Whether the group of the newest commit leaves rows out: the
-    /// commit held a move or a clear of a subtree. A move writes the
-    /// entries and the flat records of what it moves under their new
-    /// prefixes, and a clear the flat records that stay under the new
-    /// generation; this writer states neither. Whoever reads a group as
-    /// the whole of its commit asks this first.
+    /// commit held a move or a clear of a subtree, or it stated the
+    /// root of a Merk under an element whose node names no Merk in the
+    /// layer. A move writes the entries and the flat records of what it
+    /// moves under their new prefixes, and a clear the flat records
+    /// that stay under the new generation; this writer states neither.
+    /// The hosts of a cell are read from its page, and the group has
+    /// the root of a hosted Merk in the record of its host alone.
+    /// Whoever reads a group as the whole of its commit asks this
+    /// first.
     pub fn group_leaves_rows_out(&self) -> bool {
         let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
         group.1
+    }
+
+    /// What the group of the newest commit names, held to the rules of
+    /// a group as far as this writer states one ([`GroupNamed`]). No
+    /// API: a test reads it.
+    #[doc(hidden)]
+    pub fn group_named(&self) -> Result<GroupNamed, String> {
+        let version = self.version();
+        let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        super::group::named(&group.0, version)
     }
 
     /// What the session counted.

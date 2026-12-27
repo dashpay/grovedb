@@ -6,7 +6,12 @@
 //! The pages have the Merk of `X` with the nodes `g` and `h`, and the
 //! subtree `Z` under the node `h`. Nothing is entered under `Y`.
 
-use lignin_tree::node::NodeHandle;
+use std::sync::atomic::Ordering;
+
+use lignin_tree::{
+    layer::{Entry, HostedRoot},
+    node::NodeHandle,
+};
 
 use super::{cell, put, Asked, Pages, X, Y, Z};
 use crate::txn::Unit;
@@ -15,7 +20,10 @@ use crate::{
         Batch, BatchError, Column, Differs, HostName, HostNode, HostPut, Hosted, MerkWrite,
         NodePut, RecordWrite, RootPut, Subtree, SubtreeWrite, ValuePut,
     },
-    writer::{Committed, Entered, Session, Staged, Txn, WriterError},
+    writer::{
+        fault::{plant, Fault},
+        Committed, Entered, Session, Staged, Txn, WriterError,
+    },
 };
 
 pub(super) fn pages() -> Pages {
@@ -1597,7 +1605,6 @@ fn an_enter_that_its_transaction_drops_or_clears_is_judged_again_at_the_commit()
 
 /// The subtree `Z`, which the node `h` of `X` hosts, with a node under
 /// `q` as its root: stated by a change set of `Z` alone.
-#[cfg(debug_assertions)]
 fn rooted_alone(txn: &Txn<'_>, pages: &Pages) {
     let nodes = [put(b"q", &[7; 32], ValuePut::Value(b"v"), None)];
     let below = MerkWrite {
@@ -1607,31 +1614,238 @@ fn rooted_alone(txn: &Txn<'_>, pages: &Pages) {
     apply(txn, pages, &[], &[below], &[]).expect("the Merk is written alone");
 }
 
-/// In a debug build, a commit that moved the root of a Merk under an
-/// element and wrote no record of the element's node afterwards is
-/// caught: the record of the host does not name the root.
-#[cfg(debug_assertions)]
+/// Commits the node `h` of `X` beside a change set of the Merk under
+/// `Z` that makes `q` its root: the layer holds the record of the
+/// host, which names the Merk.
+fn hosted_in_the_layer(session: &Session, pages: &Pages) {
+    let txn = session.begin();
+    let made = [put(b"q", &[7; 32], ValuePut::Value(b"v"), None)];
+    let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
+    let merks = [
+        merk(X, &above, &[]),
+        MerkWrite {
+            root: RootPut::Set(Some(b"q")),
+            ..merk(Z, &made, &[])
+        },
+    ];
+    apply(&txn, pages, &[], &merks, &[]).expect("the Merk is written with its host");
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+}
+
+/// A change set of `Z` alone that makes a node under `r` its root.
+fn rooted_anew(txn: &Txn<'_>, pages: &Pages) {
+    let nodes = [put(b"r", &[6; 32], ValuePut::Value(b"w"), None)];
+    let below = MerkWrite {
+        root: RootPut::Set(Some(b"r")),
+        ..merk(Z, &nodes, &[])
+    };
+    apply(txn, pages, &[], &[below], &[]).expect("the Merk is written alone");
+}
+
+/// The root of the Merk under `Z` as a transaction that begins now
+/// reads it through the record of the node `h`.
+fn root_through_the_host(session: &Session) -> Option<Vec<u8>> {
+    let later = session.begin();
+    match later.hosted_root(X, b"h", Z).unwrap() {
+        Some(HostedRoot::Node(root)) => Some(root.key.to_vec()),
+        Some(HostedRoot::Empty | HostedRoot::Pages) | None => None,
+    }
+}
+
+/// A commit that states the root of a Merk under an element and holds
+/// no entry of the element's node brings that node into its group, as
+/// it is committed: the log has the root of a hosted Merk in the whole
+/// record of its host. Nothing of the node is written. With the host
+/// left out, the group does not make the published view of the one
+/// before.
 #[test]
-#[should_panic(expected = "does not name the root of the Merk")]
-fn a_commit_that_leaves_a_host_behind_the_root_of_its_merk_is_caught_in_a_debug_build() {
+fn a_commit_that_states_a_root_and_no_host_brings_the_host_into_its_group() {
+    let stated = |left_out: bool| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        hosted_in_the_layer(&session, &pages);
+        let txn = session.begin();
+        rooted_anew(&txn, &pages);
+        let before = session.view();
+        plant(left_out.then_some(Fault::HostNotBrought));
+        let ended = txn.commit();
+        plant(None);
+        assert_eq!(ended, Ok(Committed::Published(2)));
+        let after = session.view();
+        assert!(!session.group_leaves_rows_out());
+        assert_eq!(root_through_the_host(&session), Some(b"r".to_vec()));
+        let held = super::group::holds(&session, &before, &after, &|_| None);
+        let brought = session.counts().hosts_brought.load(Ordering::Relaxed);
+        (brought, held.map(|_| ()))
+    };
+    assert_eq!(stated(false), (1, Ok(())));
+    let (brought, held) = stated(true);
+    assert_eq!(brought, 0);
+    let fault = held.expect_err("a group with no word of the host");
+    assert!(fault.contains("the published view has"), "{fault}");
+}
+
+/// A host that is stated whole names the root of a Merk of the pages
+/// whose root did not move. No root is stated for such a Merk: it has
+/// the root that it was entered with, and the group names that root by
+/// the node which the transaction wrote under its key. The root is read
+/// through the record of the host all the same, by the transaction and
+/// after its commit.
+#[test]
+fn a_host_that_is_stated_whole_names_the_root_that_the_pages_have() {
+    let session = Session::over(3).unwrap();
+    let mut pages = pages();
+    pages.cell_under(Z, 3, b"q", b"v", None);
+    pages.root_of_z = Some(b"q".to_vec());
+    let txn = session.begin();
+    let below = [put(b"q", &[7; 32], ValuePut::Value(b"w"), Some(cell(3)))];
+    let above = [NodePut {
+        hosted: Hosted::Set(&[Z]),
+        ..put(
+            b"h",
+            &[9; 32],
+            ValuePut::Value(b"tree, again"),
+            Some(cell(1)),
+        )
+    }];
+    let merks = [
+        merk(X, &above, &[]),
+        MerkWrite {
+            root: RootPut::Set(Some(b"q")),
+            ..merk(Z, &below, &[])
+        },
+    ];
+    apply(&txn, &pages, &[], &merks, &[]).expect("the Merk is written with its host");
+    assert_eq!(txn.root_stated(Z), None, "the root did not move");
+    let named = txn.hosted_root(X, b"h", Z).unwrap();
+    assert!(
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert!(!session.group_leaves_rows_out());
+    let stated = session.group_named().expect("a group of the log");
+    // The one Merk that the group names under a host: with its root.
+    assert!(
+        matches!(stated.hosted[..], [(_, true, false)]),
+        "{stated:?}"
+    );
+    assert_eq!(root_through_the_host(&session), Some(b"q".to_vec()));
+}
+
+/// A change set that removes the node under the key of its Merk's root
+/// and names no other leaves the Merk with no root: the statement of
+/// the Merk says so from that write on, and the commit states the host
+/// with it. With the planted fault the root stays stated as the key
+/// that has no node, and the group has no word of the host.
+#[test]
+fn a_removal_of_the_node_of_the_root_leaves_its_merk_with_no_root() {
+    let stated = |fault: Option<Fault>| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        hosted_in_the_layer(&session, &pages);
+        let txn = session.begin();
+        let removed = [&b"q"[..]];
+        let below = merk(Z, &[], &removed);
+        plant(fault);
+        let applied = apply(&txn, &pages, &[], &[below], &[]);
+        plant(None);
+        applied.expect("the node is removed");
+        let own = txn.root_stated(Z);
+        let before = session.view();
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        let after = session.view();
+        assert_eq!(root_through_the_host(&session), None);
+        let held = super::group::holds(&session, &before, &after, &|_| None);
+        (own, held.map(|_| ()))
+    };
+    assert_eq!(stated(None), (Some(None), Ok(())));
+    let (own, held) = stated(Some(Fault::RemovalOfTheRootSaysNothing));
+    assert_eq!(own, Some(Some(b"q".to_vec())));
+    let fault = held.expect_err("a group with no word of the host");
+    assert!(fault.contains("the published view has"), "{fault}");
+}
+
+/// The host that a commit brings is no write of its transaction: a
+/// transaction that puts the node of the host beside it commits before
+/// it or after it. The commit that comes later states the host as the
+/// earlier one left it, with the root as it is then.
+#[test]
+fn a_host_that_is_brought_is_no_write_of_its_commit() {
+    for first in [0, 1] {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        hosted_in_the_layer(&session, &pages);
+        let roots = session.begin();
+        let hosts = session.begin();
+        rooted_anew(&roots, &pages);
+        let above = [put(
+            b"h",
+            &[5; 32],
+            ValuePut::Value(b"tree, again"),
+            Some(cell(1)),
+        )];
+        apply(&hosts, &pages, &[], &[merk(X, &above, &[])], &[]).expect("the host is put");
+        let order = match first {
+            0 => [&roots, &hosts],
+            _ => [&hosts, &roots],
+        };
+        for (at, txn) in order.into_iter().enumerate() {
+            let before = session.view();
+            let version = 2 + at as u64;
+            assert_eq!(
+                txn.commit(),
+                Ok(Committed::Published(version)),
+                "first {first}"
+            );
+            let after = session.view();
+            assert!(!session.group_leaves_rows_out());
+            if let Err(fault) = super::group::holds(&session, &before, &after, &|_| None) {
+                panic!("first {first}, the commit {at}: {fault}");
+            }
+        }
+        let brought = session.counts().hosts_brought.load(Ordering::Relaxed);
+        assert_eq!(brought, 1, "first {first}");
+        assert_eq!(
+            root_through_the_host(&session),
+            Some(b"r".to_vec()),
+            "first {first}"
+        );
+        let later = session.begin();
+        let host = later.noted(X, b"h").unwrap().flatten();
+        let host = host.and_then(|host| later.committed_node(host));
+        let Some(Entry::Record(record)) = host else {
+            panic!("first {first}: the host is held as {host:?}");
+        };
+        assert_eq!(record.value_hash, [5; 32], "first {first}");
+    }
+}
+
+/// A host that no entry of the layer states has its Merks from its
+/// cell, which a group cannot name: the commit says that its group
+/// leaves rows out, and the root is the statement's all the same.
+#[test]
+fn a_commit_that_states_a_root_under_a_host_of_the_pages_says_that_its_group_is_in_part() {
     let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
     rooted_alone(&txn, &pages);
-    let _ = txn.commit();
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert!(session.group_leaves_rows_out());
+    assert_eq!(session.counts().hosts_brought.load(Ordering::Relaxed), 0);
+    let later = session.begin();
+    assert_eq!(later.root_stated(Z), Some(Some(b"q".to_vec())));
 }
 
 /// A batch enters a subtree under a node and puts that node with
 /// nothing said of what it hosts, as a handle that stages its change
-/// set as it is does: the record of the node states the Merk and its
-/// root all the same. So does the put of a host beside a change set
-/// that moves the root of a Merk of the pages. Both commits hold in a
-/// debug build.
+/// set as it is does: the record of the node names the Merk all the
+/// same, and the root is read through it. So does the put of a host
+/// beside a change set that moves the root of a Merk of the pages.
+/// Both commits hold in a debug build.
 #[cfg(debug_assertions)]
 #[test]
 fn a_put_that_says_nothing_of_its_hosts_states_the_merk_under_its_node() {
-    use lignin_tree::layer::HostedRoot;
-
     let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
@@ -1684,11 +1898,10 @@ fn a_put_that_says_nothing_of_its_hosts_states_the_merk_under_its_node() {
     );
 }
 
-/// A write of the host that comes after the root moved states the root,
-/// whether or not its batch has a change set of the Merk: the commit
-/// then holds. And a session of a caller that leaves hosts behind
-/// commits either way.
-#[cfg(debug_assertions)]
+/// A write of the host that comes after the root moved names the Merk,
+/// whether or not its batch has a change set of the Merk: the root is
+/// read through the record of the host from then on. And a session of
+/// a caller that leaves hosts behind commits either way.
 #[test]
 fn a_host_that_is_written_after_the_root_of_its_merk_moved_names_that_root() {
     let session = Session::over(3).unwrap();
@@ -1709,7 +1922,7 @@ fn a_host_that_is_written_after_the_root_of_its_merk_moved_names_that_root() {
     apply(&txn, &pages, &[], &[merk(X, &nodes, &[])], &[]).expect("the host is written");
     let named = txn.hosted_root(X, b"h", Z).unwrap();
     assert!(
-        matches!(&named, Some(lignin_tree::layer::HostedRoot::Node(root)) if *root.key == *b"q"),
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
         "{named:?}"
     );
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));

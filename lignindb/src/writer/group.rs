@@ -25,15 +25,27 @@
 //!   took, with the root it had as it was committed, and the removal of
 //!   its own entry where nothing hosted it.
 //!
-//! A Merk that an element hosts has no entry of its own: the record of
-//! its host states it. Nothing is stated of what was entered below a
-//! dropped Merk, which is reached from the drop record.
+//! A Merk that an element hosts has no entry of its own: the whole
+//! record of its host states it, with the root that the statement of
+//! the Merk's generation has at the commit. The record of a host in the
+//! layer names its Merks and no root, so a host is stated whole
+//! wherever the transaction stated the root of a Merk it names,
+//! whatever else changed of it. Where the transaction holds no entry of
+//! that host, the group brings it as it is committed, with nothing of
+//! it changed: the transaction wrote no key there. Nothing is stated of
+//! what was entered below a dropped Merk, which is reached from the
+//! drop record.
 //!
 //! **A commit with a move or a clear is stated in part.** A move writes
 //! the entries and the flat records of what it moves under their new
 //! prefixes, and a clear the flat records that stay under the new
 //! generation. Neither is stated here, and the session says of such a
 //! group that it leaves rows out (`Session::group_leaves_rows_out`).
+//!
+//! **So is a commit that states the root of a hosted Merk whose host
+//! names no Merk in the layer:** a host that the pages alone hold, or
+//! one whose record keeps the hosts of its cell. What a cell hosts is
+//! read from its page with its value, and no record here states it.
 //!
 //! The nodes of a Merk come in the order in which the transaction first
 //! wrote them, and a Merk is named again wherever the nodes of another
@@ -62,14 +74,18 @@
 //!   columns hold records is not kept here, and a named column may hold
 //!   none.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use lignin_format::{
     ids::CommitVersion,
     v2::{
+        file::{FileHeader, FileKind},
         log::{
-            Change, GroupWriter, LogHosting, LogLink, LogMerk, LogMerks, LogRecord, LogValue,
-            MerkEntry,
+            scan, write_file_start, Change, Entry as Stated, GroupWriter, LogHosting, LogLink,
+            LogMerk, LogMerks, LogRecord, LogStart, LogValue, MerkEntry,
         },
         log::{LogNamespace, LogUnhosted},
         rows::{Column as RowColumn, Columns, Row},
@@ -78,7 +94,7 @@ use lignin_format::{
     },
 };
 use lignin_tree::layer::{
-    page_of, Changed, Counter, Entry, Generation, HostedRoot, Hosts, Identity, Layers, Link, Part,
+    page_of, Changed, Counter, Entry, Generation, HostedMerk, Hosts, Identity, Layers, Link, Part,
     Record, Value,
 };
 
@@ -113,6 +129,20 @@ pub(super) struct Unhosted {
     pub(super) unreached: bool,
 }
 
+/// A node that the commit brings into its group with nothing of it
+/// changed: the host of a Merk whose root the transaction stated, as it
+/// is committed. The log has the root of a hosted Merk in the whole
+/// record of its host.
+pub(super) struct Brought {
+    /// The generation of the Merk that the node is in, and what the log
+    /// names that Merk as.
+    pub(super) merk: Generation,
+    pub(super) kind: Kind,
+    pub(super) identity: Identity,
+    /// Its record, as one that is stated whole with its value kept.
+    pub(super) record: Arc<Record>,
+}
+
 /// What a commit hands over to be stated.
 pub(super) struct Commit<'a> {
     /// The version that the commit publishes.
@@ -141,6 +171,27 @@ pub(super) struct Commit<'a> {
     pub(super) unhosted: &'a [Unhosted],
     /// The committed Merks whose nodes the transaction took.
     pub(super) dropped: &'a [&'a Dropped],
+    /// Whether the transaction stated the root of a Merk, by the
+    /// Merk's generation.
+    pub(super) moved: &'a dyn Fn(Generation) -> bool,
+    /// The node of the root of a Merk as the commit leaves it, for a
+    /// Merk as the record of its host names it. The record names the
+    /// Merks it hosts and no root.
+    pub(super) rooted: &'a dyn Fn(&HostedMerk) -> Option<Identity>,
+    /// The hosts that the transaction holds no entry of and whose
+    /// record the group states all the same.
+    pub(super) brought: &'a [Brought],
+}
+
+/// Whether the transaction stated the root of a Merk that `record`
+/// names as hosted. The log has the root of such a Merk in the whole
+/// record of its host and nowhere else, so that record is stated whole
+/// then, whatever else changed of it.
+fn roots_moved(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
+    match &record.hosts {
+        Hosts::Cell => false,
+        Hosts::These(merks) => merks.iter().any(|merk| moved(merk.generation)),
+    }
 }
 
 /// The columns that hold records.
@@ -174,7 +225,9 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             continue;
         };
         let nothing = match entry {
-            Entry::Record(record) | Entry::Hashes(record) => record.changed.is_nothing(),
+            Entry::Record(record) | Entry::Hashes(record) => {
+                record.changed.is_nothing() && !roots_moved(record, commit.moved)
+            }
             // A node that the transaction made and removed again was
             // never a node of the store.
             Entry::Removed(_) => match commit.before.get(*identity) {
@@ -204,8 +257,22 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         }
         match entry {
             Entry::Removed(gone) => group.removed(*identity, None, &gone.0).map_err(refused)?,
-            Entry::Record(record) | Entry::Hashes(record) => node(&mut group, *identity, record)?,
+            Entry::Record(record) | Entry::Hashes(record) => {
+                node(&mut group, *identity, record, commit)?;
+            }
         }
+    }
+    for host in commit.brought {
+        if named != Some(host.merk) {
+            let merk = match &host.kind {
+                Kind::Hosted => MerkEntry::Hosted(host.merk),
+                Kind::Base => MerkEntry::Base(host.merk),
+                Kind::Unhosted(prefix) => MerkEntry::Unhosted(host.merk, prefix.as_bytes()),
+            };
+            group.merk(merk).map_err(refused)?;
+            named = Some(host.merk);
+        }
+        node(&mut group, host.identity, &host.record, commit)?;
     }
     let mut key = Vec::new();
     for ((unit, own_key), value) in commit.flat {
@@ -288,12 +355,14 @@ fn node(
     group: &mut GroupWriter<'_>,
     identity: Identity,
     record: &Record,
+    commit: &Commit<'_>,
 ) -> Result<(), WriterError> {
     let changed = record.changed;
-    if changed.is_nothing() {
+    let whole = changed.is_whole() || roots_moved(record, commit.moved);
+    if changed.is_nothing() && !whole {
         return Ok(());
     }
-    if !changed.is_whole() {
+    if !whole {
         let mut change = Change::of(identity, None);
         let (left, right) = (record.left.as_ref(), record.right.as_ref());
         let named = |field: Changed| changed.has(field);
@@ -329,10 +398,7 @@ fn node(
                         .and_then(|bytes| bytes.first().copied())
                         .unwrap_or(0),
                     generation: merk.generation,
-                    root: match &merk.root {
-                        HostedRoot::Node(root) => Some((root.identity, None)),
-                        HostedRoot::Empty | HostedRoot::Pages => None,
-                    },
+                    root: (commit.rooted)(merk).map(|root| (root, None)),
                     unlinked: merk.unreached,
                 };
             }
@@ -360,6 +426,140 @@ fn node(
         value,
     };
     group.record(&stated).map_err(refused)
+}
+
+/// What a group names, for whoever holds the group of a commit to the
+/// rules that the maker of the new store has for a group
+/// (`docs/lignindb/v2-maker.md`), as far as this writer states one. No
+/// API: a test reads it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupNamed {
+    /// The Merks that the whole record of a host names: the generation,
+    /// whether a root is named, and the mark.
+    pub hosted: Vec<(u64, bool, bool)>,
+    /// The Merks that an entry of their own states: the generation and
+    /// whether a root is named.
+    pub rooted: Vec<(u64, bool)>,
+    /// The generations of the Merks that a drop record states.
+    pub dropped: Vec<u64>,
+    /// How many nodes are stated whole, in part and as removed.
+    pub nodes: [usize; 3],
+    /// How many flat rows are put and removed.
+    pub rows: [usize; 2],
+}
+
+/// Reads the group `bytes` of the commit that published `version`, and
+/// holds it to what a group of the log has to keep whoever makes pages
+/// of it: every node behind the name of its Merk (G5) and stated once,
+/// every flat row stated once (G6), no row with a value that is not a
+/// record of a subtree (G7), and each Merk named once, by one record
+/// that hosts it or by one entry of its own. The order of the entries
+/// and of the rows is the maker's to make of the maps it is given, and
+/// the entry of the root Merk in every group (G8) is not stated here:
+/// this writer states the entry of a Merk that nothing hosts where the
+/// commit entered it, moved its root or marked it.
+pub(super) fn named(bytes: &[u8], version: u64) -> Result<GroupNamed, String> {
+    let fault = |error: Error| format!("the bytes are no group of the log: {error}");
+    let after = version.checked_sub(1).and_then(CommitVersion::new);
+    let start = LogStart {
+        base: 0,
+        after: after.ok_or("a group of no commit")?,
+    };
+    let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+    let mut file = Vec::new();
+    write_file_start(&header, &start, &mut file).map_err(fault)?;
+    file.extend_from_slice(bytes);
+    let (_, _, mut groups) = scan(&file).map_err(fault)?;
+    let (_, group) = groups.next().ok_or("the commit left no group")?;
+    if groups.next().is_some() || groups.failure().is_some() {
+        return Err(format!("more than one group: {:?}", groups.failure()));
+    }
+    if group.version().get() != version {
+        return Err(format!(
+            "the group of the version {}",
+            group.version().get()
+        ));
+    }
+    let mut out = GroupNamed::default();
+    let (mut nodes, mut rows) = (BTreeSet::new(), BTreeSet::new());
+    let mut in_merk = false;
+    for entry in group.entries() {
+        let node = match entry {
+            Stated::Counter(_) => continue,
+            Stated::Merk(_) => {
+                in_merk = true;
+                continue;
+            }
+            Stated::Record(record) => {
+                if let LogHosting::Merks(merks) = record.hosting {
+                    for merk in merks.iter() {
+                        let named = (merk.generation.get(), merk.root.is_some(), merk.unlinked);
+                        out.hosted.push(named);
+                    }
+                }
+                out.nodes[0] += 1;
+                record.identity
+            }
+            Stated::Change(change) => {
+                out.nodes[1] += 1;
+                change.identity
+            }
+            Stated::Removed { identity, .. } => {
+                out.nodes[2] += 1;
+                identity
+            }
+            Stated::FlatPut { key, .. } => {
+                if !matches!(Row::of(key), Ok(Row::Record { .. })) {
+                    return Err(format!(
+                        "the flat row {key:02x?} has a value and is no record of a subtree"
+                    ));
+                }
+                if !rows.insert(key) {
+                    return Err(format!("the flat row {key:02x?} is stated twice"));
+                }
+                out.rows[0] += 1;
+                continue;
+            }
+            Stated::FlatRemove(key) => {
+                if !rows.insert(key) {
+                    return Err(format!("the flat row {key:02x?} is stated twice"));
+                }
+                out.rows[1] += 1;
+                continue;
+            }
+            Stated::Namespace(entry) => {
+                let root = entry.unhosted.and_then(|unhosted| unhosted.root);
+                out.rooted.push((entry.generation.get(), root.is_some()));
+                continue;
+            }
+            Stated::Dropped(record) => {
+                out.dropped.push(record.generation.get());
+                continue;
+            }
+            other => {
+                return Err(format!(
+                    "an entry that this writer states none of: {other:?}"
+                ))
+            }
+        };
+        if !in_merk {
+            return Err(format!("the node {node:?} is stated before any Merk"));
+        }
+        if !nodes.insert(node) {
+            return Err(format!("the node {node:?} is stated twice"));
+        }
+    }
+    let mut once = BTreeSet::new();
+    let hosted = out.hosted.iter().map(|merk| merk.0);
+    for generation in hosted.chain(out.rooted.iter().map(|merk| merk.0)) {
+        if !once.insert(generation) {
+            return Err(format!(
+                "the Merk of the generation {generation} is named twice"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// The link, where the transaction changed what `named` says of it.

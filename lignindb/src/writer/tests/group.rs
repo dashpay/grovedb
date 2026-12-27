@@ -13,6 +13,14 @@
 //! before has an entry, and a name of a committed Merk that the view
 //! has left has a drop record.
 //!
+//! The root of a Merk that a node hosts is the statement of the Merk's
+//! generation in each view, so a host whose Merk's root moved has to be
+//! in the group, whole, also where the transaction wrote no key of it.
+//! A record whose Merk stands no more under the prefix it names holds
+//! nothing of that Merk's root, and neither does a record hold the root
+//! of a Merk for which no root was stated: that Merk has the root that
+//! the pages have, which no view names.
+//!
 //! A commit with a move or a clear states no row of the move or the
 //! clear, and its group says so (`Session::group_leaves_rows_out`): its
 //! nodes and its flat records are held all the same, its entries and
@@ -31,9 +39,7 @@ use lignin_format::{
         rows::{Column as RowColumn, Row},
     },
 };
-use lignin_tree::layer::{
-    Counter, Entry, Generation, HostedRoot, Hosts, Identity, Link, Record, Value,
-};
+use lignin_tree::layer::{Counter, Entry, Generation, Hosts, Identity, Link, Record, Value};
 
 use std::{ops::Bound, sync::Arc};
 
@@ -267,15 +273,25 @@ fn side_of(link: &Link) -> Result<Side, String> {
     })
 }
 
-fn node_of(record: &Record) -> Result<Node, String> {
+/// The node that `record` states, with the root of each Merk it hosts
+/// as `view` has it: the record names a Merk by its generation, and the
+/// root is the statement of that generation, by the node that the view
+/// notes under its key or kept of the pages.
+fn node_of(view: &View, record: &Record) -> Result<Node, String> {
     let hosts = match &record.hosts {
         Hosts::Cell => Vec::new(),
         Hosts::These(hosted) => (hosted.iter())
             .map(|merk| {
                 let tree_type = merk.tree_type.as_ref();
-                let root = match &merk.root {
-                    HostedRoot::Node(root) => Some(root.identity),
-                    HostedRoot::Empty | HostedRoot::Pages => None,
+                let bytes = merk.generation.get().to_be_bytes();
+                let root = match view.subtrees.roots.get(&bytes) {
+                    Some(Some(key)) => match view.nodes.noted(merk.generation, key) {
+                        Some(noted) => noted,
+                        None => (view.subtrees.page_roots.get(&bytes))
+                            .filter(|(kept, ..)| kept == key)
+                            .map(|(_, identity, _)| *identity),
+                    },
+                    Some(None) | None => None,
                 };
                 (
                     tree_type
@@ -303,6 +319,41 @@ fn node_of(record: &Record) -> Result<Node, String> {
     })
 }
 
+/// The Merks that the record of the node `identity` in `view` names
+/// and whose root is not held through it. A Merk that does not stand
+/// under the prefix it is named by was dropped, made again or moved
+/// from under it: such a record names its Merk no more, whoever left
+/// it so. And a Merk for which the view has no statement of a root has
+/// the root that the pages have, which no view names.
+fn with_no_root_held(view: &View, session: &Session, identity: Identity) -> Vec<Generation> {
+    let Some(Entry::Record(record) | Entry::Hashes(record)) = view.nodes.get(identity) else {
+        return Vec::new();
+    };
+    let Hosts::These(hosted) = &record.hosts else {
+        return Vec::new();
+    };
+    let gone = |merk: &&lignin_tree::layer::HostedMerk| {
+        let bytes = merk.generation.get().to_be_bytes();
+        view.subtrees.roots.get(&bytes).is_none()
+            || stood_in(view, session, &merk.subtree)
+                .is_none_or(|stood| stood.generation != merk.generation)
+    };
+    (hosted.iter().filter(gone))
+        .map(|merk| merk.generation)
+        .collect()
+}
+
+/// The node with no root said of the Merks `gone`.
+fn without_roots_of(node: Option<Node>, gone: &[Generation]) -> Option<Node> {
+    let mut node = node?;
+    for hosted in &mut node.hosts {
+        if gone.contains(&hosted.1) {
+            hosted.2 = None;
+        }
+    }
+    Some(node)
+}
+
 fn side_stated(link: &LogLink<'_>) -> Side {
     Side {
         child: link.child,
@@ -328,9 +379,11 @@ fn in_view(
     page: &dyn Fn(Identity) -> Option<Record>,
 ) -> Result<Option<Node>, String> {
     match view.nodes.get(identity) {
-        Some(Entry::Record(record) | Entry::Hashes(record)) => node_of(record).map(Some),
+        Some(Entry::Record(record) | Entry::Hashes(record)) => node_of(view, record).map(Some),
         Some(Entry::Removed(_)) => Ok(None),
-        None => page(identity).as_ref().map(node_of).transpose(),
+        None => (page(identity).as_ref())
+            .map(|record| node_of(view, record))
+            .transpose(),
     }
 }
 
@@ -523,6 +576,11 @@ pub(super) fn holds(
         let wanted = applied(was, stated.map(|(_, of)| of))
             .map_err(|error| format!("the node {identity:?}: {error}"))?;
         let now = in_view(after, identity, page)?;
+        let gone = with_no_root_held(after, session, identity);
+        let (wanted, now) = (
+            without_roots_of(wanted, &gone),
+            without_roots_of(now, &gone),
+        );
         if wanted != now {
             return Err(format!(
                 "the node {identity:?}: the view before with the group has {wanted:?}, and the \

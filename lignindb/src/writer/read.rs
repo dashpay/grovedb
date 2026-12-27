@@ -21,7 +21,6 @@ use lignin_tree::{
 
 use super::{
     error::WriterError,
-    fault::{planted, Fault},
     session::{Asker, Counts, OfPages},
     stands::{PagesEntry, PagesHosted},
     txn::{Reading, Txn},
@@ -246,11 +245,10 @@ impl Txn<'_> {
             Counts::add(&counts.roots);
             return found(Read::Entry(identity, record));
         }
-        // The pages' entry did not answer: the root of the Merk as the
-        // record of its host states it, where it states one. The record
-        // may be older than the Merk, where a write of the Merk did not
-        // write its host: the node it names is taken only while it is a
-        // node under the asked key.
+        // The pages' entry did not answer: the root of the Merk that
+        // the record of its host names, as the statement of the Merk's
+        // generation has it. That names the node under the root's key
+        // as it is now, which answers where the key is the asked one.
         if hint.is_none()
             && let Some((host, _)) = host
             && asks_host
@@ -269,9 +267,7 @@ impl Txn<'_> {
                     Counts::add(&counts.roots_by_host);
                     return found(Read::Entry(root.identity, record));
                 }
-                Some(_) if planted(Fault::RootByHostUnchecked) => return found(Read::None),
-                // The node is gone, or it is under another key: the
-                // asked key is looked for as any other.
+                // The asked key is looked for as any other.
                 Some(_) => {}
                 None => {
                     if let Some(at) = root.hint
