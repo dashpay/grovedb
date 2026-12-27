@@ -1790,6 +1790,41 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
             place
         }
     );
+    // A node that two links of one record name.
+    let mut group = good.clone();
+    let twice = match group.entries.get_mut(&node) {
+        Some((_, OwnedChange::Record { left, right, .. })) => {
+            let (from, to) = if side == 0 {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            *to = from.clone();
+            from.as_ref().unwrap().named.identity
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        refused(&group),
+        GroupFault::ReachedTwice { identity: twice }
+    );
+    // An entry, and what names its node, at a place where the record of
+    // another node lies.
+    let mut group = good.clone();
+    let root = good.roots[0].root.unwrap();
+    group.roots[0].root = Some(Named {
+        identity: root.identity,
+        at: Some(place),
+    });
+    let entry = (group.entries.get_mut(&root.identity.get())).expect("the root has an entry");
+    entry.0 = Some(place);
+    assert_eq!(
+        refused(&group),
+        GroupFault::NoRecord {
+            identity: root.identity,
+            place
+        }
+    );
     // A root at a place of no page, and at a place in a page that is no
     // spine page.
     let flat_page = store.flat_root().expect("the flat tree has a page");
@@ -1935,6 +1970,29 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
                 place
             }
         ),
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
+    bench.model = before.clone();
+    // An entry that states the hash of a child that its record does not
+    // link: of a node with no child.
+    let (leaf, _) = before.seek(MerkAt::Base, &[3]);
+    let leaf = leaf.expect("the node");
+    bench.model.put(MerkAt::Base, &[3], vec![9; 20]);
+    let mut group = OwnedGroup::between(&before, &bench.model, 2, &mut bench.rng);
+    match group.entries.get_mut(&leaf) {
+        Some((_, change)) => {
+            *change = OwnedChange::Hashes {
+                left: Some(spread(1)),
+                right: None,
+                value_hash: None,
+            }
+        }
+        None => panic!("the node has an entry"),
+    }
+    match lay_out(&bench.store, bench.store.flat_root(), &group) {
+        Err(MakeError::Group(fault)) => {
+            assert_eq!(fault, GroupFault::NoLink { identity: id(leaf) })
+        }
         other => panic!("{:?}", other.map(|layout| layout.report())),
     }
     bench.model = before.clone();
