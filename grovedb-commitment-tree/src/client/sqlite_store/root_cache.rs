@@ -3,18 +3,21 @@
 //! Every root is stored with a digest of itself and of the shard bytes below it,
 //! and is used only while both still have that digest. Nothing has to invalidate
 //! the cache, whichever program changes the shards. A query that cannot be answered
-//! here returns `None`, and the caller asks `ShardTree` instead.
+//! here returns `None`, and the caller asks the `ShardTree` on the database. That
+//! includes every query while `commitment_tree_cap` holds an imported root.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
 
-use incrementalmerkletree::{Address, Hashable, MerklePath, Position};
+use incrementalmerkletree::{Address, MerklePath, Position};
 use orchard::{tree::MerkleHashOrchard, NOTE_COMMITMENT_TREE_DEPTH};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use shardtree::{LocatedPrunableTree, LocatedTree, Node, PrunableTree, Tree};
+use shardtree::{
+    store::{memory::MemoryShardStore, Checkpoint, ShardStore},
+    PrunableTree, RetentionFlags, ShardTree, Tree,
+};
 
 use super::{
-    sql_helpers::{sql_get_cap, sql_get_checkpoint_at_depth, sql_last_shard},
-    tree_serialization::deserialize_tree,
+    sql_helpers::{sql_get_cap, sql_get_checkpoint_at_depth, sql_get_shard, sql_last_shard},
     SqliteShardStore, SqliteShardStoreError, SHARD_HEIGHT,
 };
 use crate::commitment_frontier::merkle_hash_from_bytes;
@@ -24,23 +27,32 @@ const DEPTH: u8 = NOTE_COMMITMENT_TREE_DEPTH as u8;
 /// Change the version when the shard encoding or the tree hash changes.
 const DIGEST_KEY: &[u8; 32] = b"grovedb/commitment-tree/roots/v1";
 
+/// Debug builds check every answer in trees of up to this many notes.
+#[cfg(debug_assertions)]
+const MAX_CHECKED_NOTES: u64 = 2048;
+
 type Cap = PrunableTree<MerkleHashOrchard>;
 type Digest = [u8; 32];
+type MemoryStore = MemoryShardStore<MerkleHashOrchard, u32>;
+type MemoryTree = ShardTree<MemoryStore, DEPTH, SHARD_HEIGHT>;
 
 struct Roots {
     tip: Position,
-    cap: Cap,
-    /// Digests of the shards up to `tip`, with the bytes of those to be read.
-    shards: HashMap<i64, (Digest, Vec<u8>)>,
+    /// One checkpoint at `tip`, and the shards whose root is not cached or that
+    /// the query looks inside.
+    store: MemoryStore,
+    digests: HashMap<i64, Digest>,
     cached: HashMap<i64, (Digest, Option<MerkleHashOrchard>)>,
     fresh: Vec<(i64, Digest, MerkleHashOrchard)>,
+    /// The same snapshot with every shard and without cached roots.
+    #[cfg(debug_assertions)]
+    uncached: MemoryStore,
 }
 
 impl SqliteShardStore {
     pub(crate) fn cached_root(&self) -> Option<MerkleHashOrchard> {
-        self.query_roots(None, None, |roots| {
-            let cap = roots.cap.clone();
-            Some(roots.root(root_address(), &cap)?.0)
+        self.query_roots(None, None, |tree| {
+            tree.root_at_checkpoint_depth(Some(0)).ok()?
         })
     }
 
@@ -49,21 +61,28 @@ impl SqliteShardStore {
         position: Position,
         checkpoint_depth: usize,
     ) -> Option<MerklePath<MerkleHashOrchard, DEPTH>> {
-        self.query_roots(Some(checkpoint_depth), Some(position), |roots| {
-            MerklePath::from_parts(roots.witness(position)?, position).ok()
+        self.query_roots(Some(checkpoint_depth), Some(position), |tree| {
+            tree.witness_at_checkpoint_depth(position, 0).ok()?
         })
     }
 
-    fn query_roots<T>(
+    fn query_roots<T: PartialEq + Debug>(
         &self,
         checkpoint_depth: Option<usize>,
         position: Option<Position>,
-        query: impl FnOnce(&mut Roots) -> Option<T>,
+        query: impl Fn(&MemoryTree) -> Option<T>,
     ) -> Option<T> {
         let mut roots = self
             .with_conn(|conn| load(conn, checkpoint_depth, position))
             .ok()??;
-        let result = query(&mut roots);
+        let (cap, _) = roots.cap(Address::from_parts(DEPTH.into(), 0))?;
+        let Ok(()) = roots.store.put_cap(cap);
+        let result = query(&ShardTree::new(roots.store, 1));
+        #[cfg(debug_assertions)]
+        if result.is_some() && u64::from(roots.tip) < MAX_CHECKED_NOTES {
+            let uncached = query(&ShardTree::new(roots.uncached, 1));
+            assert_eq!(result, uncached, "cached roots changed the answer");
+        }
         if !roots.fresh.is_empty() {
             let _ = self.with_conn(|conn| publish(conn, &roots.fresh));
         }
@@ -77,76 +96,42 @@ impl Roots {
         root.filter(|root| *stored == seal(digest, root))
     }
 
-    fn shard(&self, addr: Address) -> Option<LocatedPrunableTree<MerkleHashOrchard>> {
-        let tree = deserialize_tree(&self.shards.get(&(addr.index() as i64))?.1, &mut 0).ok()?;
-        LocatedTree::from_parts(addr, tree).ok()
-    }
-
-    /// The root of `addr` as of `tip`. The digest is present only if the root
-    /// depends on nothing but complete shards, so not on an imported cap.
-    fn root(&mut self, addr: Address, cap: &Cap) -> Option<(MerkleHashOrchard, Option<Digest>)> {
-        if addr.position_range_start() > self.tip {
-            return Some((MerkleHashOrchard::empty_root(addr.level()), None));
+    /// The roots of `addr` and of the subtrees below it, down to the shards. A
+    /// subtree has a root and a digest if all its shards are complete.
+    fn cap(&mut self, addr: Address) -> Option<(Cap, Option<Digest>)> {
+        let first_shard = Address::above_position(SHARD_HEIGHT.into(), addr.position_range_start());
+        if first_shard.max_position() > self.tip {
+            return Some((Tree::empty(), None));
         }
-        let complete = addr.max_position() <= self.tip;
-        if let Some(root) = cap.node_value().filter(|_| complete) {
-            return Some((*root, None));
-        }
-        let (digest, children) = if addr.level() == SHARD_HEIGHT.into() {
-            let (digest, _) = self.shards.get(&(addr.index() as i64))?;
-            (complete.then_some(*digest), None)
+        let (digest, tree) = if addr == first_shard {
+            let Ok(shard) = self.store.get_shard(addr);
+            let digest = self.digests.get(&(addr.index() as i64))?;
+            (Some(*digest), shard?.take_root())
         } else {
-            let [(l_addr, l_cap), (r_addr, r_cap)] = children(addr, cap)?;
-            let (left, l_digest) = self.root(l_addr, &l_cap)?;
-            let (right, r_digest) = self.root(r_addr, &r_cap)?;
+            let (l_addr, r_addr) = addr.children()?;
+            let (left, l_digest) = self.cap(l_addr)?;
+            let (right, r_digest) = self.cap(r_addr)?;
             let digest = l_digest.zip(r_digest).map(|(l, r)| digest_pair(&l, &r));
-            (digest, Some((left, right)))
+            (digest, Tree::parent(None, left, right))
         };
-        if let Some(root) = digest.and_then(|d| self.known(node(addr), &d)) {
-            return Some((root, digest));
-        }
-        let root = match children {
-            Some((left, right)) => MerkleHashOrchard::combine(addr.level() - 1, &left, &right),
-            None => self.shard(addr)?.root_hash(self.tip + 1).ok()?,
+        let Some(digest) = digest else {
+            return Some((tree, None));
         };
-        if let Some(digest) = digest {
-            self.fresh.push((node(addr), digest, root));
-        }
-        Some((root, digest))
+        let root = match self.known(node(addr), &digest) {
+            Some(root) => root,
+            None => {
+                let root = tree.root_hash(addr, addr.position_range_end()).ok()?;
+                self.fresh.push((node(addr), digest, root));
+                root
+            }
+        };
+        let tree = if addr == first_shard {
+            Tree::leaf((root, RetentionFlags::EPHEMERAL))
+        } else {
+            tree.reannotate_root(Some(Arc::new(root)))
+        };
+        Some((tree, Some(digest)))
     }
-
-    fn witness(&mut self, position: Position) -> Option<Vec<MerkleHashOrchard>> {
-        let shard = self.shard(Address::above_position(SHARD_HEIGHT.into(), position))?;
-        let mut path = shard.witness(position, self.tip + 1).ok()?;
-
-        let mut siblings = Vec::new();
-        let (mut addr, mut cap) = (root_address(), self.cap.clone());
-        while addr.level() > SHARD_HEIGHT.into() {
-            let [left, right] = children(addr, &cap)?;
-            let (next, sibling) = if position < right.0.position_range_start() {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            siblings.push(self.root(sibling.0, &sibling.1)?.0);
-            (addr, cap) = next;
-        }
-        path.extend(siblings.into_iter().rev());
-        Some(path)
-    }
-}
-
-fn root_address() -> Address {
-    Address::from_parts(DEPTH.into(), 0)
-}
-
-fn children(addr: Address, cap: &Cap) -> Option<[(Address, Cap); 2]> {
-    let (l_addr, r_addr) = addr.children()?;
-    let (left, right) = match &**cap {
-        Node::Parent { left, right, .. } => (left.as_ref().clone(), right.as_ref().clone()),
-        _ => (Tree::empty(), Tree::empty()),
-    };
-    Some([(l_addr, left), (r_addr, right)])
 }
 
 /// In-order number of a subtree. It does not change when the tree grows, and
@@ -187,15 +172,20 @@ fn load(
     let Some(tip) = tip.filter(|tip| position.is_none_or(|p| p <= *tip)) else {
         return Ok(None);
     };
+    if !sql_get_cap(conn)?.is_empty() {
+        return Ok(None);
+    }
     let shard_index = |p: Position| (u64::from(p) >> SHARD_HEIGHT) as i64;
     let last = shard_index(tip);
-    let target = position.map(shard_index);
+    let target = shard_index(position.unwrap_or(tip));
     let mut roots = Roots {
         tip,
-        cap: sql_get_cap(conn)?,
-        shards: HashMap::new(),
+        store: store_at(tip),
+        digests: HashMap::new(),
         cached: read_cache(conn, 2 * last).unwrap_or_default(),
         fresh: Vec::new(),
+        #[cfg(debug_assertions)]
+        uncached: store_at(tip),
     };
     let mut stmt = conn.prepare(
         "SELECT shard_index, shard_data FROM commitment_tree_shards WHERE shard_index <= ?1",
@@ -203,14 +193,26 @@ fn load(
     let mut rows = stmt.query([last])?;
     while let Some(row) = rows.next()? {
         let index = row.get(0)?;
-        let data = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-        let digest = digest(data);
-        let needed =
-            index == last || Some(index) == target || roots.known(2 * index, &digest).is_none();
-        let data = if needed { data.to_vec() } else { Vec::new() };
-        roots.shards.insert(index, (digest, data));
+        let digest = digest(row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?);
+        roots.digests.insert(index, digest);
+        let addr = Address::from_parts(SHARD_HEIGHT.into(), index as u64);
+        if index == last || index == target || roots.known(node(addr), &digest).is_none() {
+            let shard = sql_get_shard(conn, addr)?;
+            shard.map(|shard| roots.store.put_shard(shard));
+        }
+        #[cfg(debug_assertions)]
+        if u64::from(tip) < MAX_CHECKED_NOTES {
+            let shard = sql_get_shard(conn, addr)?;
+            shard.map(|shard| roots.uncached.put_shard(shard));
+        }
     }
     Ok(Some(roots))
+}
+
+fn store_at(tip: Position) -> MemoryStore {
+    let mut store = MemoryStore::empty();
+    let Ok(()) = store.add_checkpoint(0, Checkpoint::at_position(tip));
+    store
 }
 
 fn read_cache(

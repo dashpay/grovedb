@@ -9,14 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use incrementalmerkletree::{frontier::Frontier, Address, Marking, Position, Retention};
-use orchard::tree::MerkleHashOrchard;
+use incrementalmerkletree::{frontier::Frontier, Marking, Position, Retention};
+use orchard::tree::{MerkleHashOrchard, MerklePath};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
     Connection, OpenFlags,
 };
-use shardtree::{store::ShardStore, ShardTree};
+use shardtree::{store::ShardStore, ShardTree, Tree};
 
 use super::{ClientPersistentCommitmentTree, SqliteShardStore, SHARD_HEIGHT};
 use crate::test_utils::test_leaf;
@@ -93,6 +93,26 @@ impl Wallet {
         let expected = self.plain.root_at_checkpoint_depth(None).unwrap().unwrap();
         assert_eq!(store.cached_root(), Some(expected));
         assert_eq!(self.tree.anchor().unwrap(), expected.into());
+    }
+
+    fn check_not_cached(&self) {
+        let store = self.plain.store();
+        assert_eq!(store.cached_root(), None);
+        assert_eq!(store.cached_witness(Position::from(0), 0), None);
+        let expected = self.plain.root_at_checkpoint_depth(None).unwrap().unwrap();
+        assert_eq!(self.tree.anchor().unwrap(), expected.into());
+        let tip = self.plain.max_leaf_position(Some(0)).unwrap().unwrap();
+        for position in [Position::from(0), tip] {
+            let expected = self.plain.witness_at_checkpoint_depth(position, 0);
+            let path = self.tree.witness(position, 0);
+            assert_eq!(
+                path.ok().flatten().map(|p| p.auth_path()),
+                expected
+                    .ok()
+                    .flatten()
+                    .map(|p| MerklePath::from(p).auth_path())
+            );
+        }
     }
 }
 
@@ -235,43 +255,35 @@ fn sync_past_100_checkpoints_hashes_only_changed_shards() {
 }
 
 #[test]
-fn roots_over_an_imported_cap_are_not_cached() {
-    let import = |first_leaf: u64| {
-        let mut wallet = Wallet::in_memory(10);
-        let mut frontier = Frontier::<MerkleHashOrchard, 32>::empty();
-        // The frontier keeps shard 5 and the roots of 0..64 and 64..80.
-        for i in (first_leaf..first_leaf + 80).chain(80..96) {
-            frontier.append(MerkleHashOrchard::from_bytes(&test_leaf(i)).unwrap());
-        }
-        let checkpoint = Retention::Checkpoint {
-            id: 1,
-            marking: Marking::None,
-        };
-        wallet.plain.insert_frontier(frontier, checkpoint).unwrap();
-        wallet
+fn an_imported_cap_is_left_to_the_uncached_tree() {
+    let mut wallet = Wallet::in_memory(10);
+    let mut frontier = Frontier::<MerkleHashOrchard, 32>::empty();
+    for i in 0..96 {
+        frontier.append(MerkleHashOrchard::from_bytes(&test_leaf(i)).unwrap());
+    }
+    let checkpoint = Retention::Checkpoint {
+        id: 1,
+        marking: Marking::None,
     };
-    let mut wallet = import(0);
+    wallet.plain.insert_frontier(frontier, checkpoint).unwrap();
     let cap = wallet.plain.store().get_cap().unwrap();
     assert!(!cap.is_empty());
     wallet.append(96..150);
     wallet.tree.checkpoint(2).unwrap();
-    wallet.check();
-    // Shards 5 to 8, and the pair of 6 and 7.
-    assert_eq!(
-        wallet.cache().into_keys().collect::<Vec<_>>(),
-        [10, 12, 13, 14, 16]
-    );
+    wallet.check_not_cached();
+    assert!(wallet.cache().is_empty());
     assert_eq!(wallet.plain.store().get_cap().unwrap(), cap);
-
-    let other = import(5000).plain.store().get_cap().unwrap();
-    assert_ne!(other, cap);
-    wallet.plain.store_mut().put_cap(other).unwrap();
-    wallet.check();
-
-    wallet.plain.store_mut().put_cap(cap).unwrap();
     assert!(wallet.plain.truncate_to_checkpoint(&1).unwrap());
+    wallet.check_not_cached();
+
+    // The same after the shards have cached roots.
+    let mut wallet = Wallet::in_memory(10);
+    wallet.append(0..96);
+    wallet.tree.checkpoint(1).unwrap();
     wallet.check();
-    wallet.append(2000..2050);
+    wallet.plain.store_mut().put_cap(cap).unwrap();
+    wallet.check_not_cached();
+    wallet.plain.store_mut().put_cap(Tree::empty()).unwrap();
     wallet.check();
 }
 
@@ -290,18 +302,11 @@ fn checkpoints_inside_and_on_the_edge_of_a_shard() {
         wallet.cache().into_keys().last()
     };
     assert_eq!(shallow(0, 10), None);
-    assert_eq!(shallow(0, 7), None);
+    assert_eq!(shallow(0, 7), Some(0));
     // The checkpoint after leaf 47 covers shards 0 to 2, and not the later ones.
     assert_eq!(shallow(0, 3), Some(4));
     wallet.check();
     assert_eq!(wallet.cache().into_keys().last(), Some(14));
-
-    // A root in the cap may cover leaves that an older checkpoint does not.
-    let second_half = Address::from_parts(6.into(), 1);
-    let end = Position::from(130);
-    wallet.plain.root_caching(second_half, end).unwrap();
-    assert!(!wallet.plain.store().get_cap().unwrap().is_empty());
-    wallet.check();
 }
 
 fn file(path: &Path) -> Connection {
