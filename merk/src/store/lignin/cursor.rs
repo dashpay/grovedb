@@ -71,7 +71,7 @@ impl std::fmt::Debug for LigninCursor<'_> {
 /// The record Merk encodes of `node`. A node with a stale hash has none:
 /// the bytes its cell stores there are no hash, and a record would give
 /// them out as one (`node-store.md`, "Hashes").
-fn record(mut node: StoredNode) -> Result<Vec<u8>, Error> {
+pub(super) fn record(mut node: StoredNode) -> Result<Vec<u8>, Error> {
     // A flat record of a tree that keeps its data so is shown as it is
     // stored.
     if let Some(record) = node.record.take() {

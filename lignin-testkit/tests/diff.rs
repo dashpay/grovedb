@@ -4089,3 +4089,244 @@ fn a_case_that_keeps_the_contract_of_a_put_leaves_out_a_put_over_a_tree_that_hol
         assert_eq!(divergence.family, Some(Family::WrittenOver), "{number}");
     }
 }
+
+/// A tree that holds a tree is removed by a batch's plain delete, and a
+/// band of an axis of another tree, which has one entry, is then read in
+/// descending order with its end past the last record of the axis. The
+/// read seeks to the end of the band and steps back, and lands on the
+/// last record only where a record follows the subtree of the axis in
+/// the order of the prefixes, which are hashes of the paths. RocksDB
+/// still holds the record of the removed tree and LigninDB does not, and
+/// no other record follows the subtree of the axis: so with the removed
+/// tree under a key whose prefix comes after that subtree, RocksDB
+/// answers the entry and LigninDB none, and under a key whose prefix
+/// comes before it both answer none. Everything before the read is the
+/// same on both, and so are the root hashes. The case reads inside its
+/// transaction, where there is no committed grove to prove and both
+/// engines refuse the proof alike; with a commit before the read the
+/// proof is made, and it is the same on both. The read is of no family,
+/// so the run ends there. With the tree left where it is, with the band
+/// read in ascending order, and with a band that ends below a second
+/// entry, the engines answer alike under every key.
+#[test]
+fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_differs_by_what_follows()
+{
+    use grovedb::{AxisQuery, Element, PathQuery};
+    use grovedb_merk::proofs::query::IndexAxis;
+    use grovedb_storage::prefix::{build_prefix, secondary_prefix_for};
+    use lignin_testkit::{
+        diff::{Case, Part},
+        workload::{op::IndexedTree, BatchOp, Op, Read, Write},
+    };
+
+    const ABOVE: &[u8] = b"removed-by-a-plain-delete";
+    const RANKED: &[u8] = b"wide-ranks";
+    const BOTH: &[u8] = b"by-both";
+    const ENTRY: &[u8] = &[112, 0, 0, 0, 11];
+    const SECOND: &[u8] = &[113, 0, 0, 0, 1];
+    // The key of the case that a run generated, and eight others.
+    const KEYS: [&[u8]; 9] = [
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ],
+        b"n1",
+        b"n2",
+        b"n3",
+        b"n4",
+        b"n5",
+        b"n6",
+        b"n7",
+        b"n8",
+    ];
+    const LO: i128 = -660_793;
+    const HI: i128 = 739_396;
+
+    let flags = || Some(vec![0, 0, 4]);
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let tree_at_the_root = |key: &[u8]| {
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: key.to_vec(),
+            element: Element::empty_tree(),
+        })
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: Element| BatchOp::InsertOrReplace {
+        path: path(at),
+        key: key.to_vec(),
+        element,
+    };
+    let entry = |key: &[u8]| {
+        Op::Write(Write::IndexedInsert {
+            path: path(&[RANKED, BOTH]),
+            key: key.to_vec(),
+            element: Element::empty_count_sum_tree(),
+            tree: IndexedTree::CountSum,
+        })
+    };
+    // The read of a band, after a commit or inside the transaction.
+    let band = |committed: bool, descending: bool| {
+        let band = AxisQuery::bounded(IndexAxis::Sum, LO, HI, 5, descending);
+        let read = Op::Read(Read::PathQuery {
+            query: Box::new(PathQuery::new_axis(path(&[RANKED, BOTH]), band)),
+            proven: true,
+        });
+        match committed {
+            true => vec![Op::Commit, read],
+            false => vec![read],
+        }
+    };
+    // The operations before the read: with `removed`, the seven of the
+    // case but for its read; without, the tree stays.
+    let before_the_read = |key: &[u8], removed: bool| {
+        let axes = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
+        let element = Element::empty_provable_count_provable_sum_indexed_tree(
+            axes.map(|axis| (axis.tag(), None)).to_vec(),
+        )
+        .expect("the axes in their order");
+        let mut ops = vec![
+            tree_at_the_root(ABOVE),
+            Op::FlagsBatch(vec![
+                put(&[ABOVE], key, Element::empty_tree_with_flags(flags())),
+                put(
+                    &[ABOVE, key],
+                    &[1],
+                    Element::empty_sum_tree_with_flags(flags()),
+                ),
+            ]),
+        ];
+        if removed {
+            ops.push(Op::FlagsBatch(vec![BatchOp::Delete {
+                path: path(&[ABOVE]),
+                key: key.to_vec(),
+            }]));
+        }
+        ops.extend([
+            tree_at_the_root(RANKED),
+            Op::Batch(vec![BatchOp::InsertOnly {
+                path: path(&[RANKED]),
+                key: BOTH.to_vec(),
+                element,
+            }]),
+            entry(ENTRY),
+        ]);
+        ops
+    };
+
+    // The subtree of the axis is the last on the line that holds a record
+    // on both engines, whatever the key of the removed tree.
+    let prefix = |segments: &[&[u8]]| build_prefix(segments.into()).value;
+    let ranked = prefix(&[RANKED, BOTH]);
+    let of_the_axis = secondary_prefix_for(&ranked, IndexAxis::Sum.tag()).value;
+    let holding = [
+        prefix(&[]),
+        prefix(&[ABOVE]),
+        prefix(&[RANKED]),
+        ranked,
+        secondary_prefix_for(&ranked, IndexAxis::Count.tag()).value,
+        secondary_prefix_for(&ranked, IndexAxis::Avg.tag()).value,
+    ];
+    assert!(holding.iter().all(|other| *other < of_the_axis));
+
+    let entries = |lines: &[String]| {
+        lines
+            .iter()
+            .find(|line| line.starts_with("entries "))
+            .cloned()
+    };
+    let unproven = |lines: &[String]| lines.iter().any(|line| line.starts_with("prove-failed"));
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate().skip(3) {
+        let number = number + 1;
+        let mut differ = 0;
+        for (key, committed) in KEYS.into_iter().flat_map(|key| [(key, false), (key, true)]) {
+            let follows = prefix(&[ABOVE, key]) > of_the_axis;
+            let what = format!("the key {key:?}, committed {committed}, grove version {number}");
+            let alike = |ops: Vec<Op>, state: &str| {
+                let run = ran(&Case::of(59, grove_version, ops));
+                let report = run
+                    .divergence
+                    .as_ref()
+                    .map(|divergence| &divergence.candidate);
+                assert_eq!(report, None, "{what}, {state}");
+                assert!(run.failed_steps.is_empty(), "{what}, {state}");
+            };
+
+            // The tree left where it is: a record follows on both engines
+            // or on neither.
+            let mut ops = before_the_read(key, false);
+            ops.extend(band(committed, true));
+            alike(ops, "the tree stays");
+
+            let mut ops = before_the_read(key, true);
+            ops.extend(band(committed, false));
+            alike(ops, "the band in ascending order");
+
+            // A second entry of a greater sum than the band's end: the
+            // seek comes onto its record and asks nothing of the line.
+            let mut ops = before_the_read(key, true);
+            ops.extend([
+                entry(SECOND),
+                Op::Write(Write::Insert {
+                    path: path(&[RANKED, BOTH, SECOND]),
+                    key: b"x".to_vec(),
+                    element: Element::new_sum_item(1_000_000),
+                }),
+            ]);
+            ops.extend(band(committed, true));
+            alike(ops, "the band ends below an entry");
+
+            // The seven operations.
+            let mut ops = before_the_read(key, true);
+            ops.extend(band(committed, true));
+            if !follows {
+                alike(ops, "the removed tree comes before the axis");
+                continue;
+            }
+            differ += 1;
+            let case = Case::of(59, grove_version, ops);
+            let run = ran(&case);
+            let divergence = run.divergence.as_ref().expect(&what);
+            let report = divergence.report(&case, "RocksDB", "LigninDB").join("\n");
+            assert_eq!(divergence.step, case.ops.len() - 1, "{what}:\n{report}");
+            assert_eq!(divergence.family, None, "{what}:\n{report}");
+            assert!(
+                divergence.parts.contains(&Part::Result),
+                "{what}:\n{report}"
+            );
+            let not_of_the_read = [Part::RootHash, Part::Proof, Part::Error];
+            let other = divergence
+                .parts
+                .iter()
+                .find(|part| not_of_the_read.contains(part));
+            assert_eq!(other, None, "{what}:\n{report}");
+            assert_eq!(
+                entries(&divergence.reference).as_deref(),
+                Some("entries 1"),
+                "{what}:\n{report}"
+            );
+            assert_eq!(
+                entries(&divergence.candidate).as_deref(),
+                Some("entries 0"),
+                "{what}:\n{report}"
+            );
+            // The proof is of the committed grove.
+            assert_eq!(
+                unproven(&divergence.reference),
+                !committed,
+                "{what}:\n{report}"
+            );
+            assert_eq!(
+                unproven(&divergence.candidate),
+                !committed,
+                "{what}:\n{report}"
+            );
+            println!("{what}:\n{report}");
+        }
+        assert!(
+            0 < differ && differ < 2 * KEYS.len(),
+            "{differ} of {} differ, grove version {number}",
+            2 * KEYS.len()
+        );
+    }
+}

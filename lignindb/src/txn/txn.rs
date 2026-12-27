@@ -24,7 +24,7 @@ use super::{
     check::check,
     commits::Watch,
     error::{BatchError, TxnError, WholeFault},
-    frames::{stored_key, Awake, Frames, Parked, Unbound, Woken},
+    frames::{stored_key, Awake, Frames, LeftKeys, Parked, Unbound, Woken},
     key::{Column, KeySet, Subtree, Unit},
     load::{cover, is_load, spill, Loaded},
     opened::{Opened, WrittenBelow},
@@ -33,7 +33,7 @@ use super::{
     places::{Place, Places},
     reads::{Reads, Since},
     unlinked,
-    view::{ChildKeys, FlatKinds, NodeView, SubtreeView},
+    view::{ChildKeys, FlatKinds, Kinds, NodeRecord, NodeView, SubtreeView},
     write::{Applied, Batch, HostNode, Hosted, MerkWrite, Moving, SubtreeWrite, ValuePut},
     write_set::{EntryId, Mark, NodeValue, Own, OwnSubtree, Restated, Said, WriteSet},
 };
@@ -104,7 +104,7 @@ struct State<'s> {
     /// The tree types that keep flat records, as the batch that is being
     /// applied was given them ([`Scope::apply_by_kind`]), and `None`
     /// outside such a call.
-    kinds: Option<FlatKinds>,
+    kinds: Option<Kinds>,
     /// The version the write set's kept values are read at (WT3): pinned
     /// from the transaction's first write until the frames are made over
     /// another version, or until the transaction has its own copy of every
@@ -1813,7 +1813,7 @@ impl<'s> WriteTxn<'s> {
                 {
                     // The handles of the report are of the lease that the
                     // write was made under. It has ended where the write
-                    // may have left a cell out of the tree of its Merk,
+                    // may have left a node of its Merk with no link to it,
                     // and a keep by one of its handles names this write
                     // all the same: that lease is the one to date.
                     state.reads.note_frames(handle.lease(), op.at);
@@ -2106,6 +2106,111 @@ impl<'s> WriteTxn<'s> {
         refused
     }
 
+    /// Before a read of flat records of `unit` by `who`: of the record
+    /// under `key`, or with no key of all of them, as a cursor reads
+    /// them. A node that a change set of the transaction left with no
+    /// link to it is a flat record of its key from that write on
+    /// (`MerkWrite`, "Unlinked records"), and which nodes a change set
+    /// leaves is known where it is laid out on the transaction's pages.
+    /// So where `who` would be answered from the write set over the
+    /// committed state ([`Self::by_key`]), and a node can have been left
+    /// that the read would show:
+    ///
+    /// - the writes of a scope that keeps them in the write set are laid
+    ///   out first (LT4), as they are before the hashes of a Merk are
+    ///   made;
+    /// - a transaction that a commit has met is refused the read
+    ///   ([`BatchError::RecordsByKey`]), and one whose writes cannot be
+    ///   laid out is told the refusal of that layout.
+    ///
+    /// A node can have been left where a change set of the transaction
+    /// names the Merk of the unit's subtree and the committed tree of
+    /// that Merk holds a node: under `key`, with no write of the
+    /// transaction under it, or any node at all for a cursor. Every
+    /// other read is answered by key as ever: of a subtree that no change
+    /// set of the transaction names, under a key that the transaction
+    /// wrote, and under a key that the committed tree has no node under.
+    ///
+    /// The refusal is of this read alone. Nothing is written, claimed or
+    /// kept for it, and the same read is answered once the transaction
+    /// has its pages again. A reader of its pages is asked nothing here.
+    fn guard_records(
+        &self,
+        state: &mut State<'s>,
+        guard: &OperationGuard<'s>,
+        at: CommitVersion,
+        who: Who,
+        unit: Unit,
+        key: Option<&[u8]>,
+    ) -> Result<(), TxnError> {
+        if unit.column != Column::Data || !Self::by_key(state, who) || !state.set.wrote_nodes(unit)
+        {
+            return Ok(());
+        }
+        if key.is_some_and(|key| !matches!(state.set.own(unit, key), Own::Unwritten)) {
+            return Ok(());
+        }
+        let Some(root) = self.committed_root(state, guard, at, &unit.subtree)? else {
+            return Ok(());
+        };
+        if let Some(key) = key {
+            let lease = match state.committed {
+                Some((lease, version)) if version == at => lease,
+                _ => {
+                    let lease = Lease::take();
+                    state.committed = Some((lease, at));
+                    lease
+                }
+            };
+            let mut pages = (self.path).committed_pages(guard, at, lease, &mut state.buffers);
+            if find(&mut pages, Some(root), key)?.is_none() {
+                return Ok(());
+            }
+        }
+        if let Some(id) = who.id() {
+            self.lay(state, id)?;
+        }
+        if state.set.met() > 0 {
+            let subtree = unit.subtree;
+            return Err(BatchError::RecordsByKey { subtree }.into());
+        }
+        if state.frames.is_none() {
+            let refused = self.layout_refused(state, guard);
+            return Err(refused.unwrap_or(TxnError::Damaged(
+                "a transaction with writes has no frames, and no layout of them was refused",
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::guard_records`], for the read of a cursor of flat records,
+    /// which begins no operation. The cursor is held to the committed
+    /// tree of the version `at` that it reads under `guard`: its
+    /// committed side is pinned there (RD6), and a node of that tree is
+    /// what its read would leave out. A rollback, and a refusal that
+    /// stopped a batch on the pages, leave the transaction no pages until
+    /// its next operation makes them again of the writes that stand
+    /// (WT7). Where a change set of the transaction names the Merk of the
+    /// unit's subtree, the cursor's read makes them as an operation does,
+    /// so that it shows the records of the nodes which that change set
+    /// left.
+    fn guard_records_now(
+        &self,
+        state: &mut State<'s>,
+        (guard, at): (&OperationGuard<'s>, CommitVersion),
+        who: Who,
+        unit: Unit,
+        key: Option<&[u8]>,
+    ) -> Result<(), TxnError> {
+        if unit.column != Column::Data || state.set.is_empty() {
+            return Ok(());
+        }
+        if state.frames.is_none() && state.set.wrote_nodes(unit) {
+            self.begin(state, false)?;
+        }
+        self.guard_records(state, guard, at, who, unit, key)
+    }
+
     /// Refuses `batch`, which `who` writes, where `who` has no frames
     /// that show the transaction's moves ([`Self::by_key`]) and
     ///
@@ -2318,7 +2423,13 @@ impl<'s> WriteTxn<'s> {
             self.begin(state, false)?;
             self.refuse_moved(state, opened, guard, at, who, unit.subtree)?;
         }
+        self.guard_records_now(state, (guard, at), who, unit, Some(key))?;
         self.claim_read_now(state, who, unit)?;
+        // As a read by key: the record that the transaction's pages keep
+        // of a node which one of its writes left with no link to it.
+        if self.left_record(state, guard, unit, key, out)? {
+            return Ok(Ok(true));
+        }
         match state.set.own(unit, key) {
             Own::Put(value) => {
                 out.extend_from_slice(value);
@@ -2744,7 +2855,14 @@ impl<'s> WriteTxn<'s> {
         let state = &mut *state;
         let op = self.begin(state, false)?;
         self.guard_moved(state, &op, who, unit.subtree)?;
+        self.guard_records(state, &op.guard, op.at, who, unit, Some(key))?;
         self.claim_read(state, &op.guard, op.at, who, unit)?;
+        // A node that a write of the transaction left with no link to it
+        // is a record of its key in the transaction's pages. The write
+        // set has the node it wrote there before, or nothing.
+        if self.left_record(state, &op.guard, unit, key, out)? {
+            return Ok(true);
+        }
         match state.set.own(unit, key) {
             Own::Put(value) => {
                 out.extend_from_slice(value);
@@ -3274,7 +3392,8 @@ impl<'s> WriteTxn<'s> {
                         // hold an unlinked record.
                         let mut record = Vec::new();
                         if frames.unlinked(&self.path, &subtree, key, &mut record)? {
-                            break 'framed Some(record);
+                            let own = frames.left_own(&subtree, key);
+                            break 'framed Some((record, own));
                         }
                     }
                     found
@@ -3288,12 +3407,17 @@ impl<'s> WriteTxn<'s> {
             }
             return show_framed(&mut frames, at, read).map(Ok);
         };
-        if let Some(record) = record {
+        if let Some((record, left_own)) = record {
             // The frames are let go: what kind of tree the subtree is of
             // is asked of the state. A node that the transaction itself
-            // left unlinked is its node, under whatever tree.
+            // left unlinked is its node, under whatever tree: the record
+            // that its own write left in that form. A node that a write
+            // left with no link to it under a tree that keeps flat
+            // records is a flat record of that tree, also where the
+            // transaction wrote the node before.
             let own = state.set.own(Unit::data(subtree), key);
-            if !matches!(own, Own::Node(_)) && kind(self, state)? {
+            let its_node = left_own && matches!(own, Own::Node(_));
+            if !its_node && kind(self, state)? {
                 return Ok(Ok(read(Some(NodeView::flat(key, &record)))));
             }
             let node = unlinked::decode(key, &record)?;
@@ -3506,7 +3630,13 @@ impl<'s> WriteTxn<'s> {
                 Ok(shown) => return Ok(Ok(shown)),
                 Err(read) => read,
             };
-            let read = match state.set.own(unit, key) == Own::Unwritten {
+            // What the transaction holds under a key it wrote is its
+            // own, and so is a node that one of its writes left with no
+            // link to it: the frames keep that one as a record, where
+            // the cursor's version has a node of the tree.
+            let unwritten = state.set.own(unit, key) == Own::Unwritten
+                && !Self::left_out(state, &op, &subtree, key);
+            let read = match unwritten {
                 true => read,
                 false => {
                     let beside = Beside::Children(children);
@@ -3527,6 +3657,55 @@ impl<'s> WriteTxn<'s> {
             (Err(_), _) => state.unwatch(),
         }
         shown
+    }
+
+    /// Appends to `out` the record that the transaction's pages keep
+    /// under `key` in the data column of a subtree, of a node that a
+    /// write of the transaction left with no link to it
+    /// (`Awake::left_out`), and says whether they keep one: a reader of
+    /// flat records is shown it from that write on, as after the commit.
+    /// A newest write of the key that is not laid out is not in the
+    /// pages, and the write set answers for it. A transaction whose
+    /// pages left no node is answered without them.
+    fn left_record(
+        &self,
+        state: &mut State<'s>,
+        guard: &OperationGuard<'s>,
+        unit: Unit,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, TxnError> {
+        let leaves = (state.frames.as_ref()).is_some_and(|frames| frames.leaves());
+        if unit.column != Column::Data || !leaves {
+            return Ok(false);
+        }
+        // A flat record that the transaction put under the key, or its
+        // delete of one, stands in the place of the record of the node.
+        if matches!(state.set.own(unit, key), Own::Put(_) | Own::Deleted) {
+            return Ok(false);
+        }
+        if (state.set.newest(unit, key)).is_some_and(|newest| state.set.unlaid(newest)) {
+            return Ok(false);
+        }
+        let Some(mut frames) = Woken::wake(&mut state.frames, guard) else {
+            return Ok(false);
+        };
+        if !frames.left_out(&unit.subtree, key) {
+            return Ok(false);
+        }
+        frames.unlinked(&self.path, &unit.subtree, key, out)
+    }
+
+    /// Whether the frames keep, under `key` of `subtree`, the record of
+    /// a node that a write of the transaction left with no link to it
+    /// (`Awake::left_out`). A transaction whose frames left none is
+    /// answered without them.
+    fn left_out(state: &mut State<'s>, op: &Op<'s>, subtree: &Subtree, key: &[u8]) -> bool {
+        if !(state.frames.as_ref()).is_some_and(|frames| frames.leaves()) {
+            return false;
+        }
+        Woken::wake(&mut state.frames, &op.guard)
+            .is_some_and(|mut frames| frames.left_out(subtree, key))
     }
 
     /// A cursor found a node that has a handle in the read of its own
@@ -3725,16 +3904,31 @@ impl<'s> WriteTxn<'s> {
     }
 
     /// Whether the transaction's newest write of the record key hides or
-    /// replaces the committed record, and with what.
+    /// replaces the committed record, and with what: `read` is shown the
+    /// write set, and the keys of `unit` whose nodes the transaction's
+    /// writes left with no link, which its pages keep as records. A
+    /// cursor of flat records hands in the guard and the version it
+    /// reads (`records`), and is held to what a read of a flat record by
+    /// key is held to first ([`Self::guard_records_now`]).
     pub(crate) fn with_set<R>(
         &self,
         who: Who,
         unit: Unit,
-        read: impl FnOnce(&WriteSet) -> R,
+        records: Option<(&OperationGuard<'s>, CommitVersion)>,
+        read: impl FnOnce(&WriteSet, LeftKeys<'_>) -> R,
     ) -> Result<R, TxnError> {
         let mut state = self.lock();
-        self.claim_read_now(&mut state, who, unit)?;
-        Ok(read(&state.set))
+        let state = &mut *state;
+        if let Some(pinned) = records {
+            self.guard_records_now(state, pinned, who, unit, None)?;
+        }
+        self.claim_read_now(state, who, unit)?;
+        let state = &*state;
+        let left = match (unit.column, &state.frames) {
+            (Column::Data, Some(frames)) => frames.left_keys(),
+            _ => LeftKeys::none(),
+        };
+        Ok(read(&state.set, left))
     }
 
     /// Commits a transaction that has written nothing, and says whether it
@@ -3893,10 +4087,10 @@ impl<'s> WriteTxn<'s> {
     ///   ([`BatchError::HostAbsent`]): the Merk of its host is searched
     ///   for the host's key, and the commit is refused where no node is
     ///   found. The search is left out where the transaction's newest
-    ///   write under that key is a node which its frames did not keep as
-    ///   an unlinked record. A cell that the tree does not reach, and
-    ///   that the frames keep no unlinked record for, is not found out
-    ///   so (`MerkWrite`, "Only written nodes are looked at").
+    ///   write under that key is a node which its frames keep in its
+    ///   tree: one that they did not keep as an unlinked record, and
+    ///   that no later write left with no link to it (`MerkWrite`,
+    ///   "Unlinked records").
     /// - A subtree that the transaction cleared
     ///   ([`BatchError::ClearedAlone`]): where it is entered with no node
     ///   under an element, the commit is refused where the cell of the
@@ -4139,6 +4333,19 @@ macro_rules! reads {
         /// `out`, and says whether there is one: the transaction's own
         /// write if it has one that covers the key, and otherwise the
         /// record of the latest committed state (RD3).
+        ///
+        /// In a data column, a node that a change set of the transaction
+        /// left with no link to it is such a record of its key
+        /// (`MerkWrite`, "Unlinked records"), which the transaction's
+        /// pages show. Where the read would be answered by key, with no
+        /// pages, a change set of the transaction names the Merk of the
+        /// unit's subtree, and the committed tree of that Merk holds a
+        /// node under `key` that the transaction wrote nothing under, it
+        /// is refused: in a transaction that a commit has met with
+        /// [`BatchError::RecordsByKey`], a conflict, and where the writes
+        /// cannot be laid out with the refusal of that layout. The
+        /// refusal is of the read alone, and the read is answered once
+        /// the transaction has its pages again.
         pub fn get(&self, unit: Unit, key: &[u8], out: &mut Vec<u8>) -> Result<bool, TxnError> {
             self.txn().get_in(self.who(), unit, key, out)
         }
@@ -4304,7 +4511,12 @@ macro_rules! reads {
 
         /// A cursor over the flat records of `unit`, not positioned (RD6).
         /// Its committed side is the latest committed state of this
-        /// moment, which it keeps pinned.
+        /// moment, which it keeps pinned. A read of the value under its
+        /// key is refused by the rule of [`Self::get`], and a move of it
+        /// where the committed tree of the Merk holds any node: both by
+        /// the tree of the version it keeps pinned, where [`Self::get`]
+        /// asks the latest. Where a rollback left the transaction no
+        /// pages, its read makes them again as an operation does.
         pub fn cursor(&self, unit: Unit) -> $crate::txn::Cursor<'_, 's> {
             $crate::txn::Cursor::flat(self.txn(), self.who(), unit)
         }

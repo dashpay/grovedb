@@ -212,6 +212,35 @@ pub type FlatKinds = fn(&[u8]) -> bool;
 /// what is no tree.
 pub type Places = fn(&[u8]) -> usize;
 
+/// Makes the record that its caller's store keeps of a node, from the
+/// node as the transaction shows it: the bytes that an engine with one
+/// record for a key holds under the node's key. `None` for a node that
+/// has no such record.
+///
+/// A batch that is judged by tree types can be given one
+/// ([`Scope::apply_by_kind_keeping`](super::Scope::apply_by_kind_keeping)).
+/// Under a tree type that keeps flat records, a node that the batch
+/// leaves with no link to it is then kept as a flat record with these
+/// bytes ([`MerkWrite`](super::MerkWrite), "Unlinked records").
+pub type NodeRecord = for<'a, 'b> fn(&'a NodeView<'b>) -> Option<Vec<u8>>;
+
+/// What a batch that is judged by tree types was given.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Kinds {
+    /// Which tree types keep their data as flat records.
+    pub(crate) flat: FlatKinds,
+    /// The record of a node, for one that the batch leaves with no link
+    /// to it under such a tree type.
+    pub(crate) record: Option<NodeRecord>,
+}
+
+impl Kinds {
+    /// The tree types alone.
+    pub(crate) const fn of(flat: FlatKinds) -> Self {
+        Self { flat, record: None }
+    }
+}
+
 /// The hashes of what has none.
 static NO_HASH: Hash = [0; 32];
 

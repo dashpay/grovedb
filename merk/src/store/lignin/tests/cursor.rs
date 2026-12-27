@@ -22,6 +22,10 @@ pub(super) type RocksTransaction<'a> = <RocksDbStorage as Storage<'a>>::Transact
 #[derive(Clone, Debug)]
 pub(super) enum Act {
     Apply(Vec<(Vec<u8>, Op)>),
+    /// A batch of a Merk that is opened as empty over the store, which
+    /// holds the nodes of the Merk all the same: the Merk knows none of
+    /// them, and its commit states a root of its own.
+    AsEmpty(Vec<(Vec<u8>, Op)>),
     /// A proof, or a read that follows one (`proof.rs`).
     Prove(&'static GroveVersion, super::proof::Call),
     Aux(Vec<(Vec<u8>, Op, Option<KeyValueStorageCost>)>),
@@ -205,6 +209,14 @@ pub(super) fn act<'db, S: NodeStore<'db>>(
             let applied = merk.apply::<_, Vec<u8>>(batch, &[], None, version());
             format!("{:?}", applied.unwrap_add_cost(&mut cost))
         }
+        Act::AsEmpty(batch) => {
+            // The Merk forgets the tree it was opened on: it is as one
+            // that is opened with no root.
+            merk.tree.set(None);
+            merk.root_tree_key.set(None);
+            let applied = merk.apply::<_, Vec<u8>>(batch, &[], None, version());
+            format!("{:?}", applied.unwrap_add_cost(&mut cost))
+        }
         Act::Prove(grove_version, call) => {
             super::proof::answer(merk, call, grove_version, &mut cost)
         }
@@ -322,9 +334,17 @@ pub(super) struct Both<'a, 't, 's> {
     pub(super) rocks: &'a TempStorage,
     pub(super) rocks_transaction: &'a RocksTransaction<'a>,
     pub(super) writer: &'a LigninWriter<'t, 's>,
+    /// The prefix of the Merk's subtree, where it is not the Merk at the
+    /// root of the two stores.
+    pub(super) under: Option<Prefix>,
 }
 
 impl Both<'_, '_, '_> {
+    /// The subtree of the Merk on LigninDB.
+    fn subtree(&self) -> LigninSubtree {
+        self.under.map_or(ROOT, LigninSubtree::alone)
+    }
+
     /// A deferred context of the Merk on RocksDB, which stages in `batch`.
     pub(super) fn rocks_context<'b>(
         &'b self,
@@ -344,22 +364,27 @@ impl Both<'_, '_, '_> {
     /// the cost of the batch are the same on both, and are returned.
     pub(super) fn deferred(&self, calls: &[Act]) -> Vec<String> {
         let storage_batch = StorageBatch::new();
-        let context = self
-            .rocks
-            .get_transactional_storage_context(
+        let (rocks, transaction) = (self.rocks, self.rocks_transaction);
+        let context = match self.under {
+            None => rocks.get_transactional_storage_context(
                 SubtreePath::empty(),
                 Some(&storage_batch),
-                self.rocks_transaction,
-            )
-            .unwrap();
-        let mut expected = acts(context, self.tree_type, calls);
+                transaction,
+            ),
+            Some(prefix) => rocks.get_transactional_storage_context_by_subtree_prefix(
+                prefix,
+                Some(&storage_batch),
+                transaction,
+            ),
+        };
+        let mut expected = acts(context.unwrap(), self.tree_type, calls);
         let applied = self
             .rocks
             .commit_multi_context_batch(storage_batch, Some(self.rocks_transaction));
         expected.push((format!("{:?}", applied.value), applied.cost));
 
         let staged = LigninBatch::new();
-        let store = LigninNodeStore::deferred(self.writer, ROOT, Some(&staged));
+        let store = LigninNodeStore::deferred(self.writer, self.subtree(), Some(&staged));
         let mut found = acts(store, self.tree_type, calls);
         let applied = staged.apply(self.writer);
         found.push((format!("{:?}", applied.value.map(|_| ())), applied.cost));
@@ -376,12 +401,15 @@ impl Both<'_, '_, '_> {
 
     /// As [`Self::deferred`], on handles that write at once.
     pub(super) fn immediate(&self, calls: &[Act]) -> Vec<String> {
-        let context = self
-            .rocks
-            .get_immediate_storage_context(SubtreePath::empty(), self.rocks_transaction)
-            .unwrap();
-        let expected = acts(context, self.tree_type, calls);
-        let store = LigninNodeStore::immediate(self.writer, ROOT);
+        let (rocks, transaction) = (self.rocks, self.rocks_transaction);
+        let context = match self.under {
+            None => rocks.get_immediate_storage_context(SubtreePath::empty(), transaction),
+            Some(prefix) => {
+                rocks.get_immediate_storage_context_by_subtree_prefix(prefix, transaction)
+            }
+        };
+        let expected = acts(context.unwrap(), self.tree_type, calls);
+        let store = LigninNodeStore::immediate(self.writer, self.subtree());
         let found = acts(store, self.tree_type, calls);
         self.same(calls, found, expected)
     }
@@ -409,6 +437,55 @@ impl Both<'_, '_, '_> {
         }
         found.into_iter().map(|(answer, _)| answer).collect()
     }
+}
+
+/// Makes the calls of `stages` on one Merk of `tree_type` that both
+/// engines hold, each stage in a transaction of its own that is committed
+/// after it, and each of its lists of calls on a deferred handle of its
+/// own ([`Both::deferred`]): the answers and the costs are the same on
+/// both engines. The answers are returned, list by list. The database of
+/// LigninDB is checked when it is dropped here.
+///
+/// With `under`, the Merk is not the one at the root of the stores: it
+/// is under that prefix, which LigninDB enters as a tree of the type
+/// given with it before the first call.
+pub(super) fn in_transactions(
+    under: Option<(Prefix, TreeType)>,
+    tree_type: TreeType,
+    stages: &[Vec<Vec<Act>>],
+) -> Vec<Vec<Vec<String>>> {
+    let rocks = TempStorage::new();
+    let lignin = Lignin::with_stated_value_hashes();
+    let path = lignin.path();
+    let mut answers = Vec::new();
+    for (number, stage) in stages.iter().enumerate() {
+        let rocks_transaction = rocks.start_transaction();
+        let transaction = path.begin();
+        let writer = LigninWriter::new(transaction.scope().unwrap());
+        if let (0, Some((prefix, entered_as))) = (number, under) {
+            let handle = LigninNodeStore::immediate(&writer, LigninSubtree::alone(prefix));
+            handle.enter(entered_as).expect("the subtree is entered");
+        }
+        let both = Both {
+            tree_type,
+            rocks: &rocks,
+            rocks_transaction: &rocks_transaction,
+            writer: &writer,
+            under: under.map(|(prefix, _)| prefix),
+        };
+        answers.push(stage.iter().map(|calls| both.deferred(calls)).collect());
+        rocks
+            .commit_transaction(rocks_transaction)
+            .unwrap()
+            .expect("the transaction commits");
+        writer.into_scope().merge();
+        let committed = lignin.commit(&transaction);
+        assert!(
+            matches!(committed, Outcome::Committed(_) | Outcome::Empty),
+            "{tree_type:?}: {committed:?}"
+        );
+    }
+    answers
 }
 
 /// Runs `test` on a Merk of `tree_type` that both engines hold: random
@@ -443,6 +520,7 @@ pub(super) fn with_both(
         rocks: &rocks,
         rocks_transaction: &rocks_transaction,
         writer: &writer,
+        under: None,
     };
     for batch in &committed {
         both.deferred(std::slice::from_ref(batch));
@@ -463,6 +541,7 @@ pub(super) fn with_both(
         rocks: &rocks,
         rocks_transaction: &rocks_transaction,
         writer: &writer,
+        under: None,
     };
     for batch in &written {
         both.deferred(std::slice::from_ref(batch));

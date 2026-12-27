@@ -272,26 +272,65 @@ pub enum RootPut<'a> {
 /// - **Which written nodes the tree reaches** is found from the root the
 ///   change set states, through the links it states for the nodes it
 ///   writes and the links the cells have for all others. Under a root
-///   that is kept, a written node that has a cell is taken to stay in its
-///   tree, and a new node is in the tree where a written node of the tree
-///   links it.
-/// - **Only written nodes are looked at.** That is said of what a batch
-///   does to the cells of its Merk, and not of what a write reads: a
-///   write reads other cells to find the nodes that it names by their
-///   keys, and the cell that a link leads to for its key. A cell that
-///   the batch neither writes nor deletes, and that no node links any
-///   more, stays in its page with no link to it, and no record is kept
-///   for it. So does a written node with a cell that no node links any
-///   more under a root that is kept. A commit of a Merk that was made
-///   of the tree it is written to leaves neither: it states its root,
-///   and puts or deletes every node that leaves its tree. A write that
-///   may leave such a cell ends every node handle (PN8), those that it
-///   reports among them ([`Applied::nodes`]): the cell keeps its key in
-///   its page. Whether a write may is found from what it states and from
-///   the cells that it writes over or takes out, and no other cell is
-///   read for it: it is every write in which a cell loses the link that
-///   led to it, and is not taken out, is not the root, and is not linked
-///   again from the root by the nodes of the change set.
+///   that is kept, a written node that has a cell stays where the tree
+///   has it, unless the change set itself takes it out of the tree, by
+///   another node that it writes over a cell or by a key that it
+///   deletes. So where it writes more than one node over a cell, or
+///   deletes a key, the node that it writes over the root's cell is in
+///   the tree with every node that the stated links lead to from it,
+///   and the tree is asked by its key for any other node that has a
+///   cell: a key that the change set deletes is no node on the way. A
+///   new node is in the tree where a written node of the tree links it.
+/// - **A node that a change set leaves without a link is kept.** A cell
+///   that the batch neither writes nor deletes, and that no node of the
+///   tree links once the batch is applied, leaves its page with the
+///   batch and is kept as an unlinked record under its key, with its
+///   value, its hashes and its links: the node as its cell held it. So
+///   is every node below it that the tree does not reach. They are the
+///   root that a change set replaces by a root of its own, a child that
+///   a written node links no more, and what hung below a node that the
+///   batch deletes. No cell stays in a page with no link to it. A commit
+///   of a Merk that was made of the tree it is written to leaves none:
+///   it states its root, and puts or deletes every node that leaves its
+///   tree. A writer that holds a Merk as one with no node, over a
+///   subtree that holds nodes of it, leaves the root at each commit. A
+///   node that is left is held to what a written node that the tree does
+///   not reach is held to: it names no Merk that it hosts
+///   ([`BatchError::HostUnlinked`](super::BatchError::HostUnlinked)), it
+///   leaves no hash to be made
+///   ([`BatchError::StaleUnlinked`](super::BatchError::StaleUnlinked)),
+///   and with its value it is no longer than the value of a flat record
+///   may be. A batch that leaves another is refused, and nothing of it
+///   stays: before a page is changed, or, where the batch also hands a
+///   Merk over whole, after that load is laid out, and the pages of the
+///   transaction are then made again of its writes without the batch
+///   (WT3). A node that is left is not the transaction's own: a
+///   later write that keeps its value is refused as over a committed
+///   unlinked record
+///   ([`BatchError::NoValue`](super::BatchError::NoValue)).
+/// - **Under a tree type that keeps flat records, a node that is left is
+///   kept as the record its store makes of it**, where the batch is
+///   given how
+///   ([`Scope::apply_by_kind_keeping`](super::Scope::apply_by_kind_keeping),
+///   [`NodeRecord`](super::NodeRecord)): a flat record of the subtree
+///   under the node's key, beside its nodes (ST1), which is the record
+///   that an engine with one record for a key holds there. It is read as
+///   the flat records of such a tree are, with its bytes. A batch that
+///   is given no way to make the record keeps the node as an unlinked
+///   record, as it is kept under every other tree type.
+/// - **Only written nodes are looked at to find such a batch.** That is
+///   said of what is read to notice it, and not of what a write reads
+///   otherwise: a write reads other cells to find the nodes that it
+///   names by their keys, and the cell that a link leads to for its
+///   key. Whether a batch may leave a node is found from what it states
+///   and from the cells that it writes over or takes out, and no other
+///   cell is read for it: it is every write in which a cell loses the
+///   link that led to it, and is not taken out, is not the root, and is
+///   not linked again from the root by the nodes of the change set. Only
+///   such a write reads on: the cells that the lost links led to and
+///   what is below them, each once, for the record it is kept as. It
+///   ends every node handle (PN8), those that it reports among them
+///   ([`Applied::nodes`]).
 /// - **A key has one record.** A node that is linked under a key takes the
 ///   place of an unlinked record there. A delete of the key takes
 ///   whichever is there, and so does a drop or a clear of the subtree.
@@ -320,7 +359,10 @@ pub enum RootPut<'a> {
 ///   under a cursor over the Merk, in key order among the nodes. A read
 ///   that finds it in the pages, the transaction's or the committed ones,
 ///   shows it as an unlinked record
-///   ([`NodeView::is_unlinked`](super::NodeView::is_unlinked)).
+///   ([`NodeView::is_unlinked`](super::NodeView::is_unlinked)). The
+///   transaction that leaves a node reads the record from that write on,
+///   by its key and under a cursor, as a node's read and as a read of
+///   flat records, though its write set names nothing under the key.
 /// - **Whether the tree reaches a node is found when its batch is laid
 ///   out on the transaction's pages.** A batch that the transaction keeps
 ///   in its write set by key (one of a scope beside another scope, and
@@ -1107,12 +1149,12 @@ impl Batch<'_> {
 /// ([`NodePut::at`]). The first kind is the transaction's own node as the
 /// write left it, and a later keep of that node can name it. The report
 /// is empty while the transaction serves its records by key (WT7b): they
-/// have no cells then. The handles of a write that may leave a cell out
-/// of the tree of its Merk have ended when the write returns
+/// have no cells then. The handles of a write that may leave a node of
+/// its Merk with no link to it have ended when the write returns
 /// ([`MerkWrite`], "Only written nodes are looked at"): none is followed,
-/// and a node is asked for by its key, which finds none where the write
-/// left the node out of its tree. A keep that names one of them as its
-/// read names the write all the same ([`NodePut::at`]).
+/// and a node is asked for by its key, which finds the record where the
+/// write left the node. A keep that names one of them as its read names
+/// the write all the same ([`NodePut::at`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     /// The handles of the written nodes, in the order of the batch: the

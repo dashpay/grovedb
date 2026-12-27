@@ -3,7 +3,8 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::Bound,
 };
 
 use lignin_format::{
@@ -42,9 +43,9 @@ use super::{
     path::{FlatWriter, Idle, WritePath, IDLE},
     places::{Place, Places},
     unlinked,
-    view::FlatKinds,
+    view::{Kinds, NodeRecord, NodeView},
     write::{
-        Applied, Batch, Entering, HostNode, HostPut, Hosted, LinkPut, MerkWrite, Moving,
+        Applied, Batch, Entering, HostNode, HostPut, Hosted, LinkPut, MerkWrite, Moving, NodePut,
         RecordWrite, RootPut, SubtreeWrite, ValuePut,
     },
     write_set::{Again, WriteSet},
@@ -136,6 +137,8 @@ pub(crate) mod probe {
         static PANIC: Cell<bool> = const { Cell::new(false) };
         static TAKEN: Cell<u64> = const { Cell::new(0) };
         static CHAINED: Cell<u64> = const { Cell::new(0) };
+        static ASKED: Cell<u64> = const { Cell::new(0) };
+        static LEFT_KEYS: Cell<usize> = const { Cell::new(0) };
         static LOST: Cell<Lost> = const {
             Cell::new(Lost {
                 held: 0,
@@ -226,6 +229,32 @@ pub(crate) mod probe {
     /// such a cell.
     pub(crate) fn counts() -> (u64, u64) {
         (TAKEN.get(), CHAINED.get())
+    }
+
+    /// Counts one written node that its tree is asked for by the key
+    /// (`Awake::hangs`).
+    pub(super) fn asked() {
+        ASKED.set(ASKED.get() + 1);
+    }
+
+    /// How many written nodes this thread's writes asked their trees for
+    /// by the key since the count was last taken: a node over a cell
+    /// that the links which its change set states do not lead to.
+    pub(crate) fn take_asked() -> u64 {
+        ASKED.replace(0)
+    }
+
+    /// Says how many nodes that writes left with no link the frames keep
+    /// as records, once a batch is applied to them.
+    pub(super) fn left_keys_are(count: usize) {
+        LEFT_KEYS.set(count);
+    }
+
+    /// How many nodes that writes left with no link the frames of this
+    /// thread's transaction kept as records when the last batch was
+    /// applied to them (`Kept::left_out`).
+    pub(crate) fn left_keys() -> usize {
+        LEFT_KEYS.get()
     }
 }
 
@@ -362,7 +391,7 @@ pub(crate) struct Unbound<'s> {
     /// applied was given them, or `None` for a batch that was given
     /// nothing: whoever applies a batch says it before
     /// ([`Awake::apply`]).
-    pub(crate) kinds: Option<FlatKinds>,
+    pub(crate) kinds: Option<Kinds>,
     /// Whether the batch that was applied last was taken by the tree type
     /// of a subtree: the pages asked the tree type for a flat record or
     /// for a change set of it ([`Awake::apply`]). The write set is told of
@@ -434,6 +463,16 @@ struct Kept {
     /// until then. The keys of a Merk that is moved go with it to its
     /// new prefix.
     own: HashSet<Vec<u8>>,
+    /// The stored key of each node that a write applied to these frames
+    /// left with no link to it and kept as a record
+    /// ([`Awake::left_out`]), while that record stands: a node that is
+    /// linked or written under the key, a delete of the key and a flat
+    /// write under it take the key out. A reader of the transaction asks
+    /// the frames for such a key, which the write set does not name and
+    /// under which the committed state holds a node of the tree: a
+    /// cursor finds the keys in their order ([`LeftKeys`]). The keys
+    /// follow their subtree as those of `own` do.
+    left_out: BTreeSet<Vec<u8>>,
     /// What the commit holds to its host: the subtrees whose entries an
     /// enter if absent under an element made in these frames
     /// ([`Awake::unhosted`]), and those that a clear applied to them
@@ -615,6 +654,77 @@ impl<'a, 's: 'g, 'g> Woken<'a, 's, 'g> {
     }
 }
 
+/// The stored keys of the nodes that the writes applied to a set of
+/// frames left with no link to them, as a cursor of the transaction asks
+/// for them ([`Frames::left_keys`]): each is a record of its key in the
+/// transaction's view, which the write set does not name. There are none
+/// for a transaction with no frames, for frames that left no node, and
+/// in a column that holds no node.
+pub(crate) struct LeftKeys<'a>(Option<&'a BTreeSet<Vec<u8>>>);
+
+impl<'a> LeftKeys<'a> {
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    /// Whether the node under `key` of `subtree` is one of them.
+    pub(crate) fn holds(&self, subtree: &Subtree, key: &[u8]) -> bool {
+        self.0.is_some_and(|keys| {
+            let mut stored = Vec::new();
+            stored_key(&mut stored, subtree, key);
+            keys.contains(&stored)
+        })
+    }
+
+    /// The first of them under `subtree` whose key is within `bounds`,
+    /// from the low end, or from the high end with `back`.
+    pub(crate) fn first(
+        &self,
+        subtree: &Subtree,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        back: bool,
+    ) -> Option<&'a [u8]> {
+        let keys = self.0?;
+        let stored = |key: &[u8]| {
+            let mut stored = Vec::new();
+            stored_key(&mut stored, subtree, key);
+            stored
+        };
+        let low = match bounds.0 {
+            Bound::Included(key) => Bound::Included(stored(key)),
+            Bound::Excluded(key) => Bound::Excluded(stored(key)),
+            Bound::Unbounded => Bound::Included(stored(&[])),
+        };
+        let high = match bounds.1 {
+            Bound::Included(key) => Bound::Included(stored(key)),
+            Bound::Excluded(key) => Bound::Excluded(stored(key)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        // A set takes no range that ends before it begins.
+        let empty = match (&low, &high) {
+            (Bound::Included(low), Bound::Included(high)) => low > high,
+            (
+                Bound::Included(low) | Bound::Excluded(low),
+                Bound::Included(high) | Bound::Excluded(high),
+            ) => low >= high,
+            _ => false,
+        };
+        if empty {
+            return None;
+        }
+        // The keys of one subtree stand together, in the order of their
+        // keys.
+        let under = |key: &&Vec<u8>| key.starts_with(subtree.as_bytes());
+        let mut range = keys.range::<Vec<u8>, _>((low, high));
+        let found = match (back, bounds.1) {
+            (false, _) => range.next().filter(under),
+            (true, Bound::Unbounded) => range.take_while(under).last(),
+            (true, _) => range.next_back().filter(under),
+        };
+        found.map(|key| &key[Subtree::LEN..])
+    }
+}
+
 impl<'s: 'g, 'g> std::ops::Deref for Woken<'_, 's, 'g> {
     type Target = Awake<'s, 'g>;
 
@@ -742,6 +852,14 @@ struct UnlinkedWrites {
     /// of the record the transaction left under its key, by the node's
     /// place among the nodes of the batch.
     relinked: HashMap<usize, Vec<u8>>,
+    /// The records of the nodes that the batch neither writes nor
+    /// deletes and leaves with no link to them, by stored key
+    /// ([`Awake::left_cells`]). No write of the transaction stated their
+    /// values, so they are not among the records it keeps the value of.
+    left: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The subtrees in which such a node is kept as a flat record of a
+    /// tree that keeps flat records, by the tree type of the subtree.
+    left_by_kind: Vec<Subtree>,
 }
 
 impl Subtrees {
@@ -757,8 +875,8 @@ impl Subtrees {
 
     /// Whether the batch ends every node handle that was read before it:
     /// it drops, clears or moves a Merk, whose cells stay in their pages
-    /// (PN8). A batch that may leave a cell out of the tree of its Merk
-    /// ends them too, and the handles that it reports with them, which
+    /// (PN8). A batch that may leave a node of its Merk with no link to
+    /// it ends them too, and the handles that it reports with them, which
     /// is found where its names are resolved ([`Awake::leaves_a_cell`]).
     fn ends_handles(&self) -> bool {
         !self.leaving.is_empty() || self.rekey.is_some()
@@ -1022,6 +1140,7 @@ struct Resolved<'a> {
 }
 
 /// What one Merk of a batch is given to [`Awake::leaves_a_cell`] with.
+#[derive(Clone, Copy)]
 struct MerkLinks<'r, 'a> {
     /// The nodes of the tree write so far. Those of the Merk are the last
     /// of them, from `first` on.
@@ -1046,9 +1165,14 @@ struct ResolvedBatch<'a> {
     removed: Vec<CellAddress>,
     root_writes: Vec<Option<RootWrite>>,
     root_targets: Vec<Option<Target>>,
-    /// Whether the batch may leave a cell out of the tree of its Merk and
-    /// in its page ([`Awake::leaves_a_cell`]).
+    /// Whether the batch may leave a node of its Merk with no link to it
+    /// ([`Awake::leaves_a_cell`]).
     cuts_off: bool,
+    /// The cells that the batch leaves out of the trees of its Merks and
+    /// does not take out itself ([`Awake::left_cells`]), each with the
+    /// place of its Merk among the Merks of the batch. They are among
+    /// `removed`: the write takes them out, and each is kept as a record.
+    left: Vec<(usize, CellAddress)>,
 }
 
 impl<'s: 'g, 'g, G: lignin_tree::OperationGuard> Frames<'s, 'g, G> {
@@ -1092,6 +1216,19 @@ impl<'s: 'g, 'g, G: lignin_tree::OperationGuard> Frames<'s, 'g, G> {
                 node.ok().flatten()
             });
         }
+    }
+
+    /// Whether a write that was applied to these frames left a node with
+    /// no link to it, which they keep as a record ([`Awake::left_out`]).
+    pub(crate) fn leaves(&self) -> bool {
+        !self.held.kept.left_out.is_empty()
+    }
+
+    /// The keys of those nodes, for a cursor of the transaction: none
+    /// where the frames left no node.
+    pub(crate) fn left_keys(&self) -> LeftKeys<'_> {
+        let left = &self.held.kept.left_out;
+        LeftKeys((!left.is_empty()).then_some(left))
     }
 
     /// The same frames, with all they hold, bound to `guard`.
@@ -1151,6 +1288,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             empty: Vec::new(),
             unlinked: HashMap::new(),
             own: HashSet::new(),
+            left_out: BTreeSet::new(),
             if_absent: HashSet::new(),
             cleared: HashSet::new(),
             left: Vec::new(),
@@ -1239,10 +1377,10 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
     ///
     /// `wrote` says whether the newest write of the transaction under a
     /// key of the data column of a subtree is a node. The search is left
-    /// out for a host of which it says so, unless these frames kept that
-    /// node as an unlinked record. A cell that the tree does not reach,
-    /// and that these frames keep no unlinked record for, is not told
-    /// from one in the tree so.
+    /// out for a host of which it says so: that node is in its tree,
+    /// unless these frames keep it as a record, as a node that its tree
+    /// did not reach or as one that a later write left with no link to
+    /// it. For those the search is made, and finds no node.
     pub(crate) fn unhosted(
         &mut self,
         wrote: impl Fn(&Subtree, &[u8]) -> bool,
@@ -1258,7 +1396,11 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             };
             let above = Subtree::new(*host.parent);
             stored_key(&mut self.held.kept.key, &above, host.key);
-            if wrote(&above, host.key) && !self.held.kept.own.contains(&self.held.kept.key) {
+            // The kept records are asked only of a host whose node the
+            // transaction wrote: any other is searched for.
+            let kept = &self.held.kept;
+            let a_record = || kept.own.contains(&kept.key) || kept.left_out.contains(&kept.key);
+            if wrote(&above, host.key) && !a_record() {
                 continue;
             }
             let root = self.root(&above)?;
@@ -1841,10 +1983,10 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             }
         });
         if let Some(tree_type) = stated {
-            return Ok(kinds(tree_type));
+            return Ok((kinds.flat)(tree_type));
         }
         let entry = self.directory.open(&*self.flat, subtree.as_bytes())?;
-        Ok(entry.is_some_and(|entry| kinds(entry.tree_type())))
+        Ok(entry.is_some_and(|entry| (kinds.flat)(entry.tree_type())))
     }
 
     /// Checks that `record`, a flat record of the data column of a
@@ -2016,6 +2158,27 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         }
         let data = &path.keyspaces.data;
         Ok(unlinked::get(data, &*self.flat, subtree, key, out)?)
+    }
+
+    /// Whether the record under `key` of `subtree` is one that a write
+    /// which was applied to these frames left there as an unlinked
+    /// record: a node that the transaction wrote and its tree did not
+    /// reach, in the form of such a record. It is not for a node that a
+    /// write left with no link to it, which the transaction did not
+    /// state, whatever form that one is kept in.
+    pub(crate) fn left_own(&mut self, subtree: &Subtree, key: &[u8]) -> bool {
+        stored_key(&mut self.held.kept.key, subtree, key);
+        self.held.kept.own.contains(&self.held.kept.key)
+    }
+
+    /// Whether a write that was applied to these frames left the node
+    /// under `key` of `subtree` with no link to it and kept it as a
+    /// record, and the record stands. Its bytes are read as those of any
+    /// record of the data column that a Merk does not link
+    /// ([`Self::unlinked`]).
+    pub(crate) fn left_out(&mut self, subtree: &Subtree, key: &[u8]) -> bool {
+        stored_key(&mut self.held.kept.key, subtree, key);
+        self.held.kept.left_out.contains(&self.held.kept.key)
     }
 
     /// The value of the unlinked record under `key` of `subtree`, if a
@@ -2226,9 +2389,16 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 self.held.kept.unlinked.remove(subtree);
             }
         }
-        for (key, record) in &unlinked.kept {
+        for (key, record) in unlinked.kept.iter().chain(&unlinked.left) {
             let kept = data.put(&mut *self.flat, key, record);
             kept.map_err(Refused::dirty)?;
+        }
+        // A node that was left with no link under a tree type that keeps
+        // flat records is a flat record beside the nodes of its subtree:
+        // the pages took it by the tree type.
+        for subtree in &unlinked.left_by_kind {
+            self.held.kept.recorded.insert(*subtree);
+            self.both = true;
         }
         for write in batch.subtrees {
             match write {
@@ -2256,6 +2426,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             // so does what is known of what it wrote there.
             let prefix = write.subtree();
             (self.held.kept.own).retain(|key| !key.starts_with(prefix.as_bytes()));
+            (self.held.kept.left_out).retain(|key| !key.starts_with(prefix.as_bytes()));
             self.held.kept.noded.remove(&prefix);
             self.held.kept.recorded.remove(&prefix);
         }
@@ -2322,15 +2493,17 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 .collect();
             let mut gone: HashSet<&[u8]> = plan.left().iter().map(|left| &left[..]).collect();
             gone.extend(moved.iter().map(|(_, to)| &to.as_bytes()[..]));
-            let own = std::mem::take(&mut self.held.kept.own);
-            let rekeyed = own.into_iter().filter_map(|key| {
+            let rekey = |key: Vec<u8>| -> Option<Vec<u8>> {
                 let (prefix, rest) = key.split_at(Subtree::LEN.min(key.len()));
                 if let Some(to) = goes.get(prefix) {
                     return Some([&to.as_bytes()[..], rest].concat());
                 }
                 (!gone.contains(prefix)).then_some(key)
-            });
-            self.held.kept.own = rekeyed.collect();
+            };
+            let own = std::mem::take(&mut self.held.kept.own);
+            self.held.kept.own = own.into_iter().filter_map(&rekey).collect();
+            let left = std::mem::take(&mut self.held.kept.left_out);
+            self.held.kept.left_out = left.into_iter().filter_map(&rekey).collect();
         }
         // An entry that the batch made is no cleared one, and is held
         // to its host where an enter if absent under an element made it.
@@ -2349,8 +2522,15 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         }
         for (_, key) in &unlinked.taken {
             self.held.kept.own.remove(key);
+            self.held.kept.left_out.remove(key);
+        }
+        // A node that the transaction writes and that its tree does not
+        // reach is its own node under the key, whatever stood there.
+        for (key, _) in &unlinked.kept {
+            self.held.kept.left_out.remove(key);
         }
         (self.held.kept.own).extend(unlinked.kept.into_iter().map(|(key, _)| key));
+        (self.held.kept.left_out).extend(unlinked.left.into_iter().map(|(key, _)| key));
         // A change set that writes no node and removes none says nothing
         // of what the subtree holds.
         let written = |merk: &&MerkWrite<'_>| !merk.nodes.is_empty() || !merk.removed.is_empty();
@@ -2381,11 +2561,19 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                         *holds = true;
                     }
                     stored_key(&mut self.held.kept.key, &subtree, key);
+                    if record.unit().column == Column::Data {
+                        // A flat record takes the place of one that a
+                        // write left of a node.
+                        self.held.kept.left_out.remove(&self.held.kept.key);
+                    }
                     tree.put(&mut *self.flat, &self.held.kept.key, value)
                 }
                 RecordWrite::Delete { key, .. } => {
                     forget(&mut self.held.kept.unlinked);
                     stored_key(&mut self.held.kept.key, &subtree, key);
+                    if record.unit().column == Column::Data {
+                        self.held.kept.left_out.remove(&self.held.kept.key);
+                    }
                     tree.delete(&mut *self.flat, &self.held.kept.key)
                         .map(|_| ())
                 }
@@ -2405,6 +2593,8 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             };
             done.map_err(Refused::dirty)?;
         }
+        #[cfg(all(test, not(loom)))]
+        probe::left_keys_are(self.held.kept.left_out.len());
         self.ask_below_again(&view);
         Ok(applied)
     }
@@ -2612,6 +2802,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             root_writes,
             root_targets,
             cuts_off,
+            left,
         } = match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -2623,6 +2814,45 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 });
             }
         };
+        // The nodes that the batch leaves with no link to them, as the
+        // records they are kept as: their cells are read here, before
+        // the write takes them out.
+        let mut left_records = Vec::with_capacity(left.len());
+        let mut left_in: Vec<Subtree> = Vec::new();
+        let mut left_by_kind: Vec<Subtree> = Vec::new();
+        for (merk, cell) in left {
+            let subtree = merks[merk].subtree;
+            // Under a tree type that keeps flat records the node is kept
+            // as the record its store makes of it, where the batch was
+            // given how.
+            let by = match self.kinds.and_then(|kinds| kinds.record) {
+                Some(_) if left_by_kind.contains(&subtree) => Ok(true),
+                Some(_) if left_in.contains(&subtree) => Ok(false),
+                Some(_) => self.keeps_flat(batch, &subtree),
+                None => Ok(false),
+            };
+            let record = by.and_then(|by| {
+                if by && !left_by_kind.contains(&subtree) {
+                    left_by_kind.push(subtree);
+                }
+                let by = self.kinds.and_then(|kinds| kinds.record).filter(|_| by);
+                self.left_record(&subtree, cell, by)
+            });
+            match record {
+                Ok(record) => left_records.push(record),
+                Err(error) => {
+                    self.forget(&held);
+                    self.tree.set_lease(lease);
+                    return Err(Refused {
+                        dirty: laden,
+                        ..Refused::clean(error)
+                    });
+                }
+            }
+            if !left_in.contains(&subtree) {
+                left_in.push(subtree);
+            }
+        }
         // The nodes of the tree write: those the trees reach, but for the
         // nodes of the loads, which are in their pages.
         let linked = || {
@@ -2909,15 +3139,13 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 self.seen.forget(&subtree, key);
             }
         }
-        // A cell that the write left out of the tree of its Merk is in
-        // its page still, with its key. A handle to it would be followed,
-        // as one into a Merk that left would, and a later write could
-        // link it again where a search from the root does not find it.
-        // So every node handle ends here (PN8): those that were read
-        // before the write, what the frames kept of where they saw their
-        // nodes, and the handles that this write reports, which can be
-        // of nodes that it wrote into a branch it cut off. They are of
-        // the lease that ends, and the next read is made under a new one.
+        // Every node handle ends where the write may have left a node
+        // with no link to it (PN8): those that were read before the
+        // write, what the frames kept of where they saw their nodes,
+        // and the handles that this write reports. The cells of the
+        // nodes that it left have left their pages, and their slots can
+        // be given to other cells. The handles are of the lease that
+        // ends, and the next read is made under a new one.
         if cuts_off {
             #[cfg(all(test, not(loom)))]
             probe::lost(|lost| lost.left_out += 1);
@@ -2932,6 +3160,14 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             load: load.map(|(counters, _)| counters),
             least_filled: load.and_then(|(_, least_filled)| least_filled),
         };
+        let mut loose = loose;
+        loose.left = left_records;
+        for subtree in left_in {
+            if !loose.holding.contains(&subtree) {
+                loose.holding.push(subtree);
+            }
+        }
+        loose.left_by_kind = left_by_kind;
         Ok((applied, loose))
     }
 
@@ -3245,7 +3481,14 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
     /// - a node with a cell can hang below a node the batch does not
     ///   write, so the tree is asked for it by its key ([`Self::hangs`]);
     /// - under a root that is kept, a node with a cell stays where the
-    ///   tree has it;
+    ///   tree has it, unless the change set takes it out of the tree
+    ///   itself: by another node that it writes over a cell, or by a key
+    ///   that it deletes. A change set that writes one node over a cell
+    ///   and deletes no key cannot. In any other, the node that is
+    ///   written over the root's cell is in the tree, and so is every
+    ///   node that the stated links lead to from it; a node with a cell
+    ///   that they do not lead to is asked for by its key
+    ///   ([`Self::hangs`]);
     /// - a node with no cell that no reached node links is in no tree.
     fn reach(&mut self, view: &Subtrees, resolver: &Resolver<'_>) -> Result<Reach, TxnError> {
         let mut ats = Vec::new();
@@ -3284,9 +3527,22 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             let (ats, linked) = (&ats[offset..], &mut linked[offset..]);
             let index = |key: &[u8]| resolver.local(merk, key);
             let mut ahead: Vec<usize> = match write.root {
-                RootPut::Keep => (0..nodes.len())
-                    .filter(|node| ats[*node].is_some())
-                    .collect(),
+                RootPut::Keep => {
+                    let mut with_cells = (0..nodes.len()).filter(|node| ats[*node].is_some());
+                    match (with_cells.next(), with_cells.next()) {
+                        // One node over a cell, and no key deleted:
+                        // nothing takes that cell out of the tree.
+                        (Some(only), None) if write.removed.is_empty() => vec![only],
+                        // The node over the root's cell is in the tree,
+                        // and so is what it links.
+                        _ => {
+                            let root = resolver.roots[merk];
+                            let over =
+                                root.and_then(|root| ats.iter().position(|at| *at == Some(root)));
+                            over.into_iter().collect()
+                        }
+                    }
+                }
                 RootPut::Set(None) => Vec::new(),
                 RootPut::Set(Some(root)) => index(root).into_iter().collect(),
             };
@@ -3305,9 +3561,11 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                 }
             };
             spread(&mut ahead, linked);
-            if linked.iter().all(|linked| *linked) || !matches!(write.root, RootPut::Set(Some(_))) {
+            if linked.iter().all(|linked| *linked) || matches!(write.root, RootPut::Set(None)) {
                 continue;
             }
+            // A node over a cell that those links do not come to can hang
+            // below a cell that the change set does not write.
             let cells: HashMap<CellAddress, usize> = (ats.iter().enumerate())
                 .filter_map(|(node, at)| Some(((*at)?, node)))
                 .collect();
@@ -3326,9 +3584,11 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
 
     /// Whether the tree of the Merk `merk` holds a node under `key` once
     /// the batch is applied: asked by the key, from the root the change
-    /// set states, through the links the batch states for the nodes it
-    /// writes and the links the cells have for all others. `cells` has the
-    /// written nodes of the Merk by their cells.
+    /// set states or keeps, through the links the batch states for the
+    /// nodes it writes and the links the cells have for all others. A
+    /// cell whose key the change set deletes is no node of that tree,
+    /// and nothing hangs below it. `cells` has the written nodes of the
+    /// Merk by their cells.
     fn hangs(
         &mut self,
         resolver: &Resolver<'_>,
@@ -3341,16 +3601,20 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             Written(usize),
             Cell(CellAddress),
         }
+        #[cfg(all(test, not(loom)))]
+        probe::asked();
         let write = &resolver.merks[merk];
-        let RootPut::Set(Some(root)) = write.root else {
-            return Ok(false);
-        };
         let before = resolver.roots[merk];
         let named = |tree: &mut TreePages<'_>, key: &[u8]| match resolver.local(merk, key) {
             Some(node) => Ok::<_, TxnError>(Some(At::Written(node))),
             None => Ok(find(tree, before, key)?.map(At::Cell)),
         };
-        let mut at = named(&mut self.tree, root)?;
+        let mut at = match write.root {
+            RootPut::Set(Some(root)) => named(&mut self.tree, root)?,
+            RootPut::Keep => before.map(At::Cell),
+            RootPut::Set(None) => return Ok(false),
+        };
+        let removed = write.removed;
         for _ in 0..MAX_DEPTH {
             let node = match at {
                 None => return Ok(false),
@@ -3360,16 +3624,22 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                     None => {
                         let step = self.tree.page(cell.page(), |page| {
                             let node = page.node(cell.slot())?;
+                            // A cell that the change set takes out is no
+                            // node of the tree, and leads to none.
+                            if removed.contains(&node.key()) {
+                                return Some(Err(()));
+                            }
                             let side = match key.cmp(node.key()) {
-                                Ordering::Equal => return Some(None),
+                                Ordering::Equal => return Some(Ok(None)),
                                 Ordering::Less => Side::Left,
                                 Ordering::Greater => Side::Right,
                             };
-                            Some(Some(node.link(side).map(|link| link.child)))
+                            Some(Ok(Some(node.link(side).map(|link| link.child))))
                         })?;
                         match step.ok_or(NodeError::NoNode { address: cell })? {
-                            None => return Ok(true),
-                            Some(child) => at = child.map(At::Cell),
+                            Err(()) => return Ok(false),
+                            Ok(None) => return Ok(true),
+                            Ok(Some(child)) => at = child.map(At::Cell),
                         }
                         continue;
                     }
@@ -3539,6 +3809,7 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
         let mut linked_before = Vec::with_capacity(reach.linked.len());
         let mut below_removed = Vec::new();
         let mut cuts_off = false;
+        let mut left = Vec::new();
         for (merk, write) in merks.iter().enumerate() {
             let subtree = write.subtree;
             let offset = resolver.offsets[merk];
@@ -3646,15 +3917,21 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
                     removed.push(at);
                 }
             }
-            if !cuts_off {
-                cuts_off = Self::leaves_a_cell(MerkLinks {
-                    nodes: &nodes,
-                    first: begun.0,
-                    before: &linked_before[begun.0..],
-                    below_removed: &below_removed[begun.1..],
-                    removed: &removed[begun.2..],
-                    root: (resolver.roots[merk], root_targets[merk]),
-                });
+            let links = MerkLinks {
+                nodes: &nodes,
+                first: begun.0,
+                before: &linked_before[begun.0..],
+                below_removed: &below_removed[begun.1..],
+                removed: &removed[begun.2..],
+                root: (resolver.roots[merk], root_targets[merk]),
+            };
+            if Self::leaves_a_cell(links) {
+                cuts_off = true;
+                // The cells that are out of the tree go with the ones the
+                // batch takes out, and are kept as records.
+                let out = self.left_cells(links)?;
+                left.extend(out.iter().map(|cell| (merk, *cell)));
+                removed.extend(out);
             }
         }
         // The root of a Merk that no node of the batch hosts is named by a
@@ -3675,14 +3952,172 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
             root_writes,
             root_targets,
             cuts_off,
+            left,
         })
     }
 
-    /// Whether a batch may leave a cell of one Merk in its page and out of
-    /// the tree of that Merk ([`MerkWrite`](super::MerkWrite), "Only
-    /// written nodes are looked at"): whether a cell of the Merk loses
-    /// the link that led to it, and nothing that the batch states shows
-    /// the cell to be gone from its page or in the tree still.
+    /// The cells of one Merk that a batch leaves out of the tree of the
+    /// Merk and does not take out: for a batch of which
+    /// [`Self::leaves_a_cell`] says that it may leave one.
+    ///
+    /// A cell of the tree has one link that leads to it: its parent's, or
+    /// the root of its Merk. So a cell that lost that link is in the tree
+    /// still only where the batch names it again: as the root, or by a
+    /// link of a node that it writes into the tree, which are the nodes
+    /// of the tree write. Every other one is out of the tree, and so is
+    /// what its own links lead to, but for the cells that the batch names
+    /// so and those that it takes out. One cell is read for each cell
+    /// that is found out of the tree, for what it links.
+    fn left_cells(&mut self, by: MerkLinks<'_, '_>) -> Result<Vec<CellAddress>, TxnError> {
+        let MerkLinks {
+            nodes,
+            first,
+            before,
+            below_removed,
+            removed,
+            root,
+        } = by;
+        let own = &nodes[first..];
+        let cell = |target: &Target, was: Option<CellAddress>| match target {
+            Target::At(at) => Some(*at),
+            Target::Node(node) => nodes[*node].at,
+            Target::Kept => was,
+        };
+        let root_now = root.1.as_ref().and_then(|now| cell(now, root.0));
+        // What the batch takes out, the root, and the cells that the
+        // nodes of the tree write have and link.
+        let mut held: HashSet<CellAddress> = removed.iter().copied().collect();
+        held.extend(root_now);
+        let mut lost: Vec<CellAddress> = below_removed.iter().flatten().copied().collect();
+        for (node, before) in own.iter().zip(before) {
+            held.extend(node.at);
+            for (was, now) in before.iter().zip([&node.left, &node.right]) {
+                let now = now.as_ref().and_then(|link| cell(&link.child, *was));
+                held.extend(now);
+                lost.extend(was.filter(|was| now != Some(*was)));
+            }
+        }
+        lost.extend(root.0.filter(|was| root_now != Some(*was)));
+        let mut left = Vec::new();
+        while let Some(cell) = lost.pop() {
+            if !held.insert(cell) {
+                continue;
+            }
+            left.push(cell);
+            lost.extend(linked_children(&mut self.tree, cell)?.into_iter().flatten());
+        }
+        Ok(left)
+    }
+
+    /// The record that a cell which a batch leaves out of the tree of
+    /// its Merk is kept as, with its stored key: the node as its cell
+    /// has it, in the form of an unlinked record ([`unlinked`]). It is
+    /// read before the write takes the cell out.
+    ///
+    /// Such a node is held to what a written node that its tree does not
+    /// reach is held to ([`MerkWrite`], "Unlinked records"): it hosts no
+    /// Merk, it leaves no hash to be made, and with its value it is no
+    /// longer than the value of a flat record may be.
+    ///
+    /// With `by`, the record is of a subtree whose tree type keeps flat
+    /// records, and it is the record that `by` makes of the node: a flat
+    /// record beside the nodes of the subtree, which every read shows
+    /// with its bytes (ST1). Where `by` makes none, the record is the
+    /// unlinked one.
+    fn left_record(
+        &mut self,
+        subtree: &Subtree,
+        address: CellAddress,
+        by: Option<NodeRecord>,
+    ) -> Result<(Vec<u8>, Vec<u8>), TxnError> {
+        /// A link of the cell, with the cell of the child for its key.
+        struct Link {
+            child: CellAddress,
+            hash: lignin_format::tree_page::Hash,
+            heights: (u8, u8),
+            aggregate: Vec<u8>,
+            key: Vec<u8>,
+        }
+        let read = self.tree.page(address.page(), |page| {
+            let node = page.node(address.slot())?;
+            let link = |side: Side| {
+                node.link(side).map(|link| Link {
+                    child: link.child,
+                    hash: *link.hash,
+                    heights: link.heights,
+                    aggregate: link.aggregate.to_vec(),
+                    key: Vec::new(),
+                })
+            };
+            Some((
+                node.key().to_vec(),
+                node.feature().to_vec(),
+                *node.value_hash(),
+                *node.kv_hash(),
+                [link(Side::Left), link(Side::Right)],
+                node.hosted_roots().count(),
+            ))
+        })?;
+        let (key, feature, value_hash, kv_hash, mut links, hosts) =
+            read.ok_or(NodeError::NoNode { address })?;
+        // A record hosts nothing, and nobody makes a hash of one.
+        if hosts != 0 {
+            return Err(BatchError::HostUnlinked { subtree: *subtree }.into());
+        }
+        if !self.held.lent.hashes.stale(address).is_empty() {
+            return Err(BatchError::StaleUnlinked { subtree: *subtree }.into());
+        }
+        for link in links.iter_mut().flatten() {
+            let child = link.child;
+            let named = self.tree.page(child.page(), |page| {
+                Some(page.node(child.slot())?.key().to_vec())
+            })?;
+            link.key = named.ok_or(NodeError::NoNode { address: child })?;
+        }
+        let value = self.cell_value(address)?;
+        fn put(link: &Option<Link>) -> Option<LinkPut<'_>> {
+            link.as_ref().map(|link| LinkPut {
+                key: &link.key,
+                hash: &link.hash,
+                heights: link.heights,
+                aggregate: &link.aggregate,
+            })
+        }
+        let node = NodePut {
+            key: &key,
+            feature: &feature,
+            value_hash: &value_hash,
+            kv_hash: &kv_hash,
+            left: put(&links[0]),
+            right: put(&links[1]),
+            hosted: Hosted::Set(&[]),
+            value: ValuePut::Value(&value),
+            stale: Stale::NONE,
+            at: None,
+        };
+        unlinked::check(&node)?;
+        unlinked::room(&node, value.len())?;
+        let mut bytes = Vec::new();
+        unlinked::encode(&mut bytes, &node, &value)?;
+        if let Some(by) = by {
+            let shown = NodeView::unlinked(unlinked::decode(&key, &bytes)?);
+            if let Some(record) = by(&shown) {
+                if record.len() > lignin_format::value_log::MAX_VALUE_LEN {
+                    return Err(BatchError::ValueTooLong { len: value.len() }.into());
+                }
+                bytes = record;
+            }
+        }
+        let mut stored = Vec::with_capacity(Subtree::LEN + key.len());
+        stored_key(&mut stored, subtree, &key);
+        Ok((stored, bytes))
+    }
+
+    /// Whether a batch may leave a node of one Merk with no link to it
+    /// ([`MerkWrite`](super::MerkWrite), "Only written nodes are looked
+    /// at"): whether a cell of the Merk loses the link that led to it,
+    /// and nothing that the batch states shows the cell to be gone from
+    /// its page or in the tree still.
     ///
     /// Only a cell that loses the link which led to it can be left out,
     /// or a cell below one: a child that the cell of a written node
@@ -3700,8 +4135,9 @@ impl<'s: 'g, 'g> Awake<'s, 'g> {
     /// the batch writes over or takes out, for what that cell linked.
     ///
     /// For any other cell that lost its link the answer is yes, and
-    /// nothing more is asked: the cell may be in the tree all the same,
-    /// below a cell that the batch does not write.
+    /// nothing more is asked here: the cell may be in the tree all the
+    /// same, below a cell that the batch does not write. Which cells the
+    /// batch leaves is then found from the pages ([`Self::left_cells`]).
     fn leaves_a_cell(by: MerkLinks<'_, '_>) -> bool {
         let MerkLinks {
             nodes,

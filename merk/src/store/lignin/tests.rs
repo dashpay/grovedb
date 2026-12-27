@@ -1241,10 +1241,10 @@ fn a_node_written_outside_a_commit_leaves_the_root_where_it_is() {
     writer.into_scope().merge();
 
     // On a deferred handle the write is staged like any other. A node that
-    // is written alone cannot take a child out of a tree: the cell of the
-    // child stays, and the node above states the hash and the heights of
-    // what was there. So this write is made in a scope of its own, which
-    // is rolled back.
+    // is written alone does not remove a child that it links no more: the
+    // child is left with no link and kept as a record of its key, and the
+    // node above states the hash and the heights of what was there. So
+    // this write is made in a scope of its own, which is rolled back.
     let writer = LigninWriter::new(transaction.scope().unwrap());
     let staged = LigninBatch::new();
     let deferred = LigninNodeStore::deferred(&writer, ROOT, Some(&staged));

@@ -823,7 +823,7 @@ impl<'s> WriteTxn<'s> {
             };
             debug_assert!(check(&batch, false).is_ok(), "nodes that are there");
             (state.set).add(&batch, op.at, &[false], &[], &[], &[], &[]);
-            state.set.tell_kinds(Some(every_kind));
+            state.set.tell_kinds(Some(Kinds::of(every_kind)));
             if let Some(id) = who.id() {
                 state.set.tag_last(id, true);
             }

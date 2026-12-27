@@ -98,6 +98,16 @@ fn read(tx: &Tx<'_>, name: u8, key: &[u8]) -> Option<(Vec<u8>, Option<NodeHandle
     (tx.txn.node(model::subtree(name), key, shown)).expect("a read")
 }
 
+/// Holds that `key` of the Merk 1 holds a record that no node of the
+/// tree is under, as `tx` reads it: the value that the model has for the
+/// key, and no handle.
+fn is_a_record(world: &World<'_>, tx: &Tx<'_>, key: &[u8]) {
+    let (value, handle) = read(tx, 1, key).expect("a record of the key");
+    let expected = items(world, tx, 1).get(key).cloned();
+    assert_eq!(Some(value), expected, "the value of {key:?}");
+    assert_eq!(handle, None, "{key:?} has no cell");
+}
+
 /// Reads the node under `key` by its key and checks it against the
 /// model. Returns how many searches the read made, and whether it was
 /// served by a place.
@@ -984,14 +994,19 @@ fn batch_of(merk: OwnedMerk) -> OwnedBatch {
 }
 
 /// A change set may write a node without one of its links and neither
-/// write nor remove the child: the branch below that link stays in its
-/// pages, out of the tree. Such a write ends the handles and the places
-/// of the lease before it, as one that drops a Merk does: the keys of the
-/// branch are searched for, and have no node. A change set that links
-/// the branch again is refused, since no search from the root finds the
-/// child, and every read stays what the search gives.
+/// write nor remove the child: no link leads to the branch below that
+/// link any more. Its nodes leave the tree, and each is kept as the
+/// record of its key that its cell held (`MerkWrite`, "Unlinked
+/// records"): the transaction reads every key as the model does, which
+/// keeps one record for a key, and a record has no handle. Such a write
+/// ends the handles and the places of the lease before it, as one that
+/// drops a Merk does. A change set that links the branch again without
+/// writing its node is refused, since a record is no node for a link to
+/// name, and every read stays what it was. One that writes the node of
+/// the branch with the link, and names the node below it, is refused for
+/// that node in the same way.
 #[test]
-fn a_write_that_cuts_a_branch_off_ends_the_places_of_its_lease() {
+fn a_write_that_cuts_a_branch_off_keeps_its_nodes_as_records() {
     with_a_branch(65, |world, tx, [top, branch, below]| {
         let lease = walked(world, tx, 1, &top).lease();
         let whole = record(world, tx, 1, &top);
@@ -1015,12 +1030,18 @@ fn a_write_that_cuts_a_branch_off_ends_the_places_of_its_lease() {
         assert_eq!(applied.nodes.len(), 1);
         assert_eq!(applied.nodes[0].lease(), lease);
 
+        // The branch is every node with a key before the root's.
+        let all = items(world, tx, 1);
+        let cut_off: Vec<&Vec<u8>> = all.keys().filter(|key| **key < top).collect();
+        assert!(cut_off.contains(&&branch) && cut_off.contains(&&below));
+        assert!(cut_off.len() > 2, "{}", cut_off.len());
         let placed = tx.txn.stats().places_followed;
-        for key in [&branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+        for key in &cut_off {
+            is_a_record(world, tx, key);
+            is_a_record(world, tx, key);
         }
         assert_eq!(tx.txn.stats().places_followed, placed);
+        world.check(tx);
 
         // The change set that makes the Merk what its items say again:
         // the root as it was, with its link to the branch.
@@ -1034,19 +1055,20 @@ fn a_write_that_cuts_a_branch_off_ends_the_places_of_its_lease() {
         let subtree = model::subtree(1);
         let again = world.apply(tx, &batch_of(merk));
         assert_eq!(refusal(again), BatchError::NoChild { subtree });
-        for key in [&branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+        for key in &cut_off {
+            is_a_record(world, tx, key);
         }
         assert!(read(tx, 1, &top).is_some());
+        world.check(tx);
     });
 }
 
 /// The same of a node that is removed while the nodes it linked are
 /// neither removed nor linked anew, and of a root that is set to none
-/// over cells that stay: the cells that are left out of the tree are
-/// shown to no read, also once the Merk has a root again.
+/// over the nodes of its tree: each node that is left with no link to
+/// it is a record of its key, also once the Merk has a root again.
 #[test]
-fn a_write_that_leaves_cells_below_a_removed_node_or_a_root_ends_the_places() {
+fn a_write_that_leaves_nodes_below_a_removed_node_or_a_root_keeps_them_as_records() {
     with_a_branch(66, |world, tx, [top, branch, below]| {
         let lease = walked(world, tx, 1, &top).lease();
         let cut = model::NodeRec {
@@ -1059,7 +1081,13 @@ fn a_write_that_leaves_cells_below_a_removed_node_or_a_root_ends_the_places() {
         (world.apply(tx, &batch_of(merk))).expect("the branch's node is removed");
         assert_ne!(walked(world, tx, 1, &top).lease(), lease);
         assert_eq!(read(tx, 1, &branch), None);
-        assert_eq!(read(tx, 1, &below), None);
+        let all = items(world, tx, 1);
+        let cut_off: Vec<&Vec<u8>> = all.keys().filter(|key| **key < top).collect();
+        assert!(cut_off.contains(&&below) && !cut_off.contains(&&branch));
+        for key in cut_off {
+            is_a_record(world, tx, key);
+        }
+        world.check(tx);
     });
 
     with_a_branch(67, |world, tx, [top, branch, below]| {
@@ -1072,21 +1100,26 @@ fn a_write_that_leaves_cells_below_a_removed_node_or_a_root_ends_the_places() {
         merk.root = Some(None);
         merk.removed.push(b"no node".to_vec());
         (world.apply(tx, &batch_of(merk))).expect("the Merk has no root");
-        for key in [&top, &branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+        let all = items(world, tx, 1);
+        assert_eq!(all.len(), 60);
+        for key in all.keys() {
+            is_a_record(world, tx, key);
         }
+        world.check(tx);
 
-        // A node of its own is the root: the cells that were left are in
-        // their pages still, and none of them is a node of the Merk.
+        // A node of its own is the root: the nodes that were left are
+        // records still, and none of them is a node of the Merk.
         let new = b"a new root".to_vec();
         let mut merk = change_set(world, tx);
         merk.nodes.push((new.clone(), leaf, true));
         merk.root = Some(Some(new.clone()));
         (world.apply(tx, &batch_of(merk))).expect("the Merk has a root");
-        assert!(read(tx, 1, &new).is_some());
+        let shown = read(tx, 1, &new).expect("the root");
+        assert!(shown.1.is_some(), "the root has a cell");
         for key in [&top, &branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+            is_a_record(world, tx, key);
         }
+        world.check(tx);
     });
 }
 
@@ -1097,7 +1130,9 @@ fn a_write_that_leaves_cells_below_a_removed_node_or_a_root_ends_the_places() {
 /// leaves its page, and with nothing else. Every
 /// cell that lost its link in these commits was taken out by its change
 /// set, or was the root after it, or was linked again from the root by
-/// the nodes of the change set.
+/// the nodes of the change set. And the tree is asked for none of the
+/// written nodes by its key: the links that the change set states lead
+/// to each of them from the root, which it keeps or states.
 #[test]
 fn a_commit_of_a_merk_takes_no_new_lease() {
     let (db, versions) = Db::new(96);
@@ -1112,6 +1147,7 @@ fn a_commit_of_a_merk_takes_no_new_lease() {
     };
     let before = lease(&world);
     probe::lost_counts();
+    probe::take_asked();
     for round in 0..6 {
         world.edit(&tx, 1, |items| {
             for index in (round * 15)..(round * 15 + 11) {
@@ -1132,6 +1168,7 @@ fn a_commit_of_a_merk_takes_no_new_lease() {
     let lost = probe::lost_counts();
     assert!(lost.held >= 6, "{lost:?}");
     assert_eq!(lost.left_out, 0);
+    assert_eq!(probe::take_asked(), 0);
     world.check(&tx);
     assert!(matches!(world.commit(tx, &[]), Outcome::Committed(_)));
     world.check_committed();
@@ -1198,14 +1235,15 @@ fn the_hold_fails_a_told_place_that_is_of_another_merk() {
 }
 
 /// A write that cuts a branch off can put a node of that branch in the
-/// same change set. Under a root that is kept the node has a cell, is
-/// taken to stay in its tree, and is reported. Its handle ends with the
-/// write, as every other does: nothing is shown by it, a place that is
-/// told with it is dropped, and a change set that names it to link the
-/// branch again finds no node under the key, and is refused for the child
-/// that no search from the root finds.
+/// same change set. No link leads to that node once the write is
+/// applied, under a root that is kept as under one that is stated: it is
+/// kept as the record that was written, and reported with no handle.
+/// The nodes below it are records as their cells had them. A change set
+/// that links the branch again by writing its node, and names the node
+/// below it, which it does not write, is refused: a record is no node
+/// for a link to name.
 #[test]
-fn a_node_that_is_put_into_a_branch_its_write_cuts_off_is_reported_with_an_ended_handle() {
+fn a_node_that_is_put_into_a_branch_its_write_cuts_off_is_kept_as_it_was_written() {
     with_a_branch(69, |world, tx, [top, branch, below]| {
         let lease = walked(world, tx, 1, &top).lease();
         let whole = record(world, tx, 1, &top);
@@ -1215,47 +1253,48 @@ fn a_node_that_is_put_into_a_branch_its_write_cuts_off_is_reported_with_an_ended
             left: None,
             ..whole.clone()
         };
+        let written = model::NodeRec {
+            value: b"the node as the write has it".to_vec(),
+            ..node.clone()
+        };
         let mut set = change_set(world, tx);
         set.nodes.push((top.clone(), cut, true));
-        set.nodes.push((branch.clone(), node.clone(), true));
+        set.nodes.push((branch.clone(), written, true));
         let applied = (world.apply(tx, &batch_of(set))).expect("both nodes are written");
-        assert_eq!((applied.nodes.len(), applied.unlinked.len()), (2, 0));
-        let now = walked(world, tx, 1, &top).lease();
-        assert_ne!(now, lease);
-        assert!(applied.nodes.iter().all(|handle| handle.lease() == lease));
+        assert_eq!((applied.nodes.len(), &applied.unlinked[..]), (1, &[1][..]));
+        assert_ne!(walked(world, tx, 1, &top).lease(), lease);
+        assert_eq!(applied.nodes[0].lease(), lease);
 
-        let reported = applied.nodes[1];
-        let shown = |view: Option<NodeView<'_>>| view.is_some();
-        let child = tx.txn.child(model::subtree(1), reported, Side::Left, shown);
-        assert_eq!(child.expect("a read"), None);
-        let places = tx.txn.places();
-        tx.txn.place(merk(1), &branch, reported);
-        assert_eq!(tx.txn.places(), places);
-        for key in [&branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+        let all = items(world, tx, 1);
+        let value = all.get(&branch).expect("the node of the branch");
+        assert_eq!(value, b"the node as the write has it");
+        for key in all.keys().filter(|key| **key < top) {
+            is_a_record(world, tx, key);
         }
+        world.check(tx);
 
         let mut again = change_set(world, tx);
         again.nodes = vec![(top.clone(), whole, true), (branch.clone(), node, true)];
-        again.hints.insert(branch.clone(), reported);
         let subtree = model::subtree(1);
         let refused = world.apply_as_read(tx, &batch_of(again));
         assert_eq!(refusal(refused), BatchError::NoChild { subtree });
         for key in [&branch, &below] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+            is_a_record(world, tx, key);
         }
         assert!(read(tx, 1, &top).is_some());
+        world.check(tx);
     });
 }
 
-/// A cell that loses its link is in its tree still where a node of the
-/// tree links it, and not where any node of the batch does. The root
-/// stops linking the branch, and a leaf of that branch is written with a
-/// link to it: the leaf has a cell and its link names the branch, and
-/// the two are in no tree. No link of the batch leads from the root to
-/// the leaf, so its link holds nothing, and the handles end.
+/// A node that loses the link which led to it is in its tree still
+/// where a node of the tree links it, and not where any node of the
+/// batch does. The root stops linking the branch, and a leaf of that
+/// branch is written with a link to it: the leaf had a cell, and no
+/// search from the root comes to it any more. It is kept as the record
+/// that was written, the branch that its link names is in no tree, and
+/// each of its nodes is a record of its key.
 #[test]
-fn a_link_from_a_node_that_no_tree_reaches_holds_no_cell() {
+fn a_link_from_a_node_that_no_tree_reaches_holds_no_node_of_the_tree() {
     with_a_branch(70, |world, tx, [top, branch, below]| {
         let least = items(world, tx, 1).keys().next().cloned().expect("a node");
         let leaf = record(world, tx, 1, &least);
@@ -1275,7 +1314,7 @@ fn a_link_from_a_node_that_no_tree_reaches_holds_no_cell() {
         set.nodes.push((least.clone(), back, true));
         probe::lost_counts();
         let applied = (world.apply(tx, &batch_of(set))).expect("the two nodes are written");
-        assert_eq!((applied.nodes.len(), applied.unlinked.len()), (2, 0));
+        assert_eq!((applied.nodes.len(), &applied.unlinked[..]), (1, &[1][..]));
         let left_out = probe::Lost {
             left_out: 1,
             ..probe::Lost::default()
@@ -1284,10 +1323,11 @@ fn a_link_from_a_node_that_no_tree_reaches_holds_no_cell() {
         assert_ne!(walked(world, tx, 1, &top).lease(), lease);
         let placed = tx.txn.stats().places_followed;
         for key in [&branch, &below, &least] {
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
-            assert_eq!(read(tx, 1, key), None, "{key:?}");
+            is_a_record(world, tx, key);
+            is_a_record(world, tx, key);
         }
         assert_eq!(tx.txn.stats().places_followed, placed);
+        world.check(tx);
     });
 }
 
@@ -1456,16 +1496,16 @@ fn a_keep_by_a_handle_that_a_cutting_write_reported_is_dated_at_that_write() {
 
 /// The same of two writes whose trees stay in key order throughout. The
 /// first stops linking the branch on the root's left and puts the node
-/// of the branch: the node has a cell, is reported, and its handle ends.
-/// The node on the root's right is searched for then, and kept. The
-/// second write stops linking that node from the root and links it from
-/// the node of the cut branch, which it names by the handle the first
-/// write reported: the handle is not followed, no node is under the key,
-/// and what is put there is linked by no node of the tree, so it is a
-/// record beside the tree and its link holds nothing. The handles end
-/// again, and the node that was on the right is no node of the tree.
+/// of the branch: no link leads to that node, and it is kept as the
+/// record that was written, with the nodes below it. The node on the
+/// root's right is searched for then, and kept. The second write stops
+/// linking that node from the root and links it from the node of the
+/// branch, which is a record: what is put there is linked by no node of
+/// the tree, so it is a record again and its link holds nothing. The
+/// handles end again, and the node that was on the right is a record of
+/// its key and no node of the tree.
 #[test]
-fn a_link_from_a_node_of_a_branch_that_was_cut_off_before_holds_no_cell() {
+fn a_link_from_a_node_of_a_branch_that_was_cut_off_before_holds_no_node_of_the_tree() {
     with_a_branch(74, |world, tx, [top, branch, _]| {
         let whole = record(world, tx, 1, &top);
         let right = whole
@@ -1481,12 +1521,11 @@ fn a_link_from_a_node_of_a_branch_that_was_cut_off_before_holds_no_cell() {
         set.nodes.push((top.clone(), alone.clone(), true));
         set.nodes.push((branch.clone(), node.clone(), true));
         let applied = (world.apply(tx, &batch_of(set))).expect("the first write");
-        assert_eq!((applied.nodes.len(), applied.unlinked.len()), (2, 0));
-        let reported = applied.nodes[1];
+        assert_eq!((applied.nodes.len(), &applied.unlinked[..]), (1, &[1][..]));
+        is_a_record(world, tx, &branch);
         assert_eq!(read_checked(world, tx, 1, &right.key), (1, false));
         assert_eq!(read_checked(world, tx, 1, &right.key), (0, true));
         let lease = walked(world, tx, 1, &top).lease();
-        assert_ne!(reported.lease(), lease);
 
         let bare = model::NodeRec {
             right: None,
@@ -1498,7 +1537,6 @@ fn a_link_from_a_node_of_a_branch_that_was_cut_off_before_holds_no_cell() {
         };
         let mut set = change_set(world, tx);
         set.nodes = vec![(top.clone(), bare, true), (branch.clone(), holder, true)];
-        set.hints.insert(branch.clone(), reported);
         probe::lost_counts();
         let applied = (world.apply_as_read(tx, &batch_of(set))).expect("the second write");
         assert_eq!((applied.nodes.len(), &applied.unlinked[..]), (1, &[1][..]));
@@ -1509,9 +1547,11 @@ fn a_link_from_a_node_of_a_branch_that_was_cut_off_before_holds_no_cell() {
         assert_eq!(probe::lost_counts(), left_out);
         assert_ne!(walked(world, tx, 1, &top).lease(), lease);
         let placed = tx.txn.stats().places_followed;
-        assert_eq!(read(tx, 1, &right.key), None);
-        assert_eq!(read(tx, 1, &right.key), None);
+        is_a_record(world, tx, &right.key);
+        is_a_record(world, tx, &right.key);
+        is_a_record(world, tx, &branch);
         assert_eq!(tx.txn.stats().places_followed, placed);
+        world.check(tx);
     });
 }
 

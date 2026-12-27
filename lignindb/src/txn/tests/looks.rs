@@ -1111,6 +1111,48 @@ fn the_host_of_a_subtree_entered_if_absent_is_asked_for_at_the_commit() {
     }
 }
 
+/// So it is for a host that the transaction wrote into its tree and that
+/// a later change set of it left with no link: the frames keep that node
+/// as a record, the commit searches for the host, and it is refused. The
+/// Merk that is entered under the host has no node yet, so the host
+/// names none, and the change set that leaves it is taken.
+#[test]
+fn a_host_that_its_transaction_wrote_and_then_left_with_no_link_is_no_node() {
+    let (db, versions) = Db::new(128);
+    let world = with_outer(&db, &versions, false);
+    let tx = world.begin();
+    world.edit(&tx, OUTER, |items| {
+        items.insert(b"host".to_vec(), b"tree".to_vec());
+    });
+    (world.apply(&tx, &entering_if_absent())).expect("the subtree is entered");
+    world.check(&tx);
+    // A root of its own over the Merk of the host: the nodes that were
+    // its tree are left, the host among them.
+    let alone = std::collections::BTreeMap::from([(b"new".to_vec(), b"alone".to_vec())]);
+    let (_, mut nodes) = model::records(&alone);
+    let lone = nodes.remove(&b"new"[..]).expect("the node");
+    let outer = OwnedMerk {
+        nodes: vec![(b"new".to_vec(), lone, true)],
+        removed: Vec::new(),
+        root: Some(Some(b"new".to_vec())),
+        ..world.merk(&tx, OUTER, |_| {})
+    };
+    let batch = OwnedBatch {
+        merks: vec![outer],
+        ..OwnedBatch::default()
+    };
+    (world.apply(&tx, &batch)).expect("the nodes of the tree are left");
+    let refused = world.db.commit(world.versions, &tx.txn);
+    let subtree = model::subtree(INNER);
+    assert_eq!(
+        refusal(refused.map(|_| Applied::default())),
+        BatchError::HostAbsent { subtree }
+    );
+    tx.txn.rollback().expect("no scope is open");
+    tx.forget();
+    world.check_committed();
+}
+
 /// The node of a host is one that the tree of its Merk reaches. A
 /// transaction that wrote the key of the host itself, as a node that no
 /// link of the tree leads to, holds an unlinked record under the key and

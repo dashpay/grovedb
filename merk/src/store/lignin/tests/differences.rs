@@ -335,7 +335,10 @@ fn node_and_cursor<'db, S: NodeStore<'db>>(
 /// is not promised to refuse every such record. A node of a Merk's tree
 /// under such an entry, which GroveDB writes on grove versions 1 to 3
 /// (`engine::lignin::tests::append_only`, D-280), is a cell and is read
-/// as a node: only a node that no node links is read so.
+/// as a node: only a node that a change set puts where no node links it
+/// is read so. A node of the tree that a change set leaves without a
+/// link is kept as Merk's record of it, and is read as on RocksDB
+/// (`unlinked::a_node_that_is_left_under_a_tree_that_keeps_flat_records_is_read_as_on_rocksdb`).
 ///
 /// To the check of the database the record is a flat record of a tree
 /// that keeps flat records, which has no form to keep, and the database

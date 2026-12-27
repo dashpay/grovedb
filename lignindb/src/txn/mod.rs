@@ -740,14 +740,14 @@
 //! lease is not followed, and the node is found by its key. No address is
 //! handed out that is not inside a handle. Three writes take a new lease
 //! in frames that stay: one that drops, clears or moves a Merk, whose
-//! cells stay in their pages; one whose change set may leave a cell of a
-//! Merk in its page and out of the tree, for the same reason
-//! ([`MerkWrite`], "Only written nodes are looked at"), which takes the
-//! lease when the write is made, so that the handles the write reports
-//! end with the others; and one that keeps a value which a commit has
-//! replaced since the read that the write names, or may have, for the
-//! date of its handles and not for their places ("A kept value and the
-//! read it is of").
+//! cells stay in their pages; one whose change set may leave a node of
+//! a Merk with no link to it, whose cell leaves its page and is kept as
+//! a record ([`MerkWrite`], "Only written nodes are looked at"), which
+//! takes the lease when the write is made, so that the handles the write
+//! reports end with the others; and one that keeps a value which a
+//! commit has replaced since the read that the write names, or may
+//! have, for the date of its handles and not for their places ("A kept
+//! value and the read it is of").
 //!
 //! One lease is taken over: the frames that a first write makes, over the
 //! version the transaction read last and with no write to lay out, are
@@ -792,7 +792,7 @@
 //! subtree. Whatever else could give a key a cell is
 //! behind a new lease: a commit that the transaction takes in, frames
 //! that are made again, and a write that drops, clears or moves a Merk
-//! or leaves a cell of one out of its tree.
+//! or leaves a node of one with no link to it.
 //! What is kept is of one lease, answers under no other, and is emptied
 //! before anything is put into it under another: a write under another
 //! keeps nothing in it. What the transaction found before its first write
@@ -1083,7 +1083,8 @@
 //!     reach. Such a node is kept as an unlinked record, in a form of the
 //!     transaction's own, in the flat keyspace of the data column. Under
 //!     a root that is kept, a written node that has a cell stays in its
-//!     tree ([`MerkWrite`], "Unlinked records").
+//!     tree, unless the change set itself takes it out
+//!     ([`MerkWrite`], "Unlinked records").
 //!
 //! 10. **A load is stated by its change set**, and the engine does not
 //!     take a change set for one by its shape. The commit of a load can
@@ -1198,7 +1199,7 @@ pub(crate) use path::Store;
 pub use path::{FlatReader, FlatWriter, Keyspaces, WritePath};
 pub(crate) use txn::Held;
 pub use txn::{Scope, TxnStats, WriteTxn};
-pub use view::{ChildKeys, FlatKinds, LinkView, NodeView, Places, SubtreeView};
+pub use view::{ChildKeys, FlatKinds, LinkView, NodeRecord, NodeView, Places, SubtreeView};
 pub use write::{
     Applied, Batch, Entering, HostNode, HostPut, Hosted, LinkPut, MerkWrite, NodePut, RecordWrite,
     RootPut, SubtreeWrite, ValuePut,
