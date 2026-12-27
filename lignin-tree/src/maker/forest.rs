@@ -369,6 +369,15 @@ impl Forest {
         self.nodes[node.0 as usize].at
     }
 
+    /// The value that the node was given since the last group, where it
+    /// was given one: what the next group states.
+    pub fn stated(&self, node: NodeId) -> Option<&[u8]> {
+        match &self.nodes[node.0 as usize].value {
+            Held::Stated(bytes) => Some(bytes),
+            Held::Kept => None,
+        }
+    }
+
     /// The key of the node.
     pub fn key(&self, node: NodeId) -> &[u8] {
         &self.nodes[node.0 as usize].key

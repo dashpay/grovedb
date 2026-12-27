@@ -334,9 +334,12 @@ fn a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told
     );
     assert_eq!(forest.node_of(forest.identity(x)), Some(x));
     assert_eq!((forest.key(c), forest.place(c)), (&b"c"[..], None));
+    // A value that was given is the forest's until the group is taken.
+    assert_eq!(forest.stated(c), Some(&b"three"[..]));
     let made = bench.write_back(None);
     let forest = &bench.forest;
     assert!(forest.place(c).is_some() && !forest.base_own());
+    assert_eq!(forest.stated(c), None);
     // The pages have the record with its feature, and the link to it
     // with the aggregate; a node that was told nothing has the short
     // ones.
