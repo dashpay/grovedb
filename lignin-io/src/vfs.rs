@@ -65,6 +65,11 @@
 //!   its value. This assumes storage that writes a sector whole or not at
 //!   all, which is what lets a log be appended to behind bytes that are
 //!   already durable.
+//! - **A hole is a write of zeros.** What [`VfsFile::punch_hole`] did is
+//!   durable and is lost as a write of zeros over the same bytes is: once a
+//!   sync of the file returned `Ok` the bytes are zeros, and before that a
+//!   crash can leave them as they were, as zeros, or the one in one part of
+//!   the range and the other in another.
 //! - **Names.** A name that was created, renamed, linked or removed, and a
 //!   directory that was created, renamed or removed, is durable once
 //!   [`Vfs::sync_dir`] returns `Ok` for the directory that holds the name, and
@@ -189,6 +194,7 @@
 //! | [`UnexpectedEof`] | [`VfsFile::read_exact_at`]: the file ends before the buffer is full. |
 //! | [`InvalidInput`] | The handle's [`OpenMode`] does not allow the operation. [`Vfs::rename`] of a directory: `to` is in that directory or below it. |
 //! | [`StorageFull`], [`QuotaExceeded`] | The device, or a quota on it, has no space left. |
+//! | [`Unsupported`] | [`VfsFile::punch_hole`]: the file layer makes no holes, or the file system keeps none. |
 //! | [`CrossesDevices`] | [`Vfs::hard_link`] or [`Vfs::rename`]: the two paths are on different filesystems. |
 //!
 //! Every other kind is whatever the system reported and may differ between
@@ -226,6 +232,7 @@
 //! [`StorageFull`]: std::io::ErrorKind::StorageFull
 //! [`QuotaExceeded`]: std::io::ErrorKind::QuotaExceeded
 //! [`CrossesDevices`]: std::io::ErrorKind::CrossesDevices
+//! [`Unsupported`]: std::io::ErrorKind::Unsupported
 //! [`Other`]: std::io::ErrorKind::Other
 
 use std::{any::Any, ffi::OsString, fmt, io, path::Path};
@@ -491,6 +498,26 @@ pub trait VfsFile: Any + fmt::Debug + Send + Sync {
     /// Needs [`OpenMode::Write`]. An empty `buf` changes nothing. If the write
     /// fails, any part of the range may have been written.
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+
+    /// Gives the storage of the `len` bytes from `offset` back to the file
+    /// system: the bytes of the range read as zeros from then on. The file
+    /// keeps its length, and what of the range lies behind the end of the
+    /// file is nothing. How much storage a hole gives back is the file
+    /// system's: it frees the blocks that lie whole in the range.
+    ///
+    /// Needs [`OpenMode::Write`]. A range of no bytes changes nothing. If
+    /// the call fails, any part of the range may read as zeros. A crash
+    /// treats a hole that was not synced as a write of zeros that was not
+    /// ([Durability](self#durability)).
+    ///
+    /// A file layer that makes no holes, or whose file system keeps none,
+    /// answers [`Unsupported`](io::ErrorKind::Unsupported) and changes
+    /// nothing, as this default does. The std backend makes holes on
+    /// Linux; on every other system it answers `Unsupported`.
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        let _ = (offset, len);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Writes all of `buf` at the end of the file and returns the offset it
     /// starts at. Appends through one handle do not interleave: each lands

@@ -30,6 +30,51 @@ fn a_sync_makes_content_durable_and_nothing_else_does() {
 }
 
 #[test]
+fn a_hole_is_lost_kept_or_torn_as_a_write_of_zeros_until_it_is_synced() {
+    let fs = sim_with_sectors(3, 4);
+    let file = create_durable(&fs, "/file", b"0123456789abcdef");
+    file.punch_hole(4, 8).unwrap();
+    assert_eq!(read(&fs, "/file"), b"0123\0\0\0\0\0\0\0\0cdef");
+
+    let image = fs.crash_image();
+    let [hole] = image.changes() else {
+        panic!("{:?}", image.changes());
+    };
+    assert_eq!(hole.kind, FileChangeKind::Write { offset: 4, len: 8 });
+    assert_eq!(
+        read(&recover(&image, &image.lose_all()), "/file"),
+        b"0123456789abcdef"
+    );
+    assert_eq!(
+        read(&recover(&image, &image.keep_all()), "/file"),
+        b"0123\0\0\0\0\0\0\0\0cdef"
+    );
+    // Its second sector alone.
+    let half = torn(0, tear(&[1..2], 0));
+    assert_eq!(
+        read(&recover(&image, &half), "/file"),
+        b"01234567\0\0\0\0cdef"
+    );
+
+    // Once the file is synced the hole is there in whatever a crash leaves.
+    file.sync_data().unwrap();
+    let image = fs.crash_image();
+    assert!(image.changes().is_empty());
+    assert_eq!(
+        read(&recover(&image, &image.lose_all()), "/file"),
+        b"0123\0\0\0\0\0\0\0\0cdef"
+    );
+
+    // It makes no file longer, and a handle that does not write makes none.
+    file.punch_hole(12, 100).unwrap();
+    file.punch_hole(40, 8).unwrap();
+    assert_eq!(read(&fs, "/file"), b"0123\0\0\0\0\0\0\0\0\0\0\0\0");
+    let reader = fs.open(p("/file"), OpenMode::Read).unwrap();
+    assert_eq!(kind(reader.punch_hole(0, 4)), ErrorKind::InvalidInput);
+    check(&fs);
+}
+
+#[test]
 fn a_sync_on_any_handle_covers_every_change_made_before_it() {
     let fs = sim(2);
     let writer = create_durable(&fs, "/file", b"");

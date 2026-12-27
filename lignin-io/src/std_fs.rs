@@ -496,6 +496,18 @@ impl VfsFile for StdFile {
         self.file.write_all_at(buf, offset)
     }
 
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        let Access::Write = self.access else {
+            return Err(wrong_mode(
+                "punch_hole needs a file opened with OpenMode::Write",
+            ));
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        punch(&self.file, offset, len)
+    }
+
     fn append(&self, buf: &[u8]) -> io::Result<u64> {
         self.append_using(buf, |mut file, bytes| file.write(bytes))
     }
@@ -938,6 +950,36 @@ fn hint_read(file: &File, offset: u64, len: u64) {
 /// Miri has neither call, and a hint is nothing a read depends on.
 #[cfg(miri)]
 fn hint_read(_file: &File, _offset: u64, _len: u64) {}
+
+/// Makes a hole of the `len` bytes of `file` from `offset`, which are more
+/// than none: `fallocate` with `FALLOC_FL_PUNCH_HOLE` and
+/// `FALLOC_FL_KEEP_SIZE`, which frees the blocks that lie whole in the
+/// range, zeroes the rest of it and leaves the length as it is. A file
+/// system that has no holes answers `EOPNOTSUPP`, and a kernel without the
+/// call `ENOSYS`: both are told as `Unsupported`.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use rustix::{
+        fs::{fallocate, FallocateFlags},
+        io::Errno,
+    };
+    let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    loop {
+        match fallocate(file, hole, offset, len) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => return Err(ErrorKind::Unsupported.into()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// No hole is made on any other system, and Miri has no such call: the
+/// file is left as it is.
+#[cfg(not(all(target_os = "linux", not(miri))))]
+fn punch(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
 
 /// Tells the system that the reads of `file` come at offsets that follow
 /// no order: `posix_fadvise(POSIX_FADV_RANDOM)` on the whole file, after

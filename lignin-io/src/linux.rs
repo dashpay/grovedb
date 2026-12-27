@@ -726,6 +726,10 @@ impl VfsFile for DirectFile {
         Err(read_only("write_at"))
     }
 
+    fn punch_hole(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Err(read_only("punch_hole"))
+    }
+
     fn append(&self, _buf: &[u8]) -> io::Result<u64> {
         Err(read_only("append"))
     }
