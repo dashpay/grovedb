@@ -109,7 +109,8 @@ crowd out an input that adds many.
 
 `seed.sh` puts them beside the seeds of their target, and the test
 `every_target_takes_what_fuzzing_found` of this crate runs each target on
-its own without a fuzzer.
+its own without a fuzzer. It also holds that, of a target of pages, at
+least one input is an image of a kind that the target reads.
 
 They are inputs and no golden files: a byte of them says nothing of the
 format, and a later run may add to them or replace them.
