@@ -323,6 +323,18 @@ impl Forest {
         MerkId(0)
     }
 
+    /// The identity counter: the last identity that the forest gave or
+    /// was read with.
+    pub fn counter(&self) -> Counter {
+        self.counter
+    }
+
+    /// Whether every value of the root Merk lies in value pages of its
+    /// own, as the last write-back that the forest took said.
+    pub fn base_own(&self) -> bool {
+        self.merks[0].own
+    }
+
     /// How many nodes the forest holds.
     pub fn len(&self) -> usize {
         self.by_identity.len()

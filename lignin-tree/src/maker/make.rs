@@ -588,6 +588,17 @@ impl Layout {
         }
     }
 
+    /// Whether every record in memory that a record in memory names is
+    /// told so: what a pass over all of them would say.
+    fn named_right(&self) -> bool {
+        self.recs.iter().enumerate().all(|(index, rec)| {
+            rec.gone
+                || (rec.names())
+                    .filter_map(|to| self.rec_of(to))
+                    .all(|below| self.recs[below].above == Some(index))
+        })
+    }
+
     /// Says of the records that the record `index` names that it names
     /// them: of those in memory, and of the others when they are read.
     fn name(&mut self, index: usize) {
@@ -1299,6 +1310,7 @@ fn lay_out_with<P: Pages, G: Group>(
         layout.relay(pages, pass, count)?;
     }
     layout.settle(pages)?;
+    debug_assert!(layout.named_right());
     // A record is as long whichever page its value lies in, so the
     // values are laid out when the records lie where they stay.
     layout.lay_values(pages)?;

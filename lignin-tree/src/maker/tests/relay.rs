@@ -2,7 +2,7 @@
 //! puts the records into pages nine tenths full from the top, and
 //! relies on nothing of what it was told.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use lignin_format::v2::{
     spine::{self, SpinePage},
@@ -150,7 +150,14 @@ fn longest(ways: &[Way]) -> u32 {
 
 #[test]
 fn a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given() {
-    for seed in [5u64, 6] {
+    // What the rules of the pages that lose records come to on each
+    // forest: the pages that went whole into another, the records that
+    // the pass moved, and the subtrees that stayed because the record
+    // that names them was not at hand. Which records are at hand, and
+    // how many pages stay open for those after them, is in these counts
+    // and in nothing else that the tests see: a change of the layout
+    // that is meant changes them, and they are counted anew.
+    for (seed, counts) in [(5u64, (15, 2_569, 370)), (6, (14, 2_507, 367))] {
         let (mut bench, made) = grown(seed);
         let before = bench.holds(&made, "before the pass");
         let pages_before = bench.store.count_of(PageKind::Spine);
@@ -164,11 +171,34 @@ fn a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given() {
         let mut seen: HashSet<PageNumber> = HashSet::new();
         let (mut full, mut over) = (0, 0);
         for group in 1.. {
+            // What each spine page holds before the layout.
+            let held: HashMap<PageNumber, (usize, usize)> = (bench.store.numbers())
+                .filter(|&page| bench.store.page(page).unwrap()[0] == PageKind::Spine as u8)
+                .map(|page| (page, used(&bench.store, page)))
+                .collect();
             made = bench.write_back(Some((&mut pass, 4)));
             let report = made.report();
             sum.add(&report);
             let what = format!("seed {seed}, group {group}: {report:?}");
             assert!(group < 400, "{what}");
+            // A page that was there and took records, a page that lost
+            // records to the pass before it, is then no more than nine
+            // tenths full; one that took a page under half by the rule
+            // of every layout, no more than nineteen twentieths.
+            for ((page, _), _) in made.back().images() {
+                let Some(&(_, before)) = held.get(&page) else {
+                    continue;
+                };
+                if bench.store.page(page).unwrap()[0] != PageKind::Spine as u8 {
+                    continue;
+                }
+                let (bytes, records) = used(&bench.store, page);
+                let most = match report.joined {
+                    0 => room,
+                    _ => spine::ROOM * 19 / 20,
+                };
+                assert!(records <= before || bytes <= most, "{what}: {bytes}");
+            }
             // Only the records that name what the pass took are
             // written for it in pages of their own.
             assert!(report.relay_parents <= report.relay_moved, "{what}");
@@ -213,12 +243,20 @@ fn a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given() {
         // page that was there before the pass is given up. Each record
         // moved once into its page of the pass, and those of a page
         // that went into another once more with it.
-        assert!(sum.relay_joined > 0, "{sum:?}");
+        assert_eq!(
+            (sum.relay_joined, sum.relay_moved, sum.held_back),
+            counts,
+            "seed {seed}: {sum:?}"
+        );
         assert!(sum.given_up >= pages_before, "{sum:?}");
         assert!(sum.relay_moved > after.len() as u64, "{sum:?}");
         assert_eq!(sum.parents_outside, 0);
         // The pages are fewer and the ways shorter.
         let pages_after = bench.store.count_of(PageKind::Spine);
+        // A record went into a page of the pass once: the pass made
+        // about as many pages as there are after it, the first of the
+        // next pass with them.
+        assert!(pass.pages() <= pages_after + 4, "seed {seed}: {pass:?}");
         assert!(
             pages_after < pages_before,
             "seed {seed}: {pages_before} to {pages_after}"
@@ -242,6 +280,12 @@ fn a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_on
     let report = made.report();
     let pages = report.relaid;
     assert_eq!((pass.begun(), pass.waiting(), pass.pages()), (1, 0, pages));
+    // The layout read every spine page once: the page of the root for
+    // the group, and every other for the pass.
+    assert_eq!(
+        (report.read, report.relay_read),
+        (pages_before, pages_before - 1)
+    );
     // Every record of the root Merk and of the Merks that its nodes host
     // lies in a page of the pass, each moved once, and no other spine
     // page is left.
@@ -271,6 +315,34 @@ fn a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_on
     assert_eq!(made.report().relay_moved, after.len() as u64);
     assert!(again.iter().all(|way| pass.holds(way.page)));
     assert_eq!(mean(&again), mean(&after));
+}
+
+#[test]
+fn a_page_under_which_nothing_waits_any_more_is_done_with() {
+    let (mut bench, made) = grown(7);
+    bench.holds(&made, "before the pass");
+    // A pass, one page with each group and no change beside it, until
+    // every record lies in a page of it.
+    let mut pass = Pass::new();
+    for group in 1.. {
+        let made = bench.write_back(Some((&mut pass, 1)));
+        let report = made.report();
+        let what = format!("group {group}: {report:?}");
+        assert!(group < 2_000, "{what}");
+        assert_eq!((pass.begun(), report.relaid), (1, 1), "{what}");
+        // The pass reads the page at the front of those that wait, the
+        // pages of the records it takes, and the page of the one record
+        // that did not fit: a page that is done with is not read again.
+        assert!(report.relay_read <= report.relay_moved + 2, "{what}");
+        let ways = bench.holds(&made, &what);
+        if ways.iter().all(|way| pass.holds(way.page)) {
+            break;
+        }
+        assert!(pass.waiting() > 0, "{what}");
+    }
+    // Nothing waits: every page that waited is done with.
+    assert_eq!(pass.waiting(), 0);
+    assert_eq!(pass.held() as u64, bench.store.count_of(PageKind::Spine));
 }
 
 #[test]
