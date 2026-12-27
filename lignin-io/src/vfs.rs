@@ -184,7 +184,7 @@
 //! | [`ResourceBusy`] | [`Vfs::open`]: the file is open for appending, or is open for writing and this open asks to append. |
 //! | [`IsADirectory`] | [`Vfs::open`]: the path is a directory. [`Vfs::rename`] of a file: `to` is a directory. |
 //! | [`NotADirectory`] | [`Vfs::read_dir`], [`Vfs::sync_dir`] or a [`SyncItem::Dir`]: the path is not a directory. [`Vfs::rename`] of a directory: `to` is a file. |
-//! | [`DirectoryNotEmpty`] | [`Vfs::remove_dir`]: the directory has entries. [`Vfs::rename`] of a directory: `to` is a directory with entries. |
+//! | [`DirectoryNotEmpty`] | [`Vfs::remove_dir`]: the directory has entries. [`Vfs::rename`] of a directory: `to` is a directory with entries. A backend answers this kind whichever error its system has for the two: POSIX allows `ENOTEMPTY` and `EEXIST`, and a file system may say either. |
 //! | [`WouldBlock`] | [`Vfs::lock`], [`Vfs::lock_existing`]: the lock is held. |
 //! | [`UnexpectedEof`] | [`VfsFile::read_exact_at`]: the file ends before the buffer is full. |
 //! | [`InvalidInput`] | The handle's [`OpenMode`] does not allow the operation. [`Vfs::rename`] of a directory: `to` is in that directory or below it. |
