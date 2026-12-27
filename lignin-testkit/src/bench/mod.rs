@@ -288,7 +288,10 @@ pub fn age(options: &RunOptions, steps: u64) -> Result<String, BenchError> {
                 .map(|engine| match engine {
                     EngineChoice::RocksDb => age::age::<RocksDbEngine>(settings, steps, version),
                     #[cfg(grovedb_engine_seam)]
-                    EngineChoice::LigninDb => age::age::<LigninDbEngine>(settings, steps, version),
+                    EngineChoice::LigninDb => {
+                        lignindb::needs_its_writes_kept("the aging of a kept database")
+                            .and_then(|()| age::age::<LigninDbEngine>(settings, steps, version))
+                    }
                 })
                 .collect()
         })
@@ -445,6 +448,9 @@ fn run_here(options: &RunOptions, rows: Rows) -> Result<Report, BenchError> {
             }
             #[cfg(grovedb_engine_seam)]
             (EngineChoice::LigninDb, Rows::All) => {
+                lignindb::needs_its_writes_kept(
+                    "the whole measurement, which closes its database and opens it again,",
+                )?;
                 run::run_engine::<LigninDbEngine>(settings, cold_method, grove_version)?
             }
             #[cfg(grovedb_engine_seam)]

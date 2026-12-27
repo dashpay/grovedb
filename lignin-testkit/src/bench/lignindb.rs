@@ -681,6 +681,29 @@ fn keeps_nothing() -> bool {
     std::env::var_os("LIGNIN_BENCH_KEEPS_NOTHING").is_some_and(|value| value == "1")
 }
 
+/// Whether a block was begun in this process through the writer that
+/// keeps nothing.
+static BEGAN_KEEPING_NOTHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What `what` is refused with under the switch of the writer that
+/// keeps nothing: a part of the bench that needs what it wrote kept.
+fn kept_none(what: &str) -> BenchError {
+    BenchError::Check(format!(
+        "LIGNIN_BENCH_KEEPS_NOTHING=1 keeps nothing of what is written, and {what} needs it \
+         kept. The switch is for rows over a kept database that is opened once"
+    ))
+}
+
+/// Refuses `what` under the switch of the writer that keeps nothing
+/// ([`kept_none`]), before any of it is run.
+pub(super) fn needs_its_writes_kept(what: &str) -> Result<(), BenchError> {
+    match keeps_nothing() {
+        true => Err(kept_none(what)),
+        false => Ok(()),
+    }
+}
+
 /// The names of the writer's counts, in the order [`counted`] gives them.
 const COUNTED: [&str; 46] = [
     "hits",
@@ -962,6 +985,13 @@ impl LigninDbEngine {
 
     /// Opens the database in `dir` as `tuning` says.
     pub(super) fn open_tuned(dir: &Path, tuning: Tuning) -> Result<Self, BenchError> {
+        // A database that is opened after a block was written through
+        // the writer that keeps nothing is as it was before the block.
+        if keeps_nothing() && BEGAN_KEEPING_NOTHING.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(kept_none(
+                "a database that is opened again after it was written",
+            ));
+        }
         let engine = match keeps_nothing() {
             true => LigninEngine::open_keeping_nothing(dir, &tuning.options),
             false => LigninEngine::open_with(dir, &tuning.options),
@@ -1027,6 +1057,9 @@ impl Engine for LigninDbEngine {
         // One commit enters a small tree and a second drops it, before
         // the first block of the sitting.
         static ONCE: std::sync::Once = std::sync::Once::new();
+        if keeps_nothing() {
+            BEGAN_KEEPING_NOTHING.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if keeps_nothing() && beside() == Beside::DropOnce {
             ONCE.call_once(|| {
                 let version = GroveVersion::latest();
