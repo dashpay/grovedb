@@ -56,14 +56,15 @@ written. `Bulk` lays their pages out once.
   is begun, given its nodes and ended. A node whose key is not above the key
   of the node before it is refused (`KeyOrder`), in every build.
 - **M2. The shape is the one the nodes state.** A node says on which sides
-  it has a child, and the heights of that child's two subtrees, as Merk's
-  link does. Its left child is the subtree that ends right before it. Its
-  right child is the first subtree behind it whose root has the heights the
-  link states. No key is compared to find a child. Nodes that state no
-  tree are refused by name (`ShapeError`): a left child where no subtree ends
-  right before the node, a subtree that ends before a node which names no
-  left child, a left child of other heights than stated, and a Merk that
-  ends while nodes wait for their right children.
+  it has a child, the heights of that child's two subtrees and the length
+  of its key, as Merk's link does. Its left child is the subtree that ends
+  right before it. Its right child is the first subtree behind it whose
+  root has the heights the link states. No key is compared to find a
+  child. Nodes that state no tree are refused by name (`ShapeError`): a
+  left child where no subtree ends right before the node, a subtree that
+  ends before a node which names no left child, a left child of other
+  heights than stated, a child whose key has another length than stated,
+  and a Merk that ends while nodes wait for their right children.
 - **M3. A node names the Merks it hosts, one to four, by position** (the
   spine page's S11). Each is empty, or one that this builder was given and
   that is ended, or one whose root has a place already. So a Merk that the
@@ -140,6 +141,13 @@ rules here are for the longer ones.
   record, a small Merk and a Merk with no node are not said to. The
   statement is `Placed::own_value_pages` for a placed Merk and bit 3 of the
   hosted Merk's flags in its host's record.
+- **M75. The entry of a value states the length of Merk's record of its
+  node** (the value page's V12), in the two bytes in which the node's
+  record states it. The builder makes it from what the node is given: its
+  links with the lengths of their children's keys and their aggregates,
+  its feature and its value. A link states the length of the child's key
+  (M2), so the length is whole when the node is given, though its right
+  child comes behind it, and no page waits for a child.
 
 ## 5. The flat tree
 
@@ -420,6 +428,22 @@ Merk from its records, each of which names the page of its value.
   node has its value in its record, and every value page that its
   records name is one of its own (M18). Of a larger Merk it is not set
   anew. A flag that is clear costs a range its shorter way and no more.
+- **M76. An entry whose value stays is made again when the record of its
+  node states another length of Merk's record** (M75). A group can change
+  that length and keep the value: the node gains or loses a child, a
+  rotation or a delete that lifts a node gives it other children, a
+  child's key or a link's aggregate is of another length, or the feature
+  is. Where an entry of the group keeps a value that lies outside the
+  record, the maker compares the two bytes that the record below states
+  with those of the record as the group states it. Where they are
+  others, the entry states the new ones in the page it lies in, and the
+  page is made. Two lengths of 65,535 bytes or more are the same two
+  bytes: no page is made for them. A page is not read solely for a
+  record whose two bytes stay. The entries are made again when every
+  other change of the value pages is made, and the pages that are made
+  for nothing else are counted (`MakeReport::value_for_length`). A value that the group
+  states gets its entry when every record is as the group states it, so
+  that entry states the length at once.
 
 M46 to M51 are the rules that the layouts were measured with. On a Merk
 whose every value lies outside its record and that got its first values
@@ -623,9 +647,9 @@ for it, for the tests and for the measurements:
   which no link names, takes the longer of the aggregates that its own
   links state.
 
-A run counts what each layout counted (`MakeReport`), the images of each
-write-back, and the runs they make where their places lie one behind
-the other. The ways to the records and what a get, a hundred separate
+A run counts what each layout counted (`MakeReport`), with the value
+pages that were made for a length alone, the images of each write-back,
+and the runs they make where their places lie one behind the other. The ways to the records and what a get, a hundred separate
 keys and a range of a hundred pass are measured from the forest, which
 knows the place of every record; how full the spine and value pages are,
 and by Merk the values that lie outside their records, from the pages.
@@ -805,6 +829,8 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M72 | `Layout::front`, `Pass::taken` | `a_pass_that_was_told_nothing_or_is_of_another_store_makes_pages_as_good` |
 | M73 | `lay_out_relaying`, `Pass::taken` | `a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`: every group is made twice, and the write-backs and the passes after them are the same |
 | M74 | `MakeReport` | the same test: the bound of each group; the test of M66: one layout that makes a whole pass reads every spine page once |
+| M75 | `Bulk::push`, `LinkIn`, `values::entry` | `groves_of_every_shape_read_back_as_they_were_given`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`: the walk holds every entry to the length that its record states (M31); `nodes_that_form_no_tree_are_refused_by_name` |
+| M76 | `Layout::{state, restate}` (`make.rs`, `make/outside.rs`) | `a_value_that_stays_under_a_record_of_another_length_has_its_page_made_again`, `an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_two_bytes_hold`; `a_forest_that_groups_change_reads_back_after_every_write_back` and `what_a_forest_holds_is_what_the_pages_hold_after_every_group`: the walk holds every entry to its record after every group |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
@@ -917,3 +943,25 @@ and *given up*
 | M72 | a number of the pass that is no spine page of the epoch is a fault | told nothing |
 | M74 | the pages that the pass read are not counted | one pass |
 | M43 | a page that is read is not told which records in memory name its records | all but no node: the layout holds that after every layout, in a build that checks |
+
+### The length that an entry states, taken out
+
+Each line is one change of the code, made alone. Over a change of the
+bulk builder its tests and those of its values were run, over a change
+of the maker of one group the model test and the tests of the forest.
+Every one makes a test fail. "The two tests of the length" are
+`a_value_that_stays_under_a_record_of_another_length_has_its_page_made_again`
+and
+`an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_two_bytes_hold`.
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M2 | the left child is not held to the length of its key | `nodes_that_form_no_tree_are_refused_by_name`: the node is taken |
+| M2 | the right child is not held to the length of its key | the same test: the child is taken |
+| M75 | the builder counts no key of a child | nine tests of the builder and of its values: the walk finds an entry that states another length than its record |
+| M76 | an entry whose value stays is not made again | the two tests of the length, the model test and `what_a_forest_holds_is_what_the_pages_hold_after_every_group`: the walk finds an entry that states another length than its record |
+| M76 | the entry is made again and its page is not | the same four |
+| M76 | the page is made again with the length that the entry had | the same four |
+| M76 | every entry whose value stays is made again | the second test of the length: a value page is made where the two bytes stay |
+| M76 | a page that is made for a length alone is not counted | the two tests of the length: their counts |
+| M76 | the entries are made again before the other changes of the value pages | the first test of the length: a page that is made for more than a length is counted |
