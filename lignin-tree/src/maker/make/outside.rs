@@ -7,9 +7,10 @@
 //! whether every value of it lies in pages of its own. So the pages of a
 //! Merk are found from its records: each names the page of its value.
 //!
-//! - A Merk of at most [`SMALL_MERK`] nodes is read whole when a value
-//!   of it needs a place: every value it has outside its records is then
-//!   at hand.
+//! - A Merk is read whole when a value of it needs a place, while at
+//!   most [`SMALL_MERK`] of its nodes have a record in the epoch below:
+//!   every value it has outside its records is then at hand. The nodes
+//!   that the group made are in memory, however many they are.
 //! - Of a larger Merk the maker asks, on each side of the new value's
 //!   key, the nearest node whose own value does not wait for a page.
 //!
@@ -64,7 +65,9 @@ use crate::maker::{
 const WINDOW: usize = 3;
 /// The bytes that each page keeps to spare where pages share.
 const SPARE: usize = 256;
-/// The most nodes of a Merk that is read whole to find its values.
+/// The most records of the epoch below that a Merk may have to be read
+/// whole for its values, and the most nodes of a Merk whose values get
+/// their places one by one from the whole of it.
 pub(super) const SMALL_MERK: usize = 64;
 /// The most value pages that are read to find a shared page with room.
 const NEAR_VALUES: usize = 8;
@@ -349,7 +352,9 @@ impl Layout {
     }
 
     /// Every record of the Merk in the order of the keys, or `None`
-    /// where it has more than `most`.
+    /// where more than `most` of them are records of the epoch below.
+    /// The others are the group's, and the walk passes each of those
+    /// once: a group that names a node twice is refused before (M39).
     fn whole<P: Pages>(
         &mut self,
         pages: &P,
@@ -361,7 +366,7 @@ impl Layout {
         let mut met = 0;
         loop {
             while let Some(to) = at {
-                met += 1;
+                met += usize::from(matches!(to, To::Page(_)));
                 if met > most {
                     return Ok(None);
                 }
@@ -1039,8 +1044,53 @@ impl Layout {
         let mine: Vec<(usize, usize)> = (nodes.iter().zip(&of))
             .filter_map(|(&node, page)| page.map(|page| (node, page)))
             .collect();
+        self.together(pages, merk, &mine, vec![(entry, rec)], lay)
+    }
+
+    /// Gives a Merk its first pages of its own: the entries `all`, each
+    /// with the record of its node, go into new pages in the order of
+    /// the keys, each page as far as it takes them.
+    fn own_pages(&mut self, mut all: Vec<(Ve, usize)>) -> Result<(), MakeError> {
+        let images = &self.vimages;
+        all.sort_by(|one, other| key_of(images, &one.0).cmp(key_of(images, &other.0)));
+        self.vps.push(Vp::new(true));
+        let mut page = self.vps.len() - 1;
+        for (entry, node) in all {
+            let held = &self.vps[page];
+            if held.used() + entry.len > ROOM && !held.entries.is_empty() {
+                self.vps.push(Vp::new(true));
+                let next = self.vps.len() - 1;
+                self.vps[page].next = Next::In(next);
+                self.vps[next].prev = Some(page);
+                page = next;
+            }
+            if self.vps[page].entries.is_empty() {
+                self.vps[page].low = key_of(&self.vimages, &entry).to_vec();
+            }
+            self.vps[page].entries.push(entry);
+            self.name_value(node, page)?;
+        }
+        self.report.promoted += 1;
+        Ok(())
+    }
+
+    /// Gives values of a Merk that has no page of its own their places
+    /// together (M51). `mine` are the values that the Merk has in shared
+    /// pages, each with its record and its page; `entering` those that
+    /// wait, each with its record; `lay` is the shared page that a value
+    /// lay in which waits alone. While they are less than half a page
+    /// they lie in one shared page; with half a page they go into pages
+    /// of the Merk's own.
+    fn together<P: Pages>(
+        &mut self,
+        pages: &P,
+        merk: usize,
+        mine: &[(usize, usize)],
+        entering: Vec<(Ve, usize)>,
+        lay: Option<usize>,
+    ) -> Result<(), MakeError> {
         let mut before = 0;
-        for &(node, page) in &mine {
+        for &(node, page) in mine {
             let identity = self.recs[node].identity;
             let held = (self.vps[page].entries.iter()).find(|held| held.identity == identity);
             before += held
@@ -1049,22 +1099,26 @@ impl Layout {
                 ))?
                 .len;
         }
-        let after = before + entry.len;
+        let coming: usize = entering.iter().map(|(entry, _)| entry.len).sum();
+        let after = before + coming;
         let home = match mine.first() {
             Some(&(_, first)) => mine.iter().all(|&(_, page)| page == first).then_some(first),
             None => lay.filter(|&page| !self.vps[page].gone),
         };
         if let Some(page) = home
             && after < HALF
-            && self.vps[page].used() + entry.len <= value::SHARED_ROOM
+            && self.vps[page].used() + coming <= value::SHARED_ROOM
         {
-            self.vps[page].entries.push(entry);
+            for (entry, rec) in entering {
+                self.vps[page].entries.push(entry);
+                self.name_value(rec, page)?;
+            }
             self.vps[page].dirty = true;
-            return self.name_value(rec, page);
+            return Ok(());
         }
         // They leave the pages they lie in.
-        let mut all: Vec<(Ve, usize)> = Vec::with_capacity(mine.len() + 1);
-        for &(node, page) in &mine {
+        let mut all: Vec<(Ve, usize)> = Vec::with_capacity(mine.len() + entering.len());
+        for &(node, page) in mine {
             let identity = self.recs[node].identity;
             let held = &mut self.vps[page];
             let position = (held.entries.iter())
@@ -1074,30 +1128,9 @@ impl Layout {
             held.dirty = true;
         }
         self.report.values_moved += all.len() as u64;
-        all.push((entry, rec));
+        all.extend(entering);
         if after >= HALF {
-            // Pages of the Merk's own, each as far as it takes them.
-            let images = &self.vimages;
-            all.sort_by(|one, other| key_of(images, &one.0).cmp(key_of(images, &other.0)));
-            self.vps.push(Vp::new(true));
-            let mut page = self.vps.len() - 1;
-            for (entry, node) in all {
-                let held = &self.vps[page];
-                if held.used() + entry.len > ROOM && !held.entries.is_empty() {
-                    self.vps.push(Vp::new(true));
-                    let next = self.vps.len() - 1;
-                    self.vps[page].next = Next::In(next);
-                    self.vps[next].prev = Some(page);
-                    page = next;
-                }
-                if self.vps[page].entries.is_empty() {
-                    self.vps[page].low = key_of(&self.vimages, &entry).to_vec();
-                }
-                self.vps[page].entries.push(entry);
-                self.name_value(node, page)?;
-            }
-            self.report.promoted += 1;
-            return Ok(());
+            return self.own_pages(all);
         }
         let page = self.shared_or_new(pages, merk, after)?;
         for (entry, node) in all {
@@ -1107,6 +1140,40 @@ impl Layout {
         self.vps[page].dirty = true;
         self.merks[merk].own = false;
         Ok(())
+    }
+
+    /// Gives the values of a Merk of more nodes than [`SMALL_MERK`] that
+    /// is read whole their places, all at once (M83). `nodes` are the
+    /// Merk's records, `enters` its values that wait, each with its
+    /// record. Where the Merk has a page of its own nothing is done, and
+    /// `false` is the answer: each value then goes by its neighbours
+    /// (M47). Else the values go together with those that the Merk has
+    /// in shared pages, as the values of any Merk that is read whole do
+    /// (M51), and `enters` is left empty.
+    fn enter_whole<P: Pages>(
+        &mut self,
+        pages: &P,
+        merk: usize,
+        enters: &mut Vec<(usize, Vec<u8>, Option<usize>)>,
+        nodes: &[usize],
+    ) -> Result<bool, MakeError> {
+        // What the Merk has in value pages: values of nodes that the
+        // epoch below has.
+        let mut mine: Vec<(usize, usize)> = Vec::new();
+        for &node in nodes {
+            if let Some(page) = self.vof(pages, node)? {
+                if self.vps[page].own {
+                    return Ok(false);
+                }
+                mine.push((node, page));
+            }
+        }
+        let mut entering: Vec<(Ve, usize)> = Vec::with_capacity(enters.len());
+        for (rec, bytes, _) in enters.drain(..) {
+            entering.push((self.ventry(rec, bytes)?, rec));
+        }
+        self.together(pages, merk, &mine, entering, None)?;
+        Ok(true)
     }
 
     /// Gives the value of a Merk that is not read whole its place: by
@@ -1222,6 +1289,21 @@ impl Layout {
                 } else {
                     self.vps[page].lost = false;
                 }
+            }
+        }
+        // A Merk that is read whole, since no more than [`SMALL_MERK`]
+        // of its nodes have a record in the epoch below, and has more
+        // nodes than that, is laid whole (M83). With a page of its own,
+        // each value goes by its neighbours instead.
+        if !enters.is_empty() {
+            match self.whole(pages, merk, SMALL_MERK)? {
+                None => self.merks[merk].large = true,
+                Some(nodes) if nodes.len() > SMALL_MERK => {
+                    if !self.enter_whole(pages, merk, &mut enters, &nodes)? {
+                        self.merks[merk].large = true;
+                    }
+                }
+                Some(_) => {}
             }
         }
         // What goes into a page, in the order of the keys.

@@ -2317,6 +2317,235 @@ fn a_value_of_a_large_merk_between_values_in_their_records_goes_to_a_shared_page
 }
 
 #[test]
+fn a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    // A hundred nodes in one group, each with its value outside its
+    // record: more nodes than a Merk that is read whole has, and none of
+    // them was there before the group.
+    let entry = 2 + value::ENTRY_HEAD + 2 + 300;
+    let report = bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(at * 2), vec![1; 300]);
+        }
+    });
+    // Pages of the Merk's own and no shared page: each takes the entries
+    // as far as it can, in the order of the keys, and names the next.
+    let a_page = value::OWN_ROOM / entry;
+    let pages = 100usize.div_ceil(a_page) as u64;
+    assert_eq!(
+        (report.promoted, report.value_new, report.values_moved),
+        (1, pages, 0)
+    );
+    let mut page = bench.value_page(&key(0)).0;
+    for at in 0..100u16 {
+        let (now, own) = bench.value_page(&key(at * 2));
+        assert!(own, "the value of node {at}");
+        if now != page {
+            assert_eq!(usize::from(at) % a_page, 0, "node {at}");
+            assert_eq!(bench.next(page), Some(now));
+            page = now;
+        }
+    }
+    assert_eq!(bench.next(page), None);
+    // Every value of the Merk lies in pages of its own, and the
+    // write-back says so.
+    assert!(bench.model.base_own);
+    // A value that comes later finds its neighbours in those pages.
+    let report = bench.group(|model| model.put(MerkAt::Base, &key(41), vec![2; 300]));
+    assert_eq!(report.promoted, 0);
+    assert!(bench.value_page(&key(41)).1 && bench.model.base_own);
+}
+
+#[test]
+fn half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own() {
+    // As for a Merk that is read whole: two values of 1,001 bytes under
+    // keys of 8 are a byte under half a page.
+    let entry = |value: usize| 2 + value::ENTRY_HEAD + 8 + value;
+    assert_eq!(entry(1001) * 2 + 1, value::OWN_ROOM / 2);
+    let key = |at: u64| at.to_be_bytes();
+    for (second, own) in [(1001, false), (1002, true)] {
+        let mut bench = Bench::new();
+        // A hundred nodes in one group, two of them with a value
+        // outside its record.
+        let report = bench.group(|model| {
+            for at in 0..100u64 {
+                let value = match at {
+                    30 => vec![1; 1001],
+                    60 => vec![2; second],
+                    _ => vec![0; 20],
+                };
+                model.put(MerkAt::Base, &key(at), value);
+            }
+        });
+        // Under half a page they lie together in one shared page, with
+        // half a page in one page of the Merk's own.
+        assert_eq!(
+            (report.promoted, report.value_new, report.values_moved),
+            (u64::from(own), 1, 0)
+        );
+        let (one, other) = (bench.value_page(&key(30)), bench.value_page(&key(60)));
+        assert_eq!((one.0 == other.0, one.1, other.1), (true, own, own));
+        // The other values lie in their records, so the Merk is not said
+        // to have every value in pages of its own.
+        assert!(!bench.model.base_own);
+    }
+}
+
+#[test]
+fn a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    // One node with a value outside its record: under half a page, in a
+    // shared page.
+    bench.group(|model| model.put(MerkAt::Base, &key(50), vec![1; 300]));
+    assert!(!bench.value_page(&key(50)).1 && !bench.model.base_own);
+    // A hundred more in one group. One node of the Merk has a record
+    // below, so the Merk is read whole: its values go into pages of its
+    // own, the one that lay in a shared page with them, and that page
+    // is given up.
+    let report = bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(100 + at), vec![2; 300]);
+        }
+    });
+    assert_eq!(
+        (report.promoted, report.values_moved, report.value_given_up),
+        (1, 1, 1)
+    );
+    assert!(bench.value_page(&key(50)).1);
+    assert!((0..100u16).all(|at| bench.value_page(&key(100 + at)).1));
+    assert!(bench.model.base_own);
+}
+
+#[test]
+fn a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group() {
+    let key = |at: u16| at.to_be_bytes();
+    for (old, own) in [(64u16, true), (65, false)] {
+        let mut bench = Bench::new();
+        // Nodes with their values in their records, and one with its
+        // value in a shared page.
+        bench.group(|model| {
+            for at in 0..old {
+                let value = match at {
+                    7 => vec![1; 300],
+                    _ => vec![0; 20],
+                };
+                model.put(MerkAt::Base, &key(at), value);
+            }
+        });
+        assert!(!bench.value_page(&key(7)).1);
+        // A hundred nodes more in one group, each with a value outside
+        // its record. With 64 records below the Merk is read whole and
+        // gets pages of its own, the value from the shared page with
+        // the others; with 65 it is not, and every value goes into a
+        // shared page.
+        let report = bench.group(|model| {
+            for at in 0..100u16 {
+                model.put(MerkAt::Base, &key(1000 + at), vec![2; 300]);
+            }
+        });
+        assert_eq!(
+            (report.promoted, report.values_moved),
+            (u64::from(own), u64::from(own))
+        );
+        assert_eq!(bench.value_page(&key(7)).1, own);
+        assert!((0..100u16).all(|at| bench.value_page(&key(1000 + at)).1 == own));
+        // Values lie in records: the Merk is not said to have every
+        // value in pages of its own.
+        assert!(!bench.model.base_own);
+    }
+}
+
+#[test]
+fn a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    // Five such entries are less than half a page.
+    let entry = 2 + value::ENTRY_HEAD + 2 + 300;
+    assert!(5 * entry < value::OWN_ROOM / 2);
+    // Two nodes, each with its value outside its record: together in
+    // one shared page.
+    bench.group(|model| {
+        model.put(MerkAt::Base, &key(10), vec![1; 300]);
+        model.put(MerkAt::Base, &key(20), vec![1; 300]);
+    });
+    let (one, other) = (bench.value_page(&key(10)), bench.value_page(&key(20)));
+    assert_eq!((one.0 == other.0, one.1, other.1), (true, false, false));
+    // A hundred nodes more in one group, three of them with a value
+    // outside its record. Two nodes of the Merk have a record below, so
+    // it is read whole and laid whole: the three go into the shared
+    // page that holds the two, no value moves and no value page is new.
+    let report = bench.group(|model| {
+        for at in 0..100u16 {
+            let value = match at {
+                30 | 60 | 90 => vec![2; 300],
+                _ => vec![0; 20],
+            };
+            model.put(MerkAt::Base, &key(1000 + at), value);
+        }
+    });
+    assert_eq!(
+        (report.promoted, report.values_moved, report.value_new),
+        (0, 0, 0)
+    );
+    let home = bench.value_page(&key(10));
+    assert!(!home.1);
+    for at in [20u16, 1030, 1060, 1090] {
+        assert_eq!(bench.value_page(&key(at)), home, "the value of node {at}");
+    }
+    assert!(!bench.model.base_own);
+}
+
+#[test]
+fn a_merk_with_pages_of_its_own_that_gets_many_nodes_in_one_group_keeps_them_in_its_pages() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    // Thirty nodes with values outside their records: pages of the
+    // Merk's own.
+    bench.group(|model| {
+        for at in 0..30u16 {
+            model.put(MerkAt::Base, &key(at * 10), vec![1; 300]);
+        }
+    });
+    assert!(bench.model.base_own);
+    // A hundred more in one group: the Merk has pages of its own, so
+    // each value goes by its neighbours into them, and none moves to a
+    // shared page.
+    let report = bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(at * 10 + 5), vec![2; 300]);
+        }
+    });
+    assert_eq!(report.promoted, 0);
+    assert!((0..100u16).all(|at| bench.value_page(&key(at * 10 + 5)).1));
+    assert!((0..30u16).all(|at| bench.value_page(&key(at * 10)).1));
+    assert!(bench.model.base_own);
+}
+
+#[test]
+fn a_merk_of_more_nodes_than_are_read_whole_that_was_there_gets_no_page_of_its_own() {
+    let mut bench = Bench::new();
+    let key = |at: u16| at.to_be_bytes();
+    bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(at), vec![1; 20]);
+        }
+    });
+    // Every node gets a value outside its record in one group. The
+    // nodes were there before it: the Merk is not laid whole, and with
+    // no page of its own beside a value each goes into a shared page.
+    let report = bench.group(|model| {
+        for at in 0..100u16 {
+            model.put(MerkAt::Base, &key(at), vec![2; 300]);
+        }
+    });
+    assert_eq!(report.promoted, 0);
+    assert!((0..100u16).all(|at| !bench.value_page(&key(at)).1));
+    assert!(!bench.model.base_own);
+}
+
+#[test]
 fn rows_that_groups_change_read_back_from_the_flat_tree_after_every_write_back() {
     let mut all = MakeReport::default();
     for seed in 0..6 {
