@@ -351,6 +351,45 @@ impl LigninEngine {
         self.unkept.as_ref().map(|(session, ..)| session.view())
     }
 
+    /// What the writer that keeps nothing says of the root of the Merk
+    /// at `path`: to `transaction`, or with none to a transaction that
+    /// begins now and so reads what is committed. `None` where the
+    /// engine does not write through that writer, and for a
+    /// transaction that is a snapshot or the view of a scope. No API of
+    /// this crate ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_said_of_root(
+        &self,
+        path: &[&[u8]],
+        transaction: Option<&LigninTransaction<'_>>,
+    ) -> Option<Result<Option<lignindb::writer::RootSaid>, String>> {
+        let (session, ..) = self.unkept.as_ref()?;
+        let subtree = build_prefix(SubtreePath::from(path)).value;
+        let host = path.split_last().map(|(key, parent)| {
+            let above = build_prefix(SubtreePath::from(parent)).value;
+            (above, *key)
+        });
+        match transaction {
+            Some(transaction) => match &transaction.kind {
+                Kind::Write(view) => view.said_of_root(subtree, host),
+                Kind::Snapshot(..) | Kind::Scope(_) => None,
+            },
+            None => said_of_root(&session.begin(), subtree, host),
+        }
+    }
+
+    /// What the group of the newest commit of the writer that keeps
+    /// nothing names, held to the rules of a group as far as that
+    /// writer states one, and whether the group is stated in part. No
+    /// API of this crate ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_group_named(
+        &self,
+    ) -> Option<(Result<lignindb::writer::GroupNamed, String>, bool)> {
+        let (session, ..) = self.unkept.as_ref()?;
+        Some((session.group_named(), session.group_leaves_rows_out()))
+    }
+
     /// A transaction of the writer that keeps nothing, as the store
     /// reads and writes through it.
     fn unkept_alone(&self) -> Option<grovedb_merk::store::lignin::LigninUnkept<'_>> {
@@ -947,6 +986,30 @@ trait WriteView: Send + Sync {
 
     /// Has `to` look at the transaction, once.
     fn lend(&self, to: &mut dyn FnMut(&WriteTxn<'_>));
+
+    /// What the writer that keeps nothing says of the root of the Merk
+    /// under a prefix, where the transaction is one of that writer
+    /// (`lignindb::writer::Txn::said_of_root`).
+    fn said_of_root(&self, _subtree: [u8; 32], _host: Option<([u8; 32], &[u8])>) -> RootSaid {
+        None
+    }
+}
+
+/// What the writer that keeps nothing answers of the root of a Merk:
+/// `None` where the transaction is not one of that writer.
+type RootSaid = Option<Result<Option<lignindb::writer::RootSaid>, String>>;
+
+/// Asks `txn` of the root of the Merk under `subtree`, which the node
+/// `host` hosts where one does.
+fn said_of_root(
+    txn: &lignindb::writer::Txn<'_>,
+    subtree: [u8; 32],
+    host: Option<([u8; 32], &[u8])>,
+) -> RootSaid {
+    let subtree = lignindb::txn::Subtree::new(subtree);
+    let host = host.map(|(above, key)| (lignindb::txn::Subtree::new(above), key));
+    let said = txn.said_of_root(subtree, host);
+    Some(said.map_err(|error| error.to_string()))
 }
 
 impl WriteView for WriteTxn<'_> {
@@ -1012,6 +1075,10 @@ impl WriteView for WriteTxn<'_> {
 impl WriteView for grovedb_merk::store::lignin::LigninUnkept<'_> {
     fn view(&self) -> LigninView<'_> {
         self.into()
+    }
+
+    fn said_of_root(&self, subtree: [u8; 32], host: Option<([u8; 32], &[u8])>) -> RootSaid {
+        said_of_root(self.txn(), subtree, host)
     }
 
     fn commit(&self, _db: &Db) -> Result<(), Error> {
