@@ -2,7 +2,7 @@
 //! counted.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
@@ -26,10 +26,10 @@ use lignin_store::v2::{
 
 use super::{
     life::{
-        compare, count, counter, dir, fill, group, image_of, make, page, settle, version, Failure,
-        Kind, Session, Step, Tally, Tools, Wrong,
+        compare, compare_pins, count, counter, dir, fill, group, image_of, make, page, settle,
+        version, Failure, Kind, Session, Step, Tally, Tools, Wrong,
     },
-    model::{Content, Expect, Model, State},
+    model::{Content, Expect, Model, Pinned, State},
     watch::{Sabotage, Taken, Watch},
 };
 use crate::crash::campaign::plans_of;
@@ -259,13 +259,17 @@ enum Start {
     /// No store: one is made.
     Make,
     /// A store that says `state` at the commit `version`, in the epoch
-    /// `epoch`.
+    /// `epoch`, in which the pins `pins` stand.
     Open {
         state: State,
         version: u64,
         epoch: u64,
+        pins: Pins,
     },
 }
+
+/// Pins that stand, by their ids, each with the pages of its state.
+type Pins = BTreeMap<u64, Arc<Pinned>>;
 
 /// Where a state that a crash left landed.
 #[derive(Clone, Debug)]
@@ -273,11 +277,12 @@ enum Landing {
     /// There is no store.
     NoStore,
     /// A store after `records` write-backs of the lineage at the commit
-    /// `version`, which says `state`.
+    /// `version`, which says `state` and in which the pins `pins` stand.
     Store {
         records: usize,
         version: u64,
         state: Arc<State>,
+        pins: Arc<Pins>,
     },
 }
 
@@ -345,8 +350,12 @@ impl Run<'_> {
                 state,
                 version,
                 epoch,
+                pins,
             } => {
-                let model = Model::new(state.clone(), *version);
+                let mut model = Model::new(state.clone(), *version);
+                for (id, pages) in pins {
+                    model.pinned(*id, Arc::clone(pages));
+                }
                 let expect = model.at_rest();
                 (model, expect, *epoch)
             }
@@ -425,7 +434,9 @@ impl Run<'_> {
                 return Err(self.found(ctx, None, failure));
             }
             let state = model.now(model.records());
-            if let Err(wrong) = compare(&store.view(), &state)
+            let said =
+                compare(&store.view(), &state).and_then(|()| compare_pins(&store, model.pins()));
+            if let Err(wrong) = said
                 && !(faults && watch.take_fault())
             {
                 let what = format!("a store that was opened with no crash: {wrong:?}");
@@ -502,9 +513,10 @@ impl Run<'_> {
                         state,
                         version,
                         records,
+                        pins,
                     } = &landing
                     {
-                        self.more(&fs, fingerprint, state, *version)?;
+                        self.more(&fs, fingerprint, state, *version, pins)?;
                         let goes_on = ctx.depth < self.shape.depth
                             && ctx.went_on < 2
                             && (fingerprint >> 23).is_multiple_of(24);
@@ -516,6 +528,7 @@ impl Run<'_> {
                                     state: State::clone(state),
                                     version: *version,
                                     epoch: ctx.epoch0 + *records as u64,
+                                    pins: Pins::clone(pins),
                                 },
                                 depth: ctx.depth + 1,
                             });
@@ -566,7 +579,7 @@ impl Run<'_> {
         kept_all: bool,
     ) -> Result<(), Failure> {
         let fail = |what: String| Err(Failure::new(Kind::NotCommitted, what));
-        let (records, version, state) = match landing {
+        let (records, version, state, pins) = match landing {
             Landing::NoStore if expect.making && ctx.floor.is_none() => return Ok(()),
             Landing::NoStore => {
                 return Err(Failure::new(
@@ -578,7 +591,8 @@ impl Run<'_> {
                 records,
                 version,
                 state,
-            } => (*records, *version, state),
+                pins,
+            } => (*records, *version, state, pins),
         };
         // The same files under what is expected now: what was under way
         // when they were first met may have ended otherwise.
@@ -612,6 +626,27 @@ impl Run<'_> {
                 "a crash that lost nothing left the commit {version}, and the last was {}",
                 expect.last
             ));
+        }
+        // The pins: every one that was answered as made stands, but the
+        // one whose release is under way, and nothing else stands but the
+        // one that is being made.
+        for id in expect.pins.keys() {
+            if !pins.contains_key(id) && expect.releasing != Some(*id) {
+                return fail(format!("the pin {id} was made, and it does not stand"));
+            }
+        }
+        let mut under_way = expect.pinning.as_ref();
+        for (id, pages) in pins.iter() {
+            match expect.pins.get(id) {
+                Some(made) if made == pages => {}
+                Some(_) => return fail(format!("the pin {id} holds another state than its own")),
+                None if under_way.take().is_some_and(|made| made == pages) => {}
+                None => {
+                    return fail(format!(
+                        "the pin {id} stands, and it was not made or was released"
+                    ))
+                }
+            }
         }
         Ok(())
     }
@@ -669,10 +704,34 @@ impl Run<'_> {
             );
             return Err(Failure::new(Kind::NotCommitted, what));
         }
+        // The pins that stand: each is one that was made, or the one that
+        // was being made, and holds the pages of its state.
+        let mut pins = Pins::new();
+        let mut under_way = expect.pinning.as_ref();
+        for pin in store.epoch_pins() {
+            let pages = (expect.pins.get(&pin.id)).or_else(|| under_way.take());
+            let Some(pages) = pages else {
+                let what = format!(
+                    "the pin {} stands, and it was not made or was released",
+                    pin.id
+                );
+                return Err(Failure::new(Kind::NotCommitted, what));
+            };
+            pins.insert(pin.id, Arc::clone(pages));
+        }
+        match compare_pins(&store, &pins) {
+            Ok(()) => {}
+            Err(Wrong::Unreadable(what)) => return Err(Failure::new(Kind::Inconsistent, what)),
+            Err(Wrong::Differs(what)) => return Err(Failure::new(Kind::NotCommitted, what)),
+        }
+        if !pins.is_empty() {
+            count(&mut self.tally, "crash states in which a pin stood", 1);
+        }
         Ok(Landing::Store {
             records: records as usize,
             version,
             state: Arc::new(state),
+            pins: Arc::new(pins),
         })
     }
 
@@ -685,11 +744,15 @@ impl Run<'_> {
         fingerprint: u64,
         state: &State,
         version: u64,
+        pins: &Pins,
     ) -> Result<(), Failure> {
         let again = self.shape.again_one_in;
         if again > 0 && (fingerprint >> 11).is_multiple_of(again) {
             count(&mut self.tally, "crash states that went on", 1);
-            self.go_on(fs, state, version)
+            // One in two of them changes its pins on the way: it releases
+            // one that stands, or makes one where none does.
+            let pinning = (fingerprint >> 5) & 1 == 1;
+            self.go_on(fs, state, version, pins, pinning)
                 .map_err(|what| Failure::new(Kind::NotTheSame, what))?;
         } else if (fingerprint >> 17).is_multiple_of(16) {
             count(
@@ -706,19 +769,43 @@ impl Run<'_> {
     /// The store that was recovered in `fs` goes on: a commit, a
     /// write-back of it that writes a page again, a cut of the log and a
     /// base; then it is closed and opened, and says what it is to say.
-    fn go_on(&self, fs: &SimVfs, state: &State, version: u64) -> Result<(), String> {
+    /// With `pinning` it releases the first of the pins `pins` before, or
+    /// makes one of its state where none stands; the pins that stand
+    /// then hold what they held all the way.
+    fn go_on(
+        &self,
+        fs: &SimVfs,
+        state: &State,
+        version: u64,
+        pins: &Pins,
+        pinning: bool,
+    ) -> Result<(), String> {
         let open = || {
             Store::open(Arc::new(fs.clone()), &dir(), self.options)
                 .map_err(|error| format!("an open behind the recovery: {error}"))
         };
-        let said = |store: &Store, state: &State| {
-            compare(&store.view(), state).map_err(|wrong| format!("behind the recovery: {wrong:?}"))
+        let said = |store: &Store, state: &State, pins: &Pins| {
+            compare(&store.view(), state)
+                .and_then(|()| compare_pins(store, pins))
+                .map_err(|wrong| format!("behind the recovery: {wrong:?}"))
         };
         let store = open()?;
-        said(&store, state)?;
+        let mut pins = pins.clone();
+        said(&store, state, &pins)?;
         let next = version + 1;
         let mut after = state.clone();
         let step = |doing: &str, error: Error| format!("{doing} behind the recovery: {error}");
+        match (pinning, pins.keys().next().copied()) {
+            (false, _) => {}
+            (true, Some(id)) => {
+                (store.release_pin(id)).map_err(|error| step("the release of a pin", error))?;
+                pins.remove(&id);
+            }
+            (true, None) => {
+                let pin = (store.pin_epoch(&store.view())).map_err(|error| step("a pin", error))?;
+                pins.insert(pin.id, Arc::new(state.pages.clone()));
+            }
+        }
         (store.commit(&group(next, &[], 0), None)).map_err(|error| step("a commit", error))?;
         let mut session = (store.write_back()).map_err(|error| step("a write-back", error))?;
         let mut value = WriteBack::new(version_of(next), counter(next));
@@ -739,7 +826,7 @@ impl Run<'_> {
         after.moved.clear();
         store.cut_log().map_err(|error| step("a cut", error))?;
         store.base().map_err(|error| step("a base", error))?;
-        said(&store, &after)?;
+        said(&store, &after, &pins)?;
         drop(store);
         let store = open()?;
         if store.versions().0.get() != next {
@@ -748,7 +835,7 @@ impl Run<'_> {
                 store.versions().0.get()
             ));
         }
-        said(&store, &after)?;
+        said(&store, &after, &pins)?;
         (store.verify())
             .map_err(|error| format!("the check of the store behind the recovery: {error}"))
     }

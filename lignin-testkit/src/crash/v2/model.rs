@@ -21,6 +21,9 @@ pub struct Content {
 /// slot.
 pub type MovedNode = (u64, u32, u8);
 
+/// The pages of the state that a pin holds, by number.
+pub type Pinned = BTreeMap<u32, Content>;
+
 /// What a store says at a version, after a number of write-backs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -77,6 +80,14 @@ pub struct Expect {
     /// The write-back whose record is being made durable, or was left in
     /// doubt.
     pub change: Option<Arc<Change>>,
+    /// The pins that stand, by their ids, each with the pages of the
+    /// state it holds.
+    pub pins: BTreeMap<u64, Arc<Pinned>>,
+    /// The pages of the state of the pin that is being made, or whose
+    /// making was left in doubt.
+    pub pinning: Option<Arc<Pinned>>,
+    /// The pin whose release is being recorded, or was left in doubt.
+    pub releasing: Option<u64>,
 }
 
 /// The history of a lineage: the state it began with, and the commits and
@@ -87,6 +98,7 @@ pub struct Model {
     began: u64,
     commits: Vec<Arc<Commit>>,
     changes: Vec<Arc<Change>>,
+    pins: BTreeMap<u64, Arc<Pinned>>,
 }
 
 impl Model {
@@ -97,6 +109,7 @@ impl Model {
             began,
             commits: Vec::new(),
             changes: Vec::new(),
+            pins: BTreeMap::new(),
         }
     }
 
@@ -126,12 +139,30 @@ impl Model {
         self.changes.push(change);
     }
 
+    /// The pin `id` of a state with the pages `pages` stands.
+    pub fn pinned(&mut self, id: u64, pages: Arc<Pinned>) {
+        let before = self.pins.insert(id, pages);
+        assert!(before.is_none(), "the pin {id} is made once");
+    }
+
+    /// The pin `id` is released.
+    pub fn released(&mut self, id: u64) {
+        let before = self.pins.remove(&id);
+        assert!(before.is_some(), "the pin {id} stood");
+    }
+
+    /// The pins that stand.
+    pub fn pins(&self) -> &BTreeMap<u64, Arc<Pinned>> {
+        &self.pins
+    }
+
     /// What is expected of a store of this history that is at rest.
     pub fn at_rest(&self) -> Expect {
         Expect {
             floor: self.last(),
             last: self.last(),
             records: self.records(),
+            pins: self.pins.clone(),
             ..Expect::default()
         }
     }
@@ -302,7 +333,7 @@ mod tests {
             records: 0,
             commit: Some(Arc::clone(&first)),
             change: Some(change(10, &[(1, Some(long(5)))])),
-            making: false,
+            ..Expect::default()
         };
         // That commit failed, and another one took its version; the
         // write-back was not made, and another was.
@@ -321,5 +352,18 @@ mod tests {
         // Nothing was under way then beyond one commit and one write-back.
         assert!(model.at(&moment, 2, 11).is_err());
         assert!(model.at(&moment, 0, 12).is_err());
+    }
+
+    #[test]
+    fn a_store_at_rest_has_the_pins_that_were_made_and_not_released() {
+        let mut model = Model::new(start(), 10);
+        assert!(model.at_rest().pins.is_empty());
+        let pages = Arc::new(start().pages);
+        model.pinned(7, Arc::clone(&pages));
+        model.pinned(9, Arc::new(Pinned::new()));
+        model.released(9);
+        let rest = model.at_rest();
+        assert_eq!(rest.pins, [(7, pages)].into());
+        assert_eq!((rest.pinning, rest.releasing), (None, None));
     }
 }

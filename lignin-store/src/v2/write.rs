@@ -147,8 +147,8 @@ use lignin_format::{
     v2::{
         file::FileKind,
         log::FIRST_ITEM_OFFSET,
-        manifest::{Base, FileState, LiveFile, Manifest, Position},
-        Counter, Image, PageKind, PageNumber, Place, PAGE_SIZE,
+        manifest::{Base, FileState, LiveFile, Manifest, ManifestPin, Position},
+        Counter, Epoch, Image, PageKind, PageNumber, Place, PAGE_SIZE,
     },
     CommitVersion, FileId,
 };
@@ -159,12 +159,12 @@ use super::{
     error::{Error, Refusal},
     files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
     image::held,
-    journal::{NotRecorded, Recorded},
+    journal::{Entry, NotRecorded, PinRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, LogFile, NotAppended},
-    pool::Frame,
+    pool::{Frame, Pin},
     rules::Rule,
-    seam::{Load, Places, WriteBack},
+    seam::{Load, Pages, Places, WriteBack},
     store::{Doubt, Follows, NewBase, State, Store, View},
     table::filler,
 };
@@ -1044,7 +1044,11 @@ impl Store {
                 .filter(|file| file.kind() == FileKind::Pages)
                 .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
                 .collect();
-            let extents = extents_of(&table, &lies, &owners, self.core.file_places())?;
+            let standing = state.ledger.standing();
+            let pins: Vec<_> = (standing.iter())
+                .map(|(_, table, lies)| (&**table, lies))
+                .collect();
+            let extents = extents_of(&table, &lies, &pins, &owners, self.core.file_places())?;
             let mut live = logs.to_vec();
             for file in (state.manifest.files.iter()).filter(|file| file.kind() == FileKind::Pages)
             {
@@ -1080,6 +1084,14 @@ impl Store {
                     free_map: lies.free_map.clone(),
                     moved: table.moved_nodes().to_vec(),
                 },
+                // The pins that stand where the journal goes on.
+                pins: (standing.iter())
+                    .map(|(id, pinned, lay)| ManifestPin {
+                        id: *id,
+                        epoch: pinned.epoch(),
+                        directory: lay.directory.clone(),
+                    })
+                    .collect(),
                 files: live,
                 ..state.manifest.clone()
             };
@@ -1111,6 +1123,212 @@ impl Store {
             None => Ok(()),
             Some(error) => Err(error),
         }
+    }
+}
+
+/// A pin: a state of the table that the store keeps whole across a crash
+/// until the pin is released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochPin {
+    /// The pin's id, which no other pin of the store ever has.
+    pub id: u64,
+    /// The epoch of the state it holds.
+    pub epoch: Epoch,
+    /// The places of the directory pages of that state's table.
+    pub directory: Vec<Place>,
+}
+
+/// The pages of the state that a pin holds, to read.
+///
+/// Whoever holds this reads the images that the state names, whatever is
+/// written afterwards, also once the pin is released (O3). Of what the
+/// state stood for, a pin keeps the epoch alone across an open, so
+/// nothing else of it is shown here.
+#[derive(Clone, Debug)]
+pub struct PinnedPages {
+    view: View,
+}
+
+impl PinnedPages {
+    /// The epoch of the state.
+    pub fn epoch(&self) -> Epoch {
+        self.view.epoch()
+    }
+
+    /// The page numbers that the state has, ascending.
+    pub fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
+        self.view.numbers()
+    }
+
+    /// The place that the state names for `page`.
+    pub fn place(&self, page: PageNumber) -> Option<Place> {
+        self.view.table().place(page)
+    }
+
+    /// The image of `page` as the state has it.
+    pub fn page(&self, page: PageNumber) -> Result<Pin<'_>, Error> {
+        self.view.page(page)
+    }
+}
+
+impl Store {
+    /// Appends `entry` to the journal and makes it durable, which is left
+    /// out with `durable` false, a planted defect. With an error, `true`
+    /// says that the record is not in the journal and never will be, and
+    /// `false` that the session has ended over it.
+    fn record_entry(&self, entry: &Entry, durable: bool) -> Result<(), (Error, bool)> {
+        let bytes = entry.encode().map_err(|error| (error, true))?;
+        match self.journal().record_with(&bytes, durable) {
+            Ok(()) => Ok(()),
+            Err(NotRecorded::Failed(error)) => {
+                Err((io("appending a record to the journal")(error), true))
+            }
+            Err(NotRecorded::NeedsFile) => Err((
+                Error::NotReady {
+                    why: "the journal needs another file, which the next base begins",
+                },
+                true,
+            )),
+            Err(NotRecorded::Unsettled(error)) => {
+                self.end("whether a record of the journal is in force is not known");
+                Err((Error::Unsettled { error }, false))
+            }
+            Err(NotRecorded::Ended(why)) => {
+                self.end(why);
+                Err((Error::Ended { why }, false))
+            }
+        }
+    }
+
+    /// Makes a pin of the state that `view` reads: until the pin is
+    /// released, no place that the state names is written, punched or
+    /// free, also after a crash.
+    ///
+    /// The table of the state is written as pages of the pin's own, in
+    /// places that are taken from their layout on, and the page files
+    /// are made durable; then the record of the pin is appended to the
+    /// journal and made durable. The pin stands once this has answered.
+    ///
+    /// What goes wrong before the record is appended leaves no pin, now
+    /// or after a crash, and the places of its table are free again;
+    /// where a sync of a page file failed, the session has ended as
+    /// well. Where the sync of the record is refused, the answer is
+    /// [`Error::Unsettled`]: the record is in the journal, and a crash
+    /// keeps it or loses it. The session has ended with the places as
+    /// they are, and the next open says whether the pin stands
+    /// ([`Self::epoch_pins`]).
+    pub fn pin_epoch(&self, view: &View) -> Result<EpochPin, Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        let table = Arc::clone(view.table());
+        let plan = self.state().ledger.lay_out_pin(&table)?;
+        let not_made = |store: &Self, error: Error| {
+            let _ = store.state().ledger.pin_not_made(&plan);
+            error
+        };
+        let rules = self.options().rules;
+        let mut files = BTreeSet::new();
+        for page in &plan.pages {
+            self.core.pool.forget(page.place);
+            let written = (self.core.own(page.place.file())).and_then(|file| {
+                (file.write(page.place, &page.image)).map_err(io("writing the table of a pin"))
+            });
+            if let Err(error) = written {
+                return Err(not_made(self, error));
+            }
+            files.insert(page.place.file());
+        }
+        if let Err(error) = self.name_page_files(&files, true) {
+            return Err(not_made(self, error));
+        }
+        for file in (files.iter()).filter(|_| rules.holds(Rule::PinPagesFirst)) {
+            let synced = self.core.own(*file).and_then(|file| {
+                file.sync().map_err(|error| {
+                    self.end("a sync of a page file failed");
+                    io("syncing a page file")(error)
+                })
+            });
+            if let Err(error) = synced {
+                return Err(not_made(self, error));
+            }
+        }
+        // The record. Once it is durable the pin stands.
+        let pin = EpochPin {
+            id: self.journal().next_pin(),
+            epoch: table.epoch(),
+            directory: plan.lies.directory.clone(),
+        };
+        let entry = Entry::PinMade(PinRecorded {
+            id: pin.id,
+            epoch: pin.epoch,
+            directory: pin.directory.clone(),
+            taken_back: plan.taken_back.clone(),
+        });
+        match self.record_entry(&entry, true) {
+            Ok(()) => {}
+            Err((error, true)) => return Err(not_made(self, error)),
+            // Whether the pin stands is not known: its places stay as
+            // they are, and the session takes no write any more.
+            Err((error, false)) => return Err(error),
+        }
+        self.state().ledger.pin_made(pin.id, table, &plan)?;
+        Ok(pin)
+    }
+
+    /// Releases the pin `id`: the record of the release is appended to
+    /// the journal and made durable, and only then is what the pin alone
+    /// held free. What goes wrong before the record is appended leaves
+    /// the pin standing. Where the sync of the record is refused, the
+    /// answer is [`Error::Unsettled`]: the record is in the journal, and
+    /// a crash keeps it or loses it. The session has ended with what the
+    /// pin held as it was, and the next open says whether the pin stands.
+    pub fn release_pin(&self, id: u64) -> Result<(), Error> {
+        if let Some(why) = self.ended() {
+            return Err(Error::Ended { why });
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Err(Error::NotReady {
+                why: "the manifest is being replaced, or a write-back is under way",
+            });
+        };
+        self.settle(true)?;
+        let freed = self.state().ledger.release_plan(id)?;
+        let entry = Entry::PinReleased {
+            id,
+            freed: freed.clone(),
+        };
+        // Without the rule the defect: the record is appended and not
+        // made durable, and the places are free all the same.
+        let durable = self.options().rules.holds(Rule::ReleaseDurable);
+        (self.record_entry(&entry, durable)).map_err(|(error, _)| error)?;
+        self.state().ledger.pin_released(id, &freed)
+    }
+
+    /// The pages of the state that the pin `id` holds.
+    pub fn pinned_pages(&self, id: u64) -> Result<PinnedPages, Error> {
+        let table = self.state().ledger.pin_table(id);
+        let table = table.ok_or(Error::NoPin { id })?;
+        Ok(PinnedPages {
+            view: self.view_of(table),
+        })
+    }
+
+    /// The pins that stand, by their ids.
+    pub fn epoch_pins(&self) -> Vec<EpochPin> {
+        (self.state().ledger.standing().into_iter())
+            .map(|(id, table, lies)| EpochPin {
+                id,
+                epoch: table.epoch(),
+                directory: lies.directory,
+            })
+            .collect()
     }
 }
 

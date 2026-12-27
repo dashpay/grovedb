@@ -707,6 +707,7 @@ impl Store {
             recovered.space,
             recovered.table,
             recovered.adoptions,
+            recovered.pins,
         ))
         .map_err(|_| Error::Damaged {
             what: "a commit of the log adopts a page at a place that is not free",
@@ -842,8 +843,25 @@ impl Store {
                     what: "the base lies at other places than it was opened at",
                 });
             }
-            let space = space_of(&table, &lies, &owners, self.core.options.file_places)?;
-            check_free_map(&space, &manifest.base.free_map, &extents, &*self.core)?;
+            // What the pins of the base hold is not free in its map. A
+            // pin of the base that was released since cannot be read any
+            // more: the map is then held only to leave nothing free that
+            // is named.
+            let standing = self.state().ledger.standing();
+            let of_base: Vec<_> = (standing.iter())
+                .filter(|(id, ..)| manifest.pins.iter().any(|pin| pin.id == *id))
+                .map(|(_, pinned, lay)| (&**pinned, lay))
+                .collect();
+            let exact = of_base.len() == manifest.pins.len();
+            let limit = self.core.options.file_places;
+            let space = space_of(&table, &lies, &of_base, &owners, limit)?;
+            check_free_map(
+                &space,
+                &manifest.base.free_map,
+                &extents,
+                &*self.core,
+                exact,
+            )?;
         }
         for page in view.numbers() {
             view.page(page)?;

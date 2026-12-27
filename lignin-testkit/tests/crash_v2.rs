@@ -1,8 +1,8 @@
 //! The crash campaign of the page store of 4 KiB pages
 //! (`lignin_testkit::crash::v2`): its runs are clean with every kind of
-//! faults, a run is a function of its seed, the command says what it did,
-//! and a defect that is planted is found where the same seed is clean
-//! without it.
+//! faults, they make pins and release them, a run is a function of its
+//! seed, the command says what it did, and a defect that is planted is
+//! found where the same seed is clean without it.
 
 use lignin_store::v2::rules::Rule;
 use lignin_testkit::crash::v2::{
@@ -34,7 +34,7 @@ fn campaign_of(seed: u64, runs: u64, shape: Shape) -> lignin_testkit::crash::v2:
 fn runs_with_every_kind_of_faults_are_clean() {
     // The log turns in these runs, behind a commit and in a cut.
     let mut turns = [0, 0];
-    for (seed, faults) in [(1, Faults::None), (2, Faults::Syncs), (3, Faults::All)] {
+    for (seed, faults) in [(5, Faults::None), (6, Faults::Syncs), (7, Faults::All)] {
         assert_eq!(Faults::of_seed(seed), faults);
         let report = campaign_of(seed, 2, quick());
         assert!(report.clean(), "{report}");
@@ -55,6 +55,23 @@ fn runs_with_every_kind_of_faults_are_clean() {
         turns[0], turns[1]
     );
     assert!(turns.iter().all(|count| *count > 0), "{turns:?}");
+}
+
+#[test]
+fn runs_make_pins_of_new_and_of_held_states_and_release_them() {
+    let report = campaign_of(1, 4, quick());
+    assert!(report.clean(), "{report}");
+    for name in [
+        "pins",
+        "pins of a state that was held",
+        "pins released",
+        "crash states in which a pin stood",
+    ] {
+        assert!(
+            report.tally.get(name).is_some_and(|count| *count > 0),
+            "{name}\n{report}"
+        );
+    }
 }
 
 #[test]
@@ -102,6 +119,8 @@ fn a_rule_that_is_taken_out_is_found_and_its_seed_is_clean_with_the_rule() {
             Rule::LogFirst,
             &[Kind::NotRecovered, Kind::NotCommitted, Kind::Inconsistent][..],
         ),
+        // A pin that was released stands in what a crash leaves.
+        (Rule::ReleaseDurable, &[Kind::NotCommitted][..]),
     ] {
         let (seed, kind, _) = found(Planted::Rule(rule), 12);
         assert!(kinds.contains(&kind), "{rule}: {kind:?}");

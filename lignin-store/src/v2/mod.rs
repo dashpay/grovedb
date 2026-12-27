@@ -53,4 +53,4 @@ pub use pool::{Pin, PoolStats};
 pub use seam::{Images, Load, Pages, Places, WriteBack, TOP_LEVELS};
 pub use store::{Background, Options, Store, StoreStats, View};
 pub use table::{Head, Table};
-pub use write::{Committed, LoadSession, Loaded, Made, WriteSession};
+pub use write::{Committed, EpochPin, LoadSession, Loaded, Made, PinnedPages, WriteSession};

@@ -22,6 +22,7 @@ use lignin_io::{
 
 mod flight;
 mod held;
+mod pins;
 
 use flight::{Flight, Meeting};
 use held::{Gate, Holding};

@@ -83,6 +83,12 @@ pub enum Error {
     /// The session is none of the store's: it was carried out, adopted or
     /// dropped before, or there is no write-back to hand over.
     NoSession,
+    /// The store has no pin of this id: none was made under it, or it was
+    /// released.
+    NoPin {
+        /// The id.
+        id: u64,
+    },
     /// The bytes that were given for a commit are not the one whole group
     /// of the commit after the last, as the log reads groups: what the
     /// scan failed, or `None` where the bytes hold more or less than one
@@ -169,6 +175,7 @@ impl fmt::Display for Error {
             Self::File(error) => write!(f, "a file of the store is not in its format: {error}"),
             Self::Damaged { what } => write!(f, "the store is damaged: {what}"),
             Self::NoSession => write!(f, "the session has ended, or there is none"),
+            Self::NoPin { id } => write!(f, "the store has no pin {id}"),
             Self::Group(Some(error)) => write!(
                 f,
                 "the bytes of the commit are not the group of the commit after the last: {error}"
@@ -218,6 +225,7 @@ impl std::error::Error for Error {
             | Self::NoNumber
             | Self::NoPlace
             | Self::NoSession
+            | Self::NoPin { .. }
             | Self::Locked
             | Self::NoStore
             | Self::Unfinished
@@ -487,6 +495,7 @@ mod tests {
                 "refused: page 7 is in the write-back twice",
             ),
             (Error::NoSession, "the session has ended, or there is none"),
+            (Error::NoPin { id: 7 }, "the store has no pin 7"),
             (Error::Locked, "the store is open elsewhere"),
             (Error::NoStore, "the directory holds no store"),
             (Error::Unfinished, "a store whose making did not end"),

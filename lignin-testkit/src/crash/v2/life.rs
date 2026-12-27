@@ -20,11 +20,11 @@ use lignin_format::{
 use lignin_io::sim::{Chance, SimRng};
 use lignin_store::v2::{
     Counter, Error, First, Identity, Image, Load, Loaded, Made, NodePlace, Options, PageNumber,
-    Pages, Place, Places, Store, View, WriteBack, TOP_LEVELS,
+    Pages, PinnedPages, Place, Places, Store, View, WriteBack, TOP_LEVELS,
 };
 
 use super::{
-    model::{Change, Commit, Content, Model, MovedNode, State},
+    model::{Change, Commit, Content, Model, MovedNode, Pinned, State},
     watch::Watch,
 };
 
@@ -227,6 +227,55 @@ pub fn compare(view: &View, state: &State) -> Result<(), Wrong> {
     Ok(())
 }
 
+/// Holds what a pin reads to the pages `want` of the state it was made
+/// of: the pages by number, with the bytes of each at the place that the
+/// state names.
+pub fn compare_pinned(pinned: &PinnedPages, want: &Pinned) -> Result<(), Wrong> {
+    let have: Vec<u32> = pinned.numbers().map(PageNumber::get).collect();
+    let numbers: Vec<u32> = want.keys().copied().collect();
+    if have != numbers {
+        return Err(Wrong::Differs(format!(
+            "it has the pages {have:?}, and the model {numbers:?}"
+        )));
+    }
+    for (&number, &content) in want {
+        let Some(place) = pinned.place(page(number)) else {
+            return Err(Wrong::Differs(format!("the page {number} has no place")));
+        };
+        let pin = (pinned.page(page(number))).map_err(|error| {
+            Wrong::Unreadable(format!("the page {number} at {place:?}: {error}"))
+        })?;
+        if *pin != image_of(number, content, place) {
+            return Err(Wrong::Differs(format!(
+                "the page {number} holds other bytes than the model's of the salt {}",
+                content.salt
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Holds the pins that stand in `store` to `pins`: they are the same
+/// pins, and each reads the pages of the state it was made of.
+pub fn compare_pins(store: &Store, pins: &BTreeMap<u64, Arc<Pinned>>) -> Result<(), Wrong> {
+    let have: Vec<u64> = store.epoch_pins().iter().map(|pin| pin.id).collect();
+    let want: Vec<u64> = pins.keys().copied().collect();
+    if have != want {
+        return Err(Wrong::Differs(format!(
+            "the pins {have:?} stand, and the model's are {want:?}"
+        )));
+    }
+    for (id, pages) in pins {
+        let pinned = (store.pinned_pages(*id))
+            .map_err(|error| Wrong::Differs(format!("the pin {id}: {error}")))?;
+        compare_pinned(&pinned, pages).map_err(|wrong| match wrong {
+            Wrong::Unreadable(what) => Wrong::Unreadable(format!("the pin {id}: {what}")),
+            Wrong::Differs(what) => Wrong::Differs(format!("the pin {id}: {what}")),
+        })?;
+    }
+    Ok(())
+}
+
 /// What [`fill`] wrote: what a commit that adopts the pages names, and
 /// what each of them holds.
 pub type Filled = (Vec<Adopted>, Vec<(u32, Content)>);
@@ -372,16 +421,18 @@ impl<'s> Session<'s> {
     pub fn step(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
         t.watch.take_fault();
         let step = match t.rng.below(100) {
-            0..=27 => self.commit(t),
-            28..=39 => self.load(t),
-            40..=41 => self.drop_load(t),
-            42..=49 => self.sync(t),
-            50..=69 => self.write_back(t),
-            70..=75 => self.hand_over(t),
-            76..=83 => self.base(t),
-            84..=89 => self.cut(t),
-            90..=95 => self.hold(t),
-            _ => self.release(t),
+            0..=24 => self.commit(t),
+            25..=34 => self.load(t),
+            35..=36 => self.drop_load(t),
+            37..=42 => self.sync(t),
+            43..=61 => self.write_back(t),
+            62..=66 => self.hand_over(t),
+            67..=73 => self.base(t),
+            74..=78 => self.cut(t),
+            79..=84 => self.hold(t),
+            85..=89 => self.release(t),
+            90..=95 => self.pin(t),
+            _ => self.unpin(t),
         }?;
         // What the log says is durable is durable.
         let (last, durable) = self.store.versions();
@@ -425,6 +476,16 @@ impl<'s> Session<'s> {
             return Err(Failure::new(
                 Kind::Session,
                 format!("a store that was not crashed does not hold its own check: {error}"),
+            ));
+        }
+        // The pins that stand, and what each holds.
+        if t.rng.chance(Chance::one_in(3))
+            && let Err(wrong) = compare_pins(self.store, t.model.pins())
+            && !(t.faults && t.watch.take_fault())
+        {
+            return Err(Failure::new(
+                Kind::Session,
+                format!("a store that was not crashed: {wrong:?}"),
             ));
         }
         Ok(())
@@ -649,6 +710,88 @@ impl<'s> Session<'s> {
         }
     }
 
+    /// Makes a pin of the newest state, or of a state that is held: of
+    /// that one a write-back since can have freed places.
+    fn pin(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
+        if t.model.pins().len() >= 2 {
+            return self.unpin(t);
+        }
+        let older = !self.held.is_empty() && t.rng.chance(Chance::new(1, 2));
+        let (view, pages) = if older {
+            let (view, state) = &self.held[t.rng.below(self.held.len() as u64) as usize];
+            (view.clone(), state.pages.clone())
+        } else {
+            (self.store.view(), t.model.now(self.published).pages)
+        };
+        let pages = Arc::new(pages);
+        t.watch
+            .expecting(|expect| expect.pinning = Some(Arc::clone(&pages)));
+        match self.store.pin_epoch(&view) {
+            Ok(pin) => {
+                t.model.pinned(pin.id, Arc::clone(&pages));
+                t.watch.expecting(|expect| {
+                    expect.pinning = None;
+                    expect.pins.insert(pin.id, pages);
+                });
+                count(t.tally, "pins", 1);
+                if older {
+                    count(t.tally, "pins of a state that was held", 1);
+                }
+                if pin.epoch != view.epoch() {
+                    return Err(Failure::new(
+                        Kind::Session,
+                        format!(
+                            "a pin of the epoch {} was answered as one of {}",
+                            view.epoch().get(),
+                            pin.epoch.get()
+                        ),
+                    ));
+                }
+                Ok(Step::Done)
+            }
+            Err(error) => {
+                // Unless it says that the record of the pin is in doubt,
+                // the pin does not stand and never will.
+                if !matches!(error, Error::Unsettled { .. }) {
+                    t.watch.expecting(|expect| expect.pinning = None);
+                }
+                self.needs_base |= t.faults;
+                self.failed(t, "a pin", &error)
+            }
+        }
+    }
+
+    /// Releases a pin that stands.
+    fn unpin(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
+        let ids: Vec<u64> = t.model.pins().keys().copied().collect();
+        if ids.is_empty() {
+            return self.pin(t);
+        }
+        let id = ids[t.rng.below(ids.len() as u64) as usize];
+        t.watch.expecting(|expect| expect.releasing = Some(id));
+        match self.store.release_pin(id) {
+            Ok(()) => {
+                t.model.released(id);
+                t.watch.expecting(|expect| {
+                    expect.releasing = None;
+                    expect.pins.remove(&id);
+                });
+                count(t.tally, "pins released", 1);
+                Ok(Step::Done)
+            }
+            Err(error) => {
+                // Unless it says that the record of the release is in
+                // doubt, the pin stands and this release never will be in
+                // force.
+                if !matches!(error, Error::Unsettled { .. }) {
+                    t.watch.expecting(|expect| expect.releasing = None);
+                }
+                self.needs_base |= t.faults;
+                self.failed(t, "the release of a pin", &error)
+            }
+        }
+    }
+
     fn write_back(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
         if self.made.is_some() {
             return self.hand_over(t);
@@ -837,9 +980,9 @@ impl<'s> Session<'s> {
 }
 
 /// Takes what a store that was opened again with no crash has of what a
-/// session left in doubt: a commit whose append, or a write-back whose
-/// record, was answered as not known. `epoch0` is the epoch of the store
-/// with no write-back of the model in force.
+/// session left in doubt: a commit whose append, or a write-back, a pin
+/// or a release whose record, was answered as not known. `epoch0` is the
+/// epoch of the store with no write-back of the model in force.
 pub fn settle(store: &Store, epoch0: u64, t: &mut Tools<'_>) -> Result<(), Failure> {
     let expect = t.watch.expect();
     let at = store.versions().0.get();
@@ -866,6 +1009,31 @@ pub fn settle(store: &Store, epoch0: u64, t: &mut Tools<'_>) -> Result<(), Failu
                  {records} write-backs, and the model at {} with {}",
                 t.model.last(),
                 t.model.records()
+            ),
+        ));
+    }
+    let standing: Vec<u64> = store.epoch_pins().iter().map(|pin| pin.id).collect();
+    if let Some(pages) = &expect.pinning {
+        let mut new = (standing.iter()).filter(|id| !t.model.pins().contains_key(*id));
+        if let (Some(id), None) = (new.next(), new.next()) {
+            t.model.pinned(*id, Arc::clone(pages));
+            count(t.tally, "pins in doubt that stood", 1);
+        }
+    }
+    if let Some(id) = expect.releasing
+        && !standing.contains(&id)
+        && t.model.pins().contains_key(&id)
+    {
+        t.model.released(id);
+        count(t.tally, "releases in doubt that were in force", 1);
+    }
+    let known: Vec<u64> = t.model.pins().keys().copied().collect();
+    if standing != known {
+        return Err(Failure::new(
+            Kind::Session,
+            format!(
+                "a store that was opened again with no crash has the pins {standing:?}, and \
+                 the model {known:?}"
             ),
         ));
     }

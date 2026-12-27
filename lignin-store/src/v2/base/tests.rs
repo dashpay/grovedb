@@ -162,12 +162,14 @@ fn a_base_is_laid_out_and_read_back() {
 
     // The account made from what was read is the one the base was laid
     // out from, and the free map says the same.
-    let again = space_of(&read, &read_lies, &[(1, true)], Place::MAX_INDEX).expect("an account");
+    let again =
+        space_of(&read, &read_lies, &[], &[(1, true)], Place::MAX_INDEX).expect("an account");
     assert_eq!(
         again.places(PlaceState::Taken).collect::<Vec<_>>(),
         space.places(PlaceState::Taken).collect::<Vec<_>>()
     );
-    check_free_map(&again, &lies.free_map, &extents(&again, &[1]), &disk).expect("the free map");
+    check_free_map(&again, &lies.free_map, &extents(&again, &[1]), &disk, true)
+        .expect("the free map");
 }
 
 #[test]
@@ -181,8 +183,8 @@ fn a_store_with_no_page_has_a_base_of_no_page() {
         read_table(&base_of(&table, &lies), &disk, Arc::default()).expect("the base");
     assert!(read.is_empty());
     assert_eq!(read_lies, lies);
-    let space = space_of(&read, &read_lies, &[], Place::MAX_INDEX).expect("an account");
-    check_free_map(&space, &[], &[], &disk).expect("no free map");
+    let space = space_of(&read, &read_lies, &[], &[], Place::MAX_INDEX).expect("an account");
+    check_free_map(&space, &[], &[], &disk, true).expect("no free map");
 }
 
 #[test]
@@ -239,22 +241,22 @@ fn the_free_map_has_a_page_for_every_32672_places_of_each_file() {
     let (read, read_lies) =
         read_table(&base_of(&table, &lies), &disk, Arc::default()).expect("the base");
     let files = [(1, true), (2, true)];
-    let again = space_of(&read, &read_lies, &files, Place::MAX_INDEX).expect("an account");
+    let again = space_of(&read, &read_lies, &[], &files, Place::MAX_INDEX).expect("an account");
     let extents = extents(&again, &[1, 2]);
     assert_eq!(extents, [(1, far), (2, 7)]);
-    check_free_map(&again, &lies.free_map, &extents, &disk).expect("the free map");
+    check_free_map(&again, &lies.free_map, &extents, &disk, true).expect("the free map");
 
     // A free map that has a page too few or too many for its files.
     let fewer = &lies.free_map[..2];
-    assert!(damaged(check_free_map(&again, fewer, &extents, &disk)).contains("fewer pages"));
+    assert!(damaged(check_free_map(&again, fewer, &extents, &disk, true)).contains("fewer pages"));
     let mut more = lies.free_map.clone();
     more.push(place(2, 99));
-    assert!(damaged(check_free_map(&again, &more, &extents, &disk)).contains("more pages"));
+    assert!(damaged(check_free_map(&again, &more, &extents, &disk, true)).contains("more pages"));
     // The pages in another order are not the pages of their files.
     let mut turned = lies.free_map.clone();
     turned.swap(0, 2);
     assert!(matches!(
-        check_free_map(&again, &turned, &extents, &disk),
+        check_free_map(&again, &turned, &extents, &disk, true),
         Err(Error::File(_))
     ));
 }
@@ -290,10 +292,12 @@ fn a_place_that_is_held_above_the_last_taken_one_is_no_place_of_the_base() {
     disk.write(&own);
     let (read, read_lies) =
         read_table(&base_of(&table, &lies), &disk, Arc::default()).expect("the base");
-    let again = space_of(&read, &read_lies, &[(1, true)], Place::MAX_INDEX).expect("an account");
+    let again =
+        space_of(&read, &read_lies, &[], &[(1, true)], Place::MAX_INDEX).expect("an account");
     assert!(held.iter().all(|at| again.state(*at) == PlaceState::Free));
     assert_eq!(extents(&again, &[1]), [(1, 40)]);
-    check_free_map(&again, &lies.free_map, &extents(&again, &[1]), &disk).expect("the free map");
+    check_free_map(&again, &lies.free_map, &extents(&again, &[1]), &disk, true)
+        .expect("the free map");
 }
 
 #[test]
@@ -312,7 +316,13 @@ fn a_free_map_that_says_otherwise_than_the_table_is_damage() {
         let mut other = space.clone();
         let from = other.state(at);
         other.change(at, from, to).expect("a change");
-        let what = damaged(check_free_map(&other, &lies.free_map, &[(1, 12)], &disk));
+        let what = damaged(check_free_map(
+            &other,
+            &lies.free_map,
+            &[(1, 12)],
+            &disk,
+            true,
+        ));
         assert!(
             what.contains("not what its table and its own pages leave free"),
             "page {number}: {what}"
@@ -322,7 +332,14 @@ fn a_free_map_that_says_otherwise_than_the_table_is_damage() {
     // of a page of the store.
     let mut twice = lies.clone();
     twice.directory[0] = place(1, 10);
-    assert!(damaged(space_of(&table, &twice, &[(1, true)], Place::MAX_INDEX)).contains("twice"));
+    assert!(damaged(space_of(
+        &table,
+        &twice,
+        &[],
+        &[(1, true)],
+        Place::MAX_INDEX
+    ))
+    .contains("twice"));
 }
 
 #[test]

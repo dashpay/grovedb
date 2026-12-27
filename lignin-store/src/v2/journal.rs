@@ -45,7 +45,10 @@ use std::{
 use lignin_format::{
     v2::{
         file::{FileHeader, FileKind},
-        journal::{scan, write_file_start, Record, WriteBackParts},
+        journal::{
+            scan, write_file_start, write_pin_released, PinMadeParts, PinParts, Record,
+            WriteBackParts,
+        },
         manifest::{FileState, LiveFile, Position},
         Adopted, Counter, Epoch, Fault, Moved, PageNumber, PagePlace, Place,
     },
@@ -95,6 +98,60 @@ impl Recorded {
             moved: &self.moved,
         };
         parts.write(&mut bytes).map_err(Error::File)?;
+        Ok(bytes)
+    }
+}
+
+/// The record of a pin that was made, as the store holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinRecorded {
+    /// The pin's id.
+    pub(crate) id: u64,
+    /// The epoch of the state it holds.
+    pub(crate) epoch: Epoch,
+    /// The places of the directory pages of that state's table.
+    pub(crate) directory: Vec<Place>,
+    /// The places it takes back.
+    pub(crate) taken_back: Vec<Place>,
+}
+
+/// A record of the journal as the store holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// A write-back.
+    WriteBack(Recorded),
+    /// A pin was made.
+    PinMade(PinRecorded),
+    /// The pin `id` was released, which frees `freed`.
+    PinReleased {
+        /// The pin's id.
+        id: u64,
+        /// The places its release frees.
+        freed: Vec<Place>,
+    },
+}
+
+impl Entry {
+    /// The bytes of the record, in the frames of its parts.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::WriteBack(record) => return record.encode(),
+            Self::PinMade(pin) => {
+                let parts = PinMadeParts {
+                    pin: PinParts {
+                        id: pin.id,
+                        epoch: pin.epoch,
+                        directory: &pin.directory,
+                    },
+                    taken_back: &pin.taken_back,
+                };
+                parts.write(&mut bytes).map_err(Error::File)?;
+            }
+            Self::PinReleased { id, freed } => {
+                write_pin_released(*id, freed, &mut bytes).map_err(Error::File)?;
+            }
+        }
         Ok(bytes)
     }
 }
@@ -194,6 +251,8 @@ pub(crate) struct Journal {
     ended: Option<&'static str>,
     /// The highest id a file of the journal was given.
     last_id: FileId,
+    /// How many pins this session was given an id for.
+    pins_made: u32,
 }
 
 impl Journal {
@@ -206,8 +265,17 @@ impl Journal {
             needs_file: false,
             ended: None,
             last_id: active.id,
+            pins_made: 0,
             active,
         }
+    }
+
+    /// An id for a pin that this session makes: the id of the file that
+    /// takes records, and the count of the pins of the session. No file
+    /// of the journal is given an id twice, so no pin is.
+    pub(crate) fn next_pin(&mut self) -> u64 {
+        self.pins_made += 1;
+        (u64::from(self.active.id.get()) << 32) | u64::from(self.pins_made)
     }
 
     /// The file that takes records.
@@ -238,6 +306,12 @@ impl Journal {
     /// Appends `record` and makes it durable (JL1). `Ok` says that the
     /// write-back is in force.
     pub(crate) fn record(&mut self, record: &[u8]) -> Result<(), NotRecorded> {
+        self.record_with(record, true)
+    }
+
+    /// As [`Self::record`]. With `durable` false it is a planted defect:
+    /// the record is appended and not made durable.
+    pub(crate) fn record_with(&mut self, record: &[u8], durable: bool) -> Result<(), NotRecorded> {
         if let Some(why) = self.ended {
             return Err(NotRecorded::Ended(why));
         }
@@ -256,7 +330,7 @@ impl Journal {
             }
             Err(error) => self.failed(record, before, error)?,
         }
-        if let Err(error) = self.active.file.sync_data() {
+        if durable && let Err(error) = self.active.file.sync_data() {
             self.ended = Some("a sync of the journal failed");
             return Err(NotRecorded::Unsettled(error));
         }
@@ -346,8 +420,9 @@ impl Journal {
     }
 }
 
-/// Reads the journal that `files` name from `from` on: the write-back
-/// records behind that position, in their order (JL6).
+/// The write-back records of [`read_entries`], for the tests of a journal
+/// that holds no record of a pin.
+#[cfg(test)]
 pub(crate) fn read_journal(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -355,6 +430,24 @@ pub(crate) fn read_journal(
     from: Position,
     rules: Rules,
 ) -> Result<Vec<Recorded>, Error> {
+    let entries = read_entries(vfs, dir, files, from, rules)?;
+    Ok((entries.into_iter())
+        .map(|entry| match entry {
+            Entry::WriteBack(record) => record,
+            other => panic!("the journal holds {other:?}"),
+        })
+        .collect())
+}
+
+/// Reads the journal that `files` name from `from` on: the records
+/// behind that position, in their order (JL6).
+pub(crate) fn read_entries(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    files: &[LiveFile],
+    from: Position,
+    rules: Rules,
+) -> Result<Vec<Entry>, Error> {
     let mut records = Vec::new();
     let listed: Vec<&LiveFile> = (files.iter())
         .filter(|file| file.kind() == FileKind::Journal && file.number() >= from.file.get())
@@ -411,7 +504,7 @@ pub(crate) fn read_journal(
                 break;
             }
             match framed.record().map_err(Error::File)? {
-                Record::WriteBack(record) => records.push(Recorded {
+                Record::WriteBack(record) => records.push(Entry::WriteBack(Recorded {
                     epoch: record.epoch,
                     covers: record.covers,
                     counter: record.counter,
@@ -420,13 +513,17 @@ pub(crate) fn read_journal(
                     freed: record.freed.iter().collect(),
                     adopted: record.adopted.iter().collect(),
                     moved: record.moved.iter().collect(),
+                })),
+                Record::PinMade(record) => records.push(Entry::PinMade(PinRecorded {
+                    id: record.pin.id,
+                    epoch: record.pin.epoch,
+                    directory: record.pin.places().collect(),
+                    taken_back: record.taken_back.iter().collect(),
+                })),
+                Record::PinReleased(record) => records.push(Entry::PinReleased {
+                    id: record.id,
+                    freed: record.freed.iter().collect(),
                 }),
-                // The records of pins are a later piece's.
-                Record::PinMade(_) | Record::PinReleased(_) => {
-                    return Err(Error::Damaged {
-                        what: "the journal holds the record of a pin, and the store has none",
-                    });
-                }
             }
         }
         if !(met || scan.valid_len() == begin) {
