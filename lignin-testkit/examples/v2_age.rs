@@ -29,7 +29,8 @@
 //! In both, twenty steps are a commit and `--group` steps (200) a
 //! write-back, with `--relay` pages of the relayout a step (1). The
 //! store writes the images of a write-back whose places lie one behind
-//! the other with one call, `--writes-in-flight` such calls at once (4).
+//! the other with one call, `--writes-in-flight` such calls at once:
+//! where none is given, the number of the store's options.
 //! With `--write-by page` the file layer under the store cuts every
 //! write of several pages into writes of one page each, so that each
 //! image is a call of its own: what the same write-back costs when

@@ -1212,7 +1212,8 @@ space and of the kernel together.
   layer, and that work stands where a writer's would. Nor are the
   example's reading of the store at its start and its counts at its
   end. So no state transition is in it: no GroveDB and no hash of Merk.
-  The store had four writes in flight (`Options::writes_in_flight`).
+  The store had four writes in flight (`Options::writes_in_flight`,
+  the example's `--writes-in-flight 4`).
 - **RocksDB's side** is the whole process of the bench, every thread,
   those of its flushes and compactions among them, to the end of its
   background work, less the same process over twenty steps: GroveDB
