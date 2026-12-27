@@ -409,6 +409,11 @@ pub struct RocksDbStorage {
 const DEFAULT_LOG_SIZE_FOR_CHECKPOINT_FLUSH: u64 = u64::MAX; // Never flush
 
 impl RocksDbStorage {
+    /// Return the latest committed RocksDB sequence number.
+    pub fn latest_sequence_number(&self) -> u64 {
+        self.db.latest_sequence_number()
+    }
+
     /// Create RocksDb storage with default parameters using `path`.
     pub fn default_rocksdb_with_path<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let db = Db::open_cf_descriptors(

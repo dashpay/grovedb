@@ -61,8 +61,9 @@
 //! against the live element graph first and skips (rather than tombstones)
 //! any record whose path resolves to a live element — a contract violation
 //! committed before the drain degrades to a bounded, reported storage leak,
-//! never to destruction of live data. The guard does not cover a path that is
-//! re-created while the drain runs: that data can be lost.
+//! never to destruction of live data. A commit during the drain makes it check
+//! again right before each tombstone, but a path that is re-created between
+//! that check and the tombstone can still lose its data.
 //!
 //! A path below an element that is not a tree resolves to nothing, so a
 //! record whose path came to run through an item is reclaimed. When the
@@ -212,6 +213,8 @@ pub struct PendingPrefixDropsReport {
 }
 
 pub(crate) const PREFIX_DROP_CHUNK_SIZE: usize = 256;
+/// Reclaiming a prefix writes one range tombstone in each column family.
+pub(crate) const TOMBSTONES_PER_PREFIX: u64 = 4;
 
 impl GroveDb {
     /// Drop the subtree element at `path`/`key` in O(1), without opening
@@ -392,8 +395,10 @@ impl GroveDb {
     /// here (and roll back with it), so a drop can never be reclaimed
     /// before it is durably committed.
     ///
-    /// Records are checked and then reclaimed in chunks, so a path must not be
-    /// re-created while the drain runs: serialize it with other writes.
+    /// Records are checked and then reclaimed in chunks. After a commit by
+    /// anyone else, the rest of the chunk is checked again, each record right
+    /// before its tombstones. A path re-created in that last moment is still
+    /// lost, so serialize the drain with other writes.
     ///
     /// Each record is handled on its own. A record whose liveness check
     /// fails without an answer is counted in
@@ -412,42 +417,69 @@ impl GroveDb {
         &self,
         grove_version: &GroveVersion,
     ) -> Result<PendingPrefixDropsReport, Error> {
+        self.flush_pending_prefix_drops_with_hook(grove_version, || {})
+    }
+
+    pub(crate) fn flush_pending_prefix_drops_with_hook(
+        &self,
+        grove_version: &GroveVersion,
+        mut after_chunk_checks: impl FnMut(),
+    ) -> Result<PendingPrefixDropsReport, Error> {
         let mut report = PendingPrefixDropsReport::default();
-        let mut records = self.db.pending_prefix_drop_records()?;
+        let records = self.db.pending_prefix_drop_records()?;
         // Each range delete invalidates RocksDB's cached tombstone list.
         // Group reads to amortize rebuilds while bounding the wait to delete.
-        for chunk in records.chunks_mut(PREFIX_DROP_CHUNK_SIZE) {
+        for chunk in records.chunks(PREFIX_DROP_CHUNK_SIZE) {
+            let mut expected_sequence = self.db.latest_sequence_number();
             let mut reclaim = [false; PREFIX_DROP_CHUNK_SIZE];
-            for (record, dead) in chunk.iter_mut().zip(&mut reclaim) {
-                // Liveness guard: never tombstone a prefix whose path resolves
-                // to a live element (the dropped path was re-created — a caller
-                // contract violation; leak instead of destroying live data).
-                match self.dropped_path_is_live(&record.path, grove_version) {
-                    Ok(false) => *dead = true,
-                    Ok(true) => report.skipped_live += 1,
-                    // The check gave no answer: nothing is tombstoned and the
-                    // record stays for the next pass.
-                    Err(e) => {
-                        report.unresolved_records += 1;
-                        if report.first_unresolved_error.is_none() {
-                            report.first_unresolved_error = Some(format!(
-                                "dropped path {:?}: {e}",
-                                DebugByteVectors(std::mem::take(&mut record.path))
-                            ));
-                        }
-                    }
-                }
+            for (record, dead) in chunk.iter().zip(&mut reclaim) {
+                *dead = self.dropped_path_is_dead(&record.path, &mut report, grove_version);
             }
+            after_chunk_checks();
+            let mut recheck = false;
             for (record, dead) in chunk.iter().zip(&reclaim) {
-                if *dead {
-                    self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
-                    self.db
-                        .remove_pending_prefix_drop_record(&record.primary_prefix)?;
-                    report.reclaimed_records += 1;
+                if !*dead {
+                    continue;
                 }
+                let sequence = self.db.latest_sequence_number();
+                recheck |= sequence != expected_sequence;
+                if recheck && !self.dropped_path_is_dead(&record.path, &mut report, grove_version) {
+                    continue;
+                }
+                self.db.delete_prefix_ranges(&record.doomed_prefixes)?;
+                self.db
+                    .remove_pending_prefix_drop_record(&record.primary_prefix)?;
+                report.reclaimed_records += 1;
+                expected_sequence =
+                    sequence + record.doomed_prefixes.len() as u64 * TOMBSTONES_PER_PREFIX + 1;
             }
         }
         Ok(report)
+    }
+
+    /// Liveness guard: never tombstone a prefix whose path resolves to a live
+    /// element (the dropped path was re-created, a caller contract violation;
+    /// leak instead of destroying live data). A check without an answer leaves
+    /// the record for the next pass.
+    fn dropped_path_is_dead(
+        &self,
+        path: &[Vec<u8>],
+        report: &mut PendingPrefixDropsReport,
+        grove_version: &GroveVersion,
+    ) -> bool {
+        match self.dropped_path_is_live(path, grove_version) {
+            Ok(live) => {
+                report.skipped_live += u64::from(live);
+                !live
+            }
+            Err(e) => {
+                report.unresolved_records += 1;
+                report.first_unresolved_error.get_or_insert_with(|| {
+                    format!("dropped path {:?}: {e}", DebugByteVectors(path.to_vec()))
+                });
+                false
+            }
+        }
     }
 
     /// The drain's liveness guard for one record: does the dropped path

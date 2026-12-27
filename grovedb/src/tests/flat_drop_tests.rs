@@ -446,6 +446,78 @@ mod tests {
     }
 
     #[test]
+    fn flush_rechecks_a_path_recreated_after_chunk_checks() {
+        use std::cell::Cell;
+
+        let version = GroveVersion::latest();
+        let db = make_test_grovedb(version);
+        seed_flat_tree(&db, b"recreated", 1, version);
+        let prefix = prefix_of(&[TEST_LEAF, b"recreated"]);
+        drop_flat_and_leave_pending(&db, &[TEST_LEAF], b"recreated", version);
+
+        let recreated = Cell::new(false);
+        let report = db
+            .flush_pending_prefix_drops_with_hook(version, || {
+                if !recreated.replace(true) {
+                    db.insert(
+                        [TEST_LEAF].as_ref(),
+                        b"recreated",
+                        Element::empty_tree(),
+                        None,
+                        None,
+                        version,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    db.insert(
+                        [TEST_LEAF, b"recreated"].as_ref(),
+                        b"fresh",
+                        Element::new_item(b"fresh_value".to_vec()),
+                        None,
+                        None,
+                        version,
+                    )
+                    .unwrap()
+                    .unwrap();
+                }
+            })
+            .unwrap();
+
+        assert_eq!(report.reclaimed_records, 0);
+        assert_eq!(report.skipped_live, 1);
+        assert!(record_exists(&db, prefix));
+        assert_eq!(
+            db.get_raw(
+                [TEST_LEAF, b"recreated"].as_ref().into(),
+                b"fresh",
+                None,
+                version,
+            )
+            .unwrap()
+            .unwrap(),
+            Element::new_item(b"fresh_value".to_vec())
+        );
+    }
+
+    #[test]
+    fn reclaiming_a_record_moves_the_sequence_as_the_drain_expects() {
+        use crate::operations::delete::flat_drop::TOMBSTONES_PER_PREFIX;
+
+        let db = make_test_grovedb(GroveVersion::latest());
+        for prefixes in [vec![[1; 32]], vec![[1; 32], [2; 32], [3; 32]]] {
+            let before = db.db.latest_sequence_number();
+            db.db.delete_prefix_ranges(&prefixes).unwrap();
+            db.db
+                .remove_pending_prefix_drop_record(&prefixes[0])
+                .unwrap();
+            assert_eq!(
+                db.db.latest_sequence_number() - before,
+                prefixes.len() as u64 * TOMBSTONES_PER_PREFIX + 1
+            );
+        }
+    }
+
+    #[test]
     fn flush_checks_one_chunk_before_writing_and_stops_at_first_tombstone_error() {
         use crate::tests::faultable_reads::with_one_failed_parent_read;
 
