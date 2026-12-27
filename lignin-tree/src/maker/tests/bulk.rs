@@ -669,6 +669,7 @@ fn leaf<'a>(raw: u64, key: &'a [u8], hash: &'a [u8; 32]) -> NodeIn<'a> {
 
 fn link(hash: &[u8; 32], left: u8, right: u8) -> Option<LinkIn<'_>> {
     Some(LinkIn {
+        key_len: 1,
         heights: Heights { left, right },
         hash,
         aggregate: &[0],
@@ -679,7 +680,7 @@ fn link(hash: &[u8; 32], left: u8, right: u8) -> Option<LinkIn<'_>> {
 fn nodes_that_form_no_tree_are_refused_by_name() {
     let hash = [5; 32];
     type Case = fn(&mut Bulk, &mut MemStore, &[u8; 32]) -> MakeError;
-    let cases: [(&str, Case); 5] = [
+    let cases: [(&str, Case); 7] = [
         ("a left child that is not there", |bulk, store, hash| {
             let merk = bulk.begin();
             let node = NodeIn {
@@ -721,6 +722,28 @@ fn nodes_that_form_no_tree_are_refused_by_name() {
             bulk.push(store, merk, &leaf(2, b"b", hash)).unwrap();
             bulk.end(store, merk).unwrap_err()
         }),
+        ("a left child whose key is longer", |bulk, store, hash| {
+            let merk = bulk.begin();
+            bulk.push(store, merk, &leaf(1, b"ab", hash)).unwrap();
+            let node = NodeIn {
+                left: link(hash, 0, 0),
+                ..leaf(2, b"b", hash)
+            };
+            bulk.push(store, merk, &node).unwrap_err()
+        }),
+        ("a right child whose key is shorter", |bulk, store, hash| {
+            let merk = bulk.begin();
+            let stated = LinkIn {
+                key_len: 2,
+                ..link(hash, 0, 0).unwrap()
+            };
+            let node = NodeIn {
+                right: Some(stated),
+                ..leaf(1, b"a", hash)
+            };
+            bulk.push(store, merk, &node).unwrap();
+            bulk.push(store, merk, &leaf(2, b"b", hash)).unwrap_err()
+        }),
     ];
     let expected = [
         ShapeError::NoLeft,
@@ -731,6 +754,14 @@ fn nodes_that_form_no_tree_are_refused_by_name() {
         },
         ShapeError::NoRight { waiting: 1 },
         ShapeError::NoRight { waiting: 1 },
+        ShapeError::LeftKey {
+            stated: 1,
+            found: 2,
+        },
+        ShapeError::RightKey {
+            stated: 2,
+            found: 1,
+        },
     ];
     for ((name, case), expected) in cases.into_iter().zip(expected) {
         let (mut bulk, mut store) = (Bulk::new(BulkParams::DEFAULT), MemStore::new());
@@ -952,6 +983,7 @@ fn a_node_that_is_no_record_is_refused_by_the_formats_name() {
             "aggregate",
             NodeIn {
                 right: Some(LinkIn {
+                    key_len: 1,
                     heights: Heights { left: 0, right: 0 },
                     hash: &hash,
                     aggregate: &long,

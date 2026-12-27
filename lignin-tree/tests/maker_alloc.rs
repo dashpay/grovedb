@@ -130,9 +130,11 @@ fn height(nodes: u64) -> u8 {
     (u64::BITS - nodes.leading_zeros()) as u8
 }
 
-/// The link to the root of a balanced tree of `nodes` nodes, or none.
-fn link(nodes: u64, hash: &[u8; 32]) -> Option<LinkIn<'_>> {
+/// The link to the root of a balanced tree of `nodes` nodes whose keys
+/// have `key_len` bytes, or none.
+fn link(nodes: u64, key_len: u8, hash: &[u8; 32]) -> Option<LinkIn<'_>> {
     (nodes > 0).then(|| LinkIn {
+        key_len,
         heights: Heights {
             left: height(nodes / 2),
             right: height(nodes - 1 - nodes / 2),
@@ -180,7 +182,7 @@ fn give(
                     value_hash: &hash,
                     value_hash_made: false,
                     left: None,
-                    right: link(1 - at as u64, &hash),
+                    right: link(1 - at as u64, 1, &hash),
                     hosting: HostingIn::Nothing,
                 };
                 bulk.push(sink, small, &node)
@@ -209,8 +211,8 @@ fn give(
         kind: [0xC3, 0xC3],
         value_hash: &hash,
         value_hash_made: false,
-        left: link(middle - from, &hash),
-        right: link(to - middle - 1, &hash),
+        left: link(middle - from, 8, &hash),
+        right: link(to - middle - 1, 8, &hash),
         hosting: match hosted.is_empty() {
             true => HostingIn::Nothing,
             false => HostingIn::Merks(&hosted),

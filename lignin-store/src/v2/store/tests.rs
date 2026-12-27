@@ -9,8 +9,9 @@ use std::{
 
 use lignin_format::{
     v2::{
-        file::FileKind, long_page, table_page, Counter, Epoch, Identity, LongPage, PageKind,
-        PageNumber, Place, FREE_MAP_PLACES, PAGE_SIZE, TABLE_ENTRIES,
+        file::FileKind, long_page, table_page, Counter, EntryValue, Epoch, Identity, LongPage,
+        MerkLen, PageKind, PageNumber, Place, ValueBuilder, ValueEntry, FREE_MAP_PLACES, PAGE_SIZE,
+        TABLE_ENTRIES,
     },
     Checksum, CommitVersion,
 };
@@ -19,7 +20,7 @@ use lignin_io::{
     Create, DirEntry, OpenMode, SimVfs, SyncItem, Vfs, VfsFile, VfsLock,
 };
 
-use super::{Options, Store};
+use super::{kind_index, Options, Store, StoreStats};
 use crate::v2::{
     error::{Error, Refusal},
     files::{page_file_path, read_manifest, CHANGED, LOCK, MANIFEST, MARKER, NO_MANIFEST_FILE},
@@ -232,6 +233,79 @@ fn a_small_pool_evicts_and_a_pin_keeps_its_image() {
     // A page that left the pool is read from its file again.
     view.page(page(2)).expect("page 2");
     assert_eq!(store.stats().brought_in, stats.brought_in + 1);
+}
+
+#[test]
+fn the_images_read_from_a_file_are_counted_under_every_kind_that_the_format_has() {
+    // Every byte that the format reads as the kind of a page has a count
+    // of its own, in the order of the format's kinds, and no other byte
+    // has one. So a kind that the format is given has a count with it,
+    // whatever its code.
+    let mut counted = Vec::new();
+    for code in 0..=u8::MAX {
+        match (PageKind::from_code(code), kind_index(code)) {
+            (Ok(kind), Some(index)) => {
+                assert_eq!(PageKind::ALL[index], kind, "the code {code}");
+                counted.push(index);
+            }
+            (Err(_), None) => {}
+            (kind, index) => panic!("the code {code}: {kind:?}, and the count {index:?}"),
+        }
+    }
+    let counts = StoreStats::default().brought_in_kinds.len();
+    assert_eq!(counted, (0..counts).collect::<Vec<_>>());
+
+    // A store of a long page and a value page of each kind, whose codes
+    // do not follow the other kinds' in a row. Opened anew, each is read
+    // from its file once and counted under its kind, and the counts by
+    // kind are all the images that were read.
+    let vfs = sim();
+    let mut making =
+        Store::make(Arc::new(vfs.clone()), &dir(), Options::default()).expect("a making");
+    let numbers: Vec<PageNumber> = (0..3).map(|_| making.number().expect("a number")).collect();
+    let places = making.places(3).expect("places");
+    let value = [7; 200];
+    let entry = ValueEntry {
+        identity: Identity::new(1).expect("an identity"),
+        merk_len: MerkLen::of(2 + 64 + value.len() as u64),
+        key: b"key",
+        value: EntryValue::Whole(&value),
+    };
+    let long = long_page(numbers[0], &payload(1, 5), places[0]).expect("a long page");
+    let own = {
+        let mut builder = ValueBuilder::own(numbers[1], None, None).expect("a value page");
+        builder.push(&entry).expect("an entry");
+        builder.finish(places[1]).expect("a value page")
+    };
+    let shared = {
+        let mut builder = ValueBuilder::shared(numbers[2]);
+        builder.push(&entry).expect("an entry");
+        builder.finish(places[2]).expect("a shared value page")
+    };
+    for (index, image) in [long, own, shared].iter().enumerate() {
+        (making.write(numbers[index], places[index], image)).expect("a page of the making");
+    }
+    drop(making.finish(first(None)).expect("a store"));
+    let store = open(&vfs, Options::default()).expect("the store");
+    let view = store.view();
+    let before = store.stats();
+    for &number in &numbers {
+        view.page(number).expect("a page");
+    }
+    let after = store.stats();
+    assert_eq!(after.brought_in, before.brought_in + 3);
+    for kind in PageKind::ALL {
+        let of_the_kind = match kind {
+            PageKind::Long | PageKind::ValueOwn | PageKind::ValueShared => 1,
+            _ => 0,
+        };
+        let read = after.brought_in_of(kind) - before.brought_in_of(kind);
+        assert_eq!(read, of_the_kind, "{kind:?}");
+    }
+    let by_kind: u64 = (PageKind::ALL.iter())
+        .map(|&kind| after.brought_in_of(kind))
+        .sum();
+    assert_eq!(by_kind, after.brought_in);
 }
 
 #[test]

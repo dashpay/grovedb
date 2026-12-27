@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use super::*;
 use crate::{
     test_util::SplitMix64,
-    v2::spine::tests::{number, place},
+    v2::spine::{
+        tests::{number, place},
+        Lengths, LEAST_BESIDE_VALUE,
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -20,22 +23,38 @@ enum OwnedValue {
 #[derive(Debug, Clone)]
 struct Owned {
     identity: Identity,
+    merk_len: MerkLen,
     key: Vec<u8>,
     value: OwnedValue,
+}
+
+/// What two bytes state of Merk's record of a node with a value of
+/// `value_len` bytes that links no child and whose feature is one byte:
+/// two bytes, the feature, two hashes and the value.
+fn leaf(value_len: usize) -> MerkLen {
+    MerkLen::of(value_len as u64 + 67)
 }
 
 impl Owned {
     fn whole(identity: u64, key: &[u8], value: &[u8]) -> Self {
         Self {
             identity: Identity::new(identity).expect("an identity"),
+            merk_len: leaf(value.len()),
             key: key.to_vec(),
             value: OwnedValue::Whole(value.to_vec()),
         }
     }
 
+    /// The same entry with another length of Merk's record.
+    fn stating(mut self, merk_len: MerkLen) -> Self {
+        self.merk_len = merk_len;
+        self
+    }
+
     fn entry(&self) -> ValueEntry<'_> {
         ValueEntry {
             identity: self.identity,
+            merk_len: self.merk_len,
             key: &self.key,
             value: match &self.value {
                 OwnedValue::Whole(value) => EntryValue::Whole(value),
@@ -83,6 +102,7 @@ fn long(rng: &mut SplitMix64, identity: u64, key: Vec<u8>, len: u32, most_tail: 
     }
     Owned {
         identity: Identity::new(identity).expect("an identity"),
+        merk_len: leaf(len as usize),
         key,
         value: OwnedValue::Long {
             len,
@@ -101,7 +121,7 @@ fn any_entry(rng: &mut SplitMix64, identity: u64) -> Owned {
     };
     let key = rng.bytes(key_len);
     let most_whole = MAX_ENTRY - ENTRY_HEAD - key_len;
-    match below(rng, 10) {
+    let entry = match below(rng, 10) {
         0 => {
             let len = most_whole as u64 + 1 + below(rng, 200_000);
             let tail = below(rng, 300) as usize;
@@ -123,7 +143,16 @@ fn any_entry(rng: &mut SplitMix64, identity: u64) -> Owned {
             let len = INLINE_VALUE_MAX + 1 + below(rng, 500) as usize;
             Owned::whole(identity, &key, &rng.bytes(len.min(most_whole)))
         }
-    }
+    };
+    // The length of Merk's record: of a node with links, the shortest one
+    // that its value allows, and one that two bytes do not hold.
+    let value_len = entry.entry().value.len() as u64;
+    let merk_len = match below(rng, 8) {
+        0 => MerkLen::BY_ARITHMETIC,
+        1 => MerkLen::of(value_len + LEAST_BESIDE_VALUE as u64),
+        _ => MerkLen::of(value_len + 67 + below(rng, 700)),
+    };
+    entry.stating(merk_len)
 }
 
 /// A page of random entries: of a Merk's own with the keys in order, or
@@ -166,6 +195,7 @@ fn any_page(rng: &mut SplitMix64, own: PageNumber, is_own: bool) -> (ValueBuilde
 fn a_page_gives_back_every_entry_and_finds_each_by_its_identity() {
     let mut rng = SplitMix64::new(0x7A1E);
     let (mut entries, mut longs, mut levels) = (0, 0, [0; 3]);
+    let (mut by_arithmetic, mut stated) = (0, 0);
     for round in 0..600 {
         let own = number(1 + below(&mut rng, 1 << 20) as u32);
         let is_own = round % 2 == 0;
@@ -186,6 +216,15 @@ fn a_page_gives_back_every_entry_and_finds_each_by_its_identity() {
                 Ok(Some((position, entry.entry())))
             );
             assert!(!entry.entry().value.is_empty());
+            let read = page.entry(position).expect("reads").expect("an entry");
+            assert_eq!(read.merk_len, entry.merk_len);
+            match read.merk_len.get() {
+                None => by_arithmetic += 1,
+                Some(len) => {
+                    assert!(len >= (read.value.len() + LEAST_BESIDE_VALUE) as u64);
+                    stated += 1;
+                }
+            }
             if let OwnedValue::Long { len, level, .. } = &entry.value {
                 assert_eq!(entry.entry().value.len(), *len as usize);
                 longs += 1;
@@ -215,18 +254,26 @@ fn a_page_gives_back_every_entry_and_finds_each_by_its_identity() {
         "{entries} entries, {longs} long"
     );
     assert!(levels.iter().all(|&count| count > 20), "levels {levels:?}");
+    assert!(
+        by_arithmetic > 200 && stated > 1000,
+        "{by_arithmetic} lengths that two bytes do not hold, {stated} that they do"
+    );
 }
 
 #[test]
 fn the_bytes_of_a_small_page() {
     // Page 9 of a Merk's own at index 3 of file 2, with the next page 10
     // and the page before 8: the value of "a", 130 bytes, and the value of
-    // "b", 10,000 bytes in two long pages and a tail.
+    // "b", 10,000 bytes in two long pages and a tail. Merk's record of "a"
+    // has 197 bytes, and that of "b", which links one child with a key of
+    // two bytes, 10,105.
     let own = number(9);
     let whole = Owned::whole(0x0201, b"a", &[0xAA; 130]);
+    assert_eq!(whole.merk_len, MerkLen::of(197));
     let tail = 10_000 - 2 * LONG_ROOM;
     let long = Owned {
         identity: Identity::new(0x0202).expect("an identity"),
+        merk_len: MerkLen::of(10_105),
         key: b"b".to_vec(),
         value: OwnedValue::Long {
             len: 10_000,
@@ -242,9 +289,10 @@ fn the_bytes_of_a_small_page() {
     let here = place(2, 3);
     let image = builder.finish(here).expect("a page");
 
-    let whole_bytes: Vec<u8> = [&[1u8, 2, 0, 0, 0, 1][..], b"a", &[0xAA; 130]].concat();
+    // The identity, the length of Merk's record, the key length.
+    let whole_bytes: Vec<u8> = [&[1u8, 2, 0, 0, 0, 197, 0, 1][..], b"a", &[0xAA; 130]].concat();
     let long_bytes: Vec<u8> = [
-        &[2u8, 2, 0, 0, 0, 1][..],
+        &[2u8, 2, 0, 0, 0, 0x79, 0x27, 1][..],
         b"b",
         &10_000u32.to_le_bytes(),
         &[2, 0],                     // two page numbers
@@ -254,7 +302,7 @@ fn the_bytes_of_a_small_page() {
     .concat();
     let whole_at = BODY_END - whole_bytes.len();
     let long_at = whole_at - long_bytes.len();
-    let mut expected = vec![17, 2, 9, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0];
+    let mut expected = vec![26, 2, 9, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0];
     expected.extend_from_slice(&(whole_at as u16).to_le_bytes());
     // The second entry's form, 1, in the bits above its offset.
     expected.extend_from_slice(&(long_at as u16 | 1 << 12).to_le_bytes());
@@ -277,7 +325,7 @@ fn the_bytes_of_a_small_page() {
     shared.push(&whole.entry()).expect("fits");
     assert_eq!(shared.used(), 2 + whole_bytes.len());
     let image = shared.finish(here).expect("a page");
-    assert_eq!(image[..6], [18, 1, 9, 0, 0, 0]);
+    assert_eq!(image[..6], [27, 1, 9, 0, 0, 0]);
     let page = ValuePage::open(&image, own, here).expect("the page");
     assert_eq!((page.next(), page.before()), (None, None));
     assert!(!page.is_before(number(10)));
@@ -288,14 +336,15 @@ fn where_a_value_is_whole_and_where_its_list_goes_to_index_pages() {
     assert_eq!(OWN_ROOM, 4078);
     assert_eq!(SHARED_ROOM, 4086);
     assert_eq!(MAX_ENTRY, 4076);
+    assert_eq!(ENTRY_HEAD, 8);
     // Whole up to the entry that alone fills a page of a Merk's own.
-    assert!(is_whole(0, 4070));
-    assert!(!is_whole(0, 4071));
-    assert!(is_whole(255, 3815));
-    assert!(!is_whole(255, 3816));
+    assert!(is_whole(0, 4068));
+    assert!(!is_whole(0, 4069));
+    assert!(is_whole(255, 3813));
+    assert!(!is_whole(255, 3814));
     // The list names the long pages while their numbers fit one entry.
-    let room = |key_len: usize| (MAX_ENTRY - 6 - key_len - 6) / 4;
-    assert_eq!((room(0), room(255)), (1016, 952));
+    let room = |key_len: usize| (MAX_ENTRY - 8 - key_len - 6) / 4;
+    assert_eq!((room(0), room(32), room(255)), (1015, 1007, 951));
     for key_len in [0, 1, 32, 255] {
         let direct = (room(key_len) * LONG_ROOM) as u32;
         assert_eq!(list_level(key_len, 4071), 0);
@@ -335,14 +384,15 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
         Fault::ValueLength,
     );
     refused(&Owned::whole(1, b"k", &[]), Fault::ValueLength);
-    refused(&Owned::whole(1, b"k", &[0; 4070]), Fault::ValueLength);
-    assert!(Owned::whole(1, b"k", &[0; 4069])
-        .entry()
-        .encoded_len()
-        .is_ok());
+    refused(&Owned::whole(1, b"k", &[0; 4068]), Fault::ValueLength);
+    assert_eq!(
+        Owned::whole(1, b"k", &[0; 4067]).entry().encoded_len(),
+        Ok(MAX_ENTRY)
+    );
     refused(&Owned::whole(1, &[0; 256], &[0; 200]), Fault::KeyLength);
     let long_of = |len: u32, level: u8, pages: usize, tail: usize| Owned {
         identity: Identity::MIN,
+        merk_len: leaf(len as usize),
         key: b"k".to_vec(),
         value: OwnedValue::Long {
             len,
@@ -353,8 +403,10 @@ fn an_entry_that_is_not_in_its_form_is_refused_by_name() {
     };
     assert!(long_of(10_000, 0, 3, 0).entry().encoded_len().is_ok());
     assert!(long_of(10_000, 0, 2, 1830).entry().encoded_len().is_ok());
-    // A value that is whole in a page is no long value.
-    refused(&long_of(4069, 0, 1, 0), Fault::ValueLength);
+    // A value that is whole in a page is no long value, and the shortest
+    // long value is one byte longer.
+    refused(&long_of(4067, 0, 1, 0), Fault::ValueLength);
+    assert!(long_of(4068, 0, 1, 0).entry().encoded_len().is_ok());
     // The list does not hold the pages that the length and the tail ask for.
     refused(&long_of(10_000, 0, 2, 0), Fault::LongList);
     refused(&long_of(10_000, 0, 4, 0), Fault::LongList);
@@ -434,16 +486,16 @@ fn the_builder_keeps_the_order_and_says_when_the_page_is_full() {
             fault: Fault::Duplicate
         })
     );
-    // Full: thirteen entries of 308 bytes and their directory fit, the
+    // Full: thirteen entries of 309 bytes and their directory fit, the
     // fourteenth does not, and the page stays as it was.
     let mut builder = ValueBuilder::shared(own);
     for index in 0..13u8 {
         let entry = Owned::whole(1 + u64::from(index), &[index], &value);
-        assert_eq!(entry.entry().encoded_len(), Ok(307));
+        assert_eq!(entry.entry().encoded_len(), Ok(309));
         builder.push(&entry.entry()).expect("fits");
     }
-    assert_eq!(builder.used(), 13 * 309);
-    assert_eq!(builder.room(), SHARED_ROOM - 13 * 309 - 2);
+    assert_eq!(builder.used(), 13 * 311);
+    assert_eq!(builder.room(), SHARED_ROOM - 13 * 311 - 2);
     let before = builder.clone().finish(place(1, 1)).expect("a page");
     assert_eq!(
         builder.push(&Owned::whole(99, b"z", &value).entry()),
@@ -590,6 +642,19 @@ fn a_page_is_refused_at_another_place_under_another_number_or_as_another_kind() 
             ValuePage::open(&old, own, here).map(|_| ()),
             Err(Error::OldPageKind { code: 2 })
         );
+        // The codes under which a value page held no length of Merk's
+        // record: such a page is refused by name, and not read as this one.
+        for code in PageKind::WITHDRAWN {
+            let withdrawn = with(&|image| image[0] = code);
+            assert_eq!(
+                ValuePage::open(&withdrawn, own, here).map(|_| ()),
+                Err(Error::WithdrawnPageKind { code })
+            );
+            assert_eq!(
+                ValuePage::from_opened(&withdrawn).map(|_| ()),
+                Err(Error::WithdrawnPageKind { code })
+            );
+        }
         let empty = with(&|image| image[1] = 0);
         assert_eq!(
             ValuePage::open(&empty, own, here).map(|_| ()),
@@ -919,10 +984,11 @@ fn random_entries_never_panic_and_what_reads_writes_back() {
         let len = below(&mut rng, 400) as usize;
         let mut body = rng.bytes(len);
         let form = below(&mut rng, 4) as u16;
-        if form != 0 && body.len() > 12 {
+        if form != 0 && body.len() > 14 {
             // A count of the list that the entry can hold.
-            let key_len = usize::from(body[5]);
-            if let Some(count) = body.get_mut(6 + key_len + 4..6 + key_len + 6) {
+            let key_len = usize::from(body[KEY_LEN_AT]);
+            let count_at = ENTRY_HEAD + key_len + 4;
+            if let Some(count) = body.get_mut(count_at..count_at + 2) {
                 count.copy_from_slice(&[below(&mut rng, 3) as u8, 0]);
             }
         }
@@ -935,6 +1001,8 @@ fn random_entries_never_panic_and_what_reads_writes_back() {
         let page = ValuePage::open(&image, number(7), place(1, 1)).expect("the page opens");
         if let Ok(Some(entry)) = page.entry(0) {
             assert_eq!(entry.encoded_len(), Ok(body.len()));
+            assert_eq!(body[MERK_LEN_AT..KEY_LEN_AT], entry.merk_len.encode());
+            assert!(entry.merk_len.fits_value(entry.value.len()));
             let mut out = vec![0; body.len()];
             entry.write(&mut out);
             assert_eq!(out, body);
@@ -983,4 +1051,252 @@ fn an_image_that_was_opened_is_taken_again_without_its_checksum() {
         let _ = page.check();
         let _ = (page.next(), page.before());
     }
+}
+
+#[test]
+fn the_length_of_merks_record_stands_behind_the_identity_in_every_form() {
+    // One entry of each of the four forms in one page, each with a length
+    // of its own.
+    let mut rng = SplitMix64::new(0x1E7);
+    let direct = ((MAX_ENTRY - ENTRY_HEAD - 1 - LONG_HEAD) / 4 * LONG_ROOM) as u32;
+    let entries = [
+        Owned::whole(1, b"a", &[1; 500]).stating(MerkLen::of(0x1234)),
+        long(&mut rng, 2, b"b".to_vec(), 20_000, 100).stating(MerkLen::of(0x5678)),
+        long(&mut rng, 3, b"c".to_vec(), direct + 1, 0).stating(MerkLen::BY_ARITHMETIC),
+        long(&mut rng, 4, b"d".to_vec(), u32::MAX, 0).stating(MerkLen::BY_ARITHMETIC),
+    ];
+    let (own, here) = (number(3), place(1, 3));
+    let mut builder = ValueBuilder::own(own, None, None).expect("a page");
+    for (form, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.entry().form(), form as u16);
+        let bytes = encoded(entry);
+        assert_eq!(bytes[..5], entry.identity.encode());
+        assert_eq!(bytes[5..7], entry.merk_len.encode());
+        assert_eq!((bytes[7], bytes[8]), (1, entry.key[0]));
+        assert_eq!(fault_of(&bytes, form as u16), Ok(()));
+        builder.push(&entry.entry()).expect("fits");
+    }
+    let image = builder.finish(here).expect("a page");
+    let page = ValuePage::open(&image, own, here).expect("the page");
+    page.check().expect("in its one form");
+    let stated = [Some(0x1234), Some(0x5678), None, None];
+    for (position, entry) in entries.iter().enumerate() {
+        let read = page.entry(position).expect("reads").expect("an entry");
+        assert_eq!(read, entry.entry());
+        assert_eq!(read.merk_len.get(), stated[position]);
+        let found = page.find(entry.identity).expect("reads").expect("found");
+        assert_eq!(found, (position, entry.entry()));
+    }
+    // Another length is another entry: the two bytes come back as they
+    // were given, and nothing else of the entry moves.
+    let other = entries[0].clone().stating(MerkLen::of(0x1235));
+    let (first, second) = (encoded(&entries[0]), encoded(&other));
+    assert_eq!(first.len(), second.len());
+    let differing: Vec<_> = (0..first.len())
+        .filter(|&at| first[at] != second[at])
+        .collect();
+    assert_eq!(differing, [5]);
+}
+
+#[test]
+fn a_length_of_65535_bytes_or_more_is_ff_ff() {
+    assert_eq!(MerkLen::ENCODED_LEN, 2);
+    for (len, bytes, read) in [
+        (0u64, [0x00, 0x00], Some(0)),
+        (367, [0x6F, 0x01], Some(367)),
+        (65_534, [0xFE, 0xFF], Some(65_534)),
+        (65_535, [0xFF, 0xFF], None),
+        (65_536, [0xFF, 0xFF], None),
+        (u64::from(u32::MAX) + 600, [0xFF, 0xFF], None),
+        (u64::MAX, [0xFF, 0xFF], None),
+    ] {
+        let stated = MerkLen::of(len);
+        assert_eq!(stated.encode(), bytes, "{len}");
+        assert_eq!(stated.get(), read, "{len}");
+        assert_eq!(MerkLen::decode(bytes), stated, "{len}");
+    }
+    assert_eq!(MerkLen::BY_ARITHMETIC, MerkLen::of(65_535));
+    // Every two bytes state a length and write back.
+    for raw in 0..=u16::MAX {
+        let stated = MerkLen::decode(raw.to_le_bytes());
+        assert_eq!(stated.encode(), raw.to_le_bytes());
+        match stated.get() {
+            Some(len) => assert_eq!((len, MerkLen::of(len)), (u64::from(raw), stated)),
+            None => assert_eq!(raw, u16::MAX),
+        }
+    }
+
+    // The entries of records of 65,534, 65,535 and 65,536 bytes: a node
+    // that links no child, with a value of 67 bytes less.
+    let mut rng = SplitMix64::new(0xFFFF);
+    let (own, here) = (number(11), place(1, 11));
+    for (record, bytes, read) in [
+        (65_534u32, [0xFE, 0xFF], Some(65_534)),
+        (65_535, [0xFF, 0xFF], None),
+        (65_536, [0xFF, 0xFF], None),
+    ] {
+        let entry = long(&mut rng, 7, b"key".to_vec(), record - 67, 300);
+        assert_eq!(entry.merk_len, MerkLen::of(u64::from(record)));
+        let body = encoded(&entry);
+        assert_eq!(body[5..7], bytes, "{record}");
+        assert_eq!(fault_of(&body, 1), Ok(()));
+        for is_own in [true, false] {
+            let mut builder = match is_own {
+                true => ValueBuilder::own(own, None, None).expect("a page"),
+                false => ValueBuilder::shared(own),
+            };
+            builder.push(&entry.entry()).expect("fits");
+            let image = builder.finish(here).expect("a page");
+            let page = ValuePage::open(&image, own, here).expect("the page");
+            page.check().expect("in its one form");
+            let (_, found) = page.find(entry.identity).expect("reads").expect("found");
+            assert_eq!(found, entry.entry());
+            assert_eq!(found.merk_len.get(), read, "{record}");
+            assert_eq!(found.value.len(), (record - 67) as usize);
+        }
+    }
+}
+
+#[test]
+fn a_length_that_no_record_of_the_value_has_is_refused() {
+    // Merk's record is its value and 66 bytes at the least: two bytes and
+    // two hashes, of a node that links no child and whose feature has no
+    // byte.
+    assert_eq!(LEAST_BESIDE_VALUE, 66);
+    let least = |value: usize| {
+        let lengths = Lengths {
+            links: 0,
+            child_keys: 0,
+            aggregates: 0,
+            feature: 0,
+            value,
+        };
+        lengths.merk_record_len()
+    };
+    assert_eq!(least(200), 266);
+    assert_eq!(least(0), LEAST_BESIDE_VALUE as u64);
+    let refused = |entry: &Owned| {
+        assert_eq!(entry.entry().encoded_len(), Err(Fault::MerkLength));
+        assert_eq!(
+            ValueBuilder::shared(number(1)).push(&entry.entry()),
+            Err(Error::Record {
+                at: 0,
+                fault: Fault::MerkLength
+            })
+        );
+    };
+    let whole = Owned::whole(1, b"k", &[3; 200]);
+    for (len, fits) in [
+        (0u64, false),
+        (200, false),
+        (265, false),
+        (266, true),
+        (267, true),
+        (65_534, true),
+        (65_535, true),
+        (1 << 40, true),
+    ] {
+        assert_eq!(MerkLen::of(len).fits_value(200), fits, "{len}");
+        let entry = whole.clone().stating(MerkLen::of(len));
+        match fits {
+            true => assert_eq!(entry.entry().encoded_len(), Ok(ENTRY_HEAD + 1 + 200)),
+            false => refused(&entry),
+        }
+    }
+    // What is read is held to it as what is written is.
+    let mut body = encoded(&whole);
+    body[5..7].copy_from_slice(&265u16.to_le_bytes());
+    assert_eq!(fault_of(&body, 0), Err(Fault::MerkLength));
+    body[5..7].copy_from_slice(&266u16.to_le_bytes());
+    assert_eq!(fault_of(&body, 0), Ok(()));
+    // Of a long value the whole length counts, not what the entry holds
+    // of it.
+    let mut rng = SplitMix64::new(0x66);
+    let long_entry = long(&mut rng, 2, b"k".to_vec(), 10_000, 500);
+    let mut body = encoded(&long_entry);
+    body[5..7].copy_from_slice(&10_065u16.to_le_bytes());
+    assert_eq!(fault_of(&body, 1), Err(Fault::MerkLength));
+    body[5..7].copy_from_slice(&10_066u16.to_le_bytes());
+    assert_eq!(fault_of(&body, 1), Ok(()));
+    // Where the value alone brings the record to 65,535 bytes, the two
+    // bytes are `FF FF` and nothing else.
+    for (value, forced) in [
+        (65_468u32, false),
+        (65_469, true),
+        (70_000, true),
+        (u32::MAX, true),
+    ] {
+        let entry = long(&mut rng, 3, b"k".to_vec(), value, 0);
+        assert_eq!(!MerkLen::of(65_534).fits_value(value as usize), forced);
+        let highest = entry.clone().stating(MerkLen::of(65_534));
+        match forced {
+            true => refused(&highest),
+            false => assert!(highest.entry().encoded_len().is_ok()),
+        }
+        let by_arithmetic = entry.stating(MerkLen::BY_ARITHMETIC);
+        assert!(by_arithmetic.entry().encoded_len().is_ok());
+        let mut body = encoded(&by_arithmetic);
+        assert_eq!(fault_of(&body, by_arithmetic.entry().form()), Ok(()));
+        body[5..7].copy_from_slice(&65_534u16.to_le_bytes());
+        assert_eq!(
+            fault_of(&body, by_arithmetic.entry().form()).is_err(),
+            forced
+        );
+    }
+    // The bound itself, and a value of any length under `FF FF`.
+    assert!(!MerkLen::of(65).fits_value(0));
+    assert!(MerkLen::of(66).fits_value(0));
+    assert!(MerkLen::BY_ARITHMETIC.fits_value(usize::MAX));
+}
+
+#[test]
+fn values_of_16_kib_to_64_kib_are_long_values_with_the_length_of_their_records() {
+    // Every length from 16 KiB to 64 KiB in steps of a prime, the two ends
+    // and the lengths around the one at which a record has 65,535 bytes,
+    // under three lengths of key, of a node with no child and of one with
+    // two. The entry lists the long pages (form 1) and holds a tail.
+    let mut rng = SplitMix64::new(0x1664);
+    let (own, here) = (number(21), place(2, 21));
+    let lens =
+        (16 * 1024..=64 * 1024)
+            .step_by(997)
+            .chain([64 * 1024, 65_401, 65_467, 65_468, 65_469]);
+    let (mut entries, mut by_arithmetic, mut longest_list) = (0, 0, 0);
+    for len in lens {
+        for key_len in [1usize, 32, 255] {
+            // Two links with keys of this length and aggregates of nine
+            // bytes, and a feature of nine.
+            let with_children = 2 + 2 * (35 + key_len + 9) + 9 + 64;
+            for beside in [67, with_children] {
+                let record = (len + beside) as u64;
+                let key = rng.bytes(key_len);
+                let entry = long(&mut rng, 5, key, len as u32, 4000).stating(MerkLen::of(record));
+                let OwnedValue::Long {
+                    level, list, tail, ..
+                } = &entry.value
+                else {
+                    panic!("a long value");
+                };
+                assert_eq!((*level, entry.entry().form()), (0, 1));
+                // The long pages hold all of the value but the tail.
+                let pages = (len - tail.len()).div_ceil(LONG_ROOM);
+                assert_eq!(list.len(), 4 * pages);
+                assert!((4..=16).contains(&pages), "{pages} pages for {len}");
+                longest_list = longest_list.max(pages);
+                let mut builder = ValueBuilder::own(own, None, None).expect("a page");
+                builder.push(&entry.entry()).expect("fits");
+                let image = builder.finish(here).expect("a page");
+                let page = ValuePage::open(&image, own, here).expect("the page");
+                page.check().expect("in its one form");
+                let (_, found) = page.find(entry.identity).expect("reads").expect("found");
+                assert_eq!(found, entry.entry());
+                assert_eq!(found.value.len(), len);
+                assert_eq!(found.merk_len.get(), (record < 65_535).then_some(record));
+                entries += 1;
+                by_arithmetic += usize::from(found.merk_len == MerkLen::BY_ARITHMETIC);
+            }
+        }
+    }
+    assert_eq!(entries, (50 + 5) * 3 * 2);
+    assert_eq!((longest_list, by_arithmetic), (16, 25));
 }

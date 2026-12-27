@@ -86,7 +86,9 @@ manifest and a log, written by `lignin-format/tests/v2_golden_files.rs` from
 the fixed contents of `tests/v2_pages`, and held by that test to their
 contents, to the bytes the writers write and to checksums computed bit by
 bit. Format version 2 is frozen (`docs/lignindb/v2-format.md`, section 7):
-these files never change, and the test writes no file that is there.
+these files never change, and the test writes no file that is there. The
+two files of the value pages are pages of the kinds 26 and 27, whose
+entries state the length of Merk's record.
 `LIGNIN_WRITE_GOLDEN=1 cargo test -p lignin-format --test v2_golden_files`
 writes a file of the test's fixtures that is not there, and with every file
 committed it writes nothing. It is how the file of a kind comes to be that
@@ -107,7 +109,8 @@ crowd out an input that adds many.
 
 `seed.sh` puts them beside the seeds of their target, and the test
 `every_target_takes_what_fuzzing_found` of this crate runs each target on
-its own without a fuzzer.
+its own without a fuzzer. It also holds that, of a target of pages, at
+least one input is an image of a kind that the target reads.
 
 They are inputs and no golden files: a byte of them says nothing of the
 format, and a later run may add to them or replace them.

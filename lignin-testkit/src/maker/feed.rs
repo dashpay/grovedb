@@ -660,6 +660,8 @@ impl<L: Load> Feeder<'_, L> {
 /// A link as the builder is given it.
 fn link_in(parts: &Option<LinkParts>) -> Option<LinkIn<'_>> {
     parts.as_ref().map(|parts| LinkIn {
+        // Merk writes the length of a link's key in one byte.
+        key_len: parts.key.len() as u8,
         heights: parts.heights,
         hash: &parts.hash,
         aggregate: &parts.aggregate,

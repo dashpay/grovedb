@@ -18,9 +18,9 @@ use lignin_format::{
         table_directory_page, table_page, Adopted, Column, Columns, Counter, Dropped, End,
         EntryValue, Epoch, FileHeader, FileKind, FlatBranchBuilder, FlatLeafBuilder,
         FreeMapBuilder, Generation, Generations, Heights, HostedMerk, HostedMerks, Hosting,
-        Identity, Image, Link, Moved, NamespaceEntry, Node, NodePlace, PageList, PageNumber,
-        PagePlace, Place, Row, Slot, SpineBuilder, Unhosted, Value, ValueBuilder, ValueEntry,
-        ValueKind,
+        Identity, Image, Link, MerkLen, Moved, NamespaceEntry, Node, NodePlace, PageList,
+        PageNumber, PagePlace, Place, Row, Slot, SpineBuilder, Unhosted, Value, ValueBuilder,
+        ValueEntry, ValueKind,
     },
     CommitVersion, FileId,
 };
@@ -59,6 +59,9 @@ pub const VALUES_OWN: u32 = 20;
 pub const VALUES_SHARED: u32 = 22;
 /// The numbers of the two long pages of the long value.
 pub const LONG: [u32; 2] = [30, 31];
+/// The numbers of the 17 long pages of the longer value, of which there is
+/// no golden file.
+pub const LONGER: std::ops::Range<u32> = 50..67;
 /// The number of the index page that names them.
 pub const LONG_INDEX: u32 = 40;
 
@@ -83,6 +86,39 @@ pub fn outside_value() -> Vec<u8> {
 pub fn long_value() -> Vec<u8> {
     bytes(2 * LONG_ROOM + 830, 9)
 }
+
+/// The longer value of the value page, 70,000 bytes: 17 full long pages
+/// and a tail. Merk's record of its node has more than 65,535 bytes.
+pub fn longer_value() -> Vec<u8> {
+    bytes(LONGER.len() * LONG_ROOM + 555, 11)
+}
+
+/// The lengths of Merk's records that the entries of the value page of a
+/// Merk's own state, in the order of the entries.
+///
+/// The first is that of the node in slot 4 of the spine page, as its
+/// record there has it: 367 bytes. The second is of a node that links one
+/// child with a key of one byte, 9,104 bytes. The third is of a record of
+/// 70,067 bytes, which two bytes do not hold.
+pub fn own_merk_lens() -> [MerkLen; 3] {
+    let merk = hosted_merk();
+    let (_, node) = (spine_nodes(&merk, [0; 2]).into_iter())
+        .find(|(index, _)| *index == 4)
+        .expect("the node in slot 4");
+    [
+        MerkLen::of(node.lengths().merk_record_len()),
+        MerkLen::of(2 + (35 + 1 + 1) + 1 + 64 + long_value().len() as u64),
+        MerkLen::of(2 + 1 + 64 + longer_value().len() as u64),
+    ]
+}
+
+/// The lengths of Merk's records that the entries of the shared value page
+/// state: of a node that links no child, 267 bytes, and of one that links
+/// two children with keys of four and five bytes, 277 bytes.
+pub const SHARED_MERK_LENS: [u64; 2] = [
+    2 + 1 + 64 + 200,
+    2 + (35 + 4 + 1) + (35 + 5 + 1) + 1 + 64 + 129,
+];
 
 /// The bytes of a tree element as a hosting record keeps them: they are
 /// only a value here.
@@ -187,10 +223,14 @@ pub fn spine_page() -> Image {
 }
 
 /// The value page of a Merk's own: the value of the node in slot 4 whole,
-/// and a long value with the numbers of its two pages and its tail.
+/// a long value with the numbers of its two pages and its tail, and a
+/// longer one whose record's length two bytes do not hold. Each entry
+/// states the length of Merk's record of its node.
 pub fn value_page_own() -> Image {
-    let (whole, long) = (outside_value(), long_value());
+    let (whole, long, longer) = (outside_value(), long_value(), longer_value());
     let list = PageList::encode(&LONG.map(number));
+    let longer_list = PageList::encode(&LONGER.map(number).collect::<Vec<_>>());
+    let [whole_len, long_len, longer_len] = own_merk_lens();
     let mut builder = ValueBuilder::own(
         number(VALUES_OWN),
         Some(number(VALUES_OWN + 1)),
@@ -200,11 +240,13 @@ pub fn value_page_own() -> Image {
     for entry in [
         ValueEntry {
             identity: identity(4),
+            merk_len: whole_len,
             key: b"r",
             value: EntryValue::Whole(&whole),
         },
         ValueEntry {
             identity: identity(9),
+            merk_len: long_len,
             key: b"s",
             value: EntryValue::Long {
                 len: long.len() as u32,
@@ -213,19 +255,33 @@ pub fn value_page_own() -> Image {
                 tail: &long[2 * LONG_ROOM..],
             },
         },
+        ValueEntry {
+            identity: identity(10),
+            merk_len: longer_len,
+            key: b"t",
+            value: EntryValue::Long {
+                len: longer.len() as u32,
+                level: 0,
+                list: PageList::new(&longer_list).expect("whole numbers"),
+                tail: &longer[LONGER.len() * LONG_ROOM..],
+            },
+        },
     ] {
         builder.push(&entry).expect("the entries fit");
     }
     (builder.finish(place_of(number(VALUES_OWN)))).expect("a value page")
 }
 
-/// The shared value page: two values of two Merks, in no order of keys.
+/// The shared value page: two values of two Merks, in no order of keys,
+/// each with the length of Merk's record of its node.
 pub fn value_page_shared() -> Image {
     let (first, second) = (bytes(200, 5), bytes(129, 6));
     let mut builder = ValueBuilder::shared(number(VALUES_SHARED));
-    for (raw, key, value) in [(6, &b"zeta"[..], &first), (5, &b"alpha"[..], &second)] {
+    let entries = [(6, &b"zeta"[..], &first), (5, &b"alpha"[..], &second)];
+    for ((raw, key, value), merk_len) in entries.into_iter().zip(SHARED_MERK_LENS) {
         let entry = ValueEntry {
             identity: identity(raw),
+            merk_len: MerkLen::of(merk_len),
             key,
             value: EntryValue::Whole(value),
         };

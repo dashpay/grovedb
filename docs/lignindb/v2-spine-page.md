@@ -372,7 +372,9 @@ number.
 
   where an aggregate and a feature that are not written out have one byte.
   A reader makes it the same way where the field holds 65,535 (S13), and
-  reading the whole record holds the stored length to it.
+  reading the whole record holds the stored length to it. The entry of a
+  value that lies in a value page states the same two bytes
+  (`v2-value-page.md`, V12).
 - **R10. A search goes from a record towards a key by the links that stay
   in the page.** It reads of each record it passes the key and the place of
   the child on the key's side, and ends at the record with the key, at a

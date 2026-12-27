@@ -25,15 +25,16 @@ pub type Hash = [u8; 32];
 ///
 /// The codes of the store before this one (1, 2 and 3) are none of these,
 /// so an image of that store is never taken for one of this.
+///
+/// The codes 17 and 18 are none of these either. They are withdrawn: a
+/// value page whose entries hold no length of Merk's record was written
+/// under them. No page is written under them, and none is read: each is
+/// refused by a name of its own and is never given again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PageKind {
     /// Records of Merk nodes.
     Spine = 16,
-    /// Values of one Merk, in key order, with the number of its next page.
-    ValueOwn = 17,
-    /// Values of several small Merks.
-    ValueShared = 18,
     /// A whole page of a value that is longer than a page.
     Long = 19,
     /// The numbers of a long value's pages, where they do not fit its
@@ -50,14 +51,16 @@ pub enum PageKind {
     /// A page of the free map: one bit for each place of a run of places of
     /// one page file.
     FreeMap = 25,
+    /// Values of one Merk, in key order, with the number of its next page.
+    ValueOwn = 26,
+    /// Values of several small Merks.
+    ValueShared = 27,
 }
 
 impl PageKind {
     /// Every kind, in the order of the codes.
     pub const ALL: [Self; 10] = [
         Self::Spine,
-        Self::ValueOwn,
-        Self::ValueShared,
         Self::Long,
         Self::LongIndex,
         Self::FlatLeaf,
@@ -65,10 +68,16 @@ impl PageKind {
         Self::Table,
         Self::TableDirectory,
         Self::FreeMap,
+        Self::ValueOwn,
+        Self::ValueShared,
     ];
 
     /// The largest page kind code of the store before this one.
     const LAST_OLD_CODE: u8 = 3;
+
+    /// The codes that are withdrawn: the value pages whose entries hold no
+    /// length of Merk's record, a Merk's own and shared.
+    pub const WITHDRAWN: [u8; 2] = [17, 18];
 
     /// The byte written to disk.
     pub const fn code(self) -> u8 {
@@ -79,8 +88,6 @@ impl PageKind {
     pub const fn from_code(code: u8) -> Result<Self, Error> {
         Ok(match code {
             16 => Self::Spine,
-            17 => Self::ValueOwn,
-            18 => Self::ValueShared,
             19 => Self::Long,
             20 => Self::LongIndex,
             21 => Self::FlatLeaf,
@@ -88,7 +95,10 @@ impl PageKind {
             23 => Self::Table,
             24 => Self::TableDirectory,
             25 => Self::FreeMap,
+            26 => Self::ValueOwn,
+            27 => Self::ValueShared,
             1..=Self::LAST_OLD_CODE => return Err(Error::OldPageKind { code }),
+            17 | 18 => return Err(Error::WithdrawnPageKind { code }),
             _ => return Err(Error::UnknownPageKind { code }),
         })
     }
@@ -314,7 +324,7 @@ mod tests {
             assert!(kind.code() > PageKind::LAST_OLD_CODE);
             assert!(!kind.to_string().is_empty());
         }
-        let mut known = 0;
+        let (mut known, mut withdrawn) = (0, Vec::new());
         for code in 0..=u8::MAX {
             match PageKind::from_code(code) {
                 Ok(kind) => {
@@ -325,10 +335,23 @@ mod tests {
                     assert_eq!(found, code);
                     assert!((1..=3).contains(&code));
                 }
+                Err(Error::WithdrawnPageKind { code: found }) => {
+                    assert_eq!(found, code);
+                    withdrawn.push(code);
+                }
                 Err(error) => assert_eq!(error, Error::UnknownPageKind { code }),
             }
         }
         assert_eq!(known, PageKind::ALL.len());
+        // The two codes that are withdrawn are no kind, and the value pages
+        // have codes of their own.
+        assert_eq!(withdrawn, PageKind::WITHDRAWN);
+        assert_eq!(withdrawn, [17, 18]);
+        assert_eq!(
+            (PageKind::ValueOwn.code(), PageKind::ValueShared.code()),
+            (26, 27)
+        );
+        assert!(PageKind::ALL.is_sorted_by_key(|kind| kind.code()));
         assert_eq!(
             PageKind::from_code(0),
             Err(Error::UnknownPageKind { code: 0 })
@@ -463,6 +486,22 @@ mod tests {
                 as_kind(&image, PageKind::Spine),
                 Err(Error::OldPageKind { code })
             );
+        }
+        // A code that is withdrawn is refused by its own name, whatever
+        // kind is asked for, the value pages too.
+        for code in PageKind::WITHDRAWN {
+            image[0] = code;
+            seal(&mut image, here);
+            assert_eq!(
+                kind_at(&image, here),
+                Err(Error::WithdrawnPageKind { code })
+            );
+            for kind in PageKind::ALL {
+                assert_eq!(
+                    as_kind(&image, kind),
+                    Err(Error::WithdrawnPageKind { code })
+                );
+            }
         }
         assert_eq!(expect_number(7, 7), Ok(()));
         assert_eq!(

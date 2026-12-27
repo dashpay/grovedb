@@ -232,7 +232,11 @@ pub fn touch_value(page: &ValuePage<'_>, input: &Page<'_>) {
     );
     assert!(!page.is_before(page.number()));
     for position in 0..=page.count() {
-        ok(page.entry(position));
+        // An entry that reads states a length of Merk's record that a
+        // record of its value can have.
+        if let Some(entry) = ok(page.entry(position)).flatten() {
+            assert!(entry.merk_len.fits_value(entry.value.len()));
+        }
     }
     let wanted = Identity::decode(input.bytes(0)).unwrap_or(Identity::MIN);
     for identity in [wanted, Identity::MIN, Identity::MAX] {

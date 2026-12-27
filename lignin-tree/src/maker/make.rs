@@ -49,11 +49,12 @@ use lignin_format::v2::{
     long_index_page, long_page,
     rows::Row as FlatRow,
     spine::{
-        self, Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpinePage, Value, ValueKind,
+        self, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpinePage, Value,
+        ValueKind,
     },
     value::{EntryValue, ValueBuilder},
     Columns, Dropped, Error as FormatError, FlatBranchBuilder, FlatLeafBuilder, Generation, Hash,
-    Identity, Image, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
+    Identity, Image, MerkLen, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
 };
 use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
 
@@ -168,6 +169,21 @@ struct Rec {
 }
 
 impl Rec {
+    /// What two bytes state of the length of Merk's record of the node
+    /// with a value of `value_len` bytes, by the links and the feature
+    /// that the record has now.
+    fn merk_len(&self, value_len: usize) -> MerkLen {
+        let links = || self.left.iter().chain(&self.right);
+        let lengths = Lengths {
+            links: links().count(),
+            child_keys: links().map(|link| usize::from(link.key_len)).sum(),
+            aggregates: links().map(|link| link.aggregate.len()).sum(),
+            feature: self.feature.len(),
+            value: value_len,
+        };
+        MerkLen::of(lengths.merk_record_len())
+    }
+
     fn names(&self) -> impl Iterator<Item = To> + '_ {
         let links = (self.left.iter().chain(&self.right)).map(|link| link.to);
         let roots = match &self.hosting {
@@ -285,6 +301,10 @@ pub struct MakeReport {
     /// The spine pages that are made for such a record alone: nothing
     /// else of them changed.
     pub spine_for_values: u64,
+    /// The value pages that are made for nothing but the length of
+    /// Merk's record that an entry of theirs states: the value stayed,
+    /// and its record is of another length.
+    pub value_for_length: u64,
     /// The pages of values longer than a page that are made, with the
     /// index pages that list them, and those that are given up.
     pub long_made: u64,
@@ -360,6 +380,7 @@ impl MakeReport {
             before_by_spine,
             values_moved,
             spine_for_values,
+            value_for_length,
             long_made,
             long_given_up,
             flat_read,
@@ -395,6 +416,7 @@ impl MakeReport {
         self.before_by_spine += before_by_spine;
         self.values_moved += values_moved;
         self.spine_for_values += spine_for_values;
+        self.value_for_length += value_for_length;
         self.long_made += long_made;
         self.long_given_up += long_given_up;
         self.flat_read += flat_read;
@@ -473,6 +495,10 @@ pub struct Layout {
     by_vnumber: HashMap<PageNumber, usize>,
     /// The pages of long values that are given up.
     long_gone: Vec<PageNumber>,
+    /// The records whose value stays in its value page while the length
+    /// of Merk's record takes other bytes than it did: the entry of each
+    /// is to state them.
+    relen: Vec<usize>,
     covers: lignin_format::CommitVersion,
     counter: lignin_format::v2::Counter,
     /// How far a pass of the relayout came.
@@ -1033,6 +1059,7 @@ fn lay_out_with<P: Pages, G: Group>(
         vps: Vec::new(),
         by_vnumber: HashMap::new(),
         long_gone: Vec::new(),
+        relen: Vec::new(),
         fps: Vec::new(),
         by_fnumber: HashMap::new(),
         flat_root: flat_root.map(Fref::At),
@@ -1436,6 +1463,16 @@ impl Layout {
                 )
             }
         };
+        // What the entry of a value that stays outside its record states
+        // of the length of Merk's record: the two bytes of the record of
+        // the epoch below.
+        let stated = match (record.value, found.map(|index| &self.recs[index])) {
+            (ValueBy::Kept, Some(below)) => match below.value {
+                Val::Outside { len, .. } => Some((len, below.merk_len(len as usize))),
+                Val::Inline(_) => None,
+            },
+            _ => None,
+        };
         // The value page that the value of the epoch below lies in, and
         // the value that goes into one now.
         let mut leaves: Option<Vat> = None;
@@ -1508,6 +1545,14 @@ impl Layout {
         rec.value_hash = record.value_hash.copied();
         rec.hosting = hosting;
         rec.value = value;
+        // A value that stays under a record of another length: its entry
+        // is made again with the length (two bytes that stand for the
+        // same are no other length).
+        if let Some((len, before)) = stated
+            && rec.merk_len(len as usize) != before
+        {
+            self.relen.push(index);
+        }
         if leaves.is_some() || enters.is_some() {
             self.merks[merk].ops.push(Vop {
                 key: record.key.to_vec(),

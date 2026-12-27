@@ -535,29 +535,55 @@ mod tests {
     /// Without a fuzzer: each target of the new store takes every input
     /// that fuzzing found for it and that is kept in `found/`, beside the
     /// seeds made of the golden files, and panics on none.
+    ///
+    /// Of a target of pages at least one input is an image of a kind that
+    /// the target reads: inputs that all end at the page's first byte
+    /// would run nothing of the target's readers.
     #[test]
     fn every_target_takes_what_fuzzing_found() {
         use crate::v2::{long, spine, table, value};
-        let targets: [(&str, fn(&[u8])); 8] = [
-            ("v2_spine", spine),
-            ("v2_value", value),
-            ("v2_long", long),
-            ("v2_table", table),
-            ("v2_flat", super::flat),
-            ("v2_journal", journal),
-            ("v2_manifest", manifest),
-            ("v2_log", log),
+        use lignin_format::v2::PageKind;
+        const NO_PAGES: &[PageKind] = &[];
+        let targets: [(&str, fn(&[u8]), &[PageKind]); 8] = [
+            ("v2_spine", spine, &[PageKind::Spine]),
+            (
+                "v2_value",
+                value,
+                &[PageKind::ValueOwn, PageKind::ValueShared],
+            ),
+            ("v2_long", long, &[PageKind::Long, PageKind::LongIndex]),
+            (
+                "v2_table",
+                table,
+                &[PageKind::Table, PageKind::TableDirectory, PageKind::FreeMap],
+            ),
+            (
+                "v2_flat",
+                super::flat,
+                &[PageKind::FlatLeaf, PageKind::FlatBranch],
+            ),
+            ("v2_journal", journal, NO_PAGES),
+            ("v2_manifest", manifest, NO_PAGES),
+            ("v2_log", log, NO_PAGES),
         ];
         let found = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("found");
-        for (name, target) in targets {
+        for (name, target, kinds) in targets {
             let kept = std::fs::read_dir(found.join(name)).expect("the inputs of a target");
-            let mut inputs = 0;
+            let (mut inputs, mut of_a_kind) = (0, 0);
             for input in kept {
                 let path = input.expect("an input").path();
-                target(&std::fs::read(&path).expect("an input"));
+                let bytes = std::fs::read(&path).expect("an input");
+                target(&bytes);
                 inputs += 1;
+                // The image begins behind the control byte, with its kind.
+                let kind = (bytes.get(1)).and_then(|&code| PageKind::from_code(code).ok());
+                of_a_kind += usize::from(kind.is_some_and(|kind| kinds.contains(&kind)));
             }
             assert!(inputs > 0, "{name} has no input");
+            assert!(
+                kinds.is_empty() || of_a_kind > 0,
+                "no input of {name} gets past the page's kind"
+            );
         }
     }
 }

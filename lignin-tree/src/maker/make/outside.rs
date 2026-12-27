@@ -358,6 +358,7 @@ impl Layout {
             let entry = Entry {
                 node: held::NONE,
                 identity: entry.identity,
+                merk_len: entry.merk_len,
                 key: entry.key.into(),
                 body,
             };
@@ -796,9 +797,35 @@ impl Layout {
         held.dirty = true;
     }
 
-    /// The entry of the value `bytes` of the record `rec`.
+    /// The entry of the value of the record `rec`, which stayed where it
+    /// was, states the length of Merk's record as the record is now. A
+    /// page that nothing else changed is made again for it.
+    fn restate<P: Pages>(&mut self, pages: &P, rec: usize) -> Result<(), MakeError> {
+        let held = &self.recs[rec];
+        let Val::Outside { page, len, .. } = held.value else {
+            return Err(MakeError::Broken("a value in its record has an entry"));
+        };
+        let (identity, merk_len) = (held.identity, held.merk_len(len as usize));
+        let page = self.vpage(pages, page)?;
+        let held = &mut self.vps[page];
+        let entry = (held.entries.iter_mut())
+            .find(|entry| entry.entry.identity == identity)
+            .ok_or(MakeError::Broken(
+                "a value page without a value that it is named for",
+            ))?;
+        entry.entry.merk_len = merk_len;
+        if !held.dirty {
+            held.dirty = true;
+            self.report.value_for_length += 1;
+        }
+        Ok(())
+    }
+
+    /// The entry of the value `bytes` of the record `rec`. It states the
+    /// length of Merk's record as the record is now.
     fn ventry(&self, rec: usize, bytes: Vec<u8>) -> Result<Ve, MakeError> {
         let (identity, key) = (self.recs[rec].identity, &self.recs[rec].key);
+        let merk_len = self.recs[rec].merk_len(bytes.len());
         let (body, fresh) = match value::is_whole(key.len(), bytes.len()) {
             true => (Body::Whole(bytes.into_boxed_slice()), None),
             false => {
@@ -820,6 +847,7 @@ impl Layout {
         let entry = Entry {
             node: held::NONE,
             identity,
+            merk_len,
             key: key.as_slice().into(),
             body,
         };
@@ -1192,6 +1220,12 @@ impl Layout {
     pub(super) fn lay_values<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
         for merk in 0..self.merks.len() {
             self.lay_merk(pages, merk)?;
+        }
+        // The values that stayed under records of another length, when
+        // every other change of the value pages is made: a page that is
+        // made again only now is made for the length alone.
+        for rec in std::mem::take(&mut self.relen) {
+            self.restate(pages, rec)?;
         }
         for held in &mut self.vps {
             if !held.gone && held.entries.is_empty() {

@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use lignin_format::v2::{
-    spine::{Heights, ValueKind, INLINE_VALUE_MAX, MAX_HOSTED},
-    value, Error as FormatError, Generation, Hash, Identity, NodePlace, PageNumber, Slot,
+    spine::{Heights, Lengths, ValueKind, INLINE_VALUE_MAX, MAX_HOSTED},
+    value, Error as FormatError, Generation, Hash, Identity, MerkLen, NodePlace, PageNumber, Slot,
 };
 
 use lignin_store::v2::Load;
@@ -44,9 +44,12 @@ impl Default for BulkParams {
 }
 
 /// A link of a node, as Merk's record of the node holds it but for the
-/// child's key. The child is found by its place in the stream.
+/// bytes of the child's key: it states how many they are. The child is
+/// found by its place in the stream, and is held to that length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkIn<'a> {
+    /// The length of the child's key.
+    pub key_len: u8,
     /// The heights of the child's two subtrees.
     pub heights: Heights,
     /// The child's hash.
@@ -483,19 +486,24 @@ impl Bulk {
                     let found = (found.0.min(255) as u8, found.1.min(255) as u8);
                     return Err(ShapeError::LeftHeights { stated, found }.into());
                 }
+                let (stated, found) = (link.key_len, below.key_len());
+                if stated != found {
+                    return Err(ShapeError::LeftKey { stated, found }.into());
+                }
                 Some(LinkParts {
                     at: At::Held(child),
-                    key_len: below.key_len(),
+                    key_len: found,
                     heights: link.heights,
                     hash: link.hash,
                     aggregate: link.aggregate,
                 })
             }
         };
-        // The right child comes behind the node.
+        // The right child comes behind the node, and is held to the
+        // length of its key then.
         let right = node.right.as_ref().map(|link| LinkParts {
             at: At::Held(NONE),
-            key_len: 0,
+            key_len: link.key_len,
             heights: link.heights,
             hash: link.hash,
             aggregate: link.aggregate,
@@ -538,9 +546,20 @@ impl Bulk {
         let (value, entry) = match is_inline {
             true => (ValueAt::Inline, None),
             false => {
+                // The length of Merk's record: each link states the length
+                // of its child's key.
+                let links = || left.iter().chain(&right);
+                let lengths = Lengths {
+                    links: links().count(),
+                    child_keys: links().map(|link| usize::from(link.key_len)).sum(),
+                    aggregates: links().map(|link| link.aggregate.len()).sum(),
+                    feature: node.feature.len(),
+                    value: node.value.len(),
+                };
                 let entry = values::entry(
                     load,
                     node.identity,
+                    MerkLen::of(lengths.merk_record_len()),
                     node.key,
                     node.value,
                     &mut self.report.values,
@@ -609,7 +628,15 @@ impl Bulk {
             if (u16::from(link.heights.left), u16::from(link.heights.right)) != found {
                 break;
             }
-            (link.at, link.key_len) = (At::Held(done), key_len);
+            if link.key_len != key_len {
+                let stated = link.key_len;
+                return Err(ShapeError::RightKey {
+                    stated,
+                    found: key_len,
+                }
+                .into());
+            }
+            link.at = At::Held(done);
             open.waiting.pop();
             done = parent;
         }

@@ -1,5 +1,6 @@
 //! The value page: values that are longer than a record holds, each with
-//! the identity of its node and its key, found by the identity.
+//! the identity of its node, the length of Merk's record of the node and
+//! its key, found by the identity.
 //!
 //! See `docs/lignindb/v2-value-page.md`.
 
@@ -11,7 +12,7 @@ use super::{
         expect_number, expect_zeros, seal, u16_at, u32_at, verified, Fields, Image, PageKind,
         BODY_END, PAGE_SIZE,
     },
-    spine::INLINE_VALUE_MAX,
+    spine::{MerkLen, INLINE_VALUE_MAX},
 };
 
 /// The bytes of a value page of a Merk's own before its directory: kind,
@@ -37,8 +38,14 @@ pub const SHARED_ROOM: usize = BODY_END - SHARED_HEADER;
 /// A value whose entry would be longer is a long value.
 pub const MAX_ENTRY: usize = OWN_ROOM - DIRECTORY_ENTRY;
 
-/// The bytes of an entry before its key: identity and key length.
-const ENTRY_HEAD: usize = Identity::ENCODED_LEN + 1;
+/// The bytes of an entry before its key: the identity, the length of
+/// Merk's record and the key length.
+pub const ENTRY_HEAD: usize = Identity::ENCODED_LEN + MerkLen::ENCODED_LEN + 1;
+/// Where the length of Merk's record stands in an entry: behind the
+/// identity.
+const MERK_LEN_AT: usize = Identity::ENCODED_LEN;
+/// Where the key length stands in an entry: the last byte before the key.
+const KEY_LEN_AT: usize = ENTRY_HEAD - 1;
 /// The bytes of a long value's entry between its key and its list: the
 /// value's length and the count of the list.
 const LONG_HEAD: usize = 4 + 2;
@@ -84,6 +91,9 @@ impl EntryValue<'_> {
 pub struct ValueEntry<'a> {
     /// The identity of the value's node.
     pub identity: Identity,
+    /// The length of Merk's record of the node, as the node's record
+    /// states it. A range's row is charged by it, with no record read.
+    pub merk_len: MerkLen,
     /// The node's key.
     pub key: &'a [u8],
     /// The value.
@@ -126,12 +136,12 @@ impl<'a> ValueEntry<'a> {
             return Err(Fault::KeyLength);
         }
         let head = ENTRY_HEAD + self.key.len();
-        match self.value {
+        let len = match self.value {
             EntryValue::Whole(value) => {
                 if value.len() <= INLINE_VALUE_MAX || !is_whole(self.key.len(), value.len()) {
                     return Err(Fault::ValueLength);
                 }
-                Ok(head + value.len())
+                head + value.len()
             }
             EntryValue::Long {
                 len,
@@ -149,15 +159,22 @@ impl<'a> ValueEntry<'a> {
                     return Err(Fault::LongList);
                 }
                 list.check()?;
-                Ok(head + LONG_HEAD + list.as_bytes().len() + tail.len())
+                head + LONG_HEAD + list.as_bytes().len() + tail.len()
             }
+        };
+        // Merk's record holds the value: no record of the value is as
+        // short as a length below it says.
+        if !self.merk_len.fits_value(self.value.len()) {
+            return Err(Fault::MerkLength);
         }
+        Ok(len)
     }
 
     /// Writes the entry into `out`, which is [`Self::encoded_len`] long.
     fn write(&self, out: &mut [u8]) {
-        out[..5].copy_from_slice(&self.identity.encode());
-        out[5] = self.key.len() as u8;
+        out[..MERK_LEN_AT].copy_from_slice(&self.identity.encode());
+        out[MERK_LEN_AT..KEY_LEN_AT].copy_from_slice(&self.merk_len.encode());
+        out[KEY_LEN_AT] = self.key.len() as u8;
         let mut at = ENTRY_HEAD + self.key.len();
         out[ENTRY_HEAD..at].copy_from_slice(self.key);
         match self.value {
@@ -179,17 +196,22 @@ impl<'a> ValueEntry<'a> {
     #[inline]
     fn read(body: &'a [u8], form: u16) -> Result<Self, Fault> {
         let (head, rest) = (body.split_first_chunk::<ENTRY_HEAD>()).ok_or(Fault::Cut)?;
-        let [a, b, c, d, e, key_len] = *head;
+        let [a, b, c, d, e, low, high, key_len] = *head;
         let identity = Identity::decode([a, b, c, d, e]).ok_or(Fault::NoIdentity)?;
+        let merk_len = MerkLen::decode([low, high]);
         let (key, rest) = (rest.split_at_checked(usize::from(key_len))).ok_or(Fault::Cut)?;
         if form != 0 {
-            return Self::read_long(identity, key, rest, form);
+            return Self::read_long(identity, merk_len, key, rest, form);
         }
         if rest.len() <= INLINE_VALUE_MAX || !is_whole(key.len(), rest.len()) {
             return Err(Fault::ValueLength);
         }
+        if !merk_len.fits_value(rest.len()) {
+            return Err(Fault::MerkLength);
+        }
         Ok(Self {
             identity,
+            merk_len,
             key,
             value: EntryValue::Whole(rest),
         })
@@ -198,6 +220,7 @@ impl<'a> ValueEntry<'a> {
     /// Reads the entry of a long value behind its key.
     fn read_long(
         identity: Identity,
+        merk_len: MerkLen,
         key: &'a [u8],
         rest: &'a [u8],
         form: u16,
@@ -210,6 +233,7 @@ impl<'a> ValueEntry<'a> {
             .expect("whole numbers were taken");
         let entry = Self {
             identity,
+            merk_len,
             key,
             value: EntryValue::Long {
                 len,
@@ -390,8 +414,8 @@ impl<'a> ValuePage<'a> {
             if field & RESERVED_BITS != 0 || start < low || start + ENTRY_HEAD > end {
                 return Err(self.no_entry(position));
             }
-            // An entry is at least an identity and the length of a key and
-            // ends before the checksum: eight bytes from its start lie in
+            // An entry is at least an identity, the length of Merk's record
+            // and the length of a key: eight bytes from its start lie in
             // the page, and the first five are its identity.
             let Some(front) = self.image[start..].first_chunk() else {
                 return Err(self.no_entry(position));
@@ -543,7 +567,7 @@ impl ValueBuilder {
         // In a page of a Merk's own the keys ascend.
         let last_key = (self.entries().last())
             .filter(|_| self.header == OWN_HEADER)
-            .map(|last| &last[ENTRY_HEAD..ENTRY_HEAD + usize::from(last[5])]);
+            .map(|last| &last[ENTRY_HEAD..ENTRY_HEAD + usize::from(last[KEY_LEN_AT])]);
         if last_key.is_some_and(|key| key >= entry.key) {
             return Err(fail(Fault::Order));
         }

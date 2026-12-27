@@ -130,16 +130,19 @@ pub struct StoreStats {
 }
 
 /// Where the count of a kind of page stands among the counts by kind, for
-/// the first byte of an image: the kind's code.
-fn kind_index(code: u8) -> usize {
-    usize::from(code).wrapping_sub(PageKind::ALL[0] as usize)
+/// the first byte of an image, which is the kind's code: the place of the
+/// kind among the format's kinds ([`PageKind::ALL`]). The codes are not
+/// in a row, so the place is not made from the code. A byte that is no
+/// kind's code has no count.
+fn kind_index(code: u8) -> Option<usize> {
+    PageKind::ALL.iter().position(|kind| kind.code() == code)
 }
 
 impl StoreStats {
     /// How many of the images that were read from a file are pages of
     /// `kind`.
     pub fn brought_in_of(&self, kind: PageKind) -> u64 {
-        let count = self.brought_in_kinds.get(kind_index(kind as u8));
+        let count = kind_index(kind.code()).and_then(|index| self.brought_in_kinds.get(index));
         count.copied().unwrap_or_default()
     }
 }
@@ -234,7 +237,8 @@ impl Core {
             return Err(Error::Image { page, place, fault });
         }
         self.brought_in.fetch_add(1, Ordering::Relaxed);
-        if let Some(of_its_kind) = self.brought_in_kinds.get(kind_index(image[0])) {
+        let of_its_kind = kind_index(image[0]).and_then(|index| self.brought_in_kinds.get(index));
+        if let Some(of_its_kind) = of_its_kind {
             of_its_kind.fetch_add(1, Ordering::Relaxed);
         }
         Ok(frame)

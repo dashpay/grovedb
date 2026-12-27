@@ -33,6 +33,13 @@ pub enum Error {
         /// The code found.
         code: u8,
     },
+    /// The first byte is a page kind that is withdrawn: 17 or 18, under
+    /// which a value page was written whose entries hold no length of
+    /// Merk's record. This format does not read such a page.
+    WithdrawnPageKind {
+        /// The code found.
+        code: u8,
+    },
     /// The first byte is no page kind.
     UnknownPageKind {
         /// The code found.
@@ -222,7 +229,8 @@ pub enum Fault {
     /// named, or bytes of a value do not follow the entry that states it.
     EntryOrder,
     /// The length of Merk's record that a record of a spine page stores is
-    /// not the one its own lengths give.
+    /// not the one its own lengths give, or the one that an entry of a
+    /// value page states is shorter than any record of its value.
     MerkLength,
     /// A field that names a pin holds zero, which is no pin's id.
     NoPin,
@@ -250,6 +258,10 @@ impl fmt::Display for Error {
             Self::OldPageKind { code } => {
                 write!(f, "page kind {code} is a page of the store before this one")
             }
+            Self::WithdrawnPageKind { code } => write!(
+                f,
+                "page kind {code} is withdrawn: a value page without the lengths of Merk's records"
+            ),
             Self::UnknownPageKind { code } => write!(f, "unknown page kind {code}"),
             Self::WrongPageKind { found, expected } => {
                 write!(f, "a {found} page where a {expected} page was asked for")
@@ -467,6 +479,7 @@ mod tests {
                 computed: 0x1122_3344,
             },
             Error::OldPageKind { code: 2 },
+            Error::WithdrawnPageKind { code: 17 },
             Error::UnknownPageKind { code: 200 },
             Error::WrongPageKind {
                 found: PageKind::Spine,
@@ -501,6 +514,9 @@ mod tests {
         // An error names what it found.
         assert!(Error::PageLength { len: 4095 }.to_string().contains("4095"));
         assert!(Error::OldPageKind { code: 2 }.to_string().contains('2'));
+        assert!(Error::WithdrawnPageKind { code: 18 }
+            .to_string()
+            .contains("18"));
         assert!(Error::UnknownPageKind { code: 200 }
             .to_string()
             .contains("200"));

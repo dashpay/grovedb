@@ -23,6 +23,22 @@ pub enum ShapeError {
         /// The heights of the subtree's root.
         found: (u8, u8),
     },
+    /// The left child a node names has a key of another length than the
+    /// node's link states.
+    LeftKey {
+        /// The length the node's link states.
+        stated: u8,
+        /// The length of the key of the subtree's root.
+        found: u8,
+    },
+    /// The right child a node names has a key of another length than the
+    /// node's link states.
+    RightKey {
+        /// The length the node's link states.
+        stated: u8,
+        /// The length of the key of the subtree's root.
+        found: u8,
+    },
     /// The Merk ended while nodes waited for their right children.
     NoRight {
         /// How many nodes waited.
@@ -40,6 +56,14 @@ impl fmt::Display for ShapeError {
             Self::LeftHeights { stated, found } => write!(
                 f,
                 "a node states the heights {stated:?} of its left child, whose subtrees have {found:?}"
+            ),
+            Self::LeftKey { stated, found } => write!(
+                f,
+                "a node states a key of {stated} bytes of its left child, whose key has {found}"
+            ),
+            Self::RightKey { stated, found } => write!(
+                f,
+                "a node states a key of {stated} bytes of its right child, whose key has {found}"
             ),
             Self::NoRight { waiting } => {
                 write!(f, "the Merk ended while {waiting} nodes waited for a right child")

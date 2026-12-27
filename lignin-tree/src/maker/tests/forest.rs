@@ -1,13 +1,14 @@
 //! The forest in memory that states its changes as a group: what it
 //! holds is what the pages hold after every group.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lignin_format::{
     v2::{
         rows::Row,
-        spine::{Link, ValueKind},
-        Columns, Generation, Identity, PageKind,
+        spine::{Lengths, Link, Value, ValueKind, SHORT_FEATURE},
+        value::ValuePage,
+        Columns, Generation, Identity, MerkLen, PageKind, PageNumber, SpinePage,
     },
     CommitVersion,
 };
@@ -410,4 +411,217 @@ fn a_host_that_goes_takes_the_merks_under_its_merk_with_it() {
         (values(&bench), bench.store.count_of(PageKind::Spine)),
         (0, 1)
     );
+}
+
+impl Bench {
+    /// Puts `value` under `key` in the root Merk, in the forest and in
+    /// the model. A new node is linked with `aggregate` where one is
+    /// given.
+    fn put_base(&mut self, key: &[u8], value: &[u8], aggregate: Option<&[u8]>) {
+        let (base, kind) = (self.forest.base(), ValueKind([0, 0]));
+        match aggregate {
+            None => self.forest.put(base, key, value, kind, true),
+            Some(aggregate) => {
+                let shape = Shape {
+                    feature: SHORT_FEATURE,
+                    aggregate,
+                };
+                self.forest.put_shaped(base, key, value, kind, true, shape)
+            }
+        };
+        (self.model.entry(Vec::new()).or_default()).insert(key.to_vec(), value.to_vec());
+    }
+
+    /// Takes the node under `key` out of the root Merk, in the forest
+    /// and in the model.
+    fn remove_base(&mut self, key: &[u8]) {
+        assert!(self.forest.remove(self.forest.base(), key));
+        self.model.entry(Vec::new()).or_default().remove(key);
+    }
+}
+
+/// Of every node of the root Merk that has a record in the pages and
+/// whose value lies outside it, by its key: the page of the value, the
+/// length of Merk's record that the value's entry states, and the one
+/// that the record states.
+fn outside(bench: &Bench) -> BTreeMap<Vec<u8>, (PageNumber, MerkLen, MerkLen)> {
+    let base = bench.forest.base();
+    let mut found = BTreeMap::new();
+    for key in bench.model[&Vec::new()].keys() {
+        let node = bench.forest.find(base, key).expect("the node");
+        let Some(place) = bench.forest.place(node) else {
+            continue;
+        };
+        let page = SpinePage::from_opened(bench.store.page(place.page()).unwrap()).unwrap();
+        let record = page.node(place.slot()).unwrap().expect("the record");
+        let Value::Outside { page: at, .. } = record.value else {
+            continue;
+        };
+        let values = ValuePage::from_opened(bench.store.page(at).unwrap()).unwrap();
+        let (_, entry) = values.find(record.identity).unwrap().expect("the entry");
+        let stated = MerkLen::of(record.lengths().merk_record_len());
+        found.insert(key.clone(), (at, entry.merk_len, stated));
+    }
+    found
+}
+
+/// Writes back a group that gives no value a place outside its record
+/// and takes none away, and holds the pages to the model. Every entry
+/// then states the length that its record states. And every value page
+/// that was made was made for a length alone: the pages of the values
+/// that stayed under records of another length, each once. It gives the
+/// keys of those values.
+fn made_for_lengths(bench: &mut Bench, what: &str) -> Vec<Vec<u8>> {
+    let before = outside(bench);
+    let made = bench.write_back(None);
+    bench.holds(&made, what);
+    let after = outside(bench);
+    for (key, (_, entry, record)) in &after {
+        assert_eq!(entry, record, "{what}: the entry of {key:?}");
+    }
+    let restated: Vec<(&Vec<u8>, PageNumber)> = before
+        .iter()
+        .filter(|(key, (page, _, record))| {
+            (after.get(*key)).is_some_and(|now| now.0 == *page && now.2 != *record)
+        })
+        .map(|(key, (page, ..))| (key, *page))
+        .collect();
+    let pages: BTreeSet<PageNumber> = restated.iter().map(|&(_, page)| page).collect();
+    let report = made.report();
+    assert_eq!(
+        (report.value_for_length, report.value_made),
+        (pages.len() as u64, pages.len() as u64),
+        "{what}"
+    );
+    assert_eq!((report.value_new, report.long_made), (0, 0), "{what}");
+    restated.into_iter().map(|(key, _)| key.clone()).collect()
+}
+
+#[test]
+fn a_value_that_stays_under_a_record_of_another_length_has_its_page_made_again() {
+    let mut bench = Bench::new(4, (1, 1));
+    let key = |at: u8| vec![b'k', at];
+    let short = [1u8; 20];
+    // Six nodes whose values lie outside their records, under a root
+    // whose value lies in its record: [40] over [20] and [60], and the
+    // four others under those.
+    for at in [40u8, 20, 60, 10, 30, 50, 70] {
+        match at {
+            40 => bench.put_base(&key(at), &short, None),
+            _ => bench.put_base(&key(at), &[at; 600], None),
+        }
+    }
+    let made = bench.write_back(None);
+    bench.holds(&made, "six values");
+    let stand = outside(&bench);
+    assert_eq!(stand.len(), 6);
+    assert!(stand.values().all(|(_, entry, record)| entry == record));
+    // A node comes under a leaf: the leaf's record links a child. The
+    // records above it change too, and are as long as they were.
+    bench.put_base(&[b'k', 11], &short, None);
+    assert_eq!(made_for_lengths(&mut bench, "a child comes"), [key(10)]);
+    // A page that is made again for more than a length is not counted:
+    // a node comes under another leaf, and a value of the page that the
+    // leaf's value lies in is replaced by one as long.
+    assert_eq!(stand[&key(70)].0, stand[&key(50)].0);
+    bench.put_base(&[b'k', 71], &short, None);
+    bench.put_base(&key(50), &[51; 600], None);
+    let (before, made) = (outside(&bench), bench.write_back(None));
+    bench.holds(&made, "a child comes and a value is replaced");
+    let after = outside(&bench);
+    assert!(after.values().all(|(_, entry, record)| entry == record));
+    assert_ne!(after[&key(70)].2, before[&key(70)].2);
+    let report = made.report();
+    assert_eq!((report.value_for_length, report.value_made), (0, 1));
+    // A child whose key is longer takes its place.
+    bench.remove_base(&[b'k', 11]);
+    bench.put_base(&[b'k', 11, 0], &short, None);
+    assert_eq!(made_for_lengths(&mut bench, "a longer key"), [key(10)]);
+    // The same child, and the link to it states a longer aggregate.
+    bench.remove_base(&[b'k', 11, 0]);
+    bench.put_base(&[b'k', 11, 0], &short, Some(&[9; 9]));
+    assert_eq!(
+        made_for_lengths(&mut bench, "a longer aggregate"),
+        [key(10)]
+    );
+    // A rotation: a node comes under that child, and the child goes
+    // above the leaf. The leaf links nothing any more, and the record
+    // above links a child with a longer key and a longer aggregate.
+    bench.put_base(&[b'k', 12], &short, None);
+    let above = bench.forest.find(bench.forest.base(), &[b'k', 11, 0]);
+    let leaf = bench.forest.find(bench.forest.base(), &key(10)).unwrap();
+    assert_eq!(bench.forest.above(leaf), above);
+    assert_eq!(
+        made_for_lengths(&mut bench, "a rotation"),
+        [key(10), key(20)]
+    );
+    // A delete that lifts a node: the root goes, and a node from under
+    // it takes its place with its value, which lies outside its record.
+    // That one links two children now, and the record that linked it
+    // one fewer.
+    bench.remove_base(&key(40));
+    let root = bench.forest.root(bench.forest.base()).unwrap();
+    let lifted = bench.forest.key(root).to_vec();
+    assert!(stand.contains_key(&lifted));
+    let restated = made_for_lengths(&mut bench, "a node is lifted");
+    assert!(restated.contains(&lifted) && restated.len() >= 2);
+    // A group that changes records and no length makes no value page: a
+    // value in a record gets other bytes of the same length.
+    bench.put_base(&[b'k', 12], &[2; 20], None);
+    assert_eq!(
+        made_for_lengths(&mut bench, "no length"),
+        [] as [Vec<u8>; 0]
+    );
+}
+
+#[test]
+fn an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_two_bytes_hold() {
+    let mut bench = Bench::new(5, (1, 1));
+    let node = vec![b'k', 5];
+    // The length of Merk's record of a node that links one child whose
+    // key has `key` bytes, by a link that states an aggregate of one
+    // byte.
+    let with_child = |value: usize, key: usize| {
+        let lengths = Lengths {
+            links: 1,
+            child_keys: key,
+            aggregates: 1,
+            feature: SHORT_FEATURE.len(),
+            value,
+        };
+        lengths.merk_record_len()
+    };
+    // A value with which the record has 65,534 bytes when the node links
+    // a child whose key has two bytes: the longest length that two
+    // bytes hold.
+    let value = 65_534 - with_child(0, 2) as usize;
+    assert_eq!(with_child(value, 2), 65_534);
+    bench.put_base(&node, &vec![7; value], None);
+    let made = bench.write_back(None);
+    bench.holds(&made, "a long value");
+    let stated = |bench: &Bench| outside(bench)[&node].1;
+    assert!(stated(&bench).get().is_some_and(|len| len < 65_534));
+    // The child comes, and others take its place: keys of two, three,
+    // four and two bytes. The entry is made again where the two bytes
+    // are others, and not from the bytes that stand for every longer
+    // record to the same.
+    let child = |len: usize| [&[b'k', 6][..], &[0u8; 2][..len - 2]].concat();
+    let mut before: Option<Vec<u8>> = None;
+    for (len, restated, states) in [
+        (2, true, Some(65_534)),
+        (3, true, None),
+        (4, false, None),
+        (2, true, Some(65_534)),
+    ] {
+        if let Some(before) = before.take() {
+            bench.remove_base(&before);
+        }
+        bench.put_base(&child(len), b"in its record", Some(&[1]));
+        before = Some(child(len));
+        let what = format!("a child with a key of {len} bytes");
+        let made = made_for_lengths(&mut bench, &what);
+        assert_eq!(made, if restated { vec![node.clone()] } else { vec![] });
+        assert_eq!(stated(&bench).get(), states, "{what}");
+        assert_eq!(stated(&bench) == MerkLen::BY_ARITHMETIC, states.is_none());
+    }
 }
