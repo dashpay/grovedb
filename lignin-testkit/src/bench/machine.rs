@@ -177,7 +177,23 @@ pub struct CpuClocks {
 }
 
 impl CpuClocks {
-    /// Both clocks, now.
+    /// Both clocks, now: the process's first, then the thread's.
+    ///
+    /// The process's clock goes first so that a reading stands at the
+    /// instant of the call: nothing that the other threads run while it is
+    /// made is in it, however long the calling thread waits for a CPU
+    /// between the two reads. An engine makes the reading that ends a write
+    /// phase's count at its last look that found background work going on,
+    /// or at the first that found none, and what its threads run behind
+    /// that look is to be in no row.
+    ///
+    /// What the calling thread itself runs between the two reads is in the
+    /// reading's time of the thread and not in its time of the process. By
+    /// that run a reading has the other threads' time, `process - thread`,
+    /// too low. So a count of [`CpuClocks::others_since`] is too low by the
+    /// run inside its later reading and too high by the run inside its
+    /// earlier one, and two counts of which one's span lies within the
+    /// other's are ordered only up to those runs.
     pub fn now() -> CpuClocks {
         let nanos = |clock| {
             let time = rustix::time::clock_gettime(clock);
@@ -191,7 +207,8 @@ impl CpuClocks {
 
     /// Nanoseconds the process's threads other than the reading one ran
     /// from `earlier` to `self`, both read on the same thread: the process's
-    /// time less that thread's.
+    /// time less that thread's. What that thread ran inside each of the two
+    /// readings is in the count as [`CpuClocks::now`] says.
     pub fn others_since(&self, earlier: &CpuClocks) -> u64 {
         let process = self.process.saturating_sub(earlier.process);
         process.saturating_sub(self.thread.saturating_sub(earlier.thread))
@@ -1369,6 +1386,16 @@ mod tests {
             thread: 900,
         };
         assert_eq!(behind.others_since(&earlier), 0);
+
+        // A run of the reading thread inside a reading, behind the read of
+        // the process's clock: off the count where the reading is the later
+        // one, on it where the reading is the earlier one.
+        let run_inside = |reading: CpuClocks| CpuClocks {
+            thread: reading.thread + 50,
+            ..reading
+        };
+        assert_eq!(run_inside(later).others_since(&earlier), 650);
+        assert_eq!(later.others_since(&run_inside(earlier)), 750);
     }
 
     #[test]
