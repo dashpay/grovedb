@@ -74,15 +74,36 @@ fn free_map_pages(extent: u32) -> u32 {
     extent.div_ceil(FREE_MAP_PLACES as u32)
 }
 
-/// Takes the lowest free place for a page of the base.
-fn take(space: &mut Space) -> Result<Place, Error> {
+/// Takes the lowest free place for a page of the base, and notes it in
+/// `taken`.
+fn take(space: &mut Space, taken: &mut Vec<Place>) -> Result<Place, Error> {
     let place = space.lowest_free(None).ok_or(Error::NoPlace)?;
     (space.change(place, PlaceState::Free, PlaceState::Taken)).map_err(Error::Misplaced)?;
+    taken.push(place);
     Ok(place)
 }
 
+/// Runs the layout `lay`, which notes each place it takes. Where it
+/// fails, those places are free again: a layout that was not made holds
+/// nothing, so that no place is left taken which no base, no pin and no
+/// record names.
+fn all_or_none<T>(
+    space: &mut Space,
+    lay: impl FnOnce(&mut Space, &mut Vec<Place>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut taken = Vec::new();
+    let laid = lay(space, &mut taken);
+    if laid.is_err() {
+        for place in taken {
+            (space.change(place, PlaceState::Taken, PlaceState::Free)).map_err(Error::Misplaced)?;
+        }
+    }
+    laid
+}
+
 /// Lays the base of `table` out: gives each of its pages a place, which
-/// `space` has as taken from here on, and makes the images.
+/// `space` has as taken from here on, and makes the images. A layout that
+/// fails takes no place: `space` is as it was.
 ///
 /// `shared` is a base that is in force and its table: a table page of it
 /// whose part did not change is not written again, and stays where it
@@ -110,7 +131,22 @@ pub(crate) fn lay_out_with(
     pins: &[PinPlaces<'_>],
     clean_map: bool,
 ) -> Result<(Lies, Vec<OwnPage>), Error> {
-    let (mut lies, mut pages) = lay_out_table(table, space, shared)?;
+    all_or_none(space, |space, taken| {
+        base_pages(table, space, shared, pins, clean_map, taken)
+    })
+}
+
+/// The layout of [`lay_out_with`], which notes each place it takes in
+/// `taken`.
+fn base_pages(
+    table: &Table,
+    space: &mut Space,
+    shared: Option<(&Table, &Lies)>,
+    pins: &[PinPlaces<'_>],
+    clean_map: bool,
+    taken: &mut Vec<Place>,
+) -> Result<(Lies, Vec<OwnPage>), Error> {
+    let (mut lies, mut pages) = table_pages(table, space, shared, taken)?;
     // The free map is of what the table and the base's own pages name,
     // and of nothing else that the store holds or has taken while it
     // runs. It has a page for every 32,672 places up to the last one that
@@ -127,7 +163,7 @@ pub(crate) fn lay_out_with(
         if lies.free_map.len() as u32 >= needed {
             break clean;
         }
-        lies.free_map.push(take(space)?);
+        lies.free_map.push(take(space, taken)?);
     };
     lies.free_map.sort_unstable();
     let mut places = lies.free_map.clone().into_iter();
@@ -167,11 +203,25 @@ pub(crate) fn lay_out_with(
 /// of its table pages and of their directory pages a place, which `space`
 /// has as taken from here on, and makes the images. A table page of
 /// `shared` whose part did not change is not written again, and stays
-/// where it lies.
+/// where it lies. A layout that fails takes no place: `space` is as it
+/// was.
 pub(crate) fn lay_out_table(
     table: &Table,
     space: &mut Space,
     shared: Option<(&Table, &Lies)>,
+) -> Result<(Lies, Vec<OwnPage>), Error> {
+    all_or_none(space, |space, taken| {
+        table_pages(table, space, shared, taken)
+    })
+}
+
+/// The layout of [`lay_out_table`], which notes each place it takes in
+/// `taken`.
+fn table_pages(
+    table: &Table,
+    space: &mut Space,
+    shared: Option<(&Table, &Lies)>,
+    taken: &mut Vec<Place>,
 ) -> Result<(Lies, Vec<OwnPage>), Error> {
     let mut lies = Lies::default();
     let mut pages = Vec::new();
@@ -186,7 +236,7 @@ pub(crate) fn lay_out_table(
         let place = match kept {
             Some(place) => place,
             None => {
-                let place = take(space)?;
+                let place = take(space, taken)?;
                 let number = u32::try_from(index).map_err(|_| Error::NoNumber)?;
                 let image = table_page(number, part.written(), place).map_err(format)?;
                 pages.push(OwnPage { place, image });
@@ -199,7 +249,7 @@ pub(crate) fn lay_out_table(
         let last = places.iter().rposition(Option::is_some).ok_or(Error::Damaged {
             what: "the table has a gap of a whole directory page, which its format does not write",
         })?;
-        let place = take(space)?;
+        let place = take(space, taken)?;
         let image = table_directory_page(index as u32, &places[..=last], place).map_err(format)?;
         pages.push(OwnPage { place, image });
         lies.directory.push(place);

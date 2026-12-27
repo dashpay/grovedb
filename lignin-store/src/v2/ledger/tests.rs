@@ -611,6 +611,38 @@ fn a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_b
 }
 
 #[test]
+fn a_pin_that_finds_no_place_for_its_table_leaves_the_places_as_they_were() {
+    // One file of four places with three pages, and every other file
+    // full: one place is left, and the table of a pin needs two.
+    let empty = Table::empty(Arc::default());
+    let mut edit = Edit::of(&empty);
+    let mut space = Space::new(4);
+    for index in 1..=3 {
+        edit.set(page(index), Some(place(index)));
+        (space.change(place(index), PlaceState::Free, PlaceState::Taken)).expect("a free place");
+    }
+    for file in 2..=Place::MAX_FILE {
+        for index in 1..=4 {
+            let at = Place::new(file, index).expect("a place");
+            (space.change(at, PlaceState::Free, PlaceState::Taken)).expect("a free place");
+        }
+    }
+    let table = edit.finish(empty.head(), Arc::from([]), 0);
+    let mut ledger =
+        Ledger::new(Rules::ALL, space, table, Vec::new(), Vec::new()).expect("a ledger");
+    let taken = ledger.space().count(PlaceState::Taken);
+    let latest = ledger.latest();
+    assert!(matches!(ledger.lay_out_pin(&latest), Err(Error::NoPlace)));
+    assert_eq!(state(&ledger, 4), PlaceState::Free);
+    assert_eq!(ledger.space().count(PlaceState::Taken), taken);
+    assert_eq!(ledger.pins().count(), 0);
+
+    // The place is there for whoever asks next.
+    let session = ledger.begin().expect("a session");
+    assert_eq!(ledger.place(session).expect("a place"), place(4));
+}
+
+#[test]
 fn a_ledger_that_is_opened_holds_what_the_log_adopted() {
     // What a recovery finds: the table and the places as the journal left
     // them, and two pages that commits above the covered one adopted.

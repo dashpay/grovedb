@@ -12,7 +12,9 @@ use lignin_format::{
     CommitVersion, FileId,
 };
 
-use super::{check_free_map, lay_out, read_table, space_of, Lies, OwnPage, ReadPlace};
+use super::{
+    check_free_map, lay_out, lay_out_table, read_table, space_of, Lies, OwnPage, ReadPlace,
+};
 use crate::v2::{
     error::Error,
     space::{PlaceState, Space},
@@ -438,8 +440,21 @@ fn no_place_is_left_for_a_base_in_a_store_that_is_full() {
         }
     }
     let table = edit.finish(head(), Arc::from([]), 0);
+    let taken = space.count(PlaceState::Taken);
     assert!(matches!(
         lay_out(&table, &mut space, None),
         Err(Error::NoPlace)
     ));
+    // The one place that was left went to the table page, and the
+    // directory page found none. A layout that was not made holds
+    // nothing: the place is free as it was.
+    assert_eq!(space.state(place(1, 4)), PlaceState::Free);
+    assert_eq!(space.count(PlaceState::Taken), taken);
+    // So it is with the layout of a table alone, which a pin lays out.
+    assert!(matches!(
+        lay_out_table(&table, &mut space, None),
+        Err(Error::NoPlace)
+    ));
+    assert_eq!(space.state(place(1, 4)), PlaceState::Free);
+    assert_eq!(space.count(PlaceState::Taken), taken);
 }
