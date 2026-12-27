@@ -52,7 +52,7 @@ use lignin_format::v2::{
         self, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, Patch, SpinePage,
         SpineRecord, Value, ValueKind,
     },
-    value::{EntryValue, ValueBuilder},
+    value::{EntryValue, ValueBuilder, ValueEntry, ValuePage},
     Columns, Dropped, Error as FormatError, FlatBranchBuilder, FlatLeafBuilder, Generation, Hash,
     Identity, Image, MerkLen, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
 };
@@ -73,7 +73,7 @@ pub use relay::Pass;
 
 use fast::{Lowest, Map as HashMap, Set as HashSet};
 
-use outside::{Mrk, Next, Vop, Vp};
+use outside::{Mrk, Next, Vb, Vop, Vp};
 use rows::{Fe, Fk, Fp, Fref};
 
 /// The bytes of a slot in a page's directory.
@@ -713,6 +713,9 @@ pub struct Layout {
     /// The value pages in memory, and those that were read by their
     /// number.
     vps: Vec<Vp>,
+    /// The images of the value pages that were read, each kept for the
+    /// keys and the values of its entries.
+    vimages: Vec<Box<Image>>,
     by_vnumber: HashMap<PageNumber, usize>,
     /// The pages of long values that are given up.
     long_gone: Vec<PageNumber>,
@@ -1414,6 +1417,7 @@ fn lay_out_with<P: Pages, G: Group>(
         merks: Vec::new(),
         by_generation: HashMap::default(),
         vps: Vec::new(),
+        vimages: Vec::new(),
         by_vnumber: HashMap::default(),
         long_gone: Vec::new(),
         relen: Vec::new(),
@@ -2013,8 +2017,8 @@ impl Layout {
                 continue;
             };
             for entry in &mut held.entries {
-                if let Some(bytes) = entry.fresh.take() {
-                    long_jobs(places, &bytes, &mut entry.entry.body, &mut jobs)?;
+                if let (Some(bytes), Vb::Made(body)) = (entry.fresh.take(), &mut entry.body) {
+                    long_jobs(places, &bytes, body, &mut jobs)?;
                 }
             }
             jobs.push((number, Job::Value(page)));
@@ -2246,7 +2250,32 @@ impl Layout {
                         false => ValueBuilder::shared(number),
                     };
                     for entry in &held.entries {
-                        builder.push(&entry.entry.view()?)?;
+                        // An entry that was read goes as its page has
+                        // it, with the length of Merk's record that it
+                        // states now.
+                        let image = (self.vimages.get(entry.home as usize)).map(|image| &**image);
+                        let view = match (&entry.body, image) {
+                            (Vb::Made(body), _) => ValueEntry {
+                                identity: entry.identity,
+                                merk_len: entry.merk_len,
+                                key: entry.key.get(image),
+                                value: body.value()?,
+                            },
+                            (Vb::Read(at), Some(image)) => {
+                                let read = ValuePage::from_opened(image)?
+                                    .entry(usize::from(*at))?
+                                    .ok_or(MakeError::Broken("a value page lost an entry"))?;
+                                debug_assert_eq!(read.identity, entry.identity);
+                                ValueEntry {
+                                    merk_len: entry.merk_len,
+                                    ..read
+                                }
+                            }
+                            (Vb::Read(_), None) => {
+                                return Err(MakeError::Broken("an entry of no image"))
+                            }
+                        };
+                        builder.push(&view)?;
                     }
                     self.report.value_made += 1;
                     builder.finish(place)?

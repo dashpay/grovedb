@@ -48,15 +48,14 @@ use std::cmp::Ordering;
 use lignin_format::v2::{
     long::PageList,
     value::{self, EntryValue, ValuePage},
-    Error as FormatError, Generation, Identity, LongIndexPage, PageNumber,
+    Error as FormatError, Generation, Identity, Image, LongIndexPage, MerkLen, PageNumber,
 };
 use lignin_store::v2::{Error as StoreError, Pages};
 
-use super::{Host, Layout, To, Val, Vat};
+use super::{Bytes, Host, Layout, To, Val, Vat, NO_IMAGE};
 use crate::maker::{
     error::{GroupFault, MakeError},
-    held,
-    values::{long_plan, Body, Entry, ENTRY_HEAD},
+    values::{len_in_page, long_plan, Body, ENTRY_HEAD},
 };
 
 /// How many pages of a Merk's own share out what they hold where one
@@ -84,15 +83,42 @@ pub(super) enum Next {
     In(usize),
 }
 
-/// One entry of a value page in memory.
+/// What an entry of a value page in memory holds of its value.
+#[derive(Debug)]
+pub(super) enum Vb {
+    /// What the page that the entry was read from has at this position:
+    /// the value stays in the image of that page, which the layout
+    /// keeps.
+    Read(u16),
+    /// What the group stated.
+    Made(Body),
+}
+
+/// One entry of a value page in memory. One that was read takes no
+/// memory of its own for its key and its value.
 #[derive(Debug)]
 pub(super) struct Ve {
-    pub entry: Entry,
+    pub identity: Identity,
+    /// The length of Merk's record of the node that the entry states:
+    /// the one the node's record had when the entry was made, or the one
+    /// the entry was read with.
+    pub merk_len: MerkLen,
+    pub key: Bytes,
+    pub body: Vb,
+    /// The image of the value page that it was read from, among the
+    /// images of value pages that the layout keeps.
+    pub home: u32,
     /// Of a value that is longer than a page and that the group stated:
     /// the bytes that go into pages of their own.
     pub fresh: Option<Vec<u8>>,
     /// The bytes the entry takes in a page.
     pub len: usize,
+}
+
+/// The key of an entry. `images` are the images of the value pages that
+/// the layout keeps.
+pub(super) fn key_of<'a>(images: &'a [Box<Image>], entry: &'a Ve) -> &'a [u8] {
+    (entry.key).get(images.get(entry.home as usize).map(|image| &**image))
 }
 
 /// One value page in memory.
@@ -332,45 +358,31 @@ impl Layout {
         }
     }
 
-    /// Takes the value page `page` into memory.
-    fn vtake(&mut self, number: PageNumber, page: &ValuePage<'_>) -> Result<usize, MakeError> {
+    /// Takes the value page `number`, whose image is `image`, into
+    /// memory. A copy of the image stays with the layout: the keys and
+    /// the values of its entries are read from it where they are needed.
+    fn vtake(&mut self, number: PageNumber, image: &Image) -> Result<usize, MakeError> {
+        let image: Box<Image> = Box::new(*image);
+        let page = ValuePage::from_opened(&image)?;
+        let home = self.vimages.len() as u32;
         let mut entries = Vec::with_capacity(page.count());
-        for entry in page.entries() {
+        for (at, entry) in page.entries().enumerate() {
             let entry = entry?;
-            let body = match entry.value {
-                EntryValue::Whole(bytes) => Body::Whole(bytes.into()),
-                EntryValue::Long {
-                    len,
-                    level,
-                    list,
-                    tail,
-                } => Body::Long {
-                    len,
-                    level,
-                    list: list.as_bytes().into(),
-                    tail: tail.into(),
-                },
-            };
-            let entry = Entry {
-                node: held::NONE,
+            entries.push(Ve {
                 identity: entry.identity,
                 merk_len: entry.merk_len,
-                key: entry.key.into(),
-                body,
-            };
-            entries.push(Ve {
-                len: entry.len(),
-                entry,
+                key: Bytes::of(&image, entry.key),
+                body: Vb::Read(at as u16),
+                home,
                 fresh: None,
+                len: len_in_page(&entry),
             });
         }
         let index = self.vps.len();
         self.vps.push(Vp {
             number: Some(number),
             own: page.is_own(),
-            low: entries
-                .first()
-                .map_or(Vec::new(), |entry| entry.entry.key.to_vec()),
+            low: (entries.first()).map_or(Vec::new(), |entry| entry.key.get(Some(&image)).to_vec()),
             entries,
             next: page.next().map_or(Next::None, Next::At),
             before: page.before(),
@@ -379,6 +391,7 @@ impl Layout {
             lost: false,
             gone: false,
         });
+        self.vimages.push(image);
         self.by_vnumber.insert(number, index);
         self.report.value_read += 1;
         Ok(index)
@@ -390,8 +403,7 @@ impl Layout {
             return Ok(index);
         }
         let image = pages.page(number)?;
-        let page = ValuePage::from_opened(&image)?;
-        self.vtake(number, &page)
+        self.vtake(number, &image)
     }
 
     /// Reads the page `number` where it is a value page: what a hint
@@ -410,7 +422,7 @@ impl Layout {
             Err(error) => return Err(error.into()),
         };
         match ValuePage::from_opened(&image) {
-            Ok(page) => self.vtake(number, &page).map(Some),
+            Ok(_) => self.vtake(number, &image).map(Some),
             Err(_) => Ok(None),
         }
     }
@@ -652,13 +664,14 @@ impl Layout {
             });
             for (entry, from) in entries.by_ref().take(count) {
                 if from != page {
-                    moved.push((entry.entry.key.to_vec(), entry.entry.identity, page));
+                    let key = key_of(&self.vimages, &entry).to_vec();
+                    moved.push((key, entry.identity, page));
                 }
                 self.vps[page].entries.push(entry);
             }
             let held = &mut self.vps[page];
             if page != first {
-                held.low = held.entries[0].entry.key.to_vec();
+                held.low = key_of(&self.vimages, &held.entries[0]).to_vec();
             }
             held.dirty = true;
             held.lost = false;
@@ -783,10 +796,11 @@ impl Layout {
 
     /// Puts an entry into a page of a Merk's own, by its key.
     fn put_own(&mut self, page: usize, entry: Ve) {
-        let held = &mut self.vps[page];
-        let at = (held.entries).partition_point(|other| other.entry.key < entry.entry.key);
-        if at == 0 && entry.entry.key[..] < held.low[..] {
-            held.low = entry.entry.key.to_vec();
+        let (held, images) = (&mut self.vps[page], &self.vimages);
+        let key = key_of(images, &entry);
+        let at = (held.entries).partition_point(|other| key_of(images, other) < key);
+        if at == 0 && key < &held.low[..] {
+            held.low = key.to_vec();
         }
         held.entries.insert(at, entry);
         held.dirty = true;
@@ -804,11 +818,11 @@ impl Layout {
         let page = self.vpage(pages, page)?;
         let held = &mut self.vps[page];
         let entry = (held.entries.iter_mut())
-            .find(|entry| entry.entry.identity == identity)
+            .find(|entry| entry.identity == identity)
             .ok_or(MakeError::Broken(
                 "a value page without a value that it is named for",
             ))?;
-        entry.entry.merk_len = merk_len;
+        entry.merk_len = merk_len;
         if !held.dirty {
             held.dirty = true;
             self.report.value_for_length += 1;
@@ -839,16 +853,13 @@ impl Layout {
                 (body, Some(in_pages.to_vec()))
             }
         };
-        let entry = Entry {
-            node: held::NONE,
+        Ok(Ve {
             identity,
             merk_len,
-            key: key.into(),
-            body,
-        };
-        Ok(Ve {
-            len: entry.len(),
-            entry,
+            len: body.len_in_page(key.len()),
+            key: Bytes::own(key),
+            body: Vb::Made(body),
+            home: NO_IMAGE,
             fresh,
         })
     }
@@ -859,7 +870,23 @@ impl Layout {
         if entry.fresh.is_some() {
             return Ok(());
         }
-        self.give_up_body(pages, &entry.entry.body)
+        match &entry.body {
+            Vb::Made(body) => self.give_up_body(pages, body),
+            Vb::Read(at) => {
+                let image = (self.vimages.get(entry.home as usize))
+                    .ok_or(MakeError::Broken("an entry of no image"))?;
+                let read = ValuePage::from_opened(image)?
+                    .entry(usize::from(*at))?
+                    .ok_or(MakeError::Broken("a value page lost an entry"))?;
+                match read.value {
+                    EntryValue::Whole(_) => Ok(()),
+                    EntryValue::Long { level, list, .. } => {
+                        let list = list.as_bytes().to_vec();
+                        self.give_up_listed(pages, level, &list)
+                    }
+                }
+            }
+        }
     }
 
     /// The pages that a body lists, of a value that is longer than a
@@ -872,6 +899,17 @@ impl Layout {
         let Body::Long { level, list, .. } = body else {
             return Ok(());
         };
+        self.give_up_listed(pages, *level, list)
+    }
+
+    /// The pages that `list` names, of a value whose list is of the
+    /// level `level`, are given up, the index pages among them too.
+    fn give_up_listed<P: Pages>(
+        &mut self,
+        pages: &P,
+        level: u8,
+        list: &[u8],
+    ) -> Result<(), MakeError> {
         let numbers = |list: PageList<'_>| -> Result<Vec<PageNumber>, MakeError> {
             (list.iter())
                 .map(|number| number.map_err(|fault| FormatError::Page(fault).into()))
@@ -879,7 +917,7 @@ impl Layout {
         };
         let list = PageList::new(list).ok_or(MakeError::Broken("a list of no whole numbers"))?;
         let mut listed = numbers(list)?;
-        for _ in 0..*level {
+        for _ in 0..level {
             let mut below = Vec::new();
             for &number in &listed {
                 let image = pages.page(number)?;
@@ -985,7 +1023,7 @@ impl Layout {
         let mut before = 0;
         for &(node, page) in &mine {
             let identity = self.recs[node].identity;
-            let held = (self.vps[page].entries.iter()).find(|held| held.entry.identity == identity);
+            let held = (self.vps[page].entries.iter()).find(|held| held.identity == identity);
             before += held
                 .ok_or(MakeError::Broken(
                     "a value page without a value that it is named for",
@@ -1011,7 +1049,7 @@ impl Layout {
             let identity = self.recs[node].identity;
             let held = &mut self.vps[page];
             let position = (held.entries.iter())
-                .position(|held| held.entry.identity == identity)
+                .position(|held| held.identity == identity)
                 .ok_or(MakeError::Broken("a value left its page twice"))?;
             all.push((held.entries.remove(position), node));
             held.dirty = true;
@@ -1020,7 +1058,8 @@ impl Layout {
         all.push((entry, rec));
         if after >= HALF {
             // Pages of the Merk's own, each as far as it takes them.
-            all.sort_by(|one, other| one.0.entry.key.cmp(&other.0.entry.key));
+            let images = &self.vimages;
+            all.sort_by(|one, other| key_of(images, &one.0).cmp(key_of(images, &other.0)));
             self.vps.push(Vp::new(true));
             let mut page = self.vps.len() - 1;
             for (entry, node) in all {
@@ -1033,7 +1072,7 @@ impl Layout {
                     page = next;
                 }
                 if self.vps[page].entries.is_empty() {
-                    self.vps[page].low = entry.entry.key.to_vec();
+                    self.vps[page].low = key_of(&self.vimages, &entry).to_vec();
                 }
                 self.vps[page].entries.push(entry);
                 self.name_value(node, page)?;
@@ -1119,7 +1158,7 @@ impl Layout {
             if let Some(old) = op.old {
                 let page = self.vpage(pages, old)?;
                 let position = (self.vps[page].entries.iter())
-                    .position(|entry| entry.entry.identity == op.identity)
+                    .position(|entry| entry.identity == op.identity)
                     .ok_or(MakeError::Broken(
                         "a value page without a value that it is named for",
                     ))?;
