@@ -13,7 +13,7 @@ use std::{
 
 use incrementalmerkletree::{Address, MerklePath, Position};
 use orchard::{tree::MerkleHashOrchard, NOTE_COMMITMENT_TREE_DEPTH};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, DropBehavior, Transaction, TransactionBehavior};
 use shardtree::{
     store::{memory::MemoryShardStore, Checkpoint, ShardStore},
     Node, PrunableTree, RetentionFlags, ShardTree, Tree,
@@ -318,12 +318,12 @@ fn load(
         .is_autocommit()
         .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
         .transpose()?;
-    let roots = read(conn, checkpoint_depth, position, snapshot.is_some())?;
+    let roots = read(conn, checkpoint_depth, position, snapshot.is_some());
     // Dropping it would call the wallet's rollback hook.
     if let Some(snapshot) = snapshot {
         snapshot.commit()?;
     }
-    Ok(roots)
+    roots
 }
 
 fn read(
@@ -427,7 +427,10 @@ fn write_cache(
     conn: &Connection,
     fresh: &[(i64, Digest, MerkleHashOrchard)],
 ) -> rusqlite::Result<()> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // After an error, keep the rows written so far. Each is valid on its own,
+    // and a rollback would call the wallet's hook.
+    tx.set_drop_behavior(DropBehavior::Commit);
     // WITHOUT ROWID keeps the wallet's last_insert_rowid() unchanged.
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS commitment_tree_root_cache (

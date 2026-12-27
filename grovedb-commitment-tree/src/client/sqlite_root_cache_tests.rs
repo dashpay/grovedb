@@ -732,6 +732,24 @@ fn queries_do_not_call_the_rollback_hook() {
     wallet.check();
     assert!(!wallet.cache().is_empty());
     assert_eq!(rollbacks.load(Ordering::Relaxed), 0);
+
+    // The cache table does not fit.
+    wallet.sql("DROP TABLE commitment_tree_root_cache; VACUUM");
+    let pages: i64 = {
+        let conn = wallet.conn.lock().unwrap();
+        conn.query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap()
+    };
+    wallet.sql(&format!("PRAGMA max_page_count = {pages}"));
+    wallet.check();
+    assert!(wallet.cache().is_empty());
+    assert_eq!(rollbacks.load(Ordering::Relaxed), 0);
+
+    // A shard cannot be read.
+    wallet.sql("UPDATE commitment_tree_shards SET shard_data = x'ff' WHERE shard_index = 1");
+    assert_eq!(wallet.plain.store().cached_root(), None);
+    assert!(wallet.conn.lock().unwrap().is_autocommit());
+    assert_eq!(rollbacks.load(Ordering::Relaxed), 0);
 }
 
 #[test]
