@@ -76,6 +76,7 @@ impl GroveDb {
         );
 
         let mut cost = OperationCost::default();
+        let tx = TxRef::new(&self.db, transaction);
 
         let elements = cost_return_on_error!(
             &mut cost,
@@ -86,10 +87,11 @@ impl GroveDb {
                 error_if_intermediate_path_tree_not_present,
                 QueryResultType::QueryElementResultType,
                 false,
-                transaction,
+                Some(tx.as_ref()),
                 grove_version
             )
         );
+        let mut opened = (elements.len() > 1).then(super::ReferenceMerks::default);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -122,11 +124,13 @@ impl GroveDb {
                                 // external costs accumulator instead of
                                 // returning costs from `map` call.
                                 let maybe_item = self
-                                    .follow_reference_with_max_hop(
+                                    .follow_reference_with_max_hop_visiting(
                                         absolute_path.as_slice().into(),
                                         bidirectional_edge_budget,
+                                        std::collections::HashSet::new(),
                                         allow_cache,
-                                        transaction,
+                                        Some(tx.as_ref()),
+                                        opened.as_mut(),
                                         grove_version,
                                     )
                                     .unwrap_add_cost(&mut cost)?;
@@ -447,6 +451,7 @@ where {
                 .query_item_value
         );
         let mut cost = OperationCost::default();
+        let tx = TxRef::new(&self.db, transaction);
 
         let (elements, skipped) = cost_return_on_error!(
             &mut cost,
@@ -457,11 +462,12 @@ where {
                 error_if_intermediate_path_tree_not_present,
                 QueryResultType::QueryElementResultType,
                 false,
-                transaction,
+                Some(tx.as_ref()),
                 grove_version
             )
         );
 
+        let mut opened = (elements.len() > 1).then(super::ReferenceMerks::default);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -498,11 +504,13 @@ where {
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
                                     let maybe_item = self
-                                        .follow_reference_with_max_hop(
+                                        .follow_reference_with_max_hop_visiting(
                                             absolute_path.as_slice().into(),
                                             bidirectional_edge_budget,
+                                            std::collections::HashSet::new(),
                                             allow_cache,
-                                            transaction,
+                                            Some(tx.as_ref()),
+                                            opened.as_mut(),
                                             grove_version,
                                         )
                                         .unwrap_add_cost(&mut cost)?;
@@ -601,6 +609,7 @@ where {
                 .query_item_value_or_sum
         );
         let mut cost = OperationCost::default();
+        let tx = TxRef::new(&self.db, transaction);
 
         let (elements, skipped) = cost_return_on_error!(
             &mut cost,
@@ -611,11 +620,12 @@ where {
                 error_if_intermediate_path_tree_not_present,
                 QueryResultType::QueryElementResultType,
                 false,
-                transaction,
+                Some(tx.as_ref()),
                 grove_version
             )
         );
 
+        let mut opened = (elements.len() > 1).then(super::ReferenceMerks::default);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -652,11 +662,13 @@ where {
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
                                     let maybe_item = self
-                                        .follow_reference_with_max_hop(
+                                        .follow_reference_with_max_hop_visiting(
                                             absolute_path.as_slice().into(),
                                             bidirectional_edge_budget,
+                                            std::collections::HashSet::new(),
                                             allow_cache,
-                                            transaction,
+                                            Some(tx.as_ref()),
+                                            opened.as_mut(),
                                             grove_version,
                                         )
                                         .unwrap_add_cost(&mut cost)?;
@@ -1372,6 +1384,7 @@ where {
             grove_version.grovedb_versions.operations.query.query_sums
         );
         let mut cost = OperationCost::default();
+        let tx = TxRef::new(&self.db, transaction);
 
         let (elements, skipped) = cost_return_on_error!(
             &mut cost,
@@ -1382,11 +1395,12 @@ where {
                 error_if_intermediate_path_tree_not_present,
                 QueryResultType::QueryElementResultType,
                 false,
-                transaction,
+                Some(tx.as_ref()),
                 grove_version
             )
         );
 
+        let mut opened = (elements.len() > 1).then(super::ReferenceMerks::default);
         let results_wrapped = elements
             .into_iterator()
             .map(|result_item| match result_item {
@@ -1424,11 +1438,13 @@ where {
                                     // external costs accumulator instead of
                                     // returning costs from `map` call.
                                     let maybe_item = self
-                                        .follow_reference_with_max_hop(
+                                        .follow_reference_with_max_hop_visiting(
                                             absolute_path.as_slice().into(),
                                             bidirectional_edge_budget,
+                                            std::collections::HashSet::new(),
                                             allow_cache,
-                                            transaction,
+                                            Some(tx.as_ref()),
+                                            opened.as_mut(),
                                             grove_version,
                                         )
                                         .unwrap_add_cost(&mut cost)?;

@@ -46,8 +46,33 @@ impl ArmedFault {
     }
 }
 
+type ParentReadHook = (Vec<u8>, Box<dyn FnOnce()>);
+
 thread_local! {
     static ARMED: RefCell<Option<ArmedFault>> = const { RefCell::new(None) };
+    static HOOK: RefCell<Option<ParentReadHook>> = const { RefCell::new(None) };
+}
+
+/// Runs `body` and invokes `on_read` once, right before the first read of
+/// `key` through a [`FaultableReads`] context. Returns whether the hook fired.
+pub(crate) fn with_hook_on_parent_read<T>(
+    key: &[u8],
+    on_read: impl FnOnce() + 'static,
+    body: impl FnOnce() -> T,
+) -> (T, bool) {
+    struct Disarm(Option<ParentReadHook>);
+
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            HOOK.with(|hook| hook.replace(self.0.take()));
+        }
+    }
+
+    let outer = Disarm(HOOK.with(|hook| hook.replace(Some((key.to_vec(), Box::new(on_read))))));
+    let result = body();
+    let fired = HOOK.with(|hook| hook.borrow().is_none());
+    drop(outer);
+    (result, fired)
 }
 
 /// Runs `body` with `fault` armed and returns whether a read failed. The
@@ -182,6 +207,20 @@ impl<'db, S: StorageContext<'db>> StorageContext<'db> for FaultableReads<S> {
     }
 
     fn get<K: AsRef<[u8]>>(&self, key: K) -> CostResult<Option<Vec<u8>>, Error> {
+        let hook = HOOK.with(|hook| {
+            let mut guard = hook.borrow_mut();
+            if guard
+                .as_ref()
+                .is_some_and(|(armed_key, _)| armed_key.as_slice() == key.as_ref())
+            {
+                guard.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        });
+        if let Some(on_read) = hook {
+            on_read();
+        }
         let fails = ARMED.with(|armed| {
             armed
                 .borrow_mut()
