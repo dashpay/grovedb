@@ -764,6 +764,362 @@ fn a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes() {
         .expect("the record as long as it was fits");
 }
 
+/// What became of a record that may be none on each way that takes a
+/// record of a page by its bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct Ways {
+    /// The places it names, read in one pass.
+    places: Result<[Option<NodePlace>; 2 + MAX_HOSTED], Fault>,
+    /// Alone, and in a run between two records: whether it went.
+    copied: Result<(), Fault>,
+    run: Result<(), Fault>,
+    /// Patched with the places `with`.
+    patched: Result<(), Fault>,
+}
+
+/// The fault of an error that names a record or a page.
+fn fault(error: Error) -> Fault {
+    match error {
+        Error::Record { fault, .. } | Error::Page(fault) => fault,
+        other => panic!("another error: {other}"),
+    }
+}
+
+/// Puts `body`, in a page with a right checksum, through each way that
+/// takes a record by its bytes: copied alone, copied in a run between two
+/// records `beside`, and patched with the places `with`, or with the
+/// places it names where `with` is `None` and they can be read. Nothing
+/// panics. A builder that refused is as it was, and what a builder took
+/// lies in it byte for byte: also a record that was patched with the
+/// places it names.
+fn by_its_bytes(
+    own: PageNumber,
+    body: &[u8],
+    beside: &[u8],
+    with: Option<[Option<NodePlace>; 2 + MAX_HOSTED]>,
+) -> Ways {
+    let here = place(1, 1);
+    let (first, last) = (slot(0), slot(2));
+    // A builder that took a record is finished, or refused for a slot
+    // that the record names and that holds none.
+    let finishes = |builder: SpineBuilder| match builder.finish(here) {
+        Ok(_) | Err(Error::Page(Fault::NoRecord)) => {}
+        Err(other) => panic!("another error: {other}"),
+    };
+    let as_it_was = |builder: &SpineBuilder, before: &SpineBuilder| {
+        assert_eq!(builder.image, before.image);
+        assert_eq!((builder.slots, builder.low), (before.slots, before.low));
+        assert_eq!(
+            (builder.used.0, builder.named.0),
+            (before.used.0, before.named.0)
+        );
+    };
+    let image = raw_page(own, here, &[Some(body)]);
+    let page = SpinePage::open(&image, own, here).expect("the checksum is right");
+    let record = page.record(first);
+    let places = match &record {
+        Ok(Some(record)) => record.places().map_err(fault),
+        Ok(None) => panic!("the slot holds a record"),
+        Err(error) => Err(fault(*error)),
+    };
+    // Alone.
+    let fresh = SpineBuilder::new(own);
+    let mut builder = fresh.clone();
+    let copied = builder.push_records(&page, first, first).map_err(fault);
+    match copied {
+        Ok(()) => {
+            assert_eq!(&builder.image[builder.low..BODY_END], body);
+            assert_eq!(builder.image[HEADER..HEADER + 2], image[HEADER..HEADER + 2]);
+            finishes(builder);
+        }
+        Err(_) => as_it_was(&builder, &fresh),
+    }
+    // In a run.
+    let three = raw_page(own, here, &[Some(beside), Some(body), Some(beside)]);
+    let page = SpinePage::open(&three, own, here).expect("the checksum is right");
+    let mut builder = fresh.clone();
+    let run = builder.push_records(&page, first, last).map_err(fault);
+    match run {
+        Ok(()) => {
+            assert_eq!(
+                builder.image[builder.low..BODY_END],
+                three[builder.low..BODY_END]
+            );
+            assert_eq!(builder.image[HEADER..HEADER + 6], three[HEADER..HEADER + 6]);
+            assert_eq!(BODY_END - builder.low, 2 * beside.len() + body.len());
+            finishes(builder);
+        }
+        Err(_) => as_it_was(&builder, &fresh),
+    }
+    // Patched.
+    let mut builder = fresh.clone();
+    let patched = match (&record, with.or(places.ok())) {
+        (Ok(Some(record)), Some(given)) => {
+            let patch = Patch {
+                places: given,
+                ..Patch::default()
+            };
+            let went = builder.push_patched(first, record, &patch).map_err(fault);
+            match went {
+                Ok(()) => {
+                    // With the places it names the record lies as it
+                    // was; with others it is as much longer or shorter
+                    // as a place in the page is than one in another.
+                    if places == Ok(given) {
+                        assert_eq!(&builder.image[builder.low..BODY_END], body);
+                    }
+                    let now = BODY_END - builder.low;
+                    assert_eq!(now.abs_diff(body.len()) % 4, 0);
+                    assert!(now.abs_diff(body.len()) <= 4 * (2 + MAX_HOSTED));
+                    finishes(builder);
+                }
+                Err(_) => as_it_was(&builder, &fresh),
+            }
+            went
+        }
+        (Ok(Some(_)), None) => Err(places.err().unwrap_or(Fault::Cut)),
+        (Ok(None), _) => panic!("the slot holds a record"),
+        (Err(error), _) => Err(fault(*error)),
+    };
+    Ways {
+        places,
+        copied,
+        run,
+        patched,
+    }
+}
+
+#[test]
+fn a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte() {
+    // A page with a right checksum whose record is wrong comes from no
+    // builder. A release build does not hold a record to its form where
+    // it copies or patches it, so each field is made wrong in turn here,
+    // and the record goes through each way that takes its bytes: it is
+    // refused, or it lies in the new image byte for byte. Nothing panics
+    // and nothing is written past what the record holds.
+    let own = number(7);
+    let debug = cfg!(debug_assertions);
+    let beside = encoded(&Owned::leaf(9, b"beside", b"it"), own);
+    let link = |child: NodePlace| OwnedLink {
+        child,
+        heights: Heights { left: 1, right: 1 },
+        key_len: 3,
+        hash: [5; 32],
+        aggregate: SHORT_FEATURE.to_vec(),
+    };
+    let mut base = Owned::leaf(1, b"k", b"v");
+    base.left = Some(link(at(8, 2)));
+    let good = encoded(&base, own);
+    assert_eq!(good[10..15], [8, 0, 0, 0, 2]);
+    let names = {
+        let mut names = [None; 2 + MAX_HOSTED];
+        names[0] = Some(at(8, 2));
+        names
+    };
+    let went = Ways {
+        places: Ok(names),
+        copied: Ok(()),
+        run: Ok(()),
+        patched: Ok(()),
+    };
+    assert_eq!(by_its_bytes(own, &good, &beside, None), went);
+    let with = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        change(&mut bytes);
+        by_its_bytes(own, &bytes, &beside, Some(names))
+    };
+    // A copy does not look at the record in a release build. A debug
+    // build reads the slots that the record names, and refuses a record
+    // of which it cannot.
+    let copy = |fault: Fault| match debug {
+        true => Err(fault),
+        false => Ok(()),
+    };
+    let refused = |fault: Fault| Ways {
+        places: Err(fault),
+        copied: copy(fault),
+        run: copy(fault),
+        patched: Err(fault),
+    };
+    // The length of the key leads past the end of the record.
+    assert_eq!(with(&|b| b[1] = 255), refused(Fault::Cut));
+    // A link names no slot, and no page.
+    assert_eq!(with(&|b| b[14] = 255), refused(Fault::NoSlot));
+    assert_eq!(with(&|b| b[10..14].fill(0)), refused(Fault::NoPage));
+    // A link in the form for another page names its own page: its places
+    // are refused and a patch refuses it; a copy, which reads no more
+    // than the slots that are named, takes the bytes.
+    assert_eq!(
+        with(&|b| b[10] = 7),
+        Ways {
+            places: Err(Fault::OwnPage),
+            patched: Err(Fault::OwnPage),
+            ..went
+        }
+    );
+    // A record names its own slot. Alone it lies in the first slot, and
+    // in the run in the second, where the slot it names holds a record.
+    let mut loops = Owned::leaf(1, b"k", b"v");
+    loops.left = Some(link(at(7, 3)));
+    let round = with_byte(&encoded(&loops, own), 10, 0);
+    assert_eq!(
+        by_its_bytes(own, &round, &beside, None),
+        Ways {
+            places: Err(Fault::NoRecord),
+            copied: copy(Fault::NoRecord),
+            run: Ok(()),
+            patched: Err(Fault::NoRecord),
+        }
+    );
+    // A link form that is none of the three.
+    assert_eq!(with(&|b| b[0] |= 0b11 << 2), refused(Fault::LinkForm));
+    // Heights of no form, a stored length of Merk's record that the
+    // record's lengths do not give, and no identity: none of them is
+    // looked at, and the record goes as it is on every way.
+    let as_it_is = Ways {
+        places: Ok(names),
+        copied: Ok(()),
+        run: Ok(()),
+        patched: Ok(()),
+    };
+    assert_eq!(fault_of(&with_byte(&good, 15, 0b01)), Err(Fault::Heights));
+    assert_eq!(with(&|b| b[15] = 0b01), as_it_is);
+    assert_eq!(with(&|b| b[7] ^= 1), as_it_is);
+    assert_eq!(with(&|b| b[2..7].fill(0)), as_it_is);
+    // A feature and aggregates that are written out though they have the
+    // short form: as it is.
+    let mut long_form = Vec::new();
+    long_form.extend_from_slice(&[FEATURES, 1, 1, 0, 0, 0, 0]);
+    long_form.extend_from_slice(&[68, 0]);
+    long_form.push(b'k');
+    long_form.extend_from_slice(&[1, 0]);
+    long_form.extend_from_slice(&[0x11; 32]);
+    long_form.push(b'v');
+    assert_eq!(fault_of(&long_form), Err(Fault::Features));
+    assert_eq!(
+        by_its_bytes(own, &long_form, &beside, None),
+        Ways {
+            places: Ok([None; 2 + MAX_HOSTED]),
+            ..went
+        }
+    );
+    // The length of a feature leads past the end: the places are read
+    // before it, the bytes are copied, and a patch refuses the record.
+    long_form[10] = 200;
+    assert_eq!(
+        by_its_bytes(own, &long_form, &beside, None),
+        Ways {
+            places: Ok([None; 2 + MAX_HOSTED]),
+            patched: Err(Fault::Cut),
+            ..went
+        }
+    );
+    // What hangs under the node has no form: no Merk, more than four, and
+    // a root in the form for another page that names its own page.
+    let mut hosting = Owned::leaf(1, b"k", b"v");
+    hosting.hosting = OwnedHosting::Merks(vec![HostedMerk {
+        root: Some(at(8, 2)),
+        ..NO_MERK
+    }]);
+    let hosts = encoded(&hosting, own);
+    let hosting_at = hosts.len() - 1 - (1 + 1 + Generation::ENCODED_LEN + NodePlace::ENCODED_LEN);
+    assert_eq!(hosts[hosting_at] & HOSTED_COUNT, 1);
+    assert_eq!(hosts[hosting_at + 7..hosting_at + 12], [8, 0, 0, 0, 2]);
+    let mut root = [None; 2 + MAX_HOSTED];
+    root[2] = Some(at(8, 2));
+    assert_eq!(
+        by_its_bytes(own, &hosts, &beside, None),
+        Ways {
+            places: Ok(root),
+            ..went
+        }
+    );
+    for (wrong, fault) in [
+        (hosts[hosting_at] & !HOSTED_COUNT, Fault::Hosting),
+        (hosts[hosting_at] | HOSTED_COUNT, Fault::Hosting),
+    ] {
+        let ways = by_its_bytes(
+            own,
+            &with_byte(&hosts, hosting_at, wrong),
+            &beside,
+            Some(root),
+        );
+        assert_eq!(
+            ways,
+            Ways {
+                places: Err(fault),
+                copied: copy(fault),
+                run: copy(fault),
+                patched: Err(fault)
+            }
+        );
+    }
+    let ways = by_its_bytes(
+        own,
+        &with_byte(&hosts, hosting_at + 7, 7),
+        &beside,
+        Some(root),
+    );
+    assert_eq!(ways, refused(Fault::OwnPage));
+    let ways = by_its_bytes(
+        own,
+        &with_byte(&hosts, hosting_at + 11, 255),
+        &beside,
+        Some(root),
+    );
+    assert_eq!(ways, refused(Fault::NoSlot));
+
+    // And every byte of records of every shape made another in turn, each
+    // record cut anywhere, and each with bytes behind its end: whatever
+    // comes of it, [`by_its_bytes`] holds what was said above.
+    let mut rng = SplitMix64::new(0xBAD);
+    let (mut tried, mut refusals, mut as_they_are) = (0u64, 0u64, 0u64);
+    let mut count = |ways: Ways| {
+        tried += 1;
+        refusals += u64::from(ways.patched.is_err());
+        as_they_are += u64::from(ways.patched.is_ok() && ways.places.is_ok());
+    };
+    for _ in 0..60 {
+        let node = any_node(&mut rng, own, &[slot(1), slot(2)]);
+        let whole = encoded(&node, own);
+        for at in 0..whole.len() {
+            // Past the first bytes of a long key or value, every third.
+            if at > 120 && at % 3 != 0 {
+                continue;
+            }
+            let was = whole[at];
+            for wrong in [0, 0xFF, was ^ 1, was ^ 0x80, was.wrapping_add(1)] {
+                if wrong != was {
+                    count(by_its_bytes(
+                        own,
+                        &with_byte(&whole, at, wrong),
+                        &beside,
+                        None,
+                    ));
+                }
+            }
+        }
+        for cut in 1..whole.len() {
+            count(by_its_bytes(own, &whole[..cut], &beside, None));
+        }
+        for more in [1, 5, 300] {
+            let longer = [&whole[..], &vec![0xAB; more][..]].concat();
+            count(by_its_bytes(own, &longer, &beside, None));
+        }
+    }
+    assert!(
+        tried > 20_000 && refusals > 2_000 && as_they_are > 2_000,
+        "{tried} {refusals} {as_they_are}"
+    );
+}
+
+/// `bytes` with the byte at `at` made `byte`.
+fn with_byte(bytes: &[u8], at: usize, byte: u8) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[at] = byte;
+    bytes
+}
+
 #[test]
 fn a_record_is_as_long_as_its_fields_say() {
     let own = number(7);
