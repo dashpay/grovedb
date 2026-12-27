@@ -1208,8 +1208,8 @@ impl<G, SR> TreeCache<G, SR> for AverageCaseTreeCacheKnownPaths {
         // layer charges them — but this IS the primary's level, so its layer
         // information is right here and the secondary's shape follows from it.
         //
-        // Recording the path additionally makes `take_cidx_secondary_after_apply`
-        // report a mirror, so the bubble-up emits
+        // Keeping the axes additionally makes `take_cidx_secondary_after_apply`
+        // report a mirror right after this layer, so the bubble-up emits
         // `ReplaceAggregateIndexedTreeRootKeys` exactly as a real apply_batch
         // does. Without it the estimator emitted a plain `ReplaceTreeRootKey`
         // and the indexed arm of `average_case_cost` was unreachable.
