@@ -16,14 +16,17 @@ use orchard::{tree::MerkleHashOrchard, NOTE_COMMITMENT_TREE_DEPTH};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use shardtree::{
     store::{memory::MemoryShardStore, Checkpoint, ShardStore},
-    PrunableTree, RetentionFlags, ShardTree, Tree,
+    Node, PrunableTree, RetentionFlags, ShardTree, Tree,
 };
 
 use super::{
     sql_helpers::{sql_get_cap, sql_get_checkpoint_at_depth, sql_get_shard, sql_last_shard},
     SqliteShardStore, SqliteShardStoreError, SHARD_HEIGHT,
 };
-use crate::commitment_frontier::merkle_hash_from_bytes;
+use crate::{client::hash_batch::combine_pairs, commitment_frontier::merkle_hash_from_bytes};
+
+/// Fewer shards are hashed one by one.
+const MIN_COLD_SHARDS: usize = 8;
 
 const DEPTH: u8 = NOTE_COMMITMENT_TREE_DEPTH as u8;
 
@@ -50,6 +53,8 @@ struct Roots {
     cached: HashMap<i64, (Digest, Option<MerkleHashOrchard>)>,
     /// Complete shards whose root is not cached, in order.
     cold: Vec<u64>,
+    /// Roots of subtrees hashed by `hash_whole_shards`.
+    hashed: HashMap<i64, MerkleHashOrchard>,
     /// The same snapshot with every shard and without cached roots.
     #[cfg(debug_assertions)]
     uncached: MemoryStore,
@@ -101,6 +106,7 @@ impl SqliteShardStore {
         let mut roots = self
             .with_conn(|conn| load(conn, checkpoint_depth, position))
             .ok()??;
+        roots.hash_whole_shards(threads);
         let budget = threads.min(roots.cold.len()).max(1);
         let mut fresh = Vec::new();
         let (cap, _) = roots.cap(Address::from_parts(DEPTH.into(), 0), budget, &mut fresh)?;
@@ -119,6 +125,53 @@ impl SqliteShardStore {
 }
 
 impl Roots {
+    /// Hashes the cold shards that still have all their leaves, and the subtrees
+    /// made only of those, many at a time.
+    fn hash_whole_shards(&mut self, threads: usize) {
+        if self.cold.len() < MIN_COLD_SHARDS {
+            return;
+        }
+        let mut indices = Vec::new();
+        let mut hashes = Vec::new();
+        self.cold.retain(|&i| {
+            let addr = Address::from_parts(SHARD_HEIGHT.into(), i);
+            let Ok(shard) = self.store.get_shard(addr);
+            let start = hashes.len();
+            let whole = shard.is_some_and(|s| push_leaves(s.root(), SHARD_HEIGHT, &mut hashes));
+            if whole {
+                indices.push(i);
+            } else {
+                hashes.truncate(start);
+            }
+            !whole
+        });
+        for level in 0..SHARD_HEIGHT {
+            hashes = combine_pairs(level.into(), hashes.as_chunks().0, threads);
+        }
+        let mut nodes: Vec<_> = indices.into_iter().zip(hashes).collect();
+        for level in SHARD_HEIGHT..DEPTH {
+            let level = level.into();
+            self.hashed.extend(
+                nodes
+                    .iter()
+                    .map(|&(i, h)| (node(Address::from_parts(level, i)), h)),
+            );
+            let siblings = |w: &&[(u64, _)]| w[0].0 % 2 == 0 && w[0].0 + 1 == w[1].0;
+            let (parents, pairs): (Vec<_>, Vec<_>) = nodes
+                .windows(2)
+                .filter(siblings)
+                .map(|w| (w[0].0 / 2, [w[0].1, w[1].1]))
+                .unzip();
+            if parents.is_empty() {
+                break;
+            }
+            nodes = parents
+                .into_iter()
+                .zip(combine_pairs(level, &pairs, threads))
+                .collect();
+        }
+    }
+
     fn known(&self, node: i64, digest: &Digest) -> Option<MerkleHashOrchard> {
         let (stored, root) = self.cached.get(&node)?;
         root.filter(|root| *stored == seal(digest, root))
@@ -190,7 +243,10 @@ impl Roots {
         let root = match self.known(node(addr), &digest) {
             Some(root) => root,
             None => {
-                let root = tree.root_hash(addr, addr.position_range_end()).ok()?;
+                let root = match self.hashed.get(&node(addr)) {
+                    Some(root) => *root,
+                    None => tree.root_hash(addr, addr.position_range_end()).ok()?,
+                };
                 fresh.push((node(addr), digest, root));
                 root
             }
@@ -201,6 +257,24 @@ impl Roots {
             tree.reannotate_root(Some(Arc::new(root)))
         };
         Some((tree, Some(digest)))
+    }
+}
+
+/// Adds the leaves below `tree` if none was pruned and no hash is stored above them.
+fn push_leaves(tree: &Cap, height: u8, leaves: &mut Vec<MerkleHashOrchard>) -> bool {
+    match &**tree {
+        Node::Leaf { value: (leaf, _) } if height == 0 => {
+            leaves.push(*leaf);
+            true
+        }
+        Node::Parent {
+            ann: None,
+            left,
+            right,
+        } if height > 0 => {
+            push_leaves(left, height - 1, leaves) && push_leaves(right, height - 1, leaves)
+        }
+        _ => false,
     }
 }
 
@@ -260,6 +334,7 @@ fn load(
         digests: HashMap::new(),
         cached: read_cache(conn, 2 * last).unwrap_or_default(),
         cold: Vec::new(),
+        hashed: HashMap::new(),
         #[cfg(debug_assertions)]
         uncached: store_at(tip),
     };
@@ -362,6 +437,7 @@ mod tests {
             digests: HashMap::new(),
             cached: HashMap::new(),
             cold: (0..2048 + 14).collect(),
+            hashed: HashMap::new(),
             #[cfg(debug_assertions)]
             uncached: store_at(Position::from(0)),
         };

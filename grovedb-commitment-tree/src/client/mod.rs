@@ -20,6 +20,8 @@ mod client_memory_commitment_tree;
 pub use client_memory_commitment_tree::ClientMemoryCommitmentTree;
 
 #[cfg(feature = "sqlite")]
+mod hash_batch;
+#[cfg(feature = "sqlite")]
 mod sqlite_store;
 #[cfg(feature = "sqlite")]
 pub use sqlite_store::{SqliteShardStore, SqliteShardStoreError};

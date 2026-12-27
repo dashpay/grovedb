@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use incrementalmerkletree::{frontier::Frontier, Marking, Position, Retention};
+use incrementalmerkletree::{frontier::Frontier, Address, Marking, Position, Retention};
 use orchard::tree::{Anchor, MerkleHashOrchard, MerklePath};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use rusqlite::{
@@ -645,4 +645,33 @@ fn missing_and_damaged_shards_fall_back_across_thread_budgets() {
     // Valid empty shard tree replacing a complete shard (fails root_hash in worker).
     wallet.sql("UPDATE commitment_tree_shards SET shard_data = X'00' WHERE shard_index = 3");
     assert_fallback(&wallet, "empty shard");
+}
+
+#[test]
+fn whole_and_pruned_shards_hashed_together_match_shardtree() {
+    let mut wallet = Wallet::in_memory(10);
+    for i in 0..36 * 16 + 5 {
+        // Shards 3, 10, 11 and 20 lose all leaves, and shard 5 its right half.
+        let retention = match i / 16 {
+            3 | 10 | 11 | 20 => Retention::Ephemeral,
+            5 if i % 16 >= 8 => Retention::Ephemeral,
+            _ => Retention::Marked,
+        };
+        wallet.tree.append(test_leaf(i), retention).unwrap();
+    }
+    wallet.tree.checkpoint(1).unwrap();
+    wallet.check();
+
+    let rows = wallet.rows("SELECT node, root FROM commitment_tree_root_cache");
+    let mut checked = 0;
+    for level in SHARD_HEIGHT..10 {
+        for index in 0..36u64 >> (level - SHARD_HEIGHT) {
+            let addr = Address::from_parts(level.into(), index);
+            let node = (((2 * index + 1) << (level - SHARD_HEIGHT)) - 1) as i64;
+            let expected = wallet.plain.root(addr, addr.position_range_end()).unwrap();
+            assert_eq!(rows[&node], expected.to_bytes(), "{addr:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, rows.len());
 }
