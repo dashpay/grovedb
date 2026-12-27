@@ -31,7 +31,7 @@ fn assert_same(
         for depth in 0..depths {
             let witness = |tree: &ClientPersistentCommitmentTree| {
                 tree.witness(Position::from(position), depth)
-                    .map(|path| path.map(|path| format!("{path:?}")))
+                    .map(|path| path.map(|path| (path.position(), path.auth_path())))
                     .map_err(|e| e.to_string())
             };
             assert_eq!(
