@@ -1,8 +1,8 @@
 //! Cached roots of complete shards and of the complete subtrees above them.
 //!
-//! Every root is stored with a digest of the shard bytes below it, and is used
-//! only while the shards still have that digest. Nothing has to invalidate the
-//! cache, whichever program changes the shards. A query that cannot be answered
+//! Every root is stored with a digest of itself and of the shard bytes below it,
+//! and is used only while both still have that digest. Nothing has to invalidate
+//! the cache, whichever program changes the shards. A query that cannot be answered
 //! here returns `None`, and the caller asks `ShardTree` instead.
 
 use std::{collections::HashMap, time::Duration};
@@ -73,7 +73,8 @@ impl SqliteShardStore {
 
 impl Roots {
     fn known(&self, node: i64, digest: &Digest) -> Option<MerkleHashOrchard> {
-        self.cached.get(&node).filter(|(d, _)| d == digest)?.1
+        let (stored, root) = self.cached.get(&node)?;
+        root.filter(|root| *stored == seal(digest, root))
     }
 
     fn shard(&self, addr: Address) -> Option<LocatedPrunableTree<MerkleHashOrchard>> {
@@ -163,6 +164,11 @@ fn digest(data: &[u8]) -> Digest {
     blake3::keyed_hash(DIGEST_KEY, data).into()
 }
 
+/// What the cache stores beside a root, so that a changed root is noticed too.
+fn seal(shards: &Digest, root: &MerkleHashOrchard) -> Digest {
+    digest(&[*shards, root.to_bytes()].concat())
+}
+
 fn load(
     conn: &Connection,
     checkpoint_depth: Option<usize>,
@@ -250,7 +256,7 @@ fn write_cache(
     let mut insert =
         tx.prepare("INSERT OR REPLACE INTO commitment_tree_root_cache VALUES (?1, ?2, ?3)")?;
     for (node, digest, root) in fresh {
-        insert.execute((node, digest, root.to_bytes()))?;
+        insert.execute((node, seal(digest, root), root.to_bytes()))?;
     }
     drop(insert);
     tx.commit()

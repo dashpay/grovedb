@@ -179,6 +179,9 @@ fn damaged_cache_rows_are_replaced() {
         "UPDATE commitment_tree_root_cache SET root = CAST(printf('%032d', 0) AS BLOB) || 'x'",
         "UPDATE commitment_tree_root_cache SET root = unhex(printf('%.64c', 'f'))",
         "UPDATE commitment_tree_root_cache SET digest = zeroblob(32)",
+        "UPDATE commitment_tree_root_cache SET root =
+            (SELECT root FROM commitment_tree_root_cache WHERE node = 2) WHERE node = 0",
+        "UPDATE commitment_tree_root_cache SET root = zeroblob(32) WHERE node = 3",
         "DELETE FROM commitment_tree_root_cache WHERE node > 0",
         "DROP TABLE commitment_tree_root_cache",
     ] {
