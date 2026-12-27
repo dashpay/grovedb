@@ -1717,7 +1717,7 @@ impl<'a> SpinePage<'a> {
             match child {
                 None => return Ok(Found::Nowhere(slot)),
                 Some(child) if child.page() != self.number => return Ok(Found::Elsewhere(child)),
-                Some(child) if child.slot() == slot => return Ok(Found::Here(slot)),
+                Some(child) if child.slot() == slot => return Err(Error::Page(Fault::Cycle)),
                 Some(child) => slot = child.slot(),
             }
         }
