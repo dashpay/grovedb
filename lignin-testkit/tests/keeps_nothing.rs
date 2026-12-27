@@ -930,10 +930,11 @@ fn rocksdb_and_unkept(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Gro
 }
 
 /// What a database is filled through, on either engine: a tree made
-/// under a key of the tree at a path, and a value appended to a tree
-/// that keeps flat records.
+/// under a key of the tree at a path, an item put there, and a value
+/// appended to a tree that keeps flat records.
 trait Filled {
     fn tree(&self, at: &[&[u8]], key: &[u8], tree: grovedb::Element, version: &GroveVersion);
+    fn item(&self, at: &[&[u8]], key: &[u8], version: &GroveVersion);
     fn appended(&self, kind: FlatKind, at: &[&[u8]], value: u8, version: &GroveVersion);
 }
 
@@ -942,6 +943,13 @@ impl<E: Engine> Filled for GroveDb<E> {
         (self.insert(at, key, tree, None, None, version))
             .unwrap()
             .expect("a tree");
+    }
+
+    fn item(&self, at: &[&[u8]], key: &[u8], version: &GroveVersion) {
+        let item = grovedb::Element::new_item(vec![8; 18]);
+        (self.insert(at, key, item, None, None, version))
+            .unwrap()
+            .expect("an item");
     }
 
     fn appended(&self, kind: FlatKind, at: &[&[u8]], value: u8, version: &GroveVersion) {
@@ -1145,4 +1153,229 @@ fn the_cursors_under_flat_records_follow_a_moved_tree_as_on_rocksdb() {
         ran += 1;
     }
     assert!(ran >= 2, "the grove versions that take a move: {ran}");
+}
+
+/// A database on RocksDB, one on today's engine and one on the writer
+/// that keeps nothing, each with what `fill` wrote. The writer's was
+/// written on today's engine: it is in the writer's pages.
+fn on_three_engines(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Grove, Grove) {
+    let (rocks, unkept) = rocksdb_and_unkept(scratch, &fill);
+    let kept = LigninEngine::open_with(scratch.join("kept"), &Options::default());
+    let kept = Grove::from_engine(kept.expect("a new database"));
+    fill(&kept);
+    (rocks, kept, unkept)
+}
+
+/// How a transaction takes its writes back to a mark.
+#[derive(Debug, Clone, Copy)]
+enum Rewind {
+    Savepoint,
+    UndoScope,
+}
+
+impl Rewind {
+    fn mark<E: Engine>(self, db: &GroveDb<E>, transaction: &grovedb::Transaction<'_, E>) {
+        let marked = match self {
+            Self::Savepoint => db.engine().set_savepoint(transaction),
+            Self::UndoScope => db.engine().begin_undo_scope(transaction),
+        };
+        marked.expect("a mark");
+    }
+
+    fn back<E: Engine>(self, db: &GroveDb<E>, transaction: &grovedb::Transaction<'_, E>) {
+        let rewound = match self {
+            Self::Savepoint => db.engine().rollback_to_savepoint(transaction),
+            Self::UndoScope => db.engine().rollback_undo_scope(transaction),
+        };
+        rewound.expect("a rewind");
+    }
+}
+
+/// Whether a call was taken, and whether its error is the conflict of
+/// the seam.
+type Answered = (bool, bool);
+
+/// What a mover is answered that a commit beside it met and that takes
+/// its writes back to a mark: the clear of a tree that its move does not
+/// name, the same clear after the rewind, and the commit. The mark is
+/// set before the move, or after the move and before the commit beside.
+/// Between the rewind and the second clear the mover reads the item of
+/// that tree: the rewind took the first clear back where it was taken.
+fn a_met_mover_rewinds<E: Engine>(
+    db: &GroveDb<E>,
+    rewind: Rewind,
+    marked_before_the_move: bool,
+    version: &GroveVersion,
+) -> [Answered; 3] {
+    use grovedb::batch::QualifiedGroveDbOp;
+
+    let answered = |answer: Result<(), grovedb::Error>| {
+        let conflict = (answer.as_ref()).is_err_and(grovedb::Error::is_commit_conflict);
+        (answer.is_ok(), conflict)
+    };
+    let mover = db.start_transaction();
+    if marked_before_the_move {
+        rewind.mark(db, &mover);
+    }
+    let moved = QualifiedGroveDbOp::move_op(vec![b"met".to_vec()], b"t".to_vec(), b"u".to_vec());
+    (db.apply_batch(vec![moved], None, Some(&mover), version))
+        .unwrap()
+        .expect("the move");
+    if !marked_before_the_move {
+        rewind.mark(db, &mover);
+    }
+    let late = grovedb::Element::new_item(vec![9; 18]);
+    let tree: &[&[u8]] = &[b"met", b"t"];
+    (db.insert(tree, b"late", late, None, None, version))
+        .unwrap()
+        .expect("a commit beside the mover");
+    let beside: &[&[u8]] = &[b"met", b"d"];
+    let clear = || {
+        let cleared = db.clear_subtree(beside, None, Some(&mover), version);
+        answered(cleared.map(|cleared| assert!(cleared, "the tree holds no tree")))
+    };
+    let met = clear();
+    rewind.back(db, &mover);
+    let back = db.get(beside, b"x", Some(&mover), version).unwrap();
+    assert!(
+        back.is_ok(),
+        "the item of the tree after the rewind: {back:?}"
+    );
+    let rewound = clear();
+    let commit = answered(db.commit_transaction(mover).unwrap());
+    [met, rewound, commit]
+}
+
+/// What a database holds of the trees of the met mover: its root hash,
+/// and whether the moved tree's item is read under its first key, the
+/// item of the commit beside under that key, the tree's item under the
+/// key of the move, the item of the tree that the mover cleared, and
+/// that tree itself.
+fn held_of_a_met_mover<E: Engine>(
+    db: &GroveDb<E>,
+    version: &GroveVersion,
+) -> ([u8; 32], [bool; 5]) {
+    let read = |at: &[&[u8]], key: &[u8]| db.get(at, key, None, version).unwrap().is_ok();
+    let root = db.root_hash(None, version).unwrap().expect("a root hash");
+    let read = [
+        read(&[b"met", b"t"], b"x"),
+        read(&[b"met", b"t"], b"late"),
+        read(&[b"met", b"u"], b"x"),
+        read(&[b"met", b"d"], b"x"),
+        read(&[b"met"], b"d"),
+    ];
+    (root, read)
+}
+
+/// A mover that a commit beside it met clears a tree that its move does
+/// not name, takes its writes back to a mark, clears the tree again and
+/// commits: on RocksDB, on today's engine and on the writer that keeps
+/// nothing. RocksDB and today's engine take the first clear, which
+/// removes the tree's nodes by their keys. The writer is stated a clear,
+/// and refuses it as a conflict while its transaction holds a move and a
+/// commit has met a write of it (`transactions.md`, MV7). That answer is
+/// what the writer gives differently from today's engine, for as long
+/// as its transaction holds the met move: once a rewind has taken the
+/// move back, the two answer alike and hold the same.
+///
+/// With the mark before the move, the rewind takes the move back, and
+/// the clear where it was taken. On today's engine and on the writer no
+/// commit has met what the transaction holds then: both take the second
+/// clear and the commit, with the tree cleared and the other tree as
+/// the commit beside left it. With the mark after the move the move
+/// stays met: the writer refuses the second clear as it did the first,
+/// the commit is a conflict on every engine, and each holds nothing of
+/// the mover.
+///
+/// The mark is a savepoint and an undo scope, on the grove versions
+/// that take a move. RocksDB answers as today's engine does but for the
+/// commit after an undo scope that was opened before the move: it writes
+/// back what a scope found and keeps the keys among the writes of its
+/// transaction, so that commit is a conflict where today's engine takes
+/// it (`transactions.md` 14.5, D15).
+#[test]
+fn a_met_movers_clear_is_answered_alike_once_a_rewind_took_the_move_back() {
+    const TAKEN: Answered = (true, false);
+    const CONFLICT: Answered = (false, true);
+    let nowhere: &[&[u8]] = &[];
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for version in grovedb_version::version::GROVE_VERSIONS.iter() {
+        if !takes_moves(version) {
+            continue;
+        }
+        for rewind in [Rewind::Savepoint, Rewind::UndoScope] {
+            for marked_before_the_move in [true, false] {
+                let case = format!(
+                    "grove version {}, {rewind:?}, marked before the move: {marked_before_the_move}",
+                    version.protocol_version
+                );
+                let scratch = tempfile::tempdir().expect("a directory");
+                let (rocks, kept, unkept) = on_three_engines(scratch.path(), |db| {
+                    db.tree(nowhere, b"met", grovedb::Element::empty_tree(), version);
+                    for tree in [b"t", b"d"] {
+                        db.tree(&[b"met"], tree, grovedb::Element::empty_tree(), version);
+                        db.item(&[b"met", tree], b"x", version);
+                    }
+                });
+                let on_rocksdb =
+                    a_met_mover_rewinds(&rocks, rewind, marked_before_the_move, version);
+                let on_todays_engine =
+                    a_met_mover_rewinds(&kept, rewind, marked_before_the_move, version);
+                let on_the_writer =
+                    a_met_mover_rewinds(&unkept, rewind, marked_before_the_move, version);
+                let after = match marked_before_the_move {
+                    true => TAKEN,
+                    false => CONFLICT,
+                };
+                let after_on_rocksdb = match (rewind, marked_before_the_move) {
+                    (Rewind::UndoScope, true) => CONFLICT,
+                    _ => after,
+                };
+                assert_eq!(
+                    on_rocksdb,
+                    [TAKEN, TAKEN, after_on_rocksdb],
+                    "RocksDB, {case}"
+                );
+                assert_eq!(
+                    on_todays_engine,
+                    [TAKEN, TAKEN, after],
+                    "today's engine, {case}"
+                );
+                assert_eq!(
+                    on_the_writer,
+                    [CONFLICT, after, after],
+                    "the writer, {case}"
+                );
+                let held = held_of_a_met_mover(&kept, version);
+                assert_eq!(
+                    held.1,
+                    [true, true, false, after == CONFLICT, true],
+                    "what today's engine holds, {case}"
+                );
+                assert_eq!(
+                    held_of_a_met_mover(&unkept, version),
+                    held,
+                    "what the writer holds, {case}"
+                );
+                let on_rocksdb = held_of_a_met_mover(&rocks, version);
+                assert_eq!(
+                    on_rocksdb.1,
+                    [true, true, false, after_on_rocksdb == CONFLICT, true],
+                    "what RocksDB holds, {case}"
+                );
+                assert_eq!(
+                    on_rocksdb.0 == held.0,
+                    after_on_rocksdb == after,
+                    "the root hash on RocksDB and on today's engine, {case}"
+                );
+                ran += 1;
+            }
+        }
+    }
+    assert!(
+        ran >= 8,
+        "the cases on the grove versions that take a move: {ran}"
+    );
 }
