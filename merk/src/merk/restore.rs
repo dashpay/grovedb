@@ -731,6 +731,8 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             batch: &mut <S as StorageContext<'db>>::Batch,
             grove_version: &GroveVersion,
         ) -> Result<(u8, u8), Error> {
+            // Walking materializes children without changing the encoded link
+            // metadata, so this remains the row currently held for the node.
             let stored_bytes = walker.tree().encode();
             let mut cloned_node = TreeNode::decode(
                 walker.tree().key().to_vec(),
@@ -863,6 +865,8 @@ impl<'db, S: StorageContext<'db>> Restorer<S> {
             grove_version: &GroveVersion,
             grove_db_elements: bool,
         ) -> Result<AggregateData, Error> {
+            // Walking materializes children without changing the encoded link
+            // metadata, so this remains the row currently held for the node.
             let stored_bytes = walker.tree().encode();
             let mut cloned_node = TreeNode::decode(
                 walker.tree().key().to_vec(),
@@ -2680,6 +2684,8 @@ mod tests {
                 "own feature changed at key {key:?} in {tree_type:?}"
             );
         }
+
+        assert_raw_db_entries_eq(&restored_merk, &source_merk, batch.len());
     }
 
     #[test]
@@ -2693,6 +2699,124 @@ mod tests {
         multi_node_provable_chunk_round_trip(TreeType::ProvableCountProvableSumTree, |i| {
             Element::new_item_with_sum_item(vec![i], i64::from(i) * 5 - 20)
         });
+    }
+
+    #[test]
+    fn restore_rows_match_ordinary_writes_for_all_aggregate_merk_kinds() {
+        for tree_type in [
+            TreeType::NormalTree,
+            TreeType::SumTree,
+            TreeType::BigSumTree,
+            TreeType::CountTree,
+            TreeType::CountSumTree,
+            TreeType::ProvableCountTree,
+            TreeType::ProvableCountSumTree,
+            TreeType::ProvableSumTree,
+            TreeType::ProvableCountProvableSumTree,
+            TreeType::ProvableSumIndexedTree,
+            TreeType::ProvableCountIndexedTree,
+            TreeType::ProvableCountProvableSumIndexedTree,
+            TreeType::ProvableCountProvableBigSumTree,
+            TreeType::CountBigSumTree,
+            TreeType::ProvableBigSumTree,
+        ] {
+            let make_element = |i: u8| {
+                if tree_type.is_count_and_sum_bearing() {
+                    Element::new_item_with_sum_item(vec![i], i64::from(i) - 5)
+                } else if tree_type.is_sum_bearing() {
+                    Element::new_sum_item(i64::from(i) - 5)
+                } else {
+                    Element::new_item(vec![i])
+                }
+            };
+            multi_node_provable_chunk_round_trip(tree_type, make_element);
+        }
+    }
+
+    #[test]
+    fn restore_rows_match_at_chunk_height_boundaries_in_reverse_pending_order() {
+        for count in [7u8, 8, 9, 15, 16, 17, 31, 32, 33] {
+            let batch = (0..count)
+                .map(|i| {
+                    (
+                        vec![i],
+                        crate::tree::Op::Put(vec![0xFE, i], TreeFeatureType::BasicMerkNode),
+                    )
+                })
+                .collect();
+            drive_multi_node_chunk_round_trip(TreeType::NormalTree, batch);
+        }
+    }
+
+    #[test]
+    fn restore_repairs_tampered_child_heights() {
+        let grove_version = GroveVersion::latest();
+        let mut source = TempMerk::new(grove_version);
+        let batch = (0..20)
+            .map(|i| {
+                (
+                    vec![i],
+                    crate::tree::Op::Put(vec![0xFE, i], TreeFeatureType::BasicMerkNode),
+                )
+            })
+            .collect::<Vec<_>>();
+        source
+            .apply::<_, Vec<_>>(&batch, &[], None, grove_version)
+            .unwrap()
+            .unwrap();
+        source.commit(grove_version);
+
+        let storage = TempStorage::new();
+        let tx = storage.start_transaction();
+        let restoration_merk = open_restoration_merk(&storage, &tx, TreeType::NormalTree);
+        let mut producer = ChunkProducer::new(&source).unwrap();
+        let mut restorer = Restorer::new(restoration_merk, source.root_hash().unwrap(), None);
+        let mut pending = vec![vec![]];
+        while let Some(chunk_id) = pending.pop() {
+            let (chunk, _) = producer.chunk(&chunk_id, grove_version).unwrap();
+            pending.extend(
+                restorer
+                    .process_chunk(&chunk_id, chunk, grove_version)
+                    .unwrap(),
+            );
+        }
+
+        restorer
+            .merk
+            .load_base_root(
+                None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
+                grove_version,
+            )
+            .value
+            .unwrap();
+        let mut tree = restorer.merk.tree.take().unwrap();
+        let side = if tree.link(LEFT).is_some() {
+            LEFT
+        } else {
+            RIGHT
+        };
+        tree.link_mut(side).unwrap().child_heights_mut().0 = 0;
+        restorer.merk.tree.set(Some(tree));
+        let restored = restorer.finalize(grove_version).unwrap();
+
+        assert_eq!(restored.root_hash().unwrap(), source.root_hash().unwrap());
+        let mut source_rows = source.storage.raw_iter();
+        let mut restored_rows = restored.storage.raw_iter();
+        source_rows.seek_to_first().unwrap();
+        restored_rows.seek_to_first().unwrap();
+        let mut rows = 0;
+        loop {
+            assert_eq!(source_rows.valid().unwrap(), restored_rows.valid().unwrap());
+            if !source_rows.valid().unwrap() {
+                break;
+            }
+            assert_eq!(source_rows.key(), restored_rows.key());
+            assert_eq!(source_rows.value(), restored_rows.value());
+            source_rows.next().unwrap();
+            restored_rows.next().unwrap();
+            rows += 1;
+        }
+        assert_eq!(rows, batch.len());
     }
 
     /// A value that is deliberately not a GroveDB `Element`: discriminant
@@ -2948,6 +3072,44 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn restore_repairs_non_provable_aggregate_tampering() {
+        let grove_version = GroveVersion::latest();
+        let element = Element::new_sum_item(5);
+        let value = element.serialize(grove_version).unwrap();
+        let value_hash = value_hash(&value).unwrap();
+        let node = Node::KVValueHashFeatureType(
+            vec![0],
+            value,
+            value_hash,
+            TreeFeatureType::SummedMerkNode(999),
+        );
+        let root_hash = ProofTree::from(node.clone()).hash().unwrap();
+        let storage = TempStorage::new();
+        let tx = storage.start_transaction();
+        let merk = open_restoration_merk(&storage, &tx, TreeType::SumTree);
+        let mut restorer = Restorer::new(merk, root_hash, None);
+        restorer
+            .process_chunk(&[], vec![Op::Push(node)], grove_version)
+            .unwrap();
+
+        let restored = restorer
+            .finalize_with_grovedb_elements(grove_version)
+            .expect("tampered non-provable aggregate should be repaired");
+        assert_eq!(
+            restored
+                .get_feature_type(
+                    &[0],
+                    false,
+                    None::<&fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>>,
+                    grove_version,
+                )
+                .unwrap()
+                .unwrap(),
+            Some(TreeFeatureType::SummedMerkNode(5))
+        );
     }
 
     /// Opens an empty restoration merk of `tree_type` on `storage` inside
