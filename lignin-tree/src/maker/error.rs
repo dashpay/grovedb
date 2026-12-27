@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use lignin_format::v2::Error as FormatError;
+use lignin_format::v2::{Error as FormatError, Fault, Generation, Identity, NodePlace};
 
 use lignin_store::v2::Error as StoreError;
 
@@ -48,6 +48,162 @@ impl fmt::Display for ShapeError {
     }
 }
 
+/// What a group is not that the maker of a group was given: the rule of
+/// `maker::group` that it breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupFault {
+    /// The entries are not in the order of their identities (G4).
+    Order,
+    /// An entry that does not say "removed" is reached from no root of
+    /// the group (G3).
+    Unreached {
+        /// The entry's node.
+        identity: Identity,
+    },
+    /// Two records, or a record and a root, name one node.
+    ReachedTwice {
+        /// The node.
+        identity: Identity,
+    },
+    /// A link or a root names a node that has no record in the epoch
+    /// below, and the group has no entry of it (G2).
+    NoEntry {
+        /// The node.
+        identity: Identity,
+    },
+    /// What names a node and the node's entry say two places (G1, G2).
+    Place {
+        /// The node.
+        identity: Identity,
+    },
+    /// The epoch below has no record at the place that is said of a
+    /// node, no spine page of that number, or the record of another node
+    /// there (G1, G2).
+    NoRecord {
+        /// The node.
+        identity: Identity,
+        /// The place that was said of it.
+        place: NodePlace,
+    },
+    /// A record or a root names a node that the group removed.
+    Removed {
+        /// The node.
+        identity: Identity,
+    },
+    /// An entry keeps what its node's record in the epoch below has,
+    /// and the node has no record there.
+    NothingKept {
+        /// The node.
+        identity: Identity,
+    },
+    /// An entry states the hash of a child that its record does not
+    /// link.
+    NoLink {
+        /// The node.
+        identity: Identity,
+    },
+    /// An entry states another generation than the Merk it is reached in
+    /// has, or a removed node's another than the Merk has in which the
+    /// epoch below named the node (G5).
+    Generation {
+        /// The node.
+        identity: Identity,
+    },
+    /// A removed node had its value outside its record, and the group
+    /// neither reaches nor names a Merk of the generation its entry
+    /// states (G5).
+    NoMerk {
+        /// The node.
+        identity: Identity,
+    },
+    /// Two records, or a record and a root, name a Merk of one
+    /// generation.
+    MerkTwice {
+        /// The generation.
+        generation: Generation,
+    },
+    /// The rows are not in the order of their keys, a row is given
+    /// twice, or a row is given under the key of the row of a root of
+    /// the group (G6, G7).
+    RowOrder,
+    /// A root that has a node, or the root Merk's, states no row (G7).
+    NoRow {
+        /// The generation of the root's Merk.
+        generation: Generation,
+    },
+    /// The key that a root states for its row is not the key of the row
+    /// that names a root of its kind and its generation (G7).
+    RowKey {
+        /// The generation of the root's Merk.
+        generation: Generation,
+    },
+    /// A row of the group names a root: that row is the maker's to
+    /// write (G7).
+    RootRow,
+    /// The group names the root Merk not once (G8).
+    Base {
+        /// How often it names it.
+        named: usize,
+    },
+}
+
+impl fmt::Display for GroupFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Order => f.write_str("the entries are not in the order of their identities"),
+            Self::Unreached { identity } => {
+                write!(f, "the entry of node {identity} is reached from no root")
+            }
+            Self::ReachedTwice { identity } => write!(f, "node {identity} is named twice"),
+            Self::NoEntry { identity } => {
+                write!(f, "node {identity} is named with no place and has no entry")
+            }
+            Self::Place { identity } => write!(
+                f,
+                "node {identity} is named at another place than its entry says"
+            ),
+            Self::NoRecord { identity, place } => {
+                write!(f, "node {identity} has no record at {place}")
+            }
+            Self::Removed { identity } => write!(f, "node {identity} is removed and named"),
+            Self::NothingKept { identity } => write!(
+                f,
+                "the entry of node {identity} keeps what a record has, and the node has none"
+            ),
+            Self::NoLink { identity } => write!(
+                f,
+                "the entry of node {identity} states the hash of a child it does not link"
+            ),
+            Self::Generation { identity } => write!(
+                f,
+                "the entry of node {identity} states another generation than its Merk has"
+            ),
+            Self::RowOrder => f.write_str(
+                "the rows are not in the order of their keys, each once and none of a root",
+            ),
+            Self::NoRow { generation } => write!(
+                f,
+                "the root of the Merk of generation {generation} states no row"
+            ),
+            Self::RowKey { generation } => write!(
+                f,
+                "the root of the Merk of generation {generation} states a key that is not \
+                 its row's"
+            ),
+            Self::RootRow => f.write_str("a row of the group names a root"),
+            Self::Base { named } => write!(f, "the group names the root Merk {named} times"),
+            Self::MerkTwice { generation } => {
+                write!(f, "the Merk of generation {generation} is named twice")
+            }
+            Self::NoMerk { identity } => write!(
+                f,
+                "node {identity} is removed with a value outside its record, and the group \
+                 reaches no Merk of its generation"
+            ),
+        }
+    }
+}
+
 /// Why the maker stopped.
 #[derive(Debug)]
 pub enum MakeError {
@@ -79,8 +235,11 @@ pub enum MakeError {
     KeyOrder,
     /// The rows of a flat tree were not given in the order of their keys.
     RowOrder,
+    /// A group breaks a rule of groups.
+    Group(GroupFault),
     /// The maker's own account of what it holds is not what it has to be:
-    /// a fault of its code, which no input makes.
+    /// a fault of its code, or a group that breaks a rule of groups where
+    /// the maker does not see it (`maker::group`).
     Broken(&'static str),
 }
 
@@ -103,12 +262,21 @@ impl fmt::Display for MakeError {
                 f.write_str("the nodes of a Merk were not given in the order of their keys")
             }
             Self::RowOrder => f.write_str("the rows were not given in the order of their keys"),
+            Self::Group(fault) => write!(f, "no group: {fault}"),
             Self::Broken(what) => write!(f, "a fault of the maker: {what}"),
         }
     }
 }
 
 impl std::error::Error for MakeError {}
+
+impl MakeError {
+    /// A value of 4 GiB or more: a page counts the bytes of a value in
+    /// four bytes.
+    pub(super) fn value_length() -> Self {
+        Self::Format(FormatError::Page(Fault::ValueLength))
+    }
+}
 
 impl From<StoreError> for MakeError {
     fn from(error: StoreError) -> Self {
@@ -119,6 +287,12 @@ impl From<StoreError> for MakeError {
 impl From<FormatError> for MakeError {
     fn from(error: FormatError) -> Self {
         Self::Format(error)
+    }
+}
+
+impl From<GroupFault> for MakeError {
+    fn from(fault: GroupFault) -> Self {
+        Self::Group(fault)
     }
 }
 

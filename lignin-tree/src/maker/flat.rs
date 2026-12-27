@@ -16,13 +16,13 @@ use super::{
 };
 
 /// The bytes of an entry's field in the directory of its page.
-const DIRECTORY_ENTRY: usize = 2;
+pub(super) const DIRECTORY_ENTRY: usize = 2;
 /// The bytes of a leaf's entry before its suffix.
-const SUFFIX_LEN: usize = 2;
+pub(super) const SUFFIX_LEN: usize = 2;
 /// The bytes of a long value's entry between its suffix and its list.
-const LONG_HEAD: usize = 4 + 2;
+pub(super) const LONG_HEAD: usize = 4 + 2;
 /// The bytes of a branch's entry behind its suffix.
-const CHILD: usize = PageNumber::ENCODED_LEN;
+pub(super) const CHILD: usize = PageNumber::ENCODED_LEN;
 
 /// What a builder of a flat tree counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,8 +147,7 @@ impl FlatBulk {
         let body = match flat::is_whole(key.len(), value.len()) {
             true => Body::Whole(value.into()),
             false => {
-                let len = u32::try_from(value.len())
-                    .map_err(|_| MakeError::Broken("a value over 4 GiB"))?;
+                let len = u32::try_from(value.len()).map_err(|_| MakeError::value_length())?;
                 let level = flat::list_level(key.len(), len);
                 let most = flat::MAX_ENTRY.saturating_sub(SUFFIX_LEN);
                 let (tail, _) = long_plan(key.len(), len, most, level);

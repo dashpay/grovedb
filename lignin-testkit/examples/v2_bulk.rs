@@ -224,7 +224,7 @@ fn fed<L: Load>(
     println!(
         "fed: fill={} budget_mib={} merks={} empty_merks={} flat_trees={} nodes={} key_bytes={} value_bytes={} \
          outside={} hosts={} hash_left_out={} kept_of_the_kinds={} unlinked={} rows_data={} rows_aux={} \
-         rows_roots={} row_bytes={} namespaces={} stale_roots={} counter={:?} seconds={:.1} \
+         rows_roots={} row_bytes={} namespaces={} counter={:?} seconds={:.1} \
          of_them_in_the_builders={:.1}",
         options.fill,
         options.budget.map_or("none".to_string(), |budget| (budget >> 20).to_string()),
@@ -244,7 +244,6 @@ fn fed<L: Load>(
         counts.rows[2],
         counts.row_bytes,
         counts.namespaces,
-        counts.stale_roots,
         fed.counter,
         fed_in.as_secs_f64(),
         fed.in_the_builders.as_secs_f64(),
@@ -254,13 +253,12 @@ fn fed<L: Load>(
     }
     println!(
         "fed, the Merks after the first of a host: hosts_of_several={} with_a_node={} their_nodes={} \
-         empty={} opened_by_a_record_of_a_root_key={} the_nodes_of_those={} by_place={:?}",
+         empty={} of_them_with_a_record_of_a_root_key={} by_place={:?}",
         counts.hosts_of_several,
         counts.later[0],
         counts.later[1],
         counts.later[2],
-        counts.later_by_record[0],
-        counts.later_by_record[1],
+        counts.later_left_records,
         counts.later_places,
     );
     for named in &counts.later_named {
