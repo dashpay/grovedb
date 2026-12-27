@@ -511,6 +511,11 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             "refusal",
             &ran.passed_refusals,
         ),
+        (
+            Family::PastTheLastKey,
+            "read",
+            &ran.passed_past_the_last_key,
+        ),
     ];
     for (family, what, steps) in passed_over {
         for passed in steps {
@@ -534,7 +539,10 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             Family::BelowPlainDelete.name()
         );
     }
-    let passed = passed_reads || !ran.passed_costs.is_empty() || !ran.passed_refusals.is_empty();
+    let passed = passed_reads
+        || !ran.passed_costs.is_empty()
+        || !ran.passed_refusals.is_empty()
+        || !ran.passed_past_the_last_key.is_empty();
     let Some(divergence) = ran.divergence else {
         let _ = match ran.ended_at {
             None if passed => writeln!(

@@ -241,6 +241,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
             let passed = [
                 (Family::KeptRecordsCost, run.passed_costs.first()),
                 (Family::RefusedBelowPlainDelete, run.passed_refusals.first()),
+                (Family::PastTheLastKey, run.passed_past_the_last_key.first()),
             ];
             for (family, first) in passed {
                 if let (Some(first), true) = (first, whole) {

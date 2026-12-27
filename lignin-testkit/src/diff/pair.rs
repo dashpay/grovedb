@@ -29,8 +29,14 @@ use grovedb::GroveDb;
 use super::{
     case::Case,
     close::{self, Closes},
-    families::{breaks_the_put_contract, Answer, AtALeftRecord, Counts, Family, Known},
-    state::{first_difference, pending_drop_paths, stored, Listing, Place, Record},
+    families::{
+        breaks_the_put_contract, read_back, Answer, AtALeftRecord, Behind, Counts, Family, Known,
+        ReadBack,
+    },
+    state::{
+        a_pending_drop_frees_behind, a_reached_record_is_behind, first_difference, nodes_held,
+        pending_drop_paths, records_behind_are, stored, Listing, Place, Record,
+    },
 };
 use crate::{
     golden::{
@@ -39,7 +45,7 @@ use crate::{
         trace::{one_line, shortened},
         Error,
     },
-    workload::{Op, StreamEngine, TransactionOp},
+    workload::{Op, Read, StreamEngine, TransactionOp},
 };
 
 /// The longest line of a report. A proof of a hundred documents is a
@@ -361,6 +367,10 @@ pub struct Run {
     /// refused, differently in the cost or the error, each of which was
     /// passed over ([`Family::RefusedBelowPlainDelete`]).
     pub passed_refusals: Vec<Divergence>,
+    /// The answers to a read from right to left past the last key of
+    /// its subtree that the reference alone gave rows to, each of which
+    /// was passed over ([`Family::PastTheLastKey`]).
+    pub passed_past_the_last_key: Vec<Divergence>,
     /// What the reference's own check (`verify_grovedb`) answered in a
     /// case that ended at a write which the reference alone took
     /// ([`Family::TakenBelowPlainDelete`]): asked in the reference's
@@ -501,6 +511,77 @@ fn observe<E: StreamEngine>(runner: &mut Runner<'_, E>, op: &Op) -> Seen<Box<Obs
         },
         Err(panic) => Seen::Panicked(panic),
     }
+}
+
+/// The family of an answer to a read from right to left past the last
+/// key of its subtree ([`ReadBack`]), where the case shows the cause:
+/// what lies behind the subtree on each engine as the transaction of
+/// its block sees it, the root hash of each block, and what the
+/// reference answers to a read of what lies past the end of the range
+/// and to the same read from left to right. The read went through that
+/// transaction, so its own writes and removals are among what is seen.
+/// What cannot be shown is of no family.
+fn past_the_last_key<'db, A: StreamEngine, B: StreamEngine>(
+    known: &Known,
+    back: &ReadBack,
+    parts: &[Part],
+    answers: (&Step, &Step),
+    reference: (&'db GroveDb<A>, &mut Runner<'db, A>),
+    candidate: (&'db GroveDb<B>, &Runner<'db, B>),
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> Option<Family> {
+    if !Known::loses_every_row(parts, answers.0, answers.1) {
+        return None;
+    }
+    let (reference_db, reference_runner) = reference;
+    let (candidate_db, candidate_runner) = candidate;
+    let place = &back.place;
+    let left = known.left_behind(place);
+    if left.is_empty() {
+        return None;
+    }
+    let behind = catching(|| -> Result<(usize, bool, bool, bool), String> {
+        let was = reference_runner.transactions().block();
+        let is = candidate_runner.transactions().block();
+        // The left records that the reference holds behind the subtree,
+        // and whether its column has so many records there and no more.
+        let kept = nodes_held(reference_db, was, &left)?;
+        let left_alone = kept > 0 && records_behind_are(reference_db, was, place, kept)?;
+        let beside = nodes_held(candidate_db, is, &left)? > 0
+            || a_reached_record_is_behind(candidate_db, is, grove_version, place)?
+            || a_pending_drop_frees_behind(candidate_db, is, place)?
+            || a_pending_drop_frees_behind(reference_db, was, place)?;
+        let read = |root: Result<[u8; 32], grovedb::Error>| {
+            root.map_err(|error| format!("reading the root hash of a block: {error}"))
+        };
+        let root_was = read(reference_db.root_hash(Some(was), grove_version).unwrap())?;
+        let root_is = read(candidate_db.root_hash(Some(is), grove_version).unwrap())?;
+        Ok((kept, left_alone, beside, root_was == root_is))
+    });
+    let Ok(Ok((left, left_alone, beside, one_root))) = behind else {
+        return None;
+    };
+    if !left_alone || beside || !one_root {
+        return None;
+    }
+    // A read changes nothing, and these two leave no trace in the run.
+    let mut answered = |read: &Read| {
+        let op = Op::Read(read.clone());
+        catching(|| reference_runner.step(&op)).ok()?.ok()
+    };
+    let beyond = answered(&back.beyond)?;
+    let ascending = answered(&back.ascending)?;
+    let shown = Behind {
+        left,
+        left_alone,
+        beside,
+        one_root,
+        ascending: &ascending.step,
+        beyond: &beyond.step,
+        limit: back.limit,
+        whole_below: back.whole_below,
+    };
+    known.family_past_the_last_key(parts, answers.0, answers.1, &shown)
 }
 
 /// Lists the records a database stores, as the open transaction of its
@@ -676,6 +757,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     let failed_steps = std::cell::RefCell::new(Vec::new());
     let passed_costs = std::cell::RefCell::new(Vec::new());
     let passed_refusals = std::cell::RefCell::new(Vec::new());
+    let passed_past_the_last_key = std::cell::RefCell::new(Vec::new());
     let ended = |tally, divergence, cut_short, interrupted| {
         Ok(Run {
             tally,
@@ -687,6 +769,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             failed_steps: failed_steps.take(),
             passed_costs: passed_costs.take(),
             passed_refusals: passed_refusals.take(),
+            passed_past_the_last_key: passed_past_the_last_key.take(),
             reference_check: None,
         })
     };
@@ -905,6 +988,20 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 .or_else(taken_write)
                 .or_else(|| known.family_of_answer(op, taken, &parts))
                 .or_else(through_a_proof);
+            // A read from right to left past the last key of its subtree,
+            // which the reference alone answers with rows: of its family
+            // where the case shows the cause, as the block of each engine
+            // sees what lies behind the subtree.
+            let family = family.or_else(|| {
+                let back = read_back(op)?;
+                let answers = (&was.step, &is.step);
+                let reference = (reference_db, &mut reference_runner);
+                let candidate = (candidate_db, &candidate_runner);
+                let version = case.grove_version;
+                past_the_last_key(
+                    &known, &back, &parts, answers, reference, candidate, version,
+                )
+            });
             let Some(family) = family else {
                 let named = known.family_named(op, taken);
                 return diverged(tally, step, parts, lines(&was), lines(&is), named);
@@ -943,6 +1040,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     failed_steps: failed_steps.take(),
                     passed_costs: passed_costs.take(),
                     passed_refusals: passed_refusals.take(),
+                    passed_past_the_last_key: passed_past_the_last_key.take(),
                     reference_check,
                 });
             }
@@ -961,6 +1059,9 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             match family {
                 Family::KeptRecordsCost => passed_costs.borrow_mut().push(passed()),
                 Family::RefusedBelowPlainDelete => passed_refusals.borrow_mut().push(passed()),
+                Family::PastTheLastKey => {
+                    passed_past_the_last_key.borrow_mut().push(passed());
+                }
                 _ => {}
             }
             passed_over = true;
@@ -1005,6 +1106,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 failed_steps: failed_steps.take(),
                 passed_costs: passed_costs.take(),
                 passed_refusals: passed_refusals.take(),
+                passed_past_the_last_key: passed_past_the_last_key.take(),
                 reference_check: None,
             });
         }
