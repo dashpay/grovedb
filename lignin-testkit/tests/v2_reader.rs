@@ -65,14 +65,16 @@ use lignin_format::{
     v2::{
         flat,
         rows::{Column, Columns, NamespaceEntry, Unhosted},
+        spine::{HostedMerks, Hosting, SpineBuilder, SpinePage},
+        value::{ValueBuilder, ValuePage},
         Generation, PageKind,
     },
     CommitVersion,
 };
 use lignin_io::StdVfs;
 use lignin_store::v2::{
-    Epoch, Error as StoreError, First, Identity, Image, NodePlace, Options, PageNumber, Pages, Pin,
-    Store, View, TOP_LEVELS,
+    Epoch, Error as StoreError, First, Identity, Image, Load, NodePlace, Options, PageNumber,
+    Pages, Pin, Places, Store, View, TOP_LEVELS,
 };
 use lignin_testkit::{
     golden::{
@@ -121,21 +123,35 @@ fn kept(db: &GroveDb<RocksDbEngine>, path: &[Vec<u8>], key: &[u8]) -> Vec<u8> {
 /// gave one.
 type Rows = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-/// What a walk of `span` over the keys of `merk` shows, and whether it
+/// What a walk of `span` over the keys of `merk` shows: its rows, the
+/// length of Merk's record that each row states, and whether the walk
 /// ended by itself.
+fn shown<L: Lower>(
+    lower: &mut L,
+    merk: &L::Merk,
+    path: &[Vec<u8>],
+    span: Span<'_>,
+) -> (Rows, Vec<usize>, bool) {
+    let mut keys = lower.keys(Some(merk), path).expect("a walk begins");
+    let (mut seen, mut lengths) = (Vec::new(), Vec::new());
+    let ended = lower.values(&mut keys, span, &mut |row| {
+        seen.push((row.key.to_vec(), row.value.map(<[u8]>::to_vec)));
+        lengths.push(row.record_len);
+        Ok(true)
+    });
+    (seen, lengths, ended.expect("the walk"))
+}
+
+/// The rows that a walk of `span` over the keys of `merk` shows, and
+/// whether it ended by itself.
 fn walked<L: Lower>(
     lower: &mut L,
     merk: &L::Merk,
     path: &[Vec<u8>],
     span: Span<'_>,
 ) -> (Rows, bool) {
-    let mut keys = lower.keys(Some(merk), path).expect("a walk begins");
-    let mut seen = Vec::new();
-    let ended = lower.values(&mut keys, span, &mut |row| {
-        seen.push((row.key.to_vec(), row.value.map(<[u8]>::to_vec)));
-        Ok(true)
-    });
-    (seen, ended.expect("the walk"))
+    let (seen, _, ended) = shown(lower, merk, path, span);
+    (seen, ended)
 }
 
 /// Holds the Merk `merk` at `path`, whose keys are `keys` in their order,
@@ -189,6 +205,22 @@ fn hold<L: Lower>(
     let mut back = rows.clone();
     back.reverse();
     assert_eq!(walked(lower, merk, path, all(false)), (back, true));
+    // A row states the length of Merk's record of its node as the node's
+    // record states it, in each order.
+    for ascending in [true, false] {
+        let (seen, lengths, _) = shown(lower, merk, path, all(ascending));
+        assert_eq!(seen.len(), lengths.len());
+        for ((key, value), stated) in seen.iter().zip(lengths) {
+            let record = lower.find(merk, path, key).expect("a read by key");
+            let record = record.unwrap_or_else(|| panic!("no record under {key:?} at {path:?}"));
+            assert_eq!(
+                value.as_ref().map(Vec::len),
+                Some(record.value_len() as usize)
+            );
+            let record_len = record.record_len().expect("a length");
+            assert_eq!(stated, record_len, "{key:?} at {path:?}");
+        }
+    }
     // A part of them: from a key to a key, and the record past the end
     // with no value.
     if rows.len() < 4 {
@@ -203,6 +235,9 @@ fn hold<L: Lower>(
     let mut part = rows[first..last].to_vec();
     part.push((rows[last].0.clone(), None));
     assert_eq!(walked(lower, merk, path, span), (part, false));
+    // The row past the end has no value and states no length.
+    let (_, lengths, _) = shown(lower, merk, path, span);
+    assert_eq!(lengths.last(), Some(&0));
     let span = Span {
         from: Some(&rows[last - 1].0),
         to: Some(&rows[first].0),
@@ -244,9 +279,16 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
     // A Merk whose values all lie in value pages of its own, over many
     // pages; a small one; one with values of every place.
     let docs = [b"docs".to_vec()];
-    let documents: Vec<Vec<u8>> = (0..400).map(key).collect();
+    let mut documents: Vec<Vec<u8>> = (0..400).map(key).collect();
     for (at, name) in documents.iter().enumerate() {
         put(&db, &docs, name, item(441, at as u8));
+    }
+    // Among them a value that is longer than a page, and one whose record
+    // of Merk is longer than the two bytes of an entry state: its entry
+    // sends a reader to the record for the length.
+    for (name, len) in [(&b"long"[..], 9_000), (b"longer", 70_000)] {
+        put(&db, &docs, name, item(len, 5));
+        documents.push(name.to_vec());
     }
     let few = [b"few".to_vec()];
     for (at, name) in [b"x", b"y", b"z"].iter().enumerate() {
@@ -283,8 +325,28 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
 
     let mut store = MemStore::new();
     let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
-    let mut lower = Spine::new(&store, fed.flat_root);
+    let counted = Counted::of(&store);
+    let mut lower = Spine::new(&counted, fed.flat_root);
     assert!(lower.reads_one_state());
+    // Two entries of the store's value pages do not state the length of
+    // Merk's record: the value of 70,000 bytes among the documents, and
+    // the one of 4,300,000 in the Merk whose rows are read through the
+    // spine.
+    let mut by_the_record: Vec<Vec<u8>> = (store.numbers())
+        .filter(|page| store.page(*page).unwrap()[0] == PageKind::ValueOwn.code())
+        .flat_map(|page| {
+            let page = ValuePage::from_opened(store.page(page).unwrap()).expect("a value page");
+            let entries: Vec<_> = page
+                .entries()
+                .map(|entry| entry.expect("an entry"))
+                .collect();
+            entries
+        })
+        .filter(|entry| entry.merk_len.get().is_none())
+        .map(|entry| entry.key.to_vec())
+        .collect();
+    by_the_record.sort();
+    assert_eq!(by_the_record, [b"long-b".to_vec(), b"longer".to_vec()]);
 
     let base = lower.base().expect("the root Merk");
     let root_keys: Vec<Vec<u8>> = [&b"a"[..], b"b", b"docs", b"few", b"mixed", b"nil", b"sums"]
@@ -294,7 +356,7 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
     hold(&db, &mut lower, &base, &[], &root_keys);
 
     // Each Merk from the record of its host.
-    let hosted = |lower: &mut Spine<'_, MemStore>, name: &[u8]| {
+    let hosted = |lower: &mut Spine<'_, Counted<'_>>, name: &[u8]| {
         let host = lower.find(&base, &[] as &[Vec<u8>], name).expect("a read");
         let host = host.expect("the host");
         lower
@@ -302,8 +364,36 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
             .expect("the Merk of a host")
     };
     let merk = hosted(&mut lower, b"docs");
+    assert!(merk.rows_from_value_pages());
     hold(&db, &mut lower, &merk, &docs, &documents);
+    // The rows of that Merk come from its value pages: of the spine a
+    // walk asks for the way to its first row and for the way to the one
+    // node whose entry does not state the length, and for no record of
+    // another row.
+    let mut ways = 0;
+    for name in [&documents[0], &b"longer".to_vec()] {
+        let mut by_key = Spine::new(&counted, fed.flat_root);
+        counted.take();
+        by_key.find(&merk, &docs, name).expect("a read by key");
+        ways += counted.take().len();
+    }
+    let mut walk = Spine::new(&counted, fed.flat_root);
+    let whole = Span {
+        from: None,
+        to: None,
+        ascending: true,
+    };
+    let (seen, ended) = walked(&mut walk, &merk, &docs, whole);
+    assert_eq!((seen.len(), ended), (documents.len(), true));
+    let is_spine = |page: &PageNumber| store.page(*page).unwrap()[0] == PageKind::Spine.code();
+    let spine = counted.take().iter().filter(|page| is_spine(page)).count();
+    let all_spine = store.numbers().filter(|page| is_spine(page)).count();
+    assert!(
+        spine <= ways && ways < all_spine / 2,
+        "{spine}, {ways}, {all_spine}"
+    );
     let merk = hosted(&mut lower, b"few");
+    assert!(!merk.rows_from_value_pages());
     hold(
         &db,
         &mut lower,
@@ -312,6 +402,7 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
         &[b"x".to_vec(), b"y".to_vec(), b"z".to_vec()],
     );
     let merk = hosted(&mut lower, b"mixed");
+    assert!(!merk.rows_from_value_pages());
     hold(&db, &mut lower, &merk, &mixed, &of_mixed);
     let merk = hosted(&mut lower, b"nil");
     assert!(lower.root(&merk).expect("a root").is_none());
@@ -377,11 +468,13 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
 }
 
 /// The pages of a store in memory, which notes each page that it is asked
-/// for, and can answer for one page with the image of another.
+/// for, can answer for one page with the image of another, and can say
+/// that it is another state of the table.
 struct Counted<'s> {
     pages: &'s MemStore,
     asked: RefCell<Vec<PageNumber>>,
     shown: Cell<Option<(PageNumber, PageNumber)>>,
+    as_of: Cell<Option<Epoch>>,
 }
 
 impl<'s> Counted<'s> {
@@ -390,7 +483,13 @@ impl<'s> Counted<'s> {
             pages,
             asked: RefCell::default(),
             shown: Cell::default(),
+            as_of: Cell::default(),
         }
+    }
+
+    /// From now on the pages say that they are of the state `epoch`.
+    fn as_of(&self, epoch: Epoch) {
+        self.as_of.set(Some(epoch));
     }
 
     /// From now on the page `of` is answered with the image of `instead`.
@@ -411,7 +510,7 @@ impl Pages for Counted<'_> {
         Self: 'a;
 
     fn epoch(&self) -> Epoch {
-        self.pages.epoch()
+        self.as_of.get().unwrap_or_else(|| self.pages.epoch())
     }
 
     fn page(&self, page: PageNumber) -> Result<&Image, StoreError> {
@@ -434,17 +533,30 @@ impl Pages for Counted<'_> {
 /// One pin a page. A read by key asks the store for a page where its way
 /// leaves the page it is in, and for no page twice; the page of the last
 /// record stays held, so a record of that page is read with no page asked
-/// for; and a walk of the keys of a Merk asks for a page where it enters
-/// it from another page, in either order.
+/// for; and a walk of the keys of a Merk through the spine asks for a
+/// page where it enters it from another page, in either order. A walk of
+/// a Merk whose values all lie in value pages of its own asks for the
+/// spine pages on the way to its first row, and then for the value pages
+/// of its rows, each once.
 #[test]
 fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
     let (_dir, db) = empty();
     put(&db, &[], b"docs", Element::empty_tree());
+    put(&db, &[], b"nearly", Element::empty_tree());
     let docs = [b"docs".to_vec()];
     let names: Vec<Vec<u8>> = (0..600).map(key).collect();
     for (at, name) in names.iter().enumerate() {
         put(&db, &docs, name, item(441, at as u8));
     }
+    // The same values, and one that lies in its record: the rows of this
+    // Merk are read through the spine.
+    let nearly = [b"nearly".to_vec()];
+    let mut others = names.clone();
+    for (at, name) in others.iter().enumerate() {
+        put(&db, &nearly, name, item(441, at as u8));
+    }
+    put(&db, &nearly, b"short", item(20, 1));
+    others.push(b"short".to_vec());
     let mut store = MemStore::new();
     let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
     let counted = Counted::of(&store);
@@ -495,14 +607,20 @@ fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
         "{by_place_in_the_page} and {by_place_elsewhere}"
     );
 
+    // Through the spine: the Merk that holds one value in its record.
+    let host = lower.find(&base, &[] as &[Vec<u8>], b"nearly");
+    let host = host.expect("a read").expect("the host");
+    let through = lower.hosted(&host, 0, &nearly).expect("the Merk of a host");
+    assert!(!through.rows_from_value_pages() && merk.rows_from_value_pages());
+    counted.take();
     for ascending in [true, false] {
         let span = Span {
             from: None,
             to: None,
             ascending,
         };
-        let (seen, ended) = walked(&mut lower, &merk, &docs, span);
-        assert_eq!((seen.len(), ended), (names.len(), true));
+        let (seen, ended) = walked(&mut lower, &through, &nearly, span);
+        assert_eq!((seen.len(), ended), (others.len(), true));
         let asked = counted.take();
         let distinct: BTreeSet<_> = asked.iter().copied().collect();
         // A page is asked for where the walk enters it from another, and
@@ -530,6 +648,409 @@ fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
             "{spine} and {values}"
         );
     }
+
+    // From the value pages: the Merk whose values all lie in pages of its
+    // own. Each walk is made by a lower half that holds no page, and its
+    // spine pages are those of a read of its first key by such a lower
+    // half. A walk backward that comes to the Merk's first value page
+    // reads the spine once more, for the way to the first key: a page
+    // that states no page before it may have one (the value page's V5).
+    let is_spine = |page: &PageNumber| store.page(*page).unwrap()[0] == PageKind::Spine.code();
+    let way_of = |name: &Vec<u8>, held: Option<PageNumber>| {
+        let mut by_key = Spine::new(&counted, fed.flat_root);
+        by_key.find(&merk, &docs, name).expect("a read by key");
+        let way = counted.take();
+        assert!(way.iter().all(is_spine), "{way:?}");
+        // A lower half that holds the first page of the way asks for it no
+        // more.
+        let skip = usize::from(way.first().copied() == held && held.is_some());
+        way[skip..].to_vec()
+    };
+    let pages_of = |from: &Vec<u8>, span: Span<'_>, rows: usize, through: bool| {
+        let mut way = way_of(from, None);
+        if !span.ascending && through {
+            way.extend(way_of(&names[0], way.last().copied()));
+        }
+        let mut walk = Spine::new(&counted, fed.flat_root);
+        let (seen, ended) = walked(&mut walk, &merk, &docs, span);
+        assert_eq!((seen.len(), ended), (rows, through), "{span:?}");
+        let (spine, values): (Vec<_>, Vec<_>) = counted.take().into_iter().partition(is_spine);
+        assert_eq!(spine, way, "{span:?}");
+        let own = |page: &PageNumber| store.page(*page).unwrap()[0] == PageKind::ValueOwn.code();
+        assert!(values.iter().all(own), "{span:?}: {values:?}");
+        let distinct: BTreeSet<_> = values.iter().copied().collect();
+        assert_eq!(values.len(), distinct.len(), "{span:?}: {values:?}");
+        distinct
+    };
+    let last = names.len() - 1;
+    let whole = |ascending| Span {
+        from: None,
+        to: None,
+        ascending,
+    };
+    let forward = pages_of(&names[0], whole(true), names.len(), true);
+    let back = pages_of(&names[last], whole(false), names.len(), true);
+    assert_eq!(forward, back);
+    assert!(forward.len() >= names.len() / 9, "{}", forward.len());
+    // A hundred rows of it and the row past their end: the value pages
+    // that hold them.
+    let most = 101 / (names.len() / forward.len()) + 2;
+    for (from, to, ascending) in [(100, 199, true), (199, 100, false)] {
+        let span = Span {
+            from: Some(&names[from]),
+            to: Some(&names[to]),
+            ascending,
+        };
+        let part = pages_of(&names[from], span, 101, false);
+        assert!(
+            part.len() <= most && part.len() >= 101 / 9,
+            "{}",
+            part.len()
+        );
+        assert!(part.is_subset(&forward));
+    }
+}
+
+/// Writes the value page `page` of a Merk's own again, with `before` as
+/// its hint at the page before.
+fn hinted(store: &mut MemStore, page: PageNumber, before: Option<PageNumber>) {
+    let image: Image = *store.get(page).expect("the page").1;
+    let read = ValuePage::from_opened(&image).expect("a value page");
+    let mut builder = ValueBuilder::own(page, read.next(), before).expect("a builder");
+    for entry in read.entries() {
+        builder
+            .push(&entry.expect("an entry"))
+            .expect("the entry has room");
+    }
+    store.give_up(page).expect("the page leaves the table");
+    assert_eq!(store.number().expect("a number"), page);
+    let place = store.place().expect("a place");
+    let image = builder.finish(place).expect("a page");
+    store
+        .write(page, place, &image)
+        .expect("the page is written");
+}
+
+/// A descending walk of a Merk whose values all lie in value pages of its
+/// own finds the page before a page where the hint at it does not hold
+/// (`v2-value-page.md`, V5): where a page states none; where it names the
+/// page before the page before, as after one split; where it names a page
+/// of the Merk further back or further on, a page of another kind, or a
+/// number that the state has no page of. The rows are those of the grove,
+/// and the spine is read where the hint and the next page of the hinted
+/// page lead nowhere.
+#[test]
+fn a_walk_goes_back_through_value_pages_whose_hints_do_not_hold() {
+    let (_dir, db) = empty();
+    put(&db, &[], b"docs", Element::empty_tree());
+    let docs = [b"docs".to_vec()];
+    let names: Vec<Vec<u8>> = (0..300).map(key).collect();
+    for (at, name) in names.iter().enumerate() {
+        put(&db, &docs, name, item(441, at as u8));
+    }
+    let mut store = MemStore::new();
+    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let rows: Rows = (names.iter())
+        .map(|name| (name.clone(), Some(kept(&db, &docs, name))))
+        .collect();
+    let mut back = rows.clone();
+    back.reverse();
+
+    // The Merk's value pages in the order of its keys, as the builder
+    // linked them: every hint holds.
+    let links = |store: &MemStore, page: PageNumber| {
+        let page = ValuePage::from_opened(store.page(page).unwrap()).expect("a value page");
+        (page.before(), page.next())
+    };
+    let own: Vec<PageNumber> = (store.numbers())
+        .filter(|page| store.page(*page).unwrap()[0] == PageKind::ValueOwn.code())
+        .collect();
+    let first = own.iter().find(|page| links(&store, **page).0.is_none());
+    let mut chain = vec![*first.expect("a first page")];
+    while let Some(next) = links(&store, chain[chain.len() - 1]).1 {
+        assert_eq!(links(&store, next).0, chain.last().copied());
+        chain.push(next);
+    }
+    assert_eq!(chain.len(), own.len());
+    assert!(chain.len() > 31, "{}", chain.len());
+
+    let spine =
+        (store.numbers()).find(|page| store.page(*page).unwrap()[0] == PageKind::Spine.code());
+    let none = store.numbers().map(PageNumber::get).max().expect("a page") + 1_000;
+    let none = PageNumber::new(none).expect("a number");
+    // The page whose hint is changed, the hint, and whether the page
+    // before is then found with no read of the spine.
+    let hints = [
+        (4, None, false),
+        (8, Some(chain[6]), true),
+        (12, Some(chain[9]), false),
+        (16, spine, false),
+        (20, Some(none), false),
+        (24, Some(chain[30]), false),
+    ];
+    for (at, before, _) in hints {
+        hinted(&mut store, chain[at], before);
+    }
+    let through_the_spine = hints.iter().filter(|(_, _, found)| !found).count();
+
+    let counted = Counted::of(&store);
+    let mut lower = Spine::new(&counted, fed.flat_root);
+    let base = lower.base().expect("the root Merk");
+    let host = lower.find(&base, &[] as &[Vec<u8>], b"docs");
+    let host = host.expect("a read").expect("the host");
+    let merk = lower.hosted(&host, 0, &docs).expect("the Merk of a host");
+    assert!(merk.rows_from_value_pages());
+    let whole = |ascending| Span {
+        from: None,
+        to: None,
+        ascending,
+    };
+    let is_spine = |page: &PageNumber| {
+        let image = store.page(*page);
+        image.is_ok_and(|image| image[0] == PageKind::Spine.code())
+    };
+
+    // Forward no hint is read.
+    counted.take();
+    assert_eq!(
+        walked(&mut lower, &merk, &docs, whole(true)),
+        (rows.clone(), true)
+    );
+    let forward = counted.take().iter().filter(|page| is_spine(page)).count();
+    // Backward the spine is read for the way to the last row, and again
+    // for each page whose hint leads nowhere.
+    assert_eq!(
+        walked(&mut lower, &merk, &docs, whole(false)),
+        (back.clone(), true)
+    );
+    let asked = counted.take();
+    let backward = asked.iter().filter(|page| is_spine(page)).count();
+    assert!(
+        backward >= forward.min(1) + through_the_spine,
+        "{backward} spine pages back and {forward} forward"
+    );
+    // The page before the page before was asked for as the hint, and then
+    // as the page of its rows.
+    let twice = asked.iter().filter(|page| **page == chain[6]).count();
+    assert_eq!(twice, 2);
+
+    // A part of the Merk, backward, over every changed hint.
+    let (from, to) = (names.len() - 20, 10);
+    let span = Span {
+        from: Some(&names[from]),
+        to: Some(&names[to]),
+        ascending: false,
+    };
+    let mut part = rows[to..=from].to_vec();
+    part.reverse();
+    part.push((names[to - 1].clone(), None));
+    assert_eq!(walked(&mut lower, &merk, &docs, span), (part, false));
+}
+
+/// The value pages of the one Merk of `store` that has pages of its own,
+/// in the order of its keys, and the keys that each holds.
+fn own_pages(store: &MemStore) -> Vec<(PageNumber, Vec<Vec<u8>>)> {
+    let read = |page: PageNumber| {
+        ValuePage::from_opened(store.page(page).expect("a page")).expect("a value page")
+    };
+    let own: Vec<PageNumber> = (store.numbers())
+        .filter(|page| store.page(*page).unwrap()[0] == PageKind::ValueOwn.code())
+        .collect();
+    let nexts: BTreeSet<PageNumber> = own.iter().filter_map(|page| read(*page).next()).collect();
+    let mut firsts = own.iter().filter(|page| !nexts.contains(page));
+    let (Some(first), None) = (firsts.next(), firsts.next()) else {
+        panic!("the store holds the value pages of more Merks than one");
+    };
+    let mut chain = Vec::new();
+    let mut at = Some(*first);
+    while let Some(page) = at {
+        let of_page = read(page);
+        let keys = (of_page.entries()).map(|entry| entry.expect("an entry").key.to_vec());
+        chain.push((page, keys.collect()));
+        at = of_page.next();
+    }
+    assert_eq!(chain.len(), own.len());
+    chain
+}
+
+/// One pass of a walk: the keys of the rows from `from` on in the order
+/// `ascending`, `most` of them at most, and whether the walk went
+/// through.
+fn pass<L: Lower>(
+    lower: &mut L,
+    keys: &mut L::Keys,
+    from: &[u8],
+    ascending: bool,
+    most: usize,
+) -> Result<(Vec<Vec<u8>>, bool), Stop> {
+    let span = Span {
+        from: Some(from),
+        to: None,
+        ascending,
+    };
+    let mut seen = Vec::new();
+    let through = lower.values(keys, span, &mut |row| {
+        seen.push(row.key.to_vec());
+        Ok(seen.len() < most)
+    })?;
+    Ok((seen, through))
+}
+
+/// A range that is read in passes, each from the last row of the pass
+/// before, goes on in the value pages where that pass ended: the spine is
+/// read for the first pass and for no later one, in both orders; also
+/// where a pass ends on the last row of a value page, and on the last row
+/// of the Merk in its order, behind which nothing is read forward, and
+/// backward the spine alone, which says that no page lies before the
+/// first. The place is dropped, and the pass begins with the read by key,
+/// where the pass begins at another key, where the pages are of another
+/// state, and where the page of the place is another image; it holds
+/// where the lower half let go of that page and is given the same image
+/// again.
+#[test]
+fn a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended() {
+    let (_dir, db) = empty();
+    put(&db, &[], b"docs", Element::empty_tree());
+    let docs = [b"docs".to_vec()];
+    let names: Vec<Vec<u8>> = (0..600).map(key).collect();
+    for (at, name) in names.iter().enumerate() {
+        put(&db, &docs, name, item(441, at as u8));
+    }
+    let mut store = MemStore::new();
+    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let counted = Counted::of(&store);
+    let merk = {
+        let mut lower = Spine::new(&counted, fed.flat_root);
+        let base = lower.base().expect("the root Merk");
+        let host = lower.find(&base, &[] as &[Vec<u8>], b"docs");
+        let host = host.expect("a read").expect("the host");
+        lower.hosted(&host, 0, &docs).expect("the Merk of a host")
+    };
+    assert!(merk.rows_from_value_pages());
+    let spine_asked = || {
+        let asked = counted.take();
+        let spine = |page: &&PageNumber| {
+            let image = store.page(**page);
+            image.is_ok_and(|image| image[0] == PageKind::Spine.code())
+        };
+        asked.iter().filter(spine).count()
+    };
+    // The rows from the row at `at` on, `rows` of them at most.
+    let rows_from = |at: usize, ascending: bool, rows: usize| -> Vec<Vec<u8>> {
+        (0..rows)
+            .filter_map(|step| match ascending {
+                true => names.get(at + step),
+                false => at.checked_sub(step).map(|at| &names[at]),
+            })
+            .cloned()
+            .collect()
+    };
+
+    // Passes of 8, 32 and 128 rows, as a range reads them.
+    for ascending in [true, false] {
+        let mut lower = Spine::new(&counted, fed.flat_root);
+        let mut keys = lower.keys(Some(&merk), &docs).expect("a walk begins");
+        let mut at = if ascending { 100 } else { 400 };
+        for (number, most) in [8, 32, 128].into_iter().enumerate() {
+            counted.take();
+            // The pass shows the row it begins at, and `most` behind it.
+            let read = pass(&mut lower, &mut keys, &names[at], ascending, most + 1);
+            let expected = (rows_from(at, ascending, most + 1), false);
+            assert_eq!(read.expect("a pass"), expected, "pass {number}");
+            let spine = spine_asked();
+            assert_eq!(
+                spine == 0,
+                number > 0,
+                "pass {number}, ascending: {ascending}: {spine} spine pages"
+            );
+            at = if ascending { at + most } else { at - most };
+        }
+    }
+
+    // A pass that ends on the last row of a value page in its order, and
+    // on the last row of the Merk.
+    let chain = own_pages(&store);
+    let middle = &chain[chain.len() / 2].1;
+    let index_of = |name: &Vec<u8>| names.binary_search(name).expect("a key of the Merk");
+    let ends = [
+        (index_of(middle.last().expect("an entry")), true),
+        (index_of(middle.first().expect("an entry")), false),
+        (names.len() - 1, true),
+        (0, false),
+    ];
+    for (end, ascending) in ends {
+        let mut lower = Spine::new(&counted, fed.flat_root);
+        let mut keys = lower.keys(Some(&merk), &docs).expect("a walk begins");
+        let begin = if ascending { end - 5 } else { end + 5 };
+        let read = pass(&mut lower, &mut keys, &names[begin], ascending, 6);
+        let (seen, through) = read.expect("a pass");
+        assert_eq!((seen.last(), through), (Some(&names[end]), false));
+        counted.take();
+        let read = pass(&mut lower, &mut keys, &names[end], ascending, 4);
+        let behind = rows_from(end, ascending, 4);
+        let ended = behind.len() < 4;
+        assert_eq!(ended, end == 0 || end == names.len() - 1);
+        assert_eq!(read.expect("a pass"), (behind, ended), "{end}, {ascending}");
+        // Behind the last row of the Merk nothing is read. Before its
+        // first row the spine says that no page lies before the first.
+        let spine = spine_asked();
+        assert_eq!(
+            spine > 0,
+            end == 0,
+            "{end}, {ascending}: {spine} spine pages"
+        );
+    }
+
+    // The place is dropped where the pass begins at another key than the
+    // pass before ended at.
+    let mut lower = Spine::new(&counted, fed.flat_root);
+    let mut keys = lower.keys(Some(&merk), &docs).expect("a walk begins");
+    pass(&mut lower, &mut keys, &names[100], true, 9).expect("a pass");
+    counted.take();
+    let read = pass(&mut lower, &mut keys, &names[300], true, 9);
+    assert_eq!(read.expect("a pass"), (rows_from(300, true, 9), false));
+    assert!(spine_asked() > 0);
+    // It holds where the lower half let go of the value page, for the
+    // value of another node, and is given the same image again: the pass
+    // asks for that page and for no page of the spine.
+    let other = lower.find(&merk, &docs, &names[500]).expect("a read");
+    lower
+        .value(&merk, &other.expect("the record"))
+        .expect("a value");
+    counted.take();
+    let read = pass(&mut lower, &mut keys, &names[308], true, 9);
+    assert_eq!(read.expect("a pass"), (rows_from(308, true, 9), false));
+    assert_eq!(spine_asked(), 0);
+    // It is dropped where the pages are of another state of the table.
+    let later = counted.epoch().next().expect("an epoch");
+    counted.as_of(later);
+    let read = pass(&mut lower, &mut keys, &names[316], true, 9);
+    assert_eq!(read.expect("a pass"), (rows_from(316, true, 9), false));
+    assert!(spine_asked() > 0);
+    // And where the page of the place is another image: the store
+    // answers for it with another value page of the Merk, once the lower
+    // half let go of it. The pass begins with the read by key, which
+    // comes to the page that the record names and finds no value of the
+    // node in it, as a walk that is begun anew does.
+    let holds = |name: &Vec<u8>| {
+        let page = chain.iter().find(|(_, keys)| keys.contains(name));
+        page.expect("a page of the key").0
+    };
+    let (place, another) = (holds(&names[324]), holds(&names[40]));
+    assert_ne!(place, another);
+    let other = lower.find(&merk, &docs, &names[500]).expect("a read");
+    lower
+        .value(&merk, &other.expect("the record"))
+        .expect("a value");
+    counted.show(place, another);
+    counted.take();
+    let read = pass(&mut lower, &mut keys, &names[324], true, 9);
+    assert!(matches!(read, Err(Stop::Failed(_))), "{read:?}");
+    assert!(spine_asked() > 0);
+    let mut anew = Spine::new(&counted, fed.flat_root);
+    let mut keys = anew.keys(Some(&merk), &docs).expect("a walk begins");
+    let read = pass(&mut anew, &mut keys, &names[324], true, 9);
+    assert!(matches!(read, Err(Stop::Failed(_))), "{read:?}");
 }
 
 /// A grove with nothing in it has a root Merk with no node, which is
@@ -612,6 +1133,200 @@ fn a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read() {
     let record = record.expect("the record");
     let read = lower.value(&merk, &record);
     assert!(matches!(read, Err(Stop::Failed(_))), "{read:?}");
+}
+
+/// Writes the value page `page` of `store` again with the entry under
+/// `key` put under `renamed`, and answers the length of Merk's record
+/// that the entry states.
+fn put_under(store: &mut MemStore, page: PageNumber, key: &[u8], renamed: &[u8]) -> Option<u64> {
+    let image: Image = *store.get(page).expect("the page").1;
+    let read = ValuePage::from_opened(&image).expect("a value page");
+    let mut builder = ValueBuilder::own(page, read.next(), read.before()).expect("a builder");
+    let mut stated = None;
+    for entry in read.entries() {
+        let mut entry = entry.expect("an entry");
+        if entry.key == key {
+            stated = entry.merk_len.get();
+            entry.key = renamed;
+        }
+        builder.push(&entry).expect("the entry has room");
+    }
+    store.give_up(page).expect("the page leaves the table");
+    assert_eq!(store.number().expect("a number"), page);
+    let place = store.place().expect("a place");
+    let image = builder.finish(place).expect("a page");
+    store
+        .write(page, place, &image)
+        .expect("the page is written");
+    stated
+}
+
+/// Writes the spine page `page` of `store` again with the record under
+/// `host` saying of the Merk it hosts that all its values lie in value
+/// pages of its own.
+fn said_to_keep_pages_of_its_own(store: &mut MemStore, page: PageNumber, host: &[u8]) {
+    let image: Image = *store.get(page).expect("the page").1;
+    let read = SpinePage::from_opened(&image).expect("a spine page");
+    let mut builder = SpineBuilder::new(page);
+    let mut said = false;
+    for node in read.nodes() {
+        let (slot, mut node) = node.expect("a node");
+        let merks;
+        if node.key == host {
+            let Hosting::Merks(hosted) = node.hosting else {
+                panic!("the node hosts no Merk");
+            };
+            let mut merk = hosted.get(0).expect("a Merk");
+            assert!(!merk.own_value_pages);
+            merk.own_value_pages = true;
+            merks = [merk];
+            node.hosting = Hosting::Merks(HostedMerks::new(&merks).expect("one Merk"));
+            said = true;
+        }
+        builder.push(slot, &node).expect("the node has room");
+    }
+    assert!(said, "no record under the host's key");
+    store.give_up(page).expect("the page leaves the table");
+    assert_eq!(store.number().expect("a number"), page);
+    let place = store.place().expect("a place");
+    let image = builder.finish(place).expect("a page");
+    store
+        .write(page, place, &image)
+        .expect("the page is written");
+}
+
+/// What a walk of the whole Merk under `name` in the root Merk answers,
+/// in one order: how many rows it showed and whether it ended by itself.
+/// The Merk is one whose rows are read from its value pages.
+fn all_rows(
+    pages: &Counted<'_>,
+    flat_root: Option<PageNumber>,
+    name: &[u8],
+    ascending: bool,
+) -> Result<(usize, bool), Stop> {
+    let path = [name.to_vec()];
+    let mut lower = Spine::new(pages, flat_root);
+    let base = lower.base().expect("the root Merk");
+    let host = lower.find(&base, &[] as &[Vec<u8>], name);
+    let host = host.expect("a read").expect("the host");
+    let merk = lower.hosted(&host, 0, &path).expect("the Merk of a host");
+    assert!(merk.rows_from_value_pages());
+    let mut keys = lower.keys(Some(&merk), &path).expect("a walk begins");
+    let span = Span {
+        from: None,
+        to: None,
+        ascending,
+    };
+    let mut rows = 0;
+    let ended = lower.values(&mut keys, span, &mut |_| {
+        rows += 1;
+        Ok(true)
+    });
+    ended.map(|ended| (rows, ended))
+}
+
+/// Holds that `read` failed with an error that says `words`.
+fn failed_with(read: Result<(usize, bool), Stop>, words: &str) {
+    match read {
+        Err(Stop::Failed(error)) => assert!(error.to_string().contains(words), "{error}"),
+        other => panic!("the walk did not fail: {other:?}"),
+    }
+}
+
+/// A walk from the value pages shows no row and ends by itself where its
+/// span holds no node of the Merk. It fails the read, and is not passed
+/// on, at what the value pages of a Merk whose values all lie in pages of
+/// its own cannot hold: a page that the walk comes to whose first key
+/// does not lie behind the last key of the page it left; an entry that
+/// states no length under a key that the Merk has no node of; and, where
+/// the record of a host says so of a Merk that is none such, a value that
+/// lies in its record and a value in a shared page.
+#[test]
+fn a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold() {
+    let (_dir, db) = empty();
+    put(&db, &[], b"docs", Element::empty_tree());
+    put(&db, &[], b"mixed", Element::empty_tree());
+    let docs = [b"docs".to_vec()];
+    let mixed = [b"mixed".to_vec()];
+    for at in 0..80 {
+        put(&db, &docs, &key(at), item(441, at as u8));
+    }
+    put(&db, &docs, b"longest", item(70_000, 3));
+    // A Merk of three nodes: the value of the first lies in its record,
+    // those of the others in a shared page.
+    put(&db, &mixed, b"a", item(40, 1));
+    put(&db, &mixed, b"b", item(441, 2));
+    put(&db, &mixed, b"c", item(441, 3));
+    let mut store = MemStore::new();
+    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let chain = own_pages(&store);
+    assert!(chain.len() > 3, "{} value pages", chain.len());
+
+    let counted = Counted::of(&store);
+    for ascending in [true, false] {
+        let read = all_rows(&counted, fed.flat_root, b"docs", ascending);
+        assert_eq!(read.expect("a walk"), (81, true));
+    }
+    // A span with no node of the Merk: behind its last key forward, and
+    // before its first key backward.
+    {
+        let mut lower = Spine::new(&counted, fed.flat_root);
+        let base = lower.base().expect("the root Merk");
+        let host = lower.find(&base, &[] as &[Vec<u8>], b"docs");
+        let host = host.expect("a read").expect("the host");
+        let merk = lower.hosted(&host, 0, &docs).expect("the Merk of a host");
+        let mut keys = lower.keys(Some(&merk), &docs).expect("a walk begins");
+        for (from, ascending) in [(&b"zzz"[..], true), (&b"a"[..], false)] {
+            let none = pass(&mut lower, &mut keys, from, ascending, 8).expect("a pass");
+            assert_eq!(
+                none,
+                (Vec::new(), true),
+                "from {from:?}, ascending {ascending}"
+            );
+        }
+    }
+
+    // The third page of the Merk is answered with the image of the first:
+    // the walk comes to it from the second, whose keys lie behind its own.
+    counted.show(chain[2].0, chain[0].0);
+    let read = all_rows(&counted, fed.flat_root, b"docs", true);
+    failed_with(read, "not in the order of its keys");
+    drop(counted);
+
+    // The entry of the longest value states no length, so the walk asks
+    // the Merk for the node under its key: it is put under a key that the
+    // Merk has no node of.
+    let (of_longest, _) = (chain.iter())
+        .find(|(_, keys)| keys.iter().any(|key| key == b"longest"))
+        .expect("the page of the longest value");
+    assert_eq!(
+        put_under(&mut store, *of_longest, b"longest", b"longest!"),
+        None
+    );
+    let counted = Counted::of(&store);
+    let read = all_rows(&counted, fed.flat_root, b"docs", true);
+    failed_with(read, "a key that its Merk has no node of");
+    drop(counted);
+
+    // The record that hosts the Merk of three nodes is made to say that
+    // all its values lie in value pages of its own. Forward the walk
+    // begins at the value in its record, backward at one in the shared
+    // page.
+    let of_host = (store.numbers())
+        .filter(|page| store.page(*page).expect("a page")[0] == PageKind::Spine.code())
+        .find(|page| {
+            let image = store.page(*page).expect("a page");
+            let page = SpinePage::from_opened(image).expect("a spine page");
+            let mut nodes = page.nodes();
+            nodes.any(|node| node.expect("a node").1.key == b"mixed")
+        })
+        .expect("the page of the host's record");
+    said_to_keep_pages_of_its_own(&mut store, of_host, b"mixed");
+    let counted = Counted::of(&store);
+    let read = all_rows(&counted, fed.flat_root, b"mixed", true);
+    failed_with(read, "a value lies in its record");
+    let read = all_rows(&counted, fed.flat_root, b"mixed", false);
+    failed_with(read, "lies in a shared page");
 }
 
 /// Writes a record into the data records of the namespace under `path`,
@@ -1202,6 +1917,120 @@ fn alike<T: PartialEq + Debug>(db: &OnLignin, epoch: &EpochView, what: &str, rea
         on_the_epoch, through_merk,
         "{what}, through the reader on the pages of the new store"
     );
+}
+
+/// A range over a Merk whose values all lie in value pages of its own is
+/// answered and charged from the pages of the new store as through Merk,
+/// on every grove version: the whole Merk in each order, as stored, with
+/// references followed and with its proof, and parts of it under limits
+/// and offsets. Its rows are read from the entries of the value pages;
+/// among them are values under keys of one byte and of 127, 128 and 255,
+/// a value that is longer than a page, one of 60,000 bytes whose entry
+/// states the length of Merk's record, and one whose entry does not.
+#[test]
+fn a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk() {
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().expect("a directory"));
+        let rocks =
+            GroveDb::<RocksDbEngine>::open_with_engine(dirs[0].path()).expect("a grove on RocksDB");
+        let lignin = OnLignin::open_with_engine(dirs[1].path()).expect("a grove on LigninDB");
+        let both = |path: &[&[u8]], key: &[u8], element: Element| {
+            let taken = rocks.insert(path, key, element.clone(), None, None, v);
+            taken.unwrap().expect("the element is put on RocksDB");
+            let taken = lignin.insert(path, key, element, None, None, v);
+            taken.unwrap().expect("the element is put on LigninDB");
+        };
+        both(&[], b"docs", Element::empty_tree());
+        let mut names: Vec<Vec<u8>> = (0..60).map(key).collect();
+        for (at, name) in names.iter().enumerate() {
+            both(&[b"docs"], name, item(200 + 5 * at, at as u8));
+        }
+        let others: [(Vec<u8>, usize); 7] = [
+            (vec![b'a'], 150),
+            (vec![b'k'; 127], 300),
+            (vec![b'k'; 128], 300),
+            (vec![b'z'; 255], 129),
+            (b"long".to_vec(), 9_000),
+            (b"longer".to_vec(), 60_000),
+            (b"longest".to_vec(), 70_000),
+        ];
+        for (name, len) in others {
+            both(&[b"docs"], &name, item(len, 3));
+            names.push(name);
+        }
+        names.sort();
+        assert_eq!(root_of(&lignin, v), root_of(&rocks, v));
+        let (store, view) = store_of(&rocks, v, dirs[2].path(), number % 2 == 0);
+        drop(rocks);
+
+        // The store keeps what the test is of: the rows of the Merk come
+        // from its value pages, and one of its entries does not state the
+        // length.
+        let docs = vec![b"docs".to_vec()];
+        let probe = store.view();
+        let mut lower = Spine::new(&probe, view.table().head().flat_root);
+        let base = lower.base().expect("the root Merk");
+        let host = lower.find(&base, &[] as &[Vec<u8>], b"docs");
+        let host = host.expect("a read").expect("the host");
+        let merk = lower.hosted(&host, 0, &docs).expect("the Merk of a host");
+        assert!(merk.rows_from_value_pages());
+        drop(lower);
+        let by_the_record = (probe.numbers())
+            .filter_map(|page| probe.page(page).ok())
+            .filter(|pin| pin[0] == PageKind::ValueOwn.code())
+            .flat_map(|pin| {
+                let page = ValuePage::from_opened(&pin).expect("a value page");
+                let entries: Vec<_> = (page.entries())
+                    .map(|entry| entry.expect("an entry"))
+                    .map(|entry| (entry.key.to_vec(), entry.merk_len.get()))
+                    .collect();
+                entries
+            })
+            .filter(|(_, stated)| stated.is_none())
+            .map(|(key, _)| key);
+        assert_eq!(by_the_record.collect::<Vec<_>>(), [b"longest".to_vec()]);
+        drop(probe);
+
+        let engine = lignin.engine();
+        let epoch = EpochView::new(view, engine.database().version());
+        let before = engine.reader_counts();
+        let trios = QueryResultType::QueryPathKeyElementTrioResultType;
+        for ascending in [true, false] {
+            let what = format!("the documents, ascending: {ascending}");
+            alike(&lignin, &epoch, &what, || {
+                rows_and_proof(&lignin, &docs, ascending, v)
+            });
+            let parts = [
+                (QueryItem::RangeFrom(key(30)..), Some(10), None),
+                (QueryItem::RangeAfter(key(57)..), None, Some(2)),
+                (QueryItem::Range(b"k".to_vec()..b"lz".to_vec()), None, None),
+                (
+                    QueryItem::RangeInclusive(key(3)..=b"longest".to_vec()),
+                    Some(70),
+                    Some(1),
+                ),
+                (QueryItem::RangeTo(..b"longer".to_vec()), Some(5), Some(58)),
+            ];
+            for (item, limit, offset) in parts {
+                let what =
+                    format!("{item:?} with {limit:?} and {offset:?}, ascending: {ascending}");
+                let query = Query::new_single_query_item_with_direction(item, ascending);
+                let query = PathQuery::new(docs.clone(), SizedQuery::new(query, limit, offset));
+                alike(&lignin, &epoch, &what, || {
+                    seen(lignin.query_raw(&query, true, true, true, trios, None, v))
+                });
+            }
+        }
+        let counts = since(engine, &before);
+        println!(
+            "grove version {}: the reader answered {} reads and passed on {}: {:?}",
+            number + 1,
+            counts.served,
+            counts.passed_on(),
+            counts.passed,
+        );
+        assert!(counts.served > 0 && counts.passed_on() == 0, "{counts:?}");
+    }
 }
 
 /// A read of an element of every kind, and through it, on every grove
