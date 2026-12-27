@@ -45,13 +45,13 @@ the punching of holes are not in it yet.
 | `Store::open` | The recovery: the base, the records of the journal behind it, the groups of the log above the covered commit. It writes the files that the session appends to. |
 | `Store::view`, `View`, `Pages` | The newest state, to read; a view that is held reads its own images. |
 | `View::for_background`, `Background` | The same state for the background to read through: a type of its own, so that a reader's path has no branch for it. |
-| `Store::commit` | Appends the one whole group of the next commit, and adopts the pages of a load. Makes nothing durable. |
+| `Store::commit` | Appends the one whole group of the next commit, and adopts the pages of a load. Makes nothing durable. Where its group fills the file of the log and a file is ready, it turns the log, by one more append. |
 | `Store::sync_log` | Makes every commit durable that has happened. |
 | `Store::load`, `LoadSession`, `Loaded` | Numbers and places for pages that a commit adopts; `finish` makes their images durable. |
 | `Store::write_back`, `WriteSession::carry_out`, `Made::hand_over` | Numbers and places for a write-back; the write-back as one call, in the order of W7; its publication. |
 | `Store::base` | Writes the table as its last record left it, with its free map, and replaces the manifest. |
-| `Store::cut_log` | Turns the log to another file and names no file of it that a durable record covers. Whoever makes the write-backs calls it behind each. |
-| `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), and what the pool counted. |
+| `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
+| `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), and what the pool counted. |
 | `Store::verify` | The store's check of itself: the base is read again and its free map held to what its table and its own pages leave free, and every page of the newest state is read at its place and held to its number. |
 
 ## 3. The rules, with their code and their tests
@@ -106,12 +106,14 @@ exists only once the record is durable.
 
 | Rule | What it says | Tests |
 | --- | --- | --- |
-| L1 | One group is one append to the one file that takes groups, with no sync and no turn. | `groups_are_appended_made_durable_and_read_back`, `a_group_is_the_one_whole_group_of_the_commit_after_the_last`; `write`: `a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for` |
+| L1 | One group is one append to the one file that takes groups, with no sync. The only other call of the file layer that the append of a group can bring is the one append of a turn. | `groups_are_appended_made_durable_and_read_back`, `a_group_is_the_one_whole_group_of_the_commit_after_the_last`; `write`: `a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for`, `a_full_file_goes_on_taking_groups_while_no_file_is_ready` |
 | L2 | A session appends to files it made. | `write`: `a_commit_is_in_the_log_and_an_open_finds_it`, `what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_durable_then`, `a_crash_at_any_moment_of_an_open_leaves_what_the_next_open_takes` |
-| L3 | A file takes groups only once a durable manifest names it, and the log takes none while it turns. | `the_log_turns_to_another_file_and_drops_what_is_covered`, `a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id`; `write`: `a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads`, `a_commit_that_comes_while_the_log_turns_takes_nothing_and_none_is_lost`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before` |
+| L3 | A file takes groups only once a durable manifest names it, and a turn to it is one append. The file is made beforehand and named, open, with its header alone; the turn appends its start record, with no sync and no manifest. The log turns behind the group that fills its file, and before a group where its file takes none any more, each time where a file is ready; with none ready it goes on in the file it has. | `the_log_turns_to_another_file_and_drops_what_is_covered`, `with_no_file_ready_the_log_does_not_turn_and_says_so`, `a_turn_whose_append_fails_leaves_no_file_ready`, `a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id`; `write`: `a_file_that_the_log_turns_to_is_named_by_a_durable_manifest_first`, `a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads`, `a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is`, `a_full_file_goes_on_taking_groups_while_no_file_is_ready`, `a_turn_whose_append_is_refused_leaves_the_commit_and_the_log_as_they_are`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before`; the campaign: `ready-named` |
 | L4 | A group whose append failed is not in the log and never will be; one that the file layer failed and left whole is in it; either way the file takes no group behind it. | `a_group_whose_append_failed_is_not_in_the_log_and_never_will_be`, `an_append_that_cannot_be_settled_ends_the_log`; `write`: `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_commit_whose_append_cannot_be_settled_ends_the_session`, `a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held` |
 | L5 | A sync that failed cannot be made good: the log makes nothing durable any more in the session. | `a_sync_that_failed_ends_the_log`; `write`: `a_sync_of_the_log_that_failed_ends_the_session_for_every_write` |
 | L6 | A log ends at the first group that is not whole; what whole frames hold and cannot be read is no end. | `every_state_a_crash_leaves_reads_as_the_first_groups_and_all_that_were_durable`, `every_state_a_crash_can_leave_of_long_sessions`, `a_torn_end_is_the_end_of_the_log_and_a_fault_in_whole_frames_is_none`, `a_record_of_a_kind_that_is_not_given_refuses_the_store_and_is_no_end`; `write`: `a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut`; the campaign: `known-kinds` |
+| L7 | A sync of the log covers the files that the log turned from before the file that takes groups. A manifest names such a file closed only once it is durable to its end, and names a file to turn to only where every file before the one that takes groups is closed: at most two files of the log are open, the last two. | `the_log_turns_to_another_file_and_drops_what_is_covered`, `every_state_a_crash_can_leave_of_long_sessions`, `the_lack_of_each_rule_of_the_turn_fails_a_long_session`, `a_file_with_no_whole_start_record_holds_nothing_where_the_manifest_names_its_header_alone` (three files named open are refused); `write`: `a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable`, `a_base_between_a_turn_and_a_sync_leaves_a_log_that_reads`, `a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost`; the campaign: `before-first`, `closed-once-durable` |
+| L8 | An open follows a start record only where it goes on. A file that the manifest names open with its header alone, and whose first record is cut or does not hold its checksum, holds nothing, whether the file before it is open or closed: the log ends in the file before it. Such a file is the last that a manifest names. A first record that is whole and is no start record is refused, and so is a start record that is not whole where the manifest says that more of the file is durable. A start record that is whole and does not say the end of the file before it ends the log in that file where it is open: its end was lost, or the turn was given up and the log went on in it. Behind a closed file it is damage. | `every_state_a_crash_can_leave_of_long_sessions`, `the_lack_of_each_rule_of_the_turn_fails_a_long_session`, `a_file_with_no_whole_start_record_holds_nothing_where_the_manifest_names_its_header_alone`, `a_turn_whose_append_fails_leaves_no_file_ready`, `a_start_record_of_a_turn_that_was_given_up_ends_the_log_in_the_file_before`, `a_start_record_that_differs_in_the_commit_or_in_the_address_alone_does_not_go_on`, `a_log_whose_files_are_not_what_the_manifest_names_is_refused`; `write`: `a_base_between_a_turn_and_a_sync_leaves_a_log_that_reads`, `a_turn_whose_append_is_refused_leaves_the_commit_and_the_log_as_they_are`; the campaign: `start-goes-on` |
 
 ### 3.5 The journal (`journal`)
 
@@ -150,14 +152,15 @@ that finds it.
 | W3 | A commit adopts exactly the pages of the load it is given. | `a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them`, `a_group_adopts_what_its_load_wrote_and_nothing_else` |
 | W4 | The images of a load are durable before a commit can adopt them, in page files that a durable manifest names. | `a_page_file_that_a_load_fills_is_named_before_its_pages_are_adopted`, `the_end_of_a_load_that_finds_the_turn_taken_names_no_page_file_and_takes_nothing`, `a_load_writes_what_it_was_given_once_and_no_page_of_the_flat_tree`; the campaign: `load-first`, `pages-sync` |
 | W5 | A sync that failed ends the session for every write; reads go on. | `a_sync_of_the_log_that_failed_ends_the_session_for_every_write`, `a_sync_of_a_page_file_that_failed_ends_the_session` |
-| W6 | No lock is held over a sync. | `no_lock_of_the_store_is_held_over_a_sync_of_the_log`, `no_lock_that_a_commit_or_a_reader_takes_is_held_over_the_syncs_of_a_write_back_and_of_a_base`, `a_commit_that_comes_while_the_log_turns_takes_nothing_and_none_is_lost`, `a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held` |
+| W6 | Neither the lock over what the store knows of itself nor the log's lock is held over a sync. What is held over a sync is a turn: that of the log's syncs, which go one at a time, so that a second waits for the first; and that of whoever replaces the manifest or records a write-back, which is only ever tried, and whose holder alone takes the journal's lock. | `no_lock_of_the_store_is_held_over_a_sync_of_the_log`, `no_lock_that_a_commit_or_a_reader_takes_is_held_over_the_syncs_of_a_write_back_and_of_a_base`, `a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost`, `a_commit_whose_append_was_taken_back_is_settled_with_no_lock_of_the_log_held` |
 | W7 | A write-back is made in one order: the log durable up to its commit, the images written, their page files durable and named, the record appended, the journal durable. | `a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it`, `a_write_back_covers_no_commit_that_has_not_happened_and_one_at_a_time_waits`, `a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are_durable`; the campaign: `log-first`, `pages-first`, `file-named-first`, `journal-sync` |
 | W8 | A write-back whose images or record could not be written is not made, and is made again. | `a_write_back_that_could_not_be_written_is_not_made_and_is_made_again`, `a_record_whose_append_failed_waits_for_the_file_that_a_base_begins`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
 | W9 | The hand-over publishes the write-back's epoch. | `a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it`; `ledger`: `a_replaced_place_is_free_after_the_hand_over_where_no_state_is_held` |
 | W10 | A base is the table as its last record left it, with a free map made from that table and its own pages; its pages are durable before its manifest; the base before stays whole until then. | `a_base_is_the_table_as_its_last_record_left_it`, `a_base_that_was_not_installed_leaves_the_one_before_in_force`, `a_crash_at_any_moment_of_bases_leaves_the_state_of_the_records_that_are_durable`; `base`: `a_table_page_that_did_not_change_stays_where_it_lies`, `a_place_that_is_held_above_the_last_taken_one_is_no_place_of_the_base`; the campaign: `base-as-recorded`, `clean-free-map`, `base-pages-first`, `base-kept`, `journal-cut` |
-| W11 | The log is cut up to what a durable record covers. | `the_log_is_cut_up_to_what_a_durable_record_covers`, `a_file_of_the_log_that_no_record_covers_is_kept`, `a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable`; `log`: `the_log_turns_to_another_file_and_drops_what_is_covered`; the campaign: `log-cut` |
+| W11 | The log is cut up to what a durable record covers, and has a file to turn to: a cut goes on, four rounds at most, until the log takes groups and a durable manifest names the file that it turns to next, also where a commit turned the log under it. `Ok` says that it ended so; where commits took each file as fast as it was made, it answers `Error::NotReady` and is made again. | `the_log_is_cut_up_to_what_a_durable_record_covers`, `a_cut_that_a_commit_turns_the_log_under_ends_with_a_file_to_turn_to`, `a_file_of_the_log_that_no_record_covers_is_kept`, `a_crash_at_any_moment_of_cuts_of_the_log_loses_no_commit_that_was_durable`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before`; `log`: `the_log_turns_to_another_file_and_drops_what_is_covered`; the campaign: `log-cut`, `ready-named` |
 | W12 | Several writes of a write-back are in flight at once, four where the options do not say; the first that is refused is the answer, and no run is taken up after it. | `the_writes_of_a_write_back_are_in_flight_together_up_to_the_limit`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
-| W13 | A replacement of the manifest that did not end is settled, and ends no session; until then nothing is written that only one of the two manifests would bring back, and every call that replaces the manifest settles it first. | `a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended`, `a_turn_of_the_log_settles_a_doubt_first_and_turns_only_where_the_log_asks`, `page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends`, `a_call_that_comes_while_a_doubt_is_settled_takes_nothing`, `a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_the_session`, `a_doubt_whose_manifest_is_neither_of_the_two_ends_the_session`, `a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads`; `files`: `a_manifest_is_replaced_whole`, `a_replacement_that_fails_says_how_far_it_got`; the campaign: `manifest-sync`, `dir-sync` |
+| W13 | A replacement of the manifest that did not end is settled, and ends no session; until then nothing is written that only one of the two manifests would bring back, and every call that replaces the manifest settles it first. | `a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended`, `page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends`, `a_call_that_comes_while_a_doubt_is_settled_takes_nothing`, `a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_the_session`, `a_doubt_whose_manifest_is_neither_of_the_two_ends_the_session`, `a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads`; `files`: `a_manifest_is_replaced_whole`, `a_replacement_that_fails_says_how_far_it_got`; the campaign: `manifest-sync`, `dir-sync` |
+| W14 | No commit waits for a turn. A commit turns the log itself, by the one append and with a file that is ready: behind its group where that fills the file, and before it where the file takes no group any more. With no file ready, a file that is full goes on taking groups past its size. Where the file takes none any more and no file is ready, the commit is refused by an error of its own, `Error::NoFileReady`, and is counted; it has changed nothing, and it is taken behind the next cut, in the same session. | `a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is`, `a_full_file_goes_on_taking_groups_while_no_file_is_ready`, `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost`, `a_turn_is_counted_where_the_commit_behind_it_fails`, `a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads` |
 | F1 | The last page number of every directory range of 1,042,441 numbers is the store's own. | `ledger`: `a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_back`; `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it` |
 | F2 | Every directory range below the one with the highest page has a filler, and no other has one. | `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it`, `a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it`, `a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_a_page`, `a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them`; `base`: `a_table_with_a_gap_of_a_whole_directory_page_is_not_laid_out` |
 
@@ -165,8 +168,8 @@ that finds it.
 
 A commit appends its group and syncs nothing. `Store::sync_log` makes
 every commit durable that has happened, and so does everything that has
-to: a write-back for the commits it covers, a turn of the log for the
-file it closes.
+to: a write-back for the commits it covers, a cut of the log for the
+files it names closed.
 
 A write-back is one call, `WriteSession::carry_out`, in this order (W7):
 
@@ -193,14 +196,60 @@ it has moved; once it is, the journal's file before it is removed, the
 files of the log that a record covers are named no more, and the pages
 that only the base before named are free.
 
-The log is cut by `Store::cut_log` (W11). It turns the log to another
-file once the one that takes groups holds `Options::log_file_bytes`, and
-names no file whose every commit a durable record covers, the record of a
-write-back that waits for its hand-over included. One replacement of the
-manifest does both. While the log turns it takes no group, so that the
-file it closes ends where the manifest of the turn says: a commit that
-comes then is answered as not ready, with nothing taken. The journal is
-cut by the base only.
+The log turns to a file that was made for it beforehand (L3). That file
+holds its header alone, is durable with its name, and is named, open, by
+a durable manifest before the log can turn to it. The turn is then one
+append, of the file's start record, which says where the file before it
+ends and which commit it comes after: no sync, and no manifest. The
+commit whose group fills the file (`Options::log_file_bytes`) makes that
+append behind its group, and a commit that finds a file which takes no
+group, since an append to it failed, makes it before its group (W14).
+With no file ready, a file that is full goes on taking groups past its
+size: no commit is refused or waits for that. A commit that finds a file
+which takes no group and no file ready is answered `Error::NoFileReady`.
+It has changed nothing, and it is taken behind the next cut.
+
+The log is cut by `Store::cut_log` (W11), which also makes that file
+where none is ready. A cut that finds a file ready, no turn due, no file
+covered and no replacement of the manifest in doubt makes no call of the
+file layer. Any other makes the log durable, turns it where a turn is
+due and a file is ready, makes the file to turn to next where none is,
+and, where it made a file or a file is covered, replaces the manifest
+once: with that file, with every file that the log turned from named
+closed where it is durable to its end, and without the files whose every
+commit a durable record covers, the record of a write-back that waits
+for its hand-over included. It goes on until the log takes groups and
+has a file to turn to. An open leaves none, so the
+first cut of a session that finds a turn due replaces the manifest
+twice where no commit turns the log meanwhile: once to name the file,
+and once behind the turn to it, with the next. A commit goes on through
+all of it (section 8); one that turns the log while the cut is under way takes the
+file that was ready, and the cut makes another in a round more, with a
+manifest more. A cut makes four rounds at most. Where it answers `Ok`,
+the log takes groups and has a file to turn to. Where commits took each
+file as fast as it was made, it answers `Error::NotReady`, with the log
+taking groups and no file ready, and is made again. The journal is cut
+by the base only.
+
+Between a turn and the next sync of the log, the file that the log
+turned from can hold groups that are not durable. So a sync of the log
+covers it before the file that takes groups; a manifest names it closed
+only once it is durable to its end, and names no file to turn to behind
+it until then, so that the last two files of the log are the only ones
+that can be open (L7). An open takes nothing from a file that the
+manifest names with its header alone and whose first record is cut or
+does not hold its checksum: the log did not turn to it, or the turn was
+lost, and the log ends in the file before it, whether that file is open
+or closed. A base that is made between a turn and the next sync of the
+log leaves just that: the file before is named closed, where it is
+durable to its end, and the file that takes groups is named with its
+header alone. Such a file is the last that a manifest names, and a first
+record in it that is whole and is no start record is refused: no crash
+leaves that. A start record that is whole is followed only where it goes
+on from the end of what was read. Where it does not, behind a file that
+is open, the log ends there: the end of that file was lost, or the turn
+was given up, its append answered as failed, and the log went on in the
+file before. Behind a file that is closed it is damage (L8).
 
 An open is the recovery (RC1 to RC5): it reads the base, applies the
 records of the journal behind the base's position, and takes from the
@@ -212,8 +261,10 @@ the log does not have, and one whose log begins above the commit that
 the pages cover. Then it writes: a file of the log that begins with the
 groups it kept, a file of the journal that begins with the records that
 no base holds yet, both durable with their names, and one replacement of
-the manifest that names them. The files of the session before are removed
-after that, with the page files that no manifest names. So a session
+the manifest that names them. It makes no file for the log to turn to:
+the first cut of the session does. The files of the session before are
+removed after that, with the page files that no manifest names. So a
+session
 appends only to files that it made (L2, JL2), and an open that is crashed
 at any moment leaves what the next open takes.
 
@@ -224,15 +275,16 @@ DF4, DF7, DF8 and DF8a.
 
 | What failed | The answer | The session |
 | --- | --- | --- |
-| The append of a commit's group, and the group is not in the file (CM9 (b)) | `Error::CommitFailed`: the commit has not happened and never will. Where the append was taken back, the file is made durable as it is before that is answered, so that no crash brings the group back; where that sync is refused the log cannot tell, which is the third row | goes on; the next commit turns the log first, and is `Error::NotReady` until that can be made (DF7) |
-| The same, and the whole group is in the file as it was given (CM9 item 2) | `Ok`: the commit has happened | goes on; the log turns before the next group |
+| The append of a commit's group, and the group is not in the file (CM9 (b)) | `Error::CommitFailed`: the commit has not happened and never will. Where the append was taken back, the file is made durable as it is before that is answered, so that no crash brings the group back; where that sync is refused the log cannot tell, which is the third row | goes on; the next commit turns the log first, by one append, where a file is ready. Where none is, it is `Error::NoFileReady` with nothing changed, until a cut has made the file and turned to it |
+| The same, and the whole group is in the file as it was given (CM9 item 2) | `Ok`: the commit has happened | goes on; the log turns behind that group where a file is ready, and before the next group otherwise |
 | The same, and the log cannot tell (CM9 (d)) | `Error::Unsettled` | has ended; the open settles it |
 | A sync of the log (DF8) | `Error::Io` | has ended: `Error::Ended` for every commit, load, write-back, base and cut; reads go on |
 | A write of a load or of a write-back, a file that could not be made (DF7) | `Error::Io`: nothing names what was written, and the places are free again | goes on; the write-back is made again |
 | A sync of a page file (DF8) | `Error::Io` | has ended |
 | The append of a write-back's record | `Error::Io`: the write-back is not made | goes on; the journal takes no record before a base has begun another file, and a write-back is `Error::NotReady` until then |
 | The sync of a write-back's record | `Error::Unsettled`: whether it is in force is not known | has ended; the open settles it |
-| A base or a turn of the log, before the manifest is given its name (DF7) | `Error::Io` or `Error::NotReady`: the manifest before is in force, and what was made for the new one is removed | goes on; it is made again |
+| The one append of a turn | none of its own: the commit whose group filled the file has happened all the same, and a cut goes on. A commit that had to turn first is `Error::NoFileReady` | goes on in the file the log has. The file that was ready is ready no more: the next manifest names it no more, an open takes nothing from it, and a cut makes another |
+| A base or a cut of the log, before the manifest is given its name (DF7) | `Error::Io` or `Error::NotReady`: the manifest before is in force, and what was made for the new one is removed | goes on; it is made again |
 | The rename of a new manifest, or the sync of its name (DF8a) | `Error::NotReady`: the replacement is in doubt | goes on; the next commit, load, write-back, base or cut settles it first, and is `Error::NotReady` with nothing taken while it cannot (W13). A manifest that then does not read, or is neither of the two, is damage: the session has ended |
 | An open | the file layer's error, or `Error::Damaged` and its kin by name | there is none; the next open recovers the same store |
 
@@ -258,14 +310,14 @@ none. The names on the right are in `v2::log::tests` unless they say
 | `an_append_that_was_taken_back_is_cut_off_by_the_next_sync_and_comes_back_in_no_crash_after_it` | `a_group_whose_append_failed_is_not_in_the_log_and_never_will_be`: the file is synced as it is before the failure is answered |
 | `a_cut_that_cannot_be_made_durable_leaves_the_append_unsettled` | `an_append_that_cannot_be_settled_ends_the_log`; `write`: `a_commit_whose_append_cannot_be_settled_ends_the_session` |
 | `an_append_that_stays_in_the_file_is_in_the_log_exactly_when_all_of_it_is_there` | `a_group_whose_append_failed_is_not_in_the_log_and_never_will_be`: nothing, a part, and all of the group |
-| `nothing_is_appended_behind_a_failed_append_until_the_cut_is_made` | the same test: the log asks for its turn; `write`: `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn` |
-| `an_append_that_a_manifest_has_cut_off_is_settled_whatever_a_later_sync_does` | `the_log_turns_to_another_file_and_drops_what_is_covered`: the turn closes the file at the length of its groups, and nothing behind that length is read |
-| `a_roll_goes_on_until_the_log_has_a_file_that_takes_items_and_one_to_turn_to` | None. This log keeps no file ready to turn to: a turn makes its file when it is asked for. |
+| `nothing_is_appended_behind_a_failed_append_until_the_cut_is_made` | the same test: the log asks for its turn; `with_no_file_ready_the_log_does_not_turn_and_says_so`; `write`: `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn` |
+| `an_append_that_a_manifest_has_cut_off_is_settled_whatever_a_later_sync_does` | `the_log_turns_to_another_file_and_drops_what_is_covered`: a file that the log turned from is named closed at the length of its groups, and nothing behind that length is read |
+| `a_roll_goes_on_until_the_log_has_a_file_that_takes_items_and_one_to_turn_to` | `write`: `the_log_is_cut_up_to_what_a_durable_record_covers` (the first cut of a session, which finds a turn due and no file ready, makes the file, turns to it and makes the next), `a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is`, `a_turn_whose_file_cannot_be_named_is_given_up_and_the_log_takes_groups_as_before` |
 | `an_append_that_cannot_be_settled_ends_the_session` | `write`: `a_commit_whose_append_cannot_be_settled_ends_the_session` |
 | `the_log_says_that_a_sync_failed_and_makes_none_to_say_so` | `a_sync_that_failed_ends_the_log`; `write`: `a_sync_of_the_log_that_failed_ends_the_session_for_every_write` |
 | `a_sync_that_fails_is_never_made_good_in_its_session_and_the_next_writes_the_file_again` | `write`: `what_a_sync_that_failed_left_is_written_again_by_the_next_session_and_is_durable_then` |
 | `a_file_of_an_earlier_session_is_written_again_until_it_is_durable` | the same test. Here an open copies what it keeps into a file of its own and never writes or syncs a file of an earlier session (L2). |
-| `a_turn_that_fails_leaves_the_log_where_it_was` | `write`: `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended` |
+| `a_turn_that_fails_leaves_the_log_where_it_was` | `a_turn_whose_append_fails_leaves_no_file_ready`; `write`: `a_turn_whose_append_is_refused_leaves_the_commit_and_the_log_as_they_are`, `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended` |
 | `a_file_that_cannot_be_created_or_named_or_deleted_leaves_the_log_as_it_was` | `a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id` |
 | `a_fault_at_any_operation_of_a_session_leaves_a_log_that_agrees_with_what_was_reported` | `write`: `a_fault_at_any_operation_of_a_life_leaves_a_store_that_agrees_with_what_it_was_told` |
 | `faults_and_crashes_as_they_fall_leave_a_log_that_agrees_with_what_was_reported` | the runs of the campaign that inject faults (section 7) |
@@ -309,12 +361,16 @@ a cut and a base and is opened once more; one in sixteen of the others is
 given a record of a kind that this version does not write, and has to be
 refused with nothing changed; and a few of each lineage go on as lineages
 of their own, two crashes deep. Two runs in four inject no fault, one
-fails syncs, and one fails every kind of operation.
+fails syncs, and one fails every kind of operation. One run in three has
+files of the log that are full at their first group: there the commit
+behind a cut turns the log behind its group, with nothing synced, so
+that a turn can fall between any two groups. A run counts the commits
+that turned the log and the turns that its cuts made.
 
 `lignin-crash v2 planted` is the campaign's own acceptance test. It
-plants 21 defects, one at a time, and requires each to be found by a
+plants 25 defects, one at a time, and requires each to be found by a
 violation of a kind the defect makes, in a run whose seed is clean with
-nothing planted: 16 rules of the store that the feature `planted` of
+nothing planted: 20 rules of the store that the feature `planted` of
 `lignin-store` lets a test take out, and five syncs that the file layer
 reports and does not make.
 
@@ -336,7 +392,11 @@ reports and does not make.
 | `log-cut` | W11: the log is cut only where a durable record covers | 2.7, 4 | the open refuses a log that begins above the commit the pages cover |
 | `journal-cut` | JL3: the journal is cut only behind a durable manifest | 2.7, 4 | the manifest in force names a file of the journal that is gone |
 | `base-kept` | W10: the base in force keeps its places | 2.7, 4 | the open reads another page where the directory of the base was |
-| `log-sync` | a sync of the log behind its first | W1 | a state is before a commit that was reported durable |
+| `ready-named` | L3: the log turns only to a file that a durable manifest names | 2.7, 4 | the manifest of a base behind the turn does not read: it names a file of the log that no manifest counted; or a state is before a commit that was durable |
+| `before-first` | L7: a sync of the log covers the file that the log turned from | 2.7, 4 | the open refuses a state whose pages cover a commit the log does not have |
+| `closed-once-durable` | L7: a file that the log turned from is named closed only once it is durable to its end | 2.7, 4 | the open refuses a file of the log that is shorter than the manifest says |
+| `start-goes-on` | L8: an open follows a start record only where it goes on | 2.7, 4 | a state has not the pages of commits that the open passed over |
+| `log-sync` | a sync of the log behind its first | W1 | a state is before a commit that was reported durable, or the open refuses a file of the log that was named closed and is shorter than the manifest says |
 | `journal-sync` | a sync of the journal behind its first | JL1 | a state has fewer write-backs than were in force |
 | `pages-sync` | every sync of a page file | W4, W7 | a page file of a recovered state is no file of the store |
 | `manifest-sync` | the sync of the new manifest before its rename | W13 | the manifest of a state does not read |
@@ -356,20 +416,27 @@ thread" is inside a write-back, which has up to
 `Options::writes_in_flight` threads write its images and joins them
 before it goes on (W12).
 
-No lock of the store is held over a sync (W6). What the store knows of
-itself is under one lock that is held over no call of the file layer. The
-log's lock is held over an append and nothing else; a sync of the log is
-made outside it through a handle that the syncer took under the lock,
-one sync at a time. That is the one path of every sync of the log: the
-sync that settles an append which was taken back and the sync before a
-turn take it as well. Everything that replaces the manifest or records a
-write-back has a turn that is only ever tried, never waited for: a call
-that finds it taken answers `Error::NotReady`. So a reader goes on
-whatever is in a sync, and a commit goes on while a write-back or a base
-is in one; while the log turns, or a replacement in doubt is settled, a
-commit takes nothing and says so. The tests of W6 show it by holding each
-sync of those calls in turn and making a commit and a read from another
-thread meanwhile.
+Neither the lock over what the store knows of itself nor the log's lock
+is held over a sync (W6). The first is held over no call of the file
+layer. The log's lock is held over an append and over no sync; a sync of
+the log is made outside it through a handle that the syncer took under
+the lock. What is held over a sync is a turn, and there are two. The
+syncs of the log have one and go one at a time: a second sync of the log
+waits for the first. That is the one path of every sync of the log: the
+sync that settles an append which was taken back and the syncs of a cut
+take it as well. The one append of a turn of the log is made under the
+log's lock, like the append of a group. Everything that replaces the
+manifest or records a write-back has the other turn, which is only ever
+tried, never waited for: a call that finds it taken answers
+`Error::NotReady`. Its holder keeps it over the syncs it makes, and
+alone takes the journal's lock. So a reader goes on whatever is in a
+sync, and a commit waits for no sync of a write-back, of a base or of a
+cut of the log (W14), with one exception: a commit whose append was
+taken back has the log made durable before it answers (section 5), and
+waits its turn for that sync. While a replacement in doubt is settled, a
+commit takes nothing and says so. The tests of W6 show it by holding
+each sync of those calls in turn and making a commit and a read from
+another thread meanwhile.
 
 The syncs a call makes, as
 `a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for`
@@ -377,12 +444,27 @@ counts them:
 
 | Call | Syncs |
 | --- | --- |
-| a commit, a hand-over, a read, `verify` | none |
+| a commit, also one that turns the log, a hand-over, a read, `verify` | none; a commit whose append was taken back has the log made durable before it answers (section 5) |
 | the end of a load | one for each page file it wrote to |
 | `sync_log` | one, and none where every commit is durable |
 | a write-back | one for each page file it wrote to and one for the journal; one more where the log is not durable up to the commit it covers |
-| a cut that turns the log | four: the file the log turns to and its name, the new manifest and its name; one more where the log is not durable |
+| a cut with a file ready, nothing to turn and nothing to cut | none |
+| a cut that makes the file to turn to | four: the file and its name, the new manifest and its name; one more for each file of the log that is not durable, which are two behind a commit that turned the log |
+| the first cut of a session that finds a turn due | nine where the log is durable: the four of the file it makes, one for the start of the file it turns to, and the four of the next |
 | a base | five with one page file: its pages, the file the journal goes on in and its name, the new manifest and its name |
+
+What the turn costs the commit that makes it, counted on the commit
+alone (`lignin-store/examples/v2_commit_turn.rs`: instructions in user
+mode on x86_64 Linux, 2,000 commits of each kind, two runs that agree to
+two instructions):
+
+| Group | A commit | A commit that turns the log | The turn |
+| --- | --- | --- | --- |
+| 32 bytes | 2,645 instructions, 32 bytes | 3,561 instructions, 57 bytes | 916 instructions, 25 bytes |
+| 2,083 bytes | 4,420 instructions, 2,083 bytes | 5,656 instructions, 2,108 bytes | 1,236 instructions, 25 bytes |
+
+The turn is one more append, of the start record, and no sync. The
+header of the file, 20 bytes, is written by the cut that made it.
 
 ## 9. The lock file
 
@@ -412,6 +494,21 @@ nobody, so the file layer forbids removing it.
   inside a write-back, so that a write-back that is in force never
   answers an error for something that came after its record. Whoever
   makes the write-backs calls it behind each.
+- **An open leaves no file for the log to turn to.** It makes one file
+  of the log and replaces the manifest once. The first cut of the
+  session makes the file to turn to; a turn that is due then costs two
+  replacements of the manifest where no commit turns the log under the
+  cut. From then on a cut that answers `Ok` leaves a file ready; one
+  that commits outrun through its four rounds answers
+  `Error::NotReady`, and is made again.
+- **The commit whose group fills the file turns the log,** and not a cut
+  alone. A turn that only a cut made would always come behind a sync,
+  and no run could meet the rules that hold where it does not (L7, L8).
+  What it costs the commit is in section 8.
+- **A commit that finds no file ready behind a failed append is refused
+  by name,** `Error::NoFileReady`, and makes no file itself: a file of
+  the log is made, named and made durable by a cut, outside every
+  commit.
 - **A filler for a directory range with no page** (F1, F2): the format
   writes no directory page that is empty while a later one is not, so
   the store keeps one page of its own under the last number of every

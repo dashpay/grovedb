@@ -92,11 +92,19 @@ fn append(log: &mut Log, raw: u64) -> Result<(), NotAppended> {
     log.append_settled(&bytes, &facts)
 }
 
-/// Turns `log` to another file, as a manifest's replacement does.
-fn turn(vfs: &SimVfs, log: &mut Log) {
+/// Makes the file that `log` turns to next, durable with its name, as
+/// the manifest's replacement that names it does.
+fn make_ready(vfs: &SimVfs, log: &mut Log) {
     let mut next = log.next_file().expect("a file of the log");
     durable(vfs, &mut next);
-    log.turned(next);
+    log.ready(next);
+}
+
+/// Turns `log` to another file: the file is made ready, and the turn is
+/// its one append. Nothing of the turn is made durable.
+fn turn(vfs: &SimVfs, log: &mut Log) {
+    make_ready(vfs, log);
+    log.turn_now().expect("a turn");
 }
 
 /// The position of the first group of the file `file` of a log.
@@ -229,49 +237,87 @@ fn the_log_turns_to_another_file_and_drops_what_is_covered() {
         append(&mut log, raw).expect("an append");
     }
     log.sync().expect("a sync");
+    let states = |files: &[LiveFile]| -> Vec<_> {
+        (files.iter())
+            .map(|file| (file.number(), file.state(), file.valid_len()))
+            .collect()
+    };
+    let (header, first_item) = (20, super::FIRST_ITEM_OFFSET);
+    let whole = log.active_len();
     let mut next = log.next_file().expect("a file of the log");
     assert_eq!((next.id(), log.last_id()), (file_id(2), file_id(2)));
-    // The manifest of the turn names the file before closed, at its whole
-    // length, and the next one open.
+    assert!(!log.has_ready());
+    // The manifest that names the file to turn to: both open, the file
+    // to turn to with its header alone.
     let files = log.live(Some(&next)).expect("the files");
-    let states: Vec<_> = files
-        .iter()
-        .map(|file| (file.number(), file.state()))
-        .collect();
-    assert_eq!(states, [(1, FileState::Closed), (2, FileState::Open)]);
+    assert_eq!(
+        states(&files),
+        [(1, FileState::Open, whole), (2, FileState::Open, header)]
+    );
     durable(&vfs, &mut next);
-    log.turned(next);
+    log.ready(next);
+    assert!(log.has_ready());
+    assert_eq!(states(&log.live(None).expect("the files")), states(&files));
+    // The turn. The file before is durable to its end and so is named
+    // closed; of the file that takes groups now nothing but the header
+    // is durable, and the log is not cut to it.
+    log.turn_now().expect("a turn");
+    assert!(!log.has_ready() && log.turned_from_are_durable());
     assert_eq!(log.first(), (FileId::MIN, version(0)));
+    assert_eq!(
+        states(&log.live(None).expect("the files")),
+        [(1, FileState::Closed, whole), (2, FileState::Open, header)]
+    );
+    assert_eq!(log.covered(version(3)), 0);
+    // The next file is made ready before the groups come that fill this
+    // one, as a store does it: every group is durable by then, and with
+    // it the start record of this file, so the file before it can go.
+    make_ready(&vfs, &mut log);
+    assert_eq!(log.covered(version(3)), 1);
     for raw in 4..=6 {
         append(&mut log, raw).expect("an append");
     }
-    log.sync().expect("a sync");
+    // The turn is one append and no sync. A file that the log turned
+    // from and that is not durable to its end stays open, with what is
+    // durable of it, and no file to turn to is named behind it.
+    log.turn_now().expect("a turn");
+    assert!(!log.has_ready() && !log.turned_from_are_durable());
     let files = log.live(None).expect("the files");
+    assert_eq!(
+        states(&files)[1..],
+        [
+            (2, FileState::Open, first_item),
+            (3, FileState::Open, header)
+        ]
+    );
+    log.sync().expect("a sync");
+    assert!(log.turned_from_are_durable());
+    let files = log.live(None).expect("the files");
+    assert_eq!(
+        (states(&files)[1].1, states(&files)[2]),
+        (FileState::Closed, (3, FileState::Open, first_item))
+    );
     assert_eq!(
         versions(&read(&vfs, &files, 2).expect("the log")),
         [3, 4, 5, 6]
     );
 
-    // A closed file all of whose groups are covered is dropped.
+    // A file that the log turned from, all of whose groups are covered,
+    // is dropped, once the file behind it is durable up to its start.
     assert_eq!(
         (
-            log.covered(version(2), false),
-            log.covered(version(3), false)
+            log.covered(version(2)),
+            log.covered(version(3)),
+            log.covered(version(6))
         ),
-        (0, 1)
+        (0, 1, 2)
     );
-    // A turn closes the file that takes groups: it is covered with the
-    // others once a record covers its last commit.
-    let last = log.last();
-    assert_eq!(log.covered(last, false), 1);
-    assert_eq!(log.covered(last, true), 2);
-    assert_eq!(log.covered(version(3), true), 1);
     log.dropped(1);
     assert_eq!(log.first(), (file_id(2), version(3)));
     let first = (dir().join(LOG_DIR)).join(numbered_name(FileId::MIN, "log"));
     assert!(vfs.open(&first, OpenMode::Read).is_err());
     let files = log.live(None).expect("the files");
-    assert_eq!(files.len(), 1);
+    assert_eq!(files.len(), 2);
     let from_two = |covered| {
         read_log(
             &vfs,
@@ -554,14 +600,27 @@ fn a_record_of_a_kind_that_is_not_given_refuses_the_store_and_is_no_end() {
     assert_eq!(versions(&read_back.expect("the log")), [1]);
 }
 
-#[test]
-fn every_state_a_crash_can_leave_of_long_sessions() {
-    // Sessions of sixty steps, drawn: appends, syncs, turns to another
-    // file, and the dropping of files that are covered.
+/// Sessions of sixty steps, drawn: appends, syncs, the making of the
+/// file to turn to where none is ready, turns to it that are one append
+/// and no sync, and the dropping of files that are covered. The log keeps
+/// `kept`, and an open reads with `read_with`. After every step, every
+/// state a crash can leave is read as an open reads it, twice: with the
+/// files as a manifest of that moment names them, and as the last
+/// manifest of the session named them, which is one that named the file
+/// to turn to or dropped files. Answers the first state that does not
+/// read as the groups up to one that is durable or later, in their
+/// order; and what was counted.
+///
+/// A session here has a manifest at once, whole. What a store leaves
+/// between the making of a file and the manifest that names it, and a
+/// replacement of the manifest that is left in doubt, are the store's to
+/// show: the tests of `write` crash it at every change of its cuts and
+/// of a turn, and leave the replacement of a cut in doubt.
+fn long_sessions(kept: Rules, read_with: Rules) -> (Option<String>, [usize; 4]) {
     let mut counts = [0usize; 4];
     for seed in 0..24u64 {
         let vfs = sim(100 + seed);
-        let mut log = log_after(&vfs, 0);
+        let mut log = log_after(&vfs, 0).keeping(kept);
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut draw = |bound: u64| {
             state ^= state << 13;
@@ -569,61 +628,315 @@ fn every_state_a_crash_can_leave_of_long_sessions() {
             state ^= state << 17;
             state % bound
         };
-        let (mut last, mut first) = (0, FileId::MIN);
+        // What a manifest names: the files, the first of them, and the
+        // version of the last group before it.
+        let names = |log: &Log| {
+            let (first, after) = log.first();
+            (log.live(None).expect("the files"), first, after.get())
+        };
+        let mut last = 0;
+        let mut named = names(&log);
         for _ in 0..60 {
             match draw(10) {
-                0..=5 => {
+                0..=4 => {
                     last += 1;
                     append(&mut log, last).expect("an append");
                     counts[0] += 1;
                 }
-                6 | 7 => {
+                5 | 6 => {
                     assert_eq!(log.sync().expect("a sync"), version(last));
                     counts[1] += 1;
                 }
+                7 => {
+                    // The file to turn to is made where none is ready,
+                    // and a manifest names it: every group is durable by
+                    // then.
+                    if !log.has_ready() {
+                        make_ready(&vfs, &mut log);
+                        named = names(&log);
+                    }
+                }
                 8 => {
-                    turn(&vfs, &mut log);
-                    counts[2] += 1;
+                    // The turn, where a file is ready: one append.
+                    if log.has_ready() {
+                        log.turn_now().expect("a turn");
+                        counts[2] += 1;
+                    }
                 }
                 _ => {
                     // What a record covers is named no more, and removed.
-                    let covered = log.covered(version(last / 2), false);
+                    let covered = log.covered(version(last / 2));
                     log.dropped(covered);
-                    first = log.first().0;
+                    named = names(&log);
                     counts[3] += covered;
                 }
             }
             // In every state a crash can leave now, the log reads as the
             // groups up to one that is durable or later, in their order.
             let durable = log.durable().get();
-            let files = log.live(None).expect("the files");
-            let from = log.first().1.get();
+            let now = names(&log);
             for after in crash_states(&vfs) {
-                let read_back = read_log(
-                    &after,
-                    &dir(),
-                    &files,
-                    start_of(first),
-                    version(from),
-                    Rules::ALL,
-                )
-                .expect("the log");
-                let read_versions = versions(&read_back);
-                let reached = read_versions.last().copied().unwrap_or(from);
-                assert!(reached >= durable && reached <= last, "{seed}: {reached}");
-                assert_eq!(
-                    read_versions,
-                    (from + 1..=reached).collect::<Vec<_>>(),
-                    "{seed}"
-                );
+                for (files, first, from) in [&now, &named] {
+                    let from = *from;
+                    let read_back = read_log(
+                        &after,
+                        &dir(),
+                        files,
+                        start_of(*first),
+                        version(from),
+                        read_with,
+                    );
+                    let read_versions = match read_back {
+                        Ok(read_back) => versions(&read_back),
+                        Err(error) => return (Some(format!("{seed}: {error:?}")), counts),
+                    };
+                    let reached = read_versions.last().copied().unwrap_or(from);
+                    let in_order = read_versions == (from + 1..=reached).collect::<Vec<_>>();
+                    if !(in_order && reached >= durable && reached <= last) {
+                        let what =
+                            format!("{seed}: {read_versions:?}, durable {durable} of {last}");
+                        return (Some(what), counts);
+                    }
+                }
             }
         }
     }
+    (None, counts)
+}
+
+#[test]
+fn every_state_a_crash_can_leave_of_long_sessions() {
+    let (failed, counts) = long_sessions(Rules::ALL, Rules::ALL);
+    assert_eq!(failed, None);
     eprintln!(
         "long sessions: {} appends, {} syncs, {} turns, {} files dropped",
         counts[0], counts[1], counts[2], counts[3]
     );
     assert!(counts.iter().all(|count| *count >= 20), "{counts:?}");
+}
+
+/// Each rule of the turn is what keeps those sessions whole (L7, L8):
+/// with one taken out, a state that a crash leaves does not read as the
+/// log. A sync that leaves out the file the log turned from loses a group
+/// that was durable; a file that is named closed before it is durable to
+/// its end is shorter than its manifest says; and an open that follows a
+/// start record which does not go on reads groups with others missing
+/// before them.
+#[test]
+fn the_lack_of_each_rule_of_the_turn_fails_a_long_session() {
+    let without = |rule| Rules::ALL.without(rule);
+    let (failed, _) = long_sessions(without(Rule::BeforeFirst), Rules::ALL);
+    let failed = failed.expect("a sync that leaves out the file before");
+    assert!(failed.contains("durable"), "{failed}");
+    let (failed, _) = long_sessions(without(Rule::ClosedOnceDurable), Rules::ALL);
+    let failed = failed.expect("a file that is named closed too early");
+    assert!(
+        failed.contains("shorter than the manifest says"),
+        "{failed}"
+    );
+    let (failed, _) = long_sessions(Rules::ALL, without(Rule::StartGoesOn));
+    let failed = failed.expect("a start record that does not go on is followed");
+    assert!(failed.contains("durable"), "{failed}");
+}
+
+/// With no file ready the log does not turn. A file that is full goes on
+/// taking groups; one that takes none any more says that the log has to
+/// turn first, and the group is taken as soon as a file is ready, by the
+/// turn's one append and its own.
+#[test]
+fn with_no_file_ready_the_log_does_not_turn_and_says_so() {
+    let vfs = sim(21);
+    let mut log = log_after(&vfs, 0);
+    append(&mut log, 1).expect("an append");
+    assert!(!log.has_ready());
+    // Nothing asks for a turn, and nothing is ready: no turn.
+    assert!(!log.is_due() && !log.turn_where_due());
+    assert!(matches!(log.turn_now(), Err(NotAppended::NeedsTurn)));
+    append(&mut log, 2).expect("the log goes on in the file it has");
+    // An append fails: the file takes no group any more.
+    vfs.add_rule(
+        FaultRule::new(Fault::Enospc)
+            .on(OpKind::Append)
+            .times(1)
+            .torn_append(false),
+    );
+    assert!(matches!(append(&mut log, 3), Err(NotAppended::Failed(_))));
+    assert!(log.needs_turn());
+    assert!(matches!(append(&mut log, 3), Err(NotAppended::NeedsTurn)));
+    assert_eq!(log.last(), version(2));
+    // A file is ready: the next append turns the log and is taken.
+    make_ready(&vfs, &mut log);
+    // Two calls of the file layer, both appends, and no sync.
+    let before = vfs.stats();
+    append(&mut log, 3).expect("an append behind a turn");
+    let made = vfs.stats();
+    assert_eq!((made.ops - before.ops, made.syncs - before.syncs), (2, 0));
+    assert!(!log.needs_turn() && !log.has_ready());
+    assert_eq!(log.turned_from(), 1);
+    log.sync().expect("a sync");
+    let files = log.live(None).expect("the files");
+    assert_eq!(
+        versions(&read(&vfs, &files, 0).expect("the log")),
+        [1, 2, 3]
+    );
+}
+
+/// A turn whose append fails leaves a file that is ready no more. The
+/// log stays in the file it has; a manifest names the file that was
+/// spoiled no more; and an open that still finds it named takes nothing
+/// from it, whatever of the start record is there.
+#[test]
+fn a_turn_whose_append_fails_leaves_no_file_ready() {
+    for torn in [false, true] {
+        let vfs = sim(22);
+        let mut log = log_after(&vfs, 0);
+        append(&mut log, 1).expect("an append");
+        make_ready(&vfs, &mut log);
+        let named = log.live(None).expect("the files");
+        assert_eq!(named.len(), 2);
+        vfs.add_rule(
+            FaultRule::new(Fault::Enospc)
+                .on(OpKind::Append)
+                .times(1)
+                .torn_append(torn),
+        );
+        assert!(matches!(log.turn_now(), Err(NotAppended::NeedsTurn)));
+        assert!(!log.has_ready() && log.turned_from() == 0);
+        // The log goes on in its file.
+        append(&mut log, 2).expect("an append");
+        log.sync().expect("a sync");
+        assert_eq!(log.live(None).expect("the files").len(), 1);
+        // An open that finds the spoiled file named takes the groups of
+        // the file before it, in every state a crash can leave.
+        for after in crash_states(&vfs) {
+            let read_back = read(&after, &named, 0).expect("the log");
+            assert_eq!(versions(&read_back), [1, 2], "torn: {torn}");
+        }
+        // The next file is another, and the spoiled one is removed once
+        // no manifest names it.
+        turn(&vfs, &mut log);
+        assert_eq!(log.last_id(), file_id(3));
+        log.cleared();
+        let spoiled = (dir().join(LOG_DIR)).join(numbered_name(file_id(2), "log"));
+        assert!(vfs.open(&spoiled, OpenMode::Read).is_err());
+        append(&mut log, 3).expect("an append");
+        log.sync().expect("a sync");
+        let files = log.live(None).expect("the files");
+        assert_eq!(
+            versions(&read(&vfs, &files, 0).expect("the log")),
+            [1, 2, 3]
+        );
+    }
+}
+
+/// A turn that was given up can leave its whole start record in the
+/// file: the append was answered as failed with every byte written. The
+/// log went on in the file before. An open that finds both files named
+/// reads the file before to its end and takes nothing of the other,
+/// whose start record does not go on (L8): the log ends where it ends
+/// with the file before named alone. A reader without the rule follows
+/// that start record, and has the log end at another address.
+#[test]
+fn a_start_record_of_a_turn_that_was_given_up_ends_the_log_in_the_file_before() {
+    let (mut whole, mut less) = (0, 0);
+    for seed in 0..40 {
+        let vfs = sim(300 + seed);
+        let mut log = log_after(&vfs, 0);
+        append(&mut log, 1).expect("an append");
+        make_ready(&vfs, &mut log);
+        let named = log.live(None).expect("the files");
+        vfs.add_rule(
+            FaultRule::new(Fault::Enospc)
+                .on(OpKind::Append)
+                .times(1)
+                .torn_append(true),
+        );
+        assert!(matches!(log.turn_now(), Err(NotAppended::NeedsTurn)));
+        // The log goes on in its file, and that is made durable.
+        append(&mut log, 2).expect("an append");
+        log.sync().expect("a sync");
+        let path = (dir().join(LOG_DIR)).join(numbered_name(file_id(2), "log"));
+        let left = (vfs.open(&path, OpenMode::Read))
+            .and_then(|file| file.len())
+            .expect("a length");
+        for after in crash_states(&vfs) {
+            let read_back = read(&after, &named, 0).expect("the log");
+            assert_eq!(versions(&read_back), [1, 2], "{seed}: {left} bytes");
+            let alone = read(&after, &named[..1], 0).expect("the log");
+            assert_eq!(read_back.address, alone.address, "{seed}: {left} bytes");
+        }
+        if left != FIRST_ITEM_OFFSET {
+            less += 1;
+            continue;
+        }
+        whole += 1;
+        // The start record is whole and says the end of the file before
+        // as it was when the turn was tried. Followed, it puts the end of
+        // the log behind itself.
+        let alone = read(&vfs, &named[..1], 0).expect("the log");
+        let followed = read_log(
+            &vfs,
+            &dir(),
+            &named,
+            start_of(FileId::MIN),
+            version(0),
+            Rules::ALL.without(Rule::StartGoesOn),
+        )
+        .expect("the log");
+        assert_ne!(followed.address, alone.address, "{seed}");
+    }
+    eprintln!("a turn that was given up: the start record whole {whole} times, less {less}");
+    assert!(whole > 0 && less > 0, "{whole} {less}");
+}
+
+/// A start record goes on where both the commit that it comes after and
+/// the address that it begins at are those of the end of the file
+/// before. One that differs in either alone is not followed behind a
+/// file that is open, where the log ends as with the file before named
+/// alone, and is damage behind a file that is closed (L8).
+#[test]
+fn a_start_record_that_differs_in_the_commit_or_in_the_address_alone_does_not_go_on() {
+    use lignin_format::v2::file::FileKind;
+    for (commit, address) in [(0, 0), (1, 0), (0, 1)] {
+        let vfs = sim(13);
+        let mut log = log_after(&vfs, 0);
+        append(&mut log, 1).expect("an append");
+        append(&mut log, 2).expect("an append");
+        log.sync().expect("a sync");
+        let first = log.live(None).expect("the files");
+        let alone = read(&vfs, &first, 0).expect("the log");
+        let after = version(2 + commit);
+        let start = LogStart {
+            base: alone.address + address,
+            after,
+        };
+        let mut made = LogFile::create(&vfs, &dir(), file_id(2), start, &[], after)
+            .expect("a file of the log");
+        durable(&vfs, &mut made);
+        drop(made);
+        let named =
+            |state, number, len| LiveFile::new(FileKind::Log, state, number, len).expect("a file");
+        let second = named(FileState::Open, 2, FIRST_ITEM_OFFSET);
+        let behind_open = read(&vfs, &[first[0], second], 0).expect("the log");
+        let closed = named(FileState::Closed, 1, log.active_len());
+        let behind_closed = read(&vfs, &[closed, second], 0);
+        assert_eq!(versions(&behind_open), [1, 2], "{commit} {address}");
+        if (commit, address) == (0, 0) {
+            // The start record goes on: the log ends behind it.
+            assert_eq!(behind_open.address, alone.address + FIRST_ITEM_OFFSET);
+            assert_eq!(versions(&behind_closed.expect("the log")), [1, 2]);
+            continue;
+        }
+        assert_eq!(behind_open.address, alone.address, "{commit} {address}");
+        assert!(
+            matches!(
+                &behind_closed,
+                Err(Error::Damaged { what })
+                    if what.contains("does not go on where the file before it ends")
+            ),
+            "{commit} {address}: {behind_closed:?}"
+        );
+    }
 }
 
 #[test]
@@ -637,7 +950,8 @@ fn a_file_that_cannot_be_made_leaves_the_log_as_it_was_and_uses_up_no_id() {
         assert!(matches!(log.next_file(), Err(Error::Io { .. })));
         assert_eq!(log.last_id(), FileId::MIN);
     }
-    // The start of the file is refused: the file that was made is removed.
+    // The header of the file is refused: the file that was made is
+    // removed.
     vfs.add_rule(
         FaultRule::new(Fault::Enospc)
             .on(OpKind::Append)
@@ -675,8 +989,8 @@ fn a_file_that_a_failed_creation_could_not_remove_uses_up_its_id() {
     let vfs = sim(8);
     let mut log = log_after(&vfs, 0);
     append(&mut log, 1).expect("an append");
-    // The start of the file is refused, and so is the removal of the file
-    // that was made for it.
+    // The header of the file is refused, and so is the removal of the
+    // file that was made for it.
     vfs.add_rule(
         FaultRule::new(Fault::Enospc)
             .on(OpKind::Append)
@@ -808,4 +1122,113 @@ fn a_log_whose_files_are_not_what_the_manifest_names_is_refused() {
         LiveFile::new(FileKind::Log, FileState::Open, 3, bytes.len() as u64).expect("a file");
     let renamed = [files[0], third];
     assert!(damaged(&renamed).contains("the header of another file"));
+}
+
+/// What an open takes of a file with no whole start record (L8), and how
+/// many files a manifest may name open (L7). A file that the manifest
+/// names with its header alone holds nothing, behind a file that is open
+/// and behind one that is closed, whatever a crash left of the turn to
+/// it. Where the manifest says that more of it is durable, a start
+/// record that is not whole is refused.
+#[test]
+fn a_file_with_no_whole_start_record_holds_nothing_where_the_manifest_names_its_header_alone() {
+    use lignin_format::v2::file::FileKind;
+    let vfs = sim(24);
+    let mut log = log_after(&vfs, 0);
+    for raw in 1..=2 {
+        append(&mut log, raw).expect("an append");
+    }
+    // The file to turn to is ready, and the first is durable to its end.
+    make_ready(&vfs, &mut log);
+    let file = |state: FileState, number: u32, len: u64| {
+        LiveFile::new(FileKind::Log, state, number, len).expect("a file")
+    };
+    let said = |files: &[LiveFile]| -> Vec<_> {
+        (files.iter())
+            .map(|file| (file.number(), file.state(), file.valid_len()))
+            .collect()
+    };
+    let header = 20;
+    let ready = log.live(None).expect("the files");
+    let first = ready[0].valid_len();
+    // The two files as a manifest names them where the first is open,
+    // and as one names them that is made behind a turn and before a sync
+    // of the log, where the first is durable to its end and closed. The
+    // second has its header alone in both.
+    let named = [
+        [
+            file(FileState::Open, 1, first),
+            file(FileState::Open, 2, header),
+        ],
+        [
+            file(FileState::Closed, 1, first),
+            file(FileState::Open, 2, header),
+        ],
+    ];
+    assert_eq!(said(&ready), said(&named[0]));
+    for files in &named {
+        assert_eq!(versions(&read(&vfs, files, 0).expect("the log")), [1, 2]);
+    }
+    // The turn and a group behind it, with nothing of them durable: in
+    // every state a crash leaves, the log reads up to the second group
+    // or up to the third, by either manifest, and is never refused.
+    log.turn_now().expect("a turn");
+    append(&mut log, 3).expect("an append");
+    let mut met = std::collections::BTreeSet::new();
+    for after in crash_states(&vfs) {
+        for files in &named {
+            met.insert(versions(&read(&after, files, 0).expect("the log")));
+        }
+    }
+    assert_eq!(
+        met.into_iter().collect::<Vec<_>>(),
+        [vec![1, 2], vec![1, 2, 3]]
+    );
+    // A manifest that says the start record of the second is durable:
+    // one that is not whole is refused there, and is no end of the log.
+    // By a manifest that names the header alone the file holds nothing.
+    log.sync().expect("a sync");
+    // The file layer gives a file one writer: the log lets go of its own.
+    drop(log);
+    let whole = [named[1][0], file(FileState::Open, 2, FIRST_ITEM_OFFSET)];
+    assert_eq!(
+        versions(&read(&vfs, &whole, 0).expect("the log")),
+        [1, 2, 3]
+    );
+    let path = (dir().join(LOG_DIR)).join(numbered_name(file_id(2), "log"));
+    let second = (vfs.open(&path, OpenMode::Write(lignin_io::Create::Never))).expect("the file");
+    second.write_at(&[0xFF], header + 10).expect("a write");
+    assert!(matches!(read(&vfs, &whole, 0), Err(Error::File(_))));
+    assert_eq!(
+        versions(&read(&vfs, &named[1], 0).expect("the log")),
+        [1, 2]
+    );
+    // A first record that is whole, in a frame that holds its checksum,
+    // and is longer than a start record: no crash leaves that of a turn.
+    // It is refused, and is no end of the log (L6).
+    let mut other = Vec::new();
+    lignin_format::header::write_record(&[9; 18], &mut other).expect("a record");
+    second.write_at(&other, header).expect("a write");
+    assert!(matches!(read(&vfs, &named[1], 0), Err(Error::File(_))));
+    // The same frame cut in the middle is what a crash leaves: nothing.
+    second.set_len(header + 12).expect("a length");
+    assert_eq!(
+        versions(&read(&vfs, &named[1], 0).expect("the log")),
+        [1, 2]
+    );
+    // A file that is named with its header alone is the last: one with a
+    // file behind it is damage, whatever that file holds.
+    let behind = [
+        named[1][0],
+        named[1][1],
+        file(FileState::Open, 3, FIRST_ITEM_OFFSET),
+    ];
+    assert!(damaged(read(&vfs, &behind, 0)).contains("has a file behind it"));
+    // More than the last two files open: no manifest of a store says so.
+    let three = [
+        file(FileState::Open, 1, first),
+        file(FileState::Open, 2, header),
+        file(FileState::Open, 3, header),
+    ];
+    assert!(damaged(read(&vfs, &three, 0)).contains("more than the last two"));
 }

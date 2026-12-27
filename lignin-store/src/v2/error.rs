@@ -101,6 +101,12 @@ pub enum Error {
         /// What it waits for.
         why: &'static str,
     },
+    /// A commit was not taken, and nothing has changed: the file of the
+    /// log takes no group any more, since an append to it failed, and no
+    /// file is ready for the log to turn to. It is no damage, and the
+    /// session goes on: a cut of the log makes that file and turns to
+    /// it, and the commit can then be made again.
+    NoFileReady,
     /// Whether what was asked for happened is not known, now or after a
     /// crash. The session takes no write any more; the next open settles
     /// it.
@@ -176,6 +182,11 @@ impl fmt::Display for Error {
                 write!(f, "the commit has not happened and never will: {error}")
             }
             Self::NotReady { why } => write!(f, "not ready, and nothing was taken: {why}"),
+            Self::NoFileReady => write!(
+                f,
+                "the commit was not taken: the log has to turn to another file, and none is \
+                 ready; a cut of the log makes one"
+            ),
             Self::Unsettled { error } => write!(
                 f,
                 "whether it happened is not known, and the session takes no write any more: \
@@ -215,6 +226,7 @@ impl std::error::Error for Error {
             | Self::NotAMaking { .. }
             | Self::Group(None)
             | Self::NotReady { .. }
+            | Self::NoFileReady
             | Self::Ended { .. }
             | Self::LaterVersion { .. }
             | Self::Damaged { .. } => None,
@@ -522,6 +534,10 @@ mod tests {
                 "not ready, and nothing was taken: the log has to turn to another file",
             ),
             (
+                Error::NoFileReady,
+                "the log has to turn to another file, and none is ready; a cut of the log makes one",
+            ),
+            (
                 Error::Unsettled {
                     error: std::io::Error::other("no answer"),
                 },
@@ -667,6 +683,7 @@ mod tests {
             Error::Damaged { what: "" },
             Error::Group(None),
             Error::NotReady { why: "" },
+            Error::NoFileReady,
             Error::Ended { why: "" },
             Error::LaterVersion { what: "" },
         ] {

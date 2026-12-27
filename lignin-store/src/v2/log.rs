@@ -8,17 +8,24 @@
 //! # Rules
 //!
 //! - **L1. One group is one append,** to the one file that takes groups,
-//!   and nothing else: no sync, no turn to another file.
+//!   and no sync. The only other call of the file layer that the append
+//!   of a group can bring is the one append of a turn (L3).
 //! - **L2. A session appends to files it made.** An open copies the groups
 //!   it keeps of the session before into a file of its own and makes that
 //!   durable through the handle that wrote it. A file of an earlier
 //!   session is read and never written or synced.
-//! - **L3. A file takes groups only once a durable manifest names it.**
-//!   A turn to another file begins by closing the log to groups: from
-//!   then until the turn is made or given up it takes none, so that the
-//!   file it leaves ends where the manifest of the turn says. Its groups
-//!   are made durable, and the file it turns to is made, with no lock of
-//!   the log held.
+//! - **L3. A file takes groups only once a durable manifest names it,
+//!   and a turn to it is one append.** The file that the log turns to is
+//!   made beforehand and named by a durable manifest, open, with its
+//!   header alone. The turn appends its start record, which says where
+//!   the file before it ends and which commit it comes after, and does
+//!   nothing else: no sync, and no manifest. From then on that file takes
+//!   the groups and the file before it takes none. The log turns behind
+//!   the group that fills its file, and before a group where its file
+//!   takes none any more (L4), each time where a file is ready. With no
+//!   file ready the log does not turn: it goes on in the file it has,
+//!   and where that file takes no group any more it says that it has to
+//!   turn first.
 //! - **L4. A group whose append failed is not in the log and never will
 //!   be.** Where the append left nothing, the file is made durable as it
 //!   is before the failure is answered, so that no crash brings the group
@@ -39,6 +46,30 @@
 //!   cannot read is no end: the store is refused, by the name of a later
 //!   version where it is a kind of record or of entry that this one does
 //!   not give, and nothing is cut.
+//! - **L7. A sync of the log covers the files that the log turned from
+//!   before the file that takes groups,** so a group is durable only once
+//!   every group before it is. A manifest names a file that the log
+//!   turned from closed only once that file is durable to its end, and
+//!   names a file to turn to only where every file before the one that
+//!   takes groups is closed. So at most two files of the log are open,
+//!   and they are the last two.
+//! - **L8. An open follows a start record only where it goes on.** A
+//!   file that the manifest names open with its header alone, and whose
+//!   first record is cut or does not hold its checksum, holds nothing,
+//!   whether the file before it is open or closed: the log did not turn
+//!   to it, or the turn was lost, and the log ends in the file before
+//!   it. Such a file is the last that a manifest names, and one with a
+//!   file behind it is damage. A first record that is whole and is no
+//!   start record is no such leftover, and is refused (L6); so is a
+//!   start record that is not whole where the manifest says that more
+//!   of the file than its header is durable. A start record that is
+//!   whole and does not say the end of the file before it and the
+//!   commit of that file's last group ends the log in the file before
+//!   it where that file is open: the end of that file was lost, and
+//!   what came behind it with it, or the turn was given up, its append
+//!   answered as failed, and the log went on in the file before. Behind
+//!   a file that is closed, which a manifest names so only once it is
+//!   durable to its end, such a start record is damage.
 
 use std::{
     io,
@@ -47,6 +78,7 @@ use std::{
 };
 
 use lignin_format::{
+    header::{read_record, RecordHeader},
     v2::{
         file::{FileHeader, FileKind},
         log::{scan, write_file_start, Entry, LogStart, FIRST_ITEM_OFFSET},
@@ -134,6 +166,9 @@ pub(crate) struct LogFile {
     len: u64,
     /// The length that is known to be durable.
     synced: u64,
+    /// An append to the file was taken back, and no sync that began
+    /// after it has covered the file (L4).
+    unsettled: bool,
     /// The version of the last group before the file, and of the last in
     /// it.
     #[cfg(test)]
@@ -171,10 +206,42 @@ impl LogFile {
             file: Arc::from(file),
             len: bytes.len() as u64,
             synced: 0,
+            unsettled: false,
             #[cfg(test)]
             after: start.after,
             last,
         })
+    }
+
+    /// Makes the log file `id` of the store at `dir` with its header
+    /// alone: a file for the log to turn to (L3). Neither the file nor
+    /// its name is durable. Says with it whether a file lies under its
+    /// name: the one that was made, or one that a creation left and
+    /// could not remove.
+    pub(crate) fn make_ready(vfs: &dyn Vfs, dir: &Path, id: FileId) -> (Result<Self, Error>, bool) {
+        let path = dir.join(LOG_DIR).join(numbered_name(id, "log"));
+        let made = (|| {
+            let header = FileHeader::new(FileKind::Log, id.get()).map_err(Error::File)?;
+            let file = (vfs.open(&path, OpenMode::Append(Create::New)))
+                .map_err(io_error("making a file of the log"))?;
+            if let Err(error) = file.append(&header.encode()) {
+                drop(file);
+                let _ = vfs.remove_file(&path);
+                return Err(io_error("writing the header of a file of the log")(error));
+            }
+            Ok(Self {
+                id,
+                file: Arc::from(file),
+                len: FileHeader::ENCODED_LEN as u64,
+                synced: 0,
+                unsettled: false,
+                #[cfg(test)]
+                after: CommitVersion::EMPTY,
+                last: CommitVersion::EMPTY,
+            })
+        })();
+        let left = made.is_ok() || vfs.open(&path, OpenMode::Read).is_ok();
+        (made, left)
     }
 
     /// The file's id.
@@ -193,56 +260,51 @@ impl LogFile {
         self.synced = self.len;
     }
 
-    /// How a manifest names the file: `open` while it takes groups, with
-    /// the length that is durable, and closed at its whole length
-    /// otherwise.
-    fn live(&self, open: bool) -> Result<LiveFile, Error> {
-        let (state, len) = if open {
-            (FileState::Open, self.synced.max(FIRST_ITEM_OFFSET))
-        } else {
+    /// Whether the file is durable up to its end, with what was taken
+    /// back of it.
+    fn durable(&self) -> bool {
+        self.synced >= self.len && !self.unsettled
+    }
+
+    /// How a manifest names the file: closed, at its whole length, or
+    /// open, with the length that is durable, which is that of its header
+    /// where no more of it is.
+    fn live(&self, closed: bool) -> Result<LiveFile, Error> {
+        let (state, len) = if closed {
             (FileState::Closed, self.len)
+        } else {
+            let header = FileHeader::ENCODED_LEN as u64;
+            (FileState::Open, self.synced.max(header))
         };
         LiveFile::new(FileKind::Log, state, self.id.get(), len).map_err(Error::File)
     }
 }
 
-/// A turn of the log that is under way: the file it makes, and whether
-/// the log had asked for a turn before it began.
+/// One file of a sync of the log: the handle that wrote it, its id, the
+/// length the sync covers, and whether an append to it had been taken
+/// back when the sync was asked for.
 #[derive(Debug)]
-pub(crate) struct Turning {
-    id: FileId,
-    start: LogStart,
-    asked: bool,
-}
-
-impl Turning {
-    /// Makes the file that the log turns to, which comes after the last
-    /// group. Says with it whether a file lies under its name: the one
-    /// that was made, or one that a creation left and could not remove.
-    pub(crate) fn make(&self, vfs: &dyn Vfs, dir: &Path) -> (Result<LogFile, Error>, bool) {
-        let made = LogFile::create(vfs, dir, self.id, self.start, &[], self.start.after);
-        let path = dir.join(LOG_DIR).join(numbered_name(self.id, "log"));
-        let left = made.is_ok() || vfs.open(&path, OpenMode::Read).is_ok();
-        (made, left)
-    }
-}
-
-/// A sync of the log that is under way: the file it is of, and what it
-/// makes durable once it has answered.
-#[derive(Debug)]
-pub(crate) struct SyncTicket {
+struct Synced {
     file: Arc<dyn VfsFile>,
     id: FileId,
     len: u64,
+    unsettled: bool,
+}
+
+/// A sync of the log that is under way: the files it is of, in the order
+/// of the log, and what it makes durable once it has answered.
+#[derive(Debug)]
+pub(crate) struct SyncTicket {
+    files: Vec<Synced>,
     version: CommitVersion,
-    /// The appends that had been taken back when the sync was asked for.
-    taken_back: u64,
 }
 
 impl SyncTicket {
-    /// Makes the sync, through the handle that wrote the file.
+    /// Makes the sync, through the handles that wrote the files: of each
+    /// file the log turned from, and then of the one that takes groups
+    /// (L7).
     pub(crate) fn run(&self) -> io::Result<()> {
-        self.file.sync_data()
+        (self.files.iter()).try_for_each(|synced| synced.file.sync_data())
     }
 }
 
@@ -251,19 +313,20 @@ impl SyncTicket {
 pub(crate) struct Log {
     vfs: Arc<dyn Vfs>,
     dir: PathBuf,
-    /// The files that take no group any more and that the manifest still
-    /// names, oldest first.
+    /// The files that the log turned from and that the manifest still
+    /// names, oldest first. They take no group any more.
     closed: Vec<LogFile>,
     /// The file that takes groups.
     active: LogFile,
-    /// Whether the active file takes no group any more (L4), or a turn
-    /// to another file is under way (L3).
+    /// The file that the log turns to next: a durable manifest names it,
+    /// open, and it holds its header alone (L3).
+    ready: Option<LogFile>,
+    /// Files that were ready and whose start record was not appended as
+    /// it was given. A manifest may still name them; nothing is taken
+    /// from them, and the next manifest of the log names them no more.
+    spoiled: Vec<LogFile>,
+    /// Whether the active file takes no group any more (L4).
     needs_turn: bool,
-    /// How many appends were taken back, and how many of them a sync has
-    /// covered: while they differ a sync has something to make durable
-    /// though no group was added.
-    taken_back: u64,
-    settled: u64,
     /// Why the log takes nothing more in this session, if it does not.
     ended: Option<&'static str>,
     /// The version of the last group in the log, and of the last that is
@@ -276,6 +339,14 @@ pub(crate) struct Log {
     address: u64,
     /// The highest id a file of the log was given.
     last_id: FileId,
+    /// The bytes at which the file that takes groups is full: the log
+    /// turns behind the group that fills it, where a file is ready (L3).
+    full: u64,
+    /// How often the log turned to another file in this session.
+    turns: u64,
+    /// The rules that the log keeps: all of them, but in a test that
+    /// takes one out.
+    rules: Rules,
 }
 
 impl Log {
@@ -293,9 +364,9 @@ impl Log {
             vfs,
             dir: dir.to_path_buf(),
             closed: Vec::new(),
+            ready: None,
+            spoiled: Vec::new(),
             needs_turn: false,
-            taken_back: 0,
-            settled: 0,
             ended: None,
             last: active.last,
             durable: active.last,
@@ -303,7 +374,22 @@ impl Log {
             address: address + active.len,
             last_id: active.id,
             active,
+            full: u64::MAX,
+            turns: 0,
+            rules: Rules::ALL,
         }
+    }
+
+    /// This log, keeping `rules` and no others.
+    pub(crate) fn keeping(mut self, rules: Rules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// This log, whose file that takes groups is full at `full` bytes.
+    pub(crate) fn full_at(mut self, full: u64) -> Self {
+        self.full = full;
+        self
     }
 
     /// The version of the last group in the log.
@@ -338,6 +424,88 @@ impl Log {
         self.needs_turn
     }
 
+    /// Whether a turn is due: the file that takes groups takes none any
+    /// more, or it holds a group and as many bytes as a file is full at.
+    pub(crate) fn is_due(&self) -> bool {
+        let full = self.active.len > FIRST_ITEM_OFFSET && self.active.len >= self.full;
+        self.needs_turn || full
+    }
+
+    /// How often the log turned to another file in this session.
+    pub(crate) fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    /// Whether a file is ready for the log to turn to.
+    pub(crate) fn has_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    /// A durable manifest names `file`, open, with its header alone: the
+    /// log can turn to it (L3).
+    pub(crate) fn ready(&mut self, file: LogFile) {
+        self.ready = Some(file);
+    }
+
+    /// Turns the log to the file that is ready (L3): one append, that of
+    /// its start record. With no file ready it answers that the log has
+    /// to turn first. An append that did not put the record there as it
+    /// was given leaves a file that is ready no more: whatever it holds,
+    /// a start record with no group behind it or less, an open takes
+    /// nothing from it (L8).
+    fn turn(&mut self) -> Result<(), NotAppended> {
+        let Some(mut next) = self.ready.take() else {
+            return Err(NotAppended::NeedsTurn);
+        };
+        let start = LogStart {
+            base: self.address,
+            after: self.last,
+        };
+        let mut bytes = Vec::with_capacity(FIRST_ITEM_OFFSET as usize);
+        let written = FileHeader::new(FileKind::Log, next.id.get())
+            .and_then(|header| write_file_start(&header, &start, &mut bytes));
+        let header = FileHeader::ENCODED_LEN;
+        let appended = match written {
+            Ok(()) => next.file.append(&bytes[header..]),
+            Err(error) => Err(io::Error::other(error.to_string())),
+        };
+        match appended {
+            Ok(at) if at == next.len => {}
+            Ok(_) | Err(_) => {
+                self.spoiled.push(next);
+                return Err(NotAppended::NeedsTurn);
+            }
+        }
+        next.len = bytes.len() as u64;
+        next.last = self.last;
+        #[cfg(test)]
+        {
+            next.after = self.last;
+        }
+        // The address of the log counts every byte of its files: the
+        // file's own beginning lies behind the last group before it.
+        self.address += next.len;
+        let before = std::mem::replace(&mut self.active, next);
+        self.closed.push(before);
+        self.needs_turn = false;
+        self.turns += 1;
+        Ok(())
+    }
+
+    /// Turns the log to the file that is ready, where a turn is due
+    /// ([`Self::is_due`]). Says whether it turned: it does not where
+    /// nothing asks for a turn, where no file is ready, and where the
+    /// turn's append failed.
+    pub(crate) fn turn_where_due(&mut self) -> bool {
+        self.ended.is_none() && self.is_due() && self.turn().is_ok()
+    }
+
+    /// A turn as the tests of the log make it.
+    #[cfg(test)]
+    pub(crate) fn turn_now(&mut self) -> Result<(), NotAppended> {
+        self.turn()
+    }
+
     /// Appends the group of the commit `facts.version`, which is the one
     /// after the last (L1). `Ok` says that the commit has happened.
     pub(crate) fn append(&mut self, group: &[u8], facts: &GroupFacts) -> Result<(), NotAppended> {
@@ -345,7 +513,7 @@ impl Log {
             return Err(NotAppended::Ended(why));
         }
         if self.needs_turn {
-            return Err(NotAppended::NeedsTurn);
+            self.turn()?;
         }
         let before = self.active.len;
         match self.active.file.append(group) {
@@ -365,6 +533,13 @@ impl Log {
         self.last = facts.version;
         self.counter = facts.counter;
         self.address += group.len() as u64;
+        // The group that fills the file is its last, and so is one that
+        // is in a file which takes no more: the log turns behind it, by
+        // the one append, where a file is ready (L3). A turn that fails
+        // leaves the log in the file it has; the commit has happened.
+        if self.is_due() && self.ready.is_some() {
+            let _ = self.turn();
+        }
         Ok(())
     }
 
@@ -384,7 +559,7 @@ impl Log {
             // log held, like every sync of the log.
             Ok(len) if len == before => {
                 self.needs_turn = true;
-                self.taken_back += 1;
+                self.active.unsettled = true;
                 Err(NotAppended::TakenBack(error))
             }
             // A part of the group stays. No recovery takes a group from
@@ -432,16 +607,25 @@ impl Log {
         if let Some(why) = self.ended {
             return Err(Error::Ended { why });
         }
-        if self.active.synced >= self.active.len && self.settled == self.taken_back {
+        // The files that the log turned from come first (L7). The
+        // defect: they are left out.
+        let before = (self.closed.iter()).filter(|_| self.rules.holds(Rule::BeforeFirst));
+        let files: Vec<Synced> = (before.chain([&self.active]))
+            .filter(|file| !file.durable())
+            .map(|file| Synced {
+                file: Arc::clone(&file.file),
+                id: file.id,
+                len: file.len,
+                unsettled: file.unsettled,
+            })
+            .collect();
+        if files.is_empty() {
             self.durable = self.last;
             return Ok(None);
         }
         Ok(Some(SyncTicket {
-            file: Arc::clone(&self.active.file),
-            id: self.active.id,
-            len: self.active.len,
+            files,
             version: self.last,
-            taken_back: self.taken_back,
         }))
     }
 
@@ -456,16 +640,22 @@ impl Log {
             self.ended = Some("a sync of the log failed");
             return Err(io_error("syncing the log")(error));
         }
-        let closed = self.closed.iter_mut().find(|file| file.id == ticket.id);
-        let file = if self.active.id == ticket.id {
-            Some(&mut self.active)
-        } else {
-            closed
-        };
-        if let Some(file) = file {
-            file.synced = file.synced.max(ticket.len);
+        for synced in &ticket.files {
+            let closed = self.closed.iter_mut().find(|file| file.id == synced.id);
+            let file = if self.active.id == synced.id {
+                Some(&mut self.active)
+            } else {
+                closed
+            };
+            if let Some(file) = file {
+                file.synced = file.synced.max(synced.len);
+                // What was taken back after the sync was asked for waits
+                // for the next.
+                if synced.unsettled {
+                    file.unsettled = false;
+                }
+            }
         }
-        self.settled = self.settled.max(ticket.taken_back);
         self.durable = self.durable.max(ticket.version);
         Ok(self.durable)
     }
@@ -485,57 +675,38 @@ impl Log {
         }
     }
 
-    /// Begins a turn of the log to another file (L3). From here on the
-    /// log takes no group, until the turn is made ([`Self::turned`]) or
-    /// given up ([`Self::not_turned`]): so the file that the turn closes
-    /// ends where the manifest of the turn says it does. No call of the
-    /// file layer is made here: whoever turns the log has it synced and
-    /// makes the file ([`Turning::make`]) with no lock of the log held.
-    pub(crate) fn begin_turn(&mut self) -> Result<Turning, Error> {
+    /// The id of the file that the log is given next. Whoever makes that
+    /// file does so with no lock of the log held
+    /// ([`LogFile::make_ready`]), and says with [`Self::used`] that the
+    /// id is used up.
+    pub(crate) fn next_id(&self) -> Result<FileId, Error> {
         if let Some(why) = self.ended {
             return Err(Error::Ended { why });
         }
-        let id = FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
+        FileId::new(self.last_id.get().wrapping_add(1)).ok_or(Error::Damaged {
             what: "the ids of the files of the log are used up",
-        })?;
-        let asked = std::mem::replace(&mut self.needs_turn, true);
-        Ok(Turning {
-            id,
-            start: LogStart {
-                base: self.address,
-                after: self.last,
-            },
-            asked,
         })
     }
 
-    /// The turn `turning` was given up: the log takes groups again, if it
-    /// did before the turn began.
-    pub(crate) fn not_turned(&mut self, turning: &Turning) {
-        self.needs_turn = turning.asked;
-    }
-
-    /// The id of the file of `turning` is used up: the file was made, or
-    /// a creation left one under its name and could not remove it, which
-    /// keeps the name until the next open.
-    pub(crate) fn used(&mut self, turning: &Turning) {
-        if turning.id.get() > self.last_id.get() {
-            self.last_id = turning.id;
+    /// The id `id` is used up: its file was made, or a creation left one
+    /// under its name and could not remove it, which keeps the name until
+    /// the next open.
+    pub(crate) fn used(&mut self, id: FileId) {
+        if id.get() > self.last_id.get() {
+            self.last_id = id;
         }
     }
 
-    /// A whole turn up to the file, as the tests of the log make it: every
-    /// group durable, and the file the log turns to. The log takes groups
-    /// meanwhile, as it did before.
+    /// The file for the log to turn to, as the tests of the log make it:
+    /// every group durable, and the file made. No manifest names it yet.
     #[cfg(test)]
     pub(crate) fn next_file(&mut self) -> Result<LogFile, Error> {
         self.sync()?;
-        let turning = self.begin_turn()?;
-        let (made, left) = turning.make(&*self.vfs, &self.dir);
+        let id = self.next_id()?;
+        let (made, left) = LogFile::make_ready(&*self.vfs, &self.dir, id);
         if left {
-            self.used(&turning);
+            self.used(id);
         }
-        self.not_turned(&turning);
         made
     }
 
@@ -561,36 +732,48 @@ impl Log {
         }
     }
 
-    /// The files of the log as a manifest names them once the log has
-    /// turned to `next`, or as it names them now.
-    pub(crate) fn live(&self, next: Option<&LogFile>) -> Result<Vec<LiveFile>, Error> {
+    /// Whether every file that the log turned from is durable to its
+    /// end: only then does a manifest name a file to turn to (L7).
+    pub(crate) fn turned_from_are_durable(&self) -> bool {
+        self.closed.iter().all(LogFile::durable)
+    }
+
+    /// The files of the log as a manifest names them now (L7): those the
+    /// log turned from, closed where they are durable to their end; the
+    /// one that takes groups, open; and the file to turn to, open, which
+    /// is `made` where one was made for this manifest and the one that is
+    /// ready otherwise. A file that is ready no more is not named.
+    pub(crate) fn live(&self, made: Option<&LogFile>) -> Result<Vec<LiveFile>, Error> {
         let mut files = Vec::with_capacity(self.closed.len() + 2);
         for file in &self.closed {
-            files.push(file.live(false)?);
+            // The defect: closed at its length, whatever is durable.
+            let closed = file.durable() || !self.rules.holds(Rule::ClosedOnceDurable);
+            files.push(file.live(closed)?);
         }
-        files.push(self.active.live(next.is_none())?);
-        if let Some(next) = next {
-            files.push(next.live(true)?);
+        files.push(self.active.live(false)?);
+        if let Some(ready) = made.or(self.ready.as_ref()) {
+            files.push(ready.live(false)?);
         }
         Ok(files)
     }
 
-    /// The manifest that was to name `next` was not made: the file is
+    /// The manifest that was to name `made` was not made: the file is
     /// removed, and the log stays where it is.
-    pub(crate) fn unmade(&mut self, next: LogFile) {
-        let path = (self.dir.join(LOG_DIR)).join(numbered_name(next.id, "log"));
-        drop(next);
+    pub(crate) fn unmade(&mut self, made: LogFile) {
+        let path = (self.dir.join(LOG_DIR)).join(numbered_name(made.id, "log"));
+        drop(made);
         let _ = self.vfs.remove_file(&path);
     }
 
-    /// A durable manifest names `next`: the log has turned to it.
-    pub(crate) fn turned(&mut self, next: LogFile) {
-        // The address of the log counts every byte of its files: the
-        // file's own beginning lies behind the last group before it.
-        self.address += next.len;
-        let before = std::mem::replace(&mut self.active, next);
-        self.closed.push(before);
-        self.needs_turn = false;
+    /// A durable manifest names no file that is ready no more: they are
+    /// removed. A file that cannot be removed stays, and is no file of
+    /// the store.
+    pub(crate) fn cleared(&mut self) {
+        for file in self.spoiled.drain(..) {
+            let path = (self.dir.join(LOG_DIR)).join(numbered_name(file.id, "log"));
+            drop(file);
+            let _ = self.vfs.remove_file(&path);
+        }
     }
 
     /// The oldest file of the log, with the version of the last group
@@ -602,20 +785,28 @@ impl Log {
     }
 
     /// The bytes of the file that takes groups.
+    #[cfg(test)]
     pub(crate) fn active_len(&self) -> u64 {
         self.active.len
     }
 
-    /// The closed files whose every group is of a commit up to `covered`:
-    /// a manifest need not name them any more. With `turning` the file
-    /// that takes groups counts as closed, as it is once the log has
-    /// turned.
-    pub(crate) fn covered(&self, covered: CommitVersion, turning: bool) -> usize {
-        let closed = (self.closed.iter())
-            .take_while(|file| file.last <= covered)
-            .count();
-        let all = turning && closed == self.closed.len() && self.active.last <= covered;
-        closed + usize::from(all)
+    /// The files at the head of the log that a manifest need not name any
+    /// more: those the log turned from whose every group is of a commit
+    /// up to `covered`, as far as the file behind each is durable up to
+    /// its start record. The log then goes on at that file's first group,
+    /// and an open finds its start there.
+    pub(crate) fn covered(&self, covered: CommitVersion) -> usize {
+        let behind = (self.closed.iter().skip(1)).chain([&self.active]);
+        (self.closed.iter().zip(behind))
+            .take_while(|(file, behind)| {
+                file.last <= covered && file.durable() && behind.synced >= FIRST_ITEM_OFFSET
+            })
+            .count()
+    }
+
+    /// How many files the log turned from.
+    pub(crate) fn turned_from(&self) -> usize {
+        self.closed.len()
     }
 
     /// A durable manifest names the first `count` closed files no more:
@@ -628,6 +819,14 @@ impl Log {
             let _ = self.vfs.remove_file(&path);
         }
     }
+}
+
+/// Whether a whole record lies behind the header of the file `bytes`: a
+/// frame that is all there and holds its checksum, of whatever length. A
+/// crash leaves no such frame of a turn that was lost.
+fn holds_a_whole_record(bytes: &[u8]) -> bool {
+    (bytes.get(FileHeader::ENCODED_LEN..))
+        .is_some_and(|behind| read_record(behind, RecordHeader::MAX_PAYLOAD_LEN).is_ok())
 }
 
 /// What an open read of the log.
@@ -658,6 +857,8 @@ pub(crate) fn read_log(
 ) -> Result<LogRead, Error> {
     let mut read = LogRead::default();
     let mut after = None;
+    // Whether the file before the one that is read is open.
+    let mut before_open = false;
     let listed: Vec<&LiveFile> = (files.iter())
         .filter(|file| file.kind() == FileKind::Log && file.number() >= from.file.get())
         .collect();
@@ -677,7 +878,22 @@ pub(crate) fn read_log(
             .len()
             .map_err(io_error("asking for the length of a file of the log"))?;
         let closed = live.state() == FileState::Closed;
-        let open = !closed && at + 1 == listed.len();
+        // At most two files of the log are open, the last two (L7).
+        if !closed && at + 2 < listed.len() {
+            return Err(Error::Damaged {
+                what: "more than the last two files of the log are open",
+            });
+        }
+        // A file that the manifest names with its header alone is the one
+        // the log turns to next, or one it turned to with nothing of the
+        // turn durable: a file is made to turn to only behind a sync, so
+        // no manifest names a file behind it (L8).
+        let header_alone = !closed && live.valid_len() <= FileHeader::ENCODED_LEN as u64;
+        if header_alone && at + 1 < listed.len() {
+            return Err(Error::Damaged {
+                what: "a file of the log that is named with its header alone has a file behind it",
+            });
+        }
         if len < live.valid_len() {
             return Err(Error::Damaged {
                 what: "a file of the log is shorter than the manifest says",
@@ -691,12 +907,27 @@ pub(crate) fn read_log(
             })?
         ];
         (file.read_exact_at(&mut bytes, 0)).map_err(io_error("reading a file of the log"))?;
-        let (header, start, mut groups) = scan(&bytes).map_err(Error::File)?;
+        let header = FileHeader::decode_as(&bytes, FileKind::Log).map_err(Error::File)?;
         if header.file_id() != Some(id) {
             return Err(Error::Damaged {
                 what: "a file of the log has the header of another file",
             });
         }
+        let (_, start, mut groups) = match scan(&bytes) {
+            // A file that the manifest names with its header alone, and
+            // whose first record is cut or does not hold its checksum,
+            // holds nothing, whatever the file before it is: the log did
+            // not turn to it, or the turn was lost (L8). A first record
+            // that is whole is no such leftover: it is refused, like one
+            // that is not whole where the manifest says that more of the
+            // file is durable, and like that of the first file (L6).
+            Err(lignin_format::v2::Error::Frame(_))
+                if at > 0 && header_alone && !holds_a_whole_record(&bytes) =>
+            {
+                break;
+            }
+            scanned => scanned.map_err(Error::File)?,
+        };
         match after {
             // The log begins at or below the commit that the pages cover.
             None if start.after > covered => {
@@ -705,12 +936,24 @@ pub(crate) fn read_log(
                 });
             }
             Some(last) if start.after != last || start.base != read.address => {
-                return Err(Error::Damaged {
-                    what: "a file of the log does not go on where the file before it ends",
-                });
+                // Behind a file that is open, the end of that file was
+                // lost, and what came behind it with it, or the turn to
+                // this file was given up and the log went on in the file
+                // before: either way the log ends there (L8). The
+                // defect: the file is taken all the same.
+                match before_open {
+                    true if rules.holds(Rule::StartGoesOn) => break,
+                    true => {}
+                    false => {
+                        return Err(Error::Damaged {
+                            what: "a file of the log does not go on where the file before it ends",
+                        });
+                    }
+                }
             }
             _ => {}
         }
+        before_open = !closed;
         read.address = start.base;
         let mut last = start.after;
         // In the file the position lies in, the groups before it are not
@@ -753,13 +996,14 @@ pub(crate) fn read_log(
         after = Some(last);
         match groups.failure() {
             None => {}
-            // A frame that is cut or damaged is the end of the log, in the
-            // file that took groups when the session ended.
-            Some(lignin_format::v2::Error::Frame(_)) if open => {}
+            // A frame that is cut or damaged is the end of the groups of a
+            // file that is open: one that took groups when the session
+            // ended, or the one it had turned from and not closed yet.
+            Some(lignin_format::v2::Error::Frame(_)) if !closed => {}
             // A kind that this version does not give, in a frame whose
             // checksum holds, was written by a later one.
             Some(lignin_format::v2::Error::Body(Fault::RecordKind))
-                if !open || rules.holds(Rule::KnownKinds) =>
+                if closed || rules.holds(Rule::KnownKinds) =>
             {
                 return Err(Error::LaterVersion {
                     what: "a record or an entry of the log",

@@ -125,10 +125,11 @@
 //! four fails every kind of operation, leaves appends torn and fills the
 //! device for a call ([`campaign::Faults`]). There a call that fails where
 //! a fault was injected is counted and the session goes on as the store
-//! says: a commit that failed has not happened, a write-back that was not
-//! made is made again, a record or a commit that is not known ends the
-//! session, and so does a sync that failed; the store is then opened
-//! again with no crash. The states a crash leaves of those runs are
+//! says: a commit that failed has not happened, a commit that found no
+//! file for the log to turn to is made again behind a cut, a write-back
+//! that was not made is made again, a record or a commit that is not
+//! known ends the session, and so does a sync that failed; the store is
+//! then opened again with no crash. The states a crash leaves of those runs are
 //! recovered with no fault and held to the same rules.
 //!
 //! # The campaign's own acceptance test

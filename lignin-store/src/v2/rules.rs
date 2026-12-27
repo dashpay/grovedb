@@ -63,11 +63,22 @@ pub enum Rule {
     /// The pages of the base in force keep their places until the
     /// manifest of the next base is durable.
     BaseKept,
+    /// The log turns to a file only once a durable manifest names it.
+    ReadyNamed,
+    /// A sync of the log covers the files that the log turned from before
+    /// the file that takes groups.
+    BeforeFirst,
+    /// A manifest names a file that the log turned from closed only once
+    /// the file is durable to its end.
+    ClosedOnceDurable,
+    /// An open follows a start record only where it says the end of the
+    /// file before it.
+    StartGoesOn,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 21] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
@@ -85,6 +96,10 @@ impl Rule {
         Self::LogCut,
         Self::JournalCut,
         Self::BaseKept,
+        Self::ReadyNamed,
+        Self::BeforeFirst,
+        Self::ClosedOnceDurable,
+        Self::StartGoesOn,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -107,6 +122,10 @@ impl Rule {
             Self::LogCut => "log-cut",
             Self::JournalCut => "journal-cut",
             Self::BaseKept => "base-kept",
+            Self::ReadyNamed => "ready-named",
+            Self::BeforeFirst => "before-first",
+            Self::ClosedOnceDurable => "closed-once-durable",
+            Self::StartGoesOn => "start-goes-on",
         }
     }
 

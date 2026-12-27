@@ -130,12 +130,16 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `log-cut` | A file of the log is named no more although no durable record covers its commits. |
 /// | `journal-cut` | The file of the journal before a base is removed before the manifest of the base is durable. |
 /// | `base-kept` | The places of the directory and the free map of the base in force are given to the next base. |
+/// | `ready-named` | The log turns to a file that no durable manifest names yet. |
+/// | `before-first` | A sync of the log leaves out the file that the log turned from. |
+/// | `closed-once-durable` | A manifest names a file that the log turned from closed before it is durable to its end. |
+/// | `start-goes-on` | An open follows a start record that does not say the end of the file before it. |
 /// | `log-sync` | A sync of a file of the log after its first does nothing: commits are reported durable that are not. |
 /// | `journal-sync` | The same, of a file of the journal: a write-back is in force whose record is not durable. |
 /// | `pages-sync` | No sync of a page file does anything. |
 /// | `manifest-sync` | No sync of the manifest's temporary file does anything. |
 /// | `dir-sync` | No sync of the store's directory does anything: a manifest that was replaced can come back. |
-pub const DEFECTS: [Defect; 21] = [
+pub const DEFECTS: [Defect; 25] = [
     rule(Rule::Reserved, ANY),
     rule(Rule::FreePlaces, ANY),
     rule(Rule::HeldTables, ANY),
@@ -152,6 +156,10 @@ pub const DEFECTS: [Defect; 21] = [
     rule(Rule::LogCut, ANY),
     rule(Rule::JournalCut, CRASH),
     rule(Rule::BaseKept, CRASH),
+    rule(Rule::ReadyNamed, ANY),
+    rule(Rule::BeforeFirst, CRASH),
+    rule(Rule::ClosedOnceDurable, CRASH),
+    rule(Rule::StartGoesOn, CRASH),
     file("log-sync", lost("/log/", 1)),
     file("journal-sync", lost("/journal/", 1)),
     file("pages-sync", lost("/pages/", 0)),
