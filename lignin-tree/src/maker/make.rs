@@ -347,6 +347,82 @@ pub struct MakeReport {
     pub relay_joined: u64,
 }
 
+impl MakeReport {
+    /// Adds what another layout counted.
+    pub fn add(&mut self, other: &Self) {
+        let Self {
+            value_read,
+            value_made,
+            value_new,
+            value_given_up,
+            value_shared,
+            value_split,
+            value_joined,
+            promoted,
+            before_by_spine,
+            values_moved,
+            spine_for_values,
+            long_made,
+            long_given_up,
+            flat_read,
+            flat_made,
+            flat_new,
+            flat_given_up,
+            flat_split,
+            flat_joined,
+            read,
+            made,
+            new,
+            given_up,
+            shared,
+            split,
+            joined,
+            moved,
+            held_back,
+            parents_outside,
+            relaid,
+            relay_moved,
+            relay_read,
+            relay_parents,
+            relay_joined,
+        } = *other;
+        self.value_read += value_read;
+        self.value_made += value_made;
+        self.value_new += value_new;
+        self.value_given_up += value_given_up;
+        self.value_shared += value_shared;
+        self.value_split += value_split;
+        self.value_joined += value_joined;
+        self.promoted += promoted;
+        self.before_by_spine += before_by_spine;
+        self.values_moved += values_moved;
+        self.spine_for_values += spine_for_values;
+        self.long_made += long_made;
+        self.long_given_up += long_given_up;
+        self.flat_read += flat_read;
+        self.flat_made += flat_made;
+        self.flat_new += flat_new;
+        self.flat_given_up += flat_given_up;
+        self.flat_split += flat_split;
+        self.flat_joined += flat_joined;
+        self.read += read;
+        self.made += made;
+        self.new += new;
+        self.given_up += given_up;
+        self.shared += shared;
+        self.split += split;
+        self.joined += joined;
+        self.moved += moved;
+        self.held_back += held_back;
+        self.parents_outside += parents_outside;
+        self.relaid += relaid;
+        self.relay_moved += relay_moved;
+        self.relay_read += relay_read;
+        self.relay_parents += relay_parents;
+        self.relay_joined += relay_joined;
+    }
+}
+
 /// A root of the group.
 #[derive(Debug)]
 struct Rooted {

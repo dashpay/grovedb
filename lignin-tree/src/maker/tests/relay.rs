@@ -32,18 +32,6 @@ fn mean(ways: &[Way]) -> f64 {
     ways.iter().map(|way| f64::from(way.pages)).sum::<f64>() / ways.len() as f64
 }
 
-fn add(sum: &mut MakeReport, report: MakeReport) {
-    sum.made += report.made;
-    sum.given_up += report.given_up;
-    sum.joined += report.joined;
-    sum.relaid += report.relaid;
-    sum.relay_moved += report.relay_moved;
-    sum.relay_read += report.relay_read;
-    sum.relay_parents += report.relay_parents;
-    sum.relay_joined += report.relay_joined;
-    sum.parents_outside += report.parents_outside;
-}
-
 /// What a write-back names, to hold two of them to one another.
 fn named(made: &Made) -> impl PartialEq + std::fmt::Debug {
     let back = made.back();
@@ -131,7 +119,7 @@ fn a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again
                 + report.relay_parents;
             assert!(report.made <= most, "{what}: {report:?} over {most}");
             relaid += report.relaid;
-            add(&mut all, report);
+            all.add(&report);
         }
         // The pass came to its end and another began.
         assert!(pass.begun() >= 2, "seed {seed}: {pass:?}");
@@ -178,7 +166,7 @@ fn a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given() {
         for group in 1.. {
             made = bench.write_back(Some((&mut pass, 4)));
             let report = made.report();
-            add(&mut sum, report);
+            sum.add(&report);
             let what = format!("seed {seed}, group {group}: {report:?}");
             assert!(group < 400, "{what}");
             // Only the records that name what the pass took are

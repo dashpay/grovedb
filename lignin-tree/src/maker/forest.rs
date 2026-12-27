@@ -41,7 +41,7 @@ const NONE: u32 = u32::MAX;
 
 /// What [`Forest::shape`] says of a node.
 #[cfg(test)]
-pub(super) type Shape = (
+pub(super) type Outline = (
     Identity,
     Vec<u8>,
     [Option<Identity>; 2],
@@ -129,6 +129,15 @@ pub struct BaseRow {
     pub columns: Columns,
     /// The root Merk holds a record that no node links.
     pub unlinked: bool,
+}
+
+/// What a new node is like beside its key and its value.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape<'a> {
+    /// The bytes of its feature.
+    pub feature: &'a [u8],
+    /// The bytes of the aggregate that a link to it states.
+    pub aggregate: &'a [u8],
 }
 
 /// A forest in memory.
@@ -360,6 +369,46 @@ impl Forest {
             .map(NodeId)
     }
 
+    /// The node with the identity `identity`.
+    pub fn node_of(&self, identity: Identity) -> Option<NodeId> {
+        self.by_identity.get(&identity).map(|&node| NodeId(node))
+    }
+
+    /// The identity of the node.
+    pub fn identity(&self, node: NodeId) -> Identity {
+        self.nodes[node.0 as usize].identity
+    }
+
+    /// The Merk that the node is in.
+    pub fn merk_of(&self, node: NodeId) -> MerkId {
+        MerkId(self.nodes[node.0 as usize].merk)
+    }
+
+    /// The node that names `node` as its child.
+    pub fn above(&self, node: NodeId) -> Option<NodeId> {
+        Some(self.nodes[node.0 as usize].above)
+            .filter(|&above| above != NONE)
+            .map(NodeId)
+    }
+
+    /// The left child of the node and the right one.
+    pub fn children(&self, node: NodeId) -> [Option<NodeId>; 2] {
+        (self.nodes[node.0 as usize].child)
+            .map(|child| Some(child).filter(|&child| child != NONE).map(NodeId))
+    }
+
+    /// How many Merks the node hosts.
+    pub fn hosts(&self, node: NodeId) -> usize {
+        self.nodes[node.0 as usize].hosted.len()
+    }
+
+    /// The node that hosts `merk`, or `None` for the root Merk.
+    pub fn host_of(&self, merk: MerkId) -> Option<NodeId> {
+        Some(self.merks[merk.0 as usize].host)
+            .filter(|&host| host != NONE)
+            .map(NodeId)
+    }
+
     fn tall(&self, node: u32) -> i32 {
         match node {
             NONE => 0,
@@ -579,7 +628,8 @@ impl Forest {
     /// Puts `value` under `key` in `merk`: a new node, or another value
     /// of the node that is there. `kind` is the kind of the element, and
     /// `keeps_value_hash` says that the record keeps the hash of the
-    /// value: it is not made from the value alone.
+    /// value: it is not made from the value alone. A new node has the
+    /// short feature, and a link to it states no aggregate.
     pub fn put(
         &mut self,
         merk: MerkId,
@@ -587,6 +637,26 @@ impl Forest {
         value: &[u8],
         kind: ValueKind,
         keeps_value_hash: bool,
+    ) -> NodeId {
+        let shape = Shape {
+            feature: SHORT_FEATURE,
+            aggregate: SHORT_FEATURE,
+        };
+        self.put_shaped(merk, key, value, kind, keeps_value_hash, shape)
+    }
+
+    /// As [`Self::put`], and a new node is of the shape `shape`: the
+    /// bytes of its feature, and those of the aggregate that a link to
+    /// it states. The forest makes no aggregate: the bytes stay as they
+    /// are given, whatever comes under the node.
+    pub fn put_shaped(
+        &mut self,
+        merk: MerkId,
+        key: &[u8],
+        value: &[u8],
+        kind: ValueKind,
+        keeps_value_hash: bool,
+        shape: Shape<'_>,
     ) -> NodeId {
         let root = self.merks[merk.0 as usize].root;
         if let Some(NodeId(node)) = self.find(merk, key) {
@@ -625,8 +695,8 @@ impl Forest {
             above: NONE,
             height: 1,
             hash: [0; 32],
-            aggregate: Box::from(SHORT_FEATURE),
-            feature: Box::from(SHORT_FEATURE),
+            aggregate: Box::from(shape.aggregate),
+            feature: Box::from(shape.feature),
             value_hash: None,
             value: Held::Stated(value.to_vec()),
             kind,
@@ -761,9 +831,9 @@ impl Forest {
     /// generation and the root: what two forests of the same store agree
     /// in.
     #[cfg(test)]
-    pub(super) fn shape(&self) -> Vec<Shape> {
+    pub(super) fn shape(&self) -> Vec<Outline> {
         let identity = |node: u32| (node != NONE).then(|| self.nodes[node as usize].identity);
-        let mut shape: Vec<Shape> = (self.nodes.iter())
+        let mut shape: Vec<Outline> = (self.nodes.iter())
             .filter(|held| held.live)
             .map(|held| {
                 (
