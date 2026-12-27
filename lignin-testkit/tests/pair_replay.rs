@@ -54,8 +54,8 @@ enum Ended {
     Other(String),
 }
 
-/// One trace on both engines.
-fn replayed(case: &Case, scratch: &std::path::Path) -> Ended {
+/// One trace on RocksDB and on `candidate`.
+fn replayed(case: &Case, candidate: &Side<LigninEngine>, scratch: &std::path::Path) -> Ended {
     let run = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK_BYTES)
@@ -63,7 +63,7 @@ fn replayed(case: &Case, scratch: &std::path::Path) -> Ended {
                 pair::run(
                     case,
                     &Side::<RocksDbEngine>::of("RocksDB"),
-                    &Side::<LigninEngine>::of("LigninDB"),
+                    candidate,
                     scratch,
                     Stored::AtTheEnd,
                     &|| false,
@@ -87,12 +87,13 @@ fn replayed(case: &Case, scratch: &std::path::Path) -> Ended {
             let passed_over = families.stored_differences() + families.answer_differences() > 0;
             match (run.divergence, run.cut_short) {
                 (Some(divergence), _) => Ended::Other(format!(
-                    "differs at step {} of {} in {:?}: {:?}\n  RocksDB:  {}\n  LigninDB: {}",
+                    "differs at step {} of {} in {:?}: {:?}\n  RocksDB:  {}\n  {}: {}",
                     divergence.step,
                     case.ops.len(),
                     divergence.parts,
                     case.ops[divergence.step],
                     divergence.reference.join("\n            "),
+                    candidate.name(),
                     divergence.candidate.join("\n            "),
                 )),
                 (None, Some(why)) => Ended::Other(format!("cut short {why}")),
@@ -115,6 +116,25 @@ fn replayed(case: &Case, scratch: &std::path::Path) -> Ended {
 
 #[test]
 fn the_corpus_streams_answer_alike_on_rocksdb_and_on_lignindb() {
+    answer_alike(&Side::<LigninEngine>::of("LigninDB"));
+}
+
+/// The same with LigninDB written through the writer that keeps nothing
+/// (`LigninEngine::open_keeping_nothing`): every answer of every step and
+/// what the two store, as the transactions of the trace read it. The
+/// check of the store at the end of a trace reads the files, which hold
+/// none of what the trace wrote: it says nothing of those writes here.
+///
+/// It is run by name: the corpus takes as long again on this writer.
+#[test]
+#[ignore = "the corpus a second time: run it by name"]
+fn the_corpus_streams_answer_alike_on_rocksdb_and_on_the_writer_that_keeps_nothing() {
+    answer_alike(&lignin_testkit::diff::engines::keeping_nothing());
+}
+
+/// Every trace of the corpus on RocksDB and on `candidate`: each has to
+/// be the same to its last step.
+fn answer_alike(candidate: &Side<LigninEngine>) {
     let scratch = tempfile::tempdir().expect("a directory");
     let cases: Vec<(u32, String, Case)> = GROVE_VERSIONS
         .iter()
@@ -150,7 +170,7 @@ fn the_corpus_streams_answer_alike_on_rocksdb_and_on_lignindb() {
                 let Some((_, _, case)) = cases.get(at) else {
                     break;
                 };
-                let outcome = replayed(case, scratch.path());
+                let outcome = replayed(case, candidate, scratch.path());
                 ended.lock().expect("no worker panics").push((at, outcome));
             });
         }

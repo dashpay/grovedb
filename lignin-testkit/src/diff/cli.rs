@@ -5,7 +5,7 @@ use std::{io::Write, path::PathBuf, time::Duration};
 
 use super::{
     case::{Case, Shape},
-    engines::{Candidate, Fault, Reference, StandIn},
+    engines::{keeping_nothing, Candidate, Fault, Reference, StandIn},
     families::Family,
     fuzz::{fuzz, Finding, Progress, Settings},
     pair::{quoted, run, Side, Stored, Tally},
@@ -71,6 +71,11 @@ options:
                       engine, which is then the candidate: added-byte:N,
                       loaded-byte:N, panic:N or unreclaimed (seeded:
                       added-byte:71 unless one is given)
+  --keeps-nothing     fuzz, case: the candidate is LigninDB written through
+                      the writer that keeps nothing. Its answers are
+                      compared as any candidate's. The check at the end of
+                      a run reads its store, which holds none of what the
+                      case wrote: it says nothing of those writes
   --shrink-seconds N  how long the shrinking of a stream the engines differ
                       on may take (default: 300)
   --no-shrink         leave a stream the engines differ on as it is
@@ -107,6 +112,9 @@ struct Invocation {
     command: Command,
     settings: Settings,
     fault: Option<Fault>,
+    /// Whether the candidate is LigninDB written through the writer that
+    /// keeps nothing.
+    keeps_nothing: bool,
 }
 
 fn parse(arguments: &[String]) -> Result<Invocation, String> {
@@ -120,6 +128,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     };
     let mut settings = Settings::default();
     let mut fault = None;
+    let mut keeps_nothing = false;
     let mut grove_version = None;
     let mut shrink_time = None;
     while let Some(option) = arguments.next() {
@@ -159,6 +168,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
                 }
             }
             "--fault" => fault = Some(value()?.parse::<Fault>()?),
+            "--keeps-nothing" => keeps_nothing = true,
             "--shrink-seconds" => shrink_time = Some(Duration::from_secs(number(value()?)?)),
             "--no-shrink" => settings.shrink = None,
             other => return Err(format!("`{other}` is not an option")),
@@ -179,6 +189,14 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
                     .to_string(),
             );
         }
+        Command::Seeded if keeps_nothing => {
+            return Err("`--keeps-nothing` is an option of fuzz and case".to_string());
+        }
+        Command::Case if keeps_nothing && fault.is_some() => {
+            return Err(
+                "`--keeps-nothing` and `--fault` name two candidates: give one of them".to_string(),
+            );
+        }
         Command::Seeded | Command::Case if settings.cases.is_some() => {
             return Err("`--cases` is an option of fuzz".to_string());
         }
@@ -196,6 +214,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         command,
         settings,
         fault,
+        keeps_nothing,
     })
 }
 
@@ -312,7 +331,8 @@ fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candid
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
          --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
-         --no-plain-delete-scene, --no-undo-scopes, --stored-every and --fault of this run)",
+         --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
+         --keeps-nothing of this run)",
         finding.case.seed
     );
 }
@@ -552,9 +572,13 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         command,
         settings,
         fault,
+        keeps_nothing,
     } = invocation;
     let reference = Side::<Reference>::of(engine_name::<Reference>());
-    let candidate = Side::<Candidate>::of(engine_name::<Candidate>());
+    let candidate = match keeps_nothing {
+        true => keeping_nothing(),
+        false => Side::<Candidate>::of(engine_name::<Candidate>()),
+    };
     match command {
         Command::Fuzz => {
             let differed = fuzz_and_report(&reference, &candidate, settings, out)?;
@@ -888,8 +912,8 @@ mod tests {
         assert!(text.ends_with(
             "to run the case again: lignin-diff case --seed 0x9 (with the --grove-version, \
              --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
-             --no-plain-delete-scene, --no-undo-scopes, --stored-every and --fault of this \
-             run)\n"
+             --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
+             --keeps-nothing of this run)\n"
         ));
 
         // The case command: a candidate that opens once, for the run that
