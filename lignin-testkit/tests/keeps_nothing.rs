@@ -477,12 +477,19 @@ fn flat_walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// A keyed child under a tree that keeps flat records has its node in
 /// the keyspace of the tree's records, on the grove versions that take
-/// such a child. Both cursors of the subtree show the node and the
-/// records on the writer as on today's engine, after the child is made
-/// and after each value that is appended beside it, and the delete of
-/// the tree with what it holds is answered and charged the same.
+/// such a child. The cursor of the nodes shows the node and the records
+/// on the writer as on today's engine, after the child is made and
+/// after each value that is appended beside it, and the delete of the
+/// tree with what it holds is answered and charged the same.
+///
+/// The writer keeps one record under a key of that keyspace, as RocksDB
+/// does: its cursor of the records shows what its cursor of the nodes
+/// shows, the node of the child among the records with the bytes of
+/// Merk's record. Today's engine keeps the node in a Merk, and its
+/// cursor of the records passes it (`engine.md`, "a Merk under the
+/// prefix of a tree that keeps its data flat").
 #[test]
-fn a_keyed_child_beside_flat_records_is_walked_and_deleted_as_on_todays_engine() {
+fn a_keyed_child_beside_flat_records_is_walked_on_one_line_and_deleted_as_on_todays_engine() {
     use grovedb::batch::QualifiedGroveDbOp;
 
     let version = &grovedb_version::version::GROVE_VERSIONS[0];
@@ -499,9 +506,18 @@ fn a_keyed_child_beside_flat_records_is_walked_and_deleted_as_on_todays_engine()
     let alike = |stage: &str| {
         let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
         assert_eq!(got, wanted, "the cursor of the nodes, {stage}");
-        let (wanted, got) = (flat_walked(&kept, in_tree), flat_walked(&unkept, in_tree));
-        assert_eq!(got, wanted, "the cursor of the records, {stage}");
-        wanted.len()
+        let records = flat_walked(&unkept, in_tree);
+        assert_eq!(records, got, "the cursor of the records, {stage}");
+        let beside_the_child = |(key, _): &&(Vec<u8>, Vec<u8>)| key.as_slice() != b"child";
+        let beside: Vec<_> = records.iter().filter(beside_the_child).cloned().collect();
+        assert_eq!(
+            beside.len() + 1,
+            records.len(),
+            "the child is shown, {stage}"
+        );
+        let of_today = flat_walked(&kept, in_tree);
+        assert_eq!(of_today, beside, "the records beside the child, {stage}");
+        beside.len()
     };
     for db in [&kept, &unkept] {
         let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
@@ -788,18 +804,17 @@ fn in_its_own_order(shown: &EveryWay, sought: &[Vec<u8>], named: &str) {
 
 /// Holds both cursors of the subtree at `path` on the writer to
 /// RocksDB's. RocksDB has one keyspace and one cursor for the nodes and
-/// the flat records of a subtree: the writer's node cursor shows every
-/// key of it with its bytes, and the writer's cursor of the records
-/// shows those that are no node, which are the keys not among
-/// `children`. Each of the writer's cursors is held to its own order
-/// every way, with seeks at and beside every key that RocksDB shows.
-/// Gives the keys of the writer's node cursor and of its cursor of the
-/// records.
+/// the flat records of a subtree, and the writer keeps one record
+/// under a key of that keyspace too: its node cursor and its cursor of
+/// the records each show every key of it with its bytes, a node as the
+/// record that Merk makes of it. Each of the writer's cursors is held
+/// to its own order every way, with seeks at and beside every key that
+/// RocksDB shows. Gives the keys of the writer's node cursor and of its
+/// cursor of the records.
 fn as_on_rocksdb(
     (rocks, rocks_in): (&Rocks, In<'_, '_, RocksDbEngine>),
     (unkept, unkept_in): (&Grove, In<'_, '_>),
     path: &[&[u8]],
-    children: &[Vec<u8>],
     stage: &str,
 ) -> [Vec<Vec<u8>>; 2] {
     let [wanted, raw] = cursors_every_way(rocks, rocks_in, path, &[]);
@@ -807,9 +822,7 @@ fn as_on_rocksdb(
     let sought = sought_around(wanted.0.iter().map(|(key, _)| key.clone()));
     let [nodes, records] = cursors_every_way(unkept, unkept_in, path, &sought);
     assert_eq!(nodes.0, wanted.0, "the cursor of the nodes, {stage}");
-    let no_node = |(key, _): &&(Vec<u8>, Vec<u8>)| !children.contains(key);
-    let flat: Vec<_> = wanted.0.iter().filter(no_node).cloned().collect();
-    assert_eq!(records.0, flat, "the cursor of the records, {stage}");
+    assert_eq!(records.0, wanted.0, "the cursor of the records, {stage}");
     in_its_own_order(
         &nodes,
         &sought,
@@ -984,26 +997,17 @@ fn the_cursors_under_flat_records_seek_and_step_every_way_as_on_rocksdb() {
     for kind in FlatKind::ALL {
         let in_tree: &[&[u8]] = &[kind.key()];
         let mut children: Vec<Vec<u8>> = Vec::new();
-        let alike = |rocks_in: In<'_, '_, RocksDbEngine>,
-                     unkept_in: In<'_, '_>,
-                     children: &[Vec<u8>],
-                     stage: &str| {
+        let alike = |rocks_in: In<'_, '_, RocksDbEngine>, unkept_in: In<'_, '_>, stage: &str| {
             let stage = format!("{kind:?}, {stage}");
-            as_on_rocksdb(
-                (&rocks, rocks_in),
-                (&unkept, unkept_in),
-                in_tree,
-                children,
-                &stage,
-            )
+            as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), in_tree, &stage)
         };
-        let [_, in_the_pages] = alike(None, None, &children, "the records in the pages");
+        let [_, in_the_pages] = alike(None, None, "the records in the pages");
         assert!(!in_the_pages.is_empty(), "{kind:?}: records in the pages");
         for value in 4..=5 {
             kind.append(&rocks, in_tree, value, None, version);
             kind.append(&unkept, in_tree, value, None, version);
         }
-        let [nodes, records] = alike(None, None, &children, "values appended over the pages");
+        let [nodes, records] = alike(None, None, "values appended over the pages");
         assert_ne!(
             records, in_the_pages,
             "{kind:?}: the appends change the records"
@@ -1012,52 +1016,50 @@ fn the_cursors_under_flat_records_seek_and_step_every_way_as_on_rocksdb() {
         keyed_child(&rocks, in_tree, b"child", None, version);
         keyed_child(&unkept, in_tree, b"child", None, version);
         children.push(b"child".to_vec());
-        let [with_a_child, flat] = alike(None, None, &children, "a keyed child beside the records");
+        let [with_a_child, flat] = alike(None, None, "a keyed child beside the records");
         assert_eq!(
             with_a_child.len(),
             nodes.len() + 1,
             "{kind:?}: the child is a node"
         );
-        assert_eq!(flat, records, "{kind:?}: the records beside the child");
+        assert_eq!(
+            flat.len(),
+            records.len() + 1,
+            "{kind:?}: the child among the records"
+        );
         // Its own writes in a transaction, and a reader beside it.
         let (rocks_in, unkept_in) = (rocks.start_transaction(), unkept.start_transaction());
         kind.append(&rocks, in_tree, 6, Some(&rocks_in), version);
         kind.append(&unkept, in_tree, 6, Some(&unkept_in), version);
         keyed_child(&rocks, in_tree, b"late", Some(&rocks_in), version);
         keyed_child(&unkept, in_tree, b"late", Some(&unkept_in), version);
-        let both = [b"child".to_vec(), b"late".to_vec()];
         let stage = "inside a transaction that appended and made a child";
-        let [inside, inside_flat] = alike(Some(&rocks_in), Some(&unkept_in), &both, stage);
+        let [inside, inside_flat] = alike(Some(&rocks_in), Some(&unkept_in), stage);
         assert!(
             inside.contains(&b"late".to_vec()),
             "{kind:?}: its own child"
         );
         assert_ne!(inside_flat, flat, "{kind:?}: its own append");
-        let [beside, _] = alike(None, None, &children, "beside the transaction");
+        let [beside, _] = alike(None, None, "beside the transaction");
         assert_eq!(beside, with_a_child, "{kind:?}: nothing of it is committed");
         (rocks.commit_transaction(rocks_in).unwrap()).expect("a commit");
         (unkept.commit_transaction(unkept_in).unwrap()).expect("a commit");
         children.push(b"late".to_vec());
-        let [after, records] = alike(None, None, &children, "after the commit");
+        let [after, records] = alike(None, None, "after the commit");
         assert_eq!(
             after, inside,
             "{kind:?}: the commit is what the transaction read"
         );
-        // A node where a flat record stood.
-        let under = records.first().expect("a record").clone();
+        // A node where a flat record stood: the key holds one record
+        // still, with the bytes that RocksDB has under it.
+        let no_child = |key: &&Vec<u8>| !children.contains(key);
+        let under = records.iter().find(no_child).expect("a record").clone();
         keyed_child(&rocks, in_tree, &under, None, version);
         keyed_child(&unkept, in_tree, &under, None, version);
-        children.push(under.clone());
         let stage = "a keyed child under the key of a record";
-        let [nodes, records] = alike(None, None, &children, stage);
-        assert!(
-            nodes.contains(&under),
-            "{kind:?}: the child's node under the record's key"
-        );
-        assert!(
-            !records.contains(&under),
-            "{kind:?}: no flat record under the child's key"
-        );
+        let [nodes, with_the_node] = alike(None, None, stage);
+        assert_eq!(nodes, records, "{kind:?}: the keys are those before");
+        assert_eq!(with_the_node, records, "{kind:?}: one record under the key");
     }
 }
 
@@ -1095,8 +1097,7 @@ fn the_cursors_under_flat_records_follow_a_moved_tree_as_on_rocksdb() {
                      stage: &str| {
             let at: &[&[u8]] = &[under, kind.key()];
             let stage = format!("{kind:?}, {stage}");
-            let [_, records] =
-                as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), at, &[], &stage);
+            let [_, records] = as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), at, &stage);
             records
         };
         let mut in_the_pages = Vec::new();

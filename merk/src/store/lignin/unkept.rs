@@ -46,6 +46,7 @@ use super::{
         with_write, Access, BatchPart, Child, HeldBeside, LigninEntryRefused, Location, Prefix,
         Seek, StoredLink, StoredNode, StoredParts, SubtreeChange, ValueWrite, Walk, Write, Written,
     },
+    cursor::record as merk_record,
     feature::{decode_aggregate, decode_feature, encode_aggregate, encode_feature},
     flat::{FlatAccess, FlatWalk},
     refused,
@@ -496,6 +497,46 @@ impl<'s> LigninUnkept<'s> {
         };
         Ok(held.map(StoredParts::flat))
     }
+
+    /// The record that Merk makes of the node under `key` in `subtree`,
+    /// as the transaction reads the node: what a read of flat records
+    /// answers under a key of the data column that holds no flat
+    /// record. An engine with one record for a key holds the node's
+    /// record there, whoever asks. `None` where no node is under the
+    /// key, and nothing is read where the subtree holds no node at all
+    /// (`lignindb::writer::Txn::holds_nodes`).
+    fn node_as_record(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let (pages, of) = (Under(&self.base), Subtree::new(*subtree));
+        if !self.txn.holds_nodes(&pages, of)? {
+            return Ok(None);
+        }
+        let (_, read) = (self.txn).read(&pages, of, None, key, None, true)?;
+        let node = match read {
+            Read::Entry(identity, record) => self.stored(subtree, identity, &record, true)?,
+            Read::Page(node) if node.record.is_none() => node,
+            Read::Page(_) | Read::None => return Ok(None),
+        };
+        merk_record(node).map(Some)
+    }
+
+    /// [`Self::node_as_record`], of the node that is committed under
+    /// the key, whatever the transaction wrote there.
+    fn committed_node_as_record(
+        &self,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let (pages, of) = (Under(&self.base), Subtree::new(*subtree));
+        if !self.txn.committed_holds_nodes(&pages, of)? {
+            return Ok(None);
+        }
+        let node = match self.txn.committed_read(&pages, of, key, true)? {
+            Read::Entry(identity, record) => self.stored(subtree, identity, &record, true)?,
+            Read::Page(node) if node.record.is_none() => node,
+            Read::Page(_) | Read::None => return Ok(None),
+        };
+        merk_record(node).map(Some)
+    }
 }
 
 /// The pages of a snapshot as a read of the writer goes to them.
@@ -766,6 +807,14 @@ impl Walk for UnkeptNodes<'_, '_> {
 /// The cursor of a transaction of the writer over the flat records of
 /// one column of a subtree (`transactions.md` RD6), as [`UnkeptNodes`]
 /// is over the nodes of a Merk (`lignindb::writer::Txn::flat_step`).
+///
+/// In the data column a key holds one record, a flat record or a node
+/// of the subtree's Merk, and the cursor of RocksDB shows either as the
+/// bytes under the key. Where the subtree may hold a node, this cursor
+/// goes over both in the order of their keys
+/// (`lignindb::writer::Txn::data_step`) and shows a node as the record
+/// that Merk makes of it. Where it holds none, it goes over the flat
+/// records alone and asks for no node.
 struct UnkeptRecords<'a, 's> {
     unkept: &'a LigninUnkept<'s>,
     unit: Unit,
@@ -773,6 +822,23 @@ struct UnkeptRecords<'a, 's> {
     view: Arc<View>,
     /// The key it stands on.
     at: Option<Vec<u8>>,
+    /// Whether the cursor goes over nodes too: `Some(false)` for every
+    /// column but the data column, and for the data column what the
+    /// transaction says where the cursor first moves
+    /// (`lignindb::writer::Txn::holds_nodes_at`).
+    nodes: Option<bool>,
+}
+
+impl UnkeptRecords<'_, '_> {
+    fn shows_nodes(&mut self) -> Result<bool, Error> {
+        if let Some(nodes) = self.nodes {
+            return Ok(nodes);
+        }
+        let pages = Under(&self.unkept.base);
+        let nodes = (self.unkept.txn).holds_nodes_at(&pages, &self.view, self.unit.subtree)?;
+        self.nodes = Some(nodes);
+        Ok(nodes)
+    }
 }
 
 impl FlatWalk for UnkeptRecords<'_, '_> {
@@ -782,8 +848,12 @@ impl FlatWalk for UnkeptRecords<'_, '_> {
         let Some((from, back)) = asked(&to, stood.as_deref()) else {
             return Ok(false);
         };
-        let pages = Under(&self.unkept.base);
-        let came = (self.unkept.txn).flat_step(&pages, &self.view, self.unit, from, back)?;
+        let nodes = self.shows_nodes()?;
+        let (pages, txn) = (Under(&self.unkept.base), &self.unkept.txn);
+        let came = match nodes {
+            true => txn.data_step(&pages, &self.view, self.unit.subtree, from, back)?,
+            false => txn.flat_step(&pages, &self.view, self.unit, from, back)?,
+        };
         let Some(came) = came else {
             return Ok(false);
         };
@@ -808,6 +878,23 @@ impl FlatWalk for UnkeptRecords<'_, '_> {
             return Ok(false);
         };
         let pages = Under(&self.unkept.base);
+        // A node under the key is shown as the record Merk makes of it.
+        if self.nodes == Some(true) {
+            let subtree = self.unit.subtree;
+            let read = (self.unkept.txn).read_at(&pages, &self.view, subtree, at, true)?;
+            let node = match read {
+                Read::Entry(identity, node) => {
+                    let prefix = subtree.as_bytes();
+                    Some(self.unkept.stored(prefix, identity, &node, true)?)
+                }
+                Read::Page(node) if node.record.is_none() => Some(node),
+                Read::Page(_) | Read::None => None,
+            };
+            if let Some(node) = node {
+                out.extend_from_slice(&merk_record(node)?);
+                return Ok(true);
+            }
+        }
         let held = match (self.unkept.txn).flat_at(&pages, &self.view, self.unit, at)? {
             Flat::Held(held) => held.map(|value| value.to_vec()),
             Flat::Pages(prefix) => {
@@ -834,6 +921,10 @@ impl FlatAccess for LigninUnkept<'_> {
             unit: Unit::new(column(keyspace), Subtree::new(*subtree)),
             view: self.txn.pin(),
             at: None,
+            nodes: match keyspace {
+                Keyspace::Data => None,
+                Keyspace::Aux | Keyspace::Roots | Keyspace::Meta => Some(false),
+            },
         }))
     }
 }
@@ -968,9 +1059,15 @@ impl Access for LigninUnkept<'_> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
-        match self.txn.flat(&Under(&self.base), unit, key)? {
-            Flat::Held(held) => Ok(held.map(|value| value.to_vec())),
-            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key),
+        let held = match self.txn.flat(&Under(&self.base), unit, key)? {
+            Flat::Held(held) => held.map(|value| value.to_vec()),
+            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key)?,
+        };
+        // A key of the data column holds one record: where no flat
+        // record is under it, a node can be.
+        match held {
+            None if matches!(keyspace, Keyspace::Data) => self.node_as_record(subtree, key),
+            held => Ok(held),
         }
     }
 
@@ -981,9 +1078,15 @@ impl Access for LigninUnkept<'_> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
-        match (self.txn).committed_flat_read(&Under(&self.base), unit, key)? {
-            Flat::Held(held) => Ok(held.map(|value| value.to_vec())),
-            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key),
+        let held = match (self.txn).committed_flat_read(&Under(&self.base), unit, key)? {
+            Flat::Held(held) => held.map(|value| value.to_vec()),
+            Flat::Pages(prefix) => Access::record(&*self.base, keyspace, prefix.as_bytes(), key)?,
+        };
+        match held {
+            None if matches!(keyspace, Keyspace::Data) => {
+                self.committed_node_as_record(subtree, key)
+            }
+            held => Ok(held),
         }
     }
 

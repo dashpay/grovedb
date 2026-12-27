@@ -542,6 +542,80 @@ fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
     assert_eq!(wanted[2].2, [Some(be(1000)), Some(be(296))]);
 }
 
+/// What the cursor of the flat records of the data keyspace of the
+/// Merk's subtree shows through `view`: every key with its bytes from
+/// the first on, and the keys from the last back.
+fn under_the_flat_cursor(view: LigninView<'_>) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>) {
+    use grovedb_storage::{FlatStore, RawIterator};
+
+    let store = LigninNodeStore::deferred(view, ROOT, None);
+    let mut cursor = FlatStore::cursor(&store);
+    let mut forward = Vec::new();
+    cursor.seek_to_first().unwrap();
+    while cursor.valid().unwrap() {
+        let key = cursor.key().unwrap().map(<[u8]>::to_vec);
+        let record = cursor.value().unwrap().map(<[u8]>::to_vec);
+        forward.push((key.expect("a key"), record.expect("a record")));
+        cursor.next().unwrap();
+        cursor.status().expect("the cursor steps");
+    }
+    let mut back = Vec::new();
+    cursor.seek_to_last().unwrap();
+    while cursor.valid().unwrap() {
+        back.push(cursor.key().unwrap().map(<[u8]>::to_vec).expect("a key"));
+        cursor.prev().unwrap();
+        cursor.status().expect("the cursor steps back");
+    }
+    (forward, back)
+}
+
+/// A key of the data keyspace holds one record on the writer that keeps
+/// nothing, as it does on an engine with one record for a key: the
+/// cursor of the flat records of a Merk's subtree shows every node of
+/// the Merk as the record Merk makes of it, which is what the cursor of
+/// the nodes shows, and a read of a flat record under the key of a node
+/// answers with that record. So it is over the nodes of the pages, with
+/// the transaction's own puts and a removal, and after their commit
+/// through a new transaction.
+#[test]
+fn the_flat_cursor_and_the_flat_read_show_a_node_as_the_record_merk_makes_of_it() {
+    use grovedb_storage::FlatStore;
+
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let mut root = grown(&lignin);
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        Side::Writer(LigninUnkept::new(base, session.begin()))
+    };
+    let one_line = |view: LigninView<'_>, nodes: usize, stage: &str| {
+        let (by_node, back, ..) = under_a_cursor(view, 0);
+        let (by_record, back_by_record) = under_the_flat_cursor(view);
+        assert_eq!(by_node.len(), nodes, "{stage}");
+        assert_eq!(by_record, by_node, "the records, forward, {stage}");
+        assert_eq!(back_by_record, back, "the keys, back, {stage}");
+        let store = LigninNodeStore::deferred(view, ROOT, None);
+        for (key, record) in &by_node {
+            let read = FlatStore::get(&store, key).unwrap().expect("a read");
+            assert_eq!(read.as_ref(), Some(record), "under {key:?}, {stage}");
+        }
+        for absent in [be(1), be(102), be(5000)] {
+            if by_node.iter().all(|(key, _)| *key != absent) {
+                let read = FlatStore::get(&store, &absent).unwrap().expect("a read");
+                assert_eq!(read, None, "no record under {absent:?}, {stage}");
+            }
+        }
+    };
+    let first = begin();
+    one_line(first.view(), 150, "the nodes of the pages");
+    let batch = [put(3, 1), put(100, 1), (be(102), Op::Delete), put(1000, 1)];
+    write(first.view(), &mut root, &batch);
+    one_line(first.view(), 151, "with its own puts and a removal");
+    assert_eq!(first.commit(), Ended::Published);
+    one_line(begin().view(), 151, "after the commit");
+}
+
 /// A transaction of the engine, or one of the writer that keeps nothing:
 /// a sequence of several transactions is made on either.
 enum Side<'a> {

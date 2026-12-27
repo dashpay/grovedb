@@ -163,6 +163,19 @@ pub(super) enum Fault {
     /// is taken as tight where its batch is told so. The model enters
     /// no such tree: the tests of the kinds plant it.
     TightUnderFlatRecords,
+    /// A key that a change set removes under a tree that keeps flat
+    /// records leaves the flat record under that key. The model writes
+    /// no flat record into the data column: the tests of the kinds
+    /// plant it.
+    RemovalLeavesFlatRecord,
+    /// A flat record that is written or removed under a key of the data
+    /// column leaves the node under that key. The tests of the kinds
+    /// plant it.
+    FlatRecordLeavesNode,
+    /// The data column of a subtree is taken to hold no node where it
+    /// is asked whether it may hold one. The tests of the kinds plant
+    /// it.
+    NoNodeBesideFlatRecords,
     /// A Merk that a move brought is not stated by the put of the node
     /// that hosts it from here on, where the element of that node names
     /// no Merk. The tests of the moves plant it.

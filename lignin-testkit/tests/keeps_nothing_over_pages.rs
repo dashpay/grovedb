@@ -451,6 +451,9 @@ struct Listed {
     parts: &'static str,
     /// What a line of the report holds.
     line: String,
+    /// Whether the difference is of today's engine alone: the writer
+    /// answers as RocksDB there, and is held to it.
+    writer_as_rocksdb: bool,
 }
 
 impl Listed {
@@ -479,8 +482,10 @@ fn held_to_rocksdb(
 }
 
 /// As [`held_to_rocksdb`] for a case in which today's engine differs
-/// from RocksDB by `listed`: the writer is held to today's engine, and
-/// it is wrong where the difference does not show, or another does.
+/// from RocksDB by `listed`: the writer is held to today's engine, or
+/// to RocksDB where the difference is of today's engine alone
+/// ([`Listed::writer_as_rocksdb`]), and it is wrong where the
+/// difference does not show, or another does.
 fn held_to_today(
     named: &str,
     setup: &[Op],
@@ -511,11 +516,12 @@ fn held_as_listed(
 /// Runs `ops` after `setup` against RocksDB, once with today's engine
 /// and once with the writer over the pages of `setup`. Where today's
 /// engine differs from RocksDB it has to be by `listed`, and the
-/// writer is held to today's engine. Where the writer differs from
-/// RocksDB while today's engine does not, the case is run a third
-/// time with the writer that asks the pages' directory for every
-/// prefix: what is wrong then says whether the difference shows there
-/// again ([`Wrong::owed`]).
+/// writer is held to today's engine, or to RocksDB where `listed` says
+/// that the difference is of today's engine alone. Where the writer
+/// differs from RocksDB while today's engine does not, the case is run
+/// a third time with the writer that asks the pages' directory for
+/// every prefix: what is wrong then says whether the difference shows
+/// there again ([`Wrong::owed`]).
 fn held(
     named: &str,
     setup: &[Op],
@@ -570,6 +576,23 @@ fn held(
                 theirs.join("\n")
             )));
         };
+        if listed.writer_as_rocksdb {
+            if let Some(divergence) = &writer.divergence {
+                let report = divergence.report(&case, "RocksDB", "LigninDB keeping nothing");
+                return Err(Wrong::of(format!(
+                    "{named}: the writer over pages diverges from RocksDB, where today's engine                      differs from it at step {step} by a listed difference of its own ({}):\n{}",
+                    listed.name,
+                    report.join("\n")
+                )));
+            }
+            println!(
+                "{named}: held to RocksDB, from which today's engine differs at step {step} by a \
+                 listed difference of its own ({}):\n  {}",
+                listed.name,
+                theirs.join("\n  ")
+            );
+            return Ok(writer);
+        }
         let beside = on_a_large_stack(|| {
             run(
                 &case,
@@ -986,8 +1009,10 @@ fn flat_trees() -> Vec<(&'static str, Element, AppendEntry)> {
 /// prefix and shows the node of the child among the flat records,
 /// which today's engine keeps in a Merk. That is on the list of
 /// today's engine (`engine.md`, "a Merk under the prefix of a tree
-/// that keeps its data flat"), and the writer is held to today's
-/// engine in those cases.
+/// that keeps its data flat"). The writer keeps one record under a
+/// key of the data keyspace, and its cursor of the records shows the
+/// node of the pages as the record that Merk makes of it: it is held
+/// to RocksDB in those cases.
 #[test]
 fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb() {
     let mut wrong = Vec::new();
@@ -1081,6 +1106,7 @@ fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_
                             hex::encode(&tree),
                             hex::encode(b"child")
                         ),
+                        writer_as_rocksdb: true,
                     });
                     match held_as_listed(&named, &setup, ops, version, listed.as_ref()) {
                         Ok(run) => {
@@ -1120,10 +1146,12 @@ fn first_record() -> Vec<u8> {
 /// so each in the engine's way, which is on the list of today's engine
 /// (`engine.md`, "What differs on grove versions 1 to 3 under a tree
 /// that keeps flat records"): RocksDB decodes the child's node as a
-/// node of the tree and fails, and today's engine finds no record. So
-/// the writer is held to today's engine, on the grove versions that
-/// take the child. The tree is then deleted or put over with an item,
-/// and a tree is made at its path again.
+/// node of the tree and fails, and today's engine finds no record. The
+/// writer answers a read of flat records under the key of a node with
+/// the record that Merk makes of the node, as RocksDB does, so it is
+/// held to RocksDB, on the grove versions that take the child. The
+/// tree is then deleted or put over with an item, and a tree is made
+/// at its path again.
 ///
 /// No stored records are compared: the listing of the runner reads the
 /// flat records of the tree by a cursor that is not for a tree with a
@@ -1182,6 +1210,7 @@ fn a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_over_page
                            and the typed reads that need the record differ",
                     parts: "cost, error",
                     line: "deserialize node at pos 0".to_owned(),
+                    writer_as_rocksdb: true,
                 };
                 match held_to_today(&named, &setup, ops, version, Stored::Never, &listed) {
                     Ok(run) => {
@@ -1193,7 +1222,7 @@ fn a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_over_page
             }
         }
     }
-    println!("{ran} runs ended as today's engine's");
+    println!("{ran} runs ended as RocksDB's");
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     assert!(
         ran > 0 || setting("KEEPS_NOTHING_GROVE_VERSION", 0) > 3,
@@ -1452,6 +1481,7 @@ fn an_indexed_tree_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb
                         line: "at a place of the open difference: an element written over a \
                                tree that held elements"
                             .to_owned(),
+                        writer_as_rocksdb: false,
                     });
                     match held_as_listed(&named, &setup, ops, version, over.as_ref()) {
                         Ok(run) => {
@@ -1519,12 +1549,14 @@ fn a_subtree_under_what_is_no_tree_in_the_pages_is_dropped_replaced_and_made_aga
                             hex::encode(&key),
                             hex::encode(b"a record")
                         ),
+                        writer_as_rocksdb: false,
                     },
                     false => Listed {
                         name: "a subtree that is entered under no element takes no write by \
                                the path of an element",
                         parts: "cost, error, root hash",
                         line: "LigninDB: failed NotSupported".to_owned(),
+                        writer_as_rocksdb: false,
                     },
                 };
                 match held_as_listed(&named, &setup, ops, version, Some(&listed)) {
@@ -1678,6 +1710,7 @@ fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() 
                     hex::encode(&tree),
                     hex::encode(b"a")
                 ),
+                writer_as_rocksdb: false,
             };
             // The difference shows where a tree stands at the path
             // while the record is pending.

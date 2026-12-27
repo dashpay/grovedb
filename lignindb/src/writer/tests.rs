@@ -48,6 +48,9 @@ struct Pages {
     nodes: BTreeMap<(Subtree, Vec<u8>), (Record, Vec<u8>)>,
     flat: BTreeMap<(Unit, Vec<u8>), Vec<u8>>,
     reads: Mutex<usize>,
+    /// The key of the root that the entry of `X` names, where a test
+    /// states one: a Merk of the pages with a node has a root.
+    root_of_x: Option<Vec<u8>>,
 }
 
 fn cell(slot: u16) -> NodeHandle {
@@ -180,7 +183,7 @@ impl Pages {
                 above: Vec::new(),
                 tree_type: vec![0],
                 host: None,
-                root_key: None,
+                root_key: self.root_of_x.clone(),
             })
         })
     }
@@ -1496,6 +1499,277 @@ fn a_node_put_under_a_tree_that_keeps_flat_records_takes_the_flat_record_under_i
     assert_eq!(left(false, None), ([true; 3], [true; 3]));
     let planted = left(true, Some(Fault::NodeLeavesFlatRecord));
     assert_eq!(planted, ([true; 3], [true; 3]));
+}
+
+/// The same of a key that a change set removes: under a subtree whose
+/// tree type keeps flat records the removal takes the flat record of
+/// the data column under the key, whether a commit wrote the record,
+/// the pages hold it, or the transaction wrote it, as the removal of a
+/// key takes whatever record an engine with one record for a key has
+/// there. The transaction reads none of the three afterwards, and
+/// neither does one that begins after its commit. A session that was
+/// told no such tree type leaves the records, and so does the planted
+/// fault.
+#[test]
+fn a_key_removed_under_a_tree_that_keeps_flat_records_takes_the_flat_record_under_it() {
+    const KEYS: [&[u8]; 3] = [b"c", b"p", b"t"];
+    let unit = Unit::data(X);
+    let record = |txn: &Txn<'_>, pages: &Pages, key: &'static [u8]| {
+        let record = [RecordWrite::put(Column::Data, X, key, b"a flat record")];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), pages)).expect("the record is put");
+    };
+    let left = |told: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let session = match told {
+            true => session.with_flat_kinds(keeps_flat),
+            false => session,
+        };
+        let mut pages = Pages::default();
+        let of_pages = (unit, b"p".to_vec());
+        pages.flat.insert(of_pages, b"a flat record".to_vec());
+        let first = session.begin();
+        record(&first, &pages, b"c");
+        assert_eq!(first.commit(), Ok(Committed::Published(1)));
+        let txn = session.begin();
+        record(&txn, &pages, b"t");
+        assert_eq!(
+            KEYS.map(|key| has_data_record(&pages, &txn, key)),
+            [true; 3]
+        );
+        plant(fault);
+        let applied = apply(&txn, &pages, &[], &KEYS);
+        plant(None);
+        applied.expect("the keys are removed");
+        let own = KEYS.map(|key| has_data_record(&pages, &txn, key));
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        let after = session.begin();
+        (own, KEYS.map(|key| has_data_record(&pages, &after, key)))
+    };
+    assert_eq!(left(true, None), ([false; 3], [false; 3]));
+    assert_eq!(left(false, None), ([true; 3], [true; 3]));
+    let planted = left(true, Some(Fault::RemovalLeavesFlatRecord));
+    assert_eq!(planted, ([true; 3], [true; 3]));
+}
+
+/// A key of the data column holds one record, whichever way it was
+/// written: a flat record that is put under the key of a node takes the
+/// node, and so does the removal of a flat record under that key,
+/// whether a commit wrote the node, the pages hold it, or the
+/// transaction wrote it. No node is read under the key afterwards, by
+/// the transaction and by one that begins after its commit, no cursor
+/// of the nodes comes to the key, and the flat record is read as it
+/// was written. With the planted fault the three nodes stay.
+#[test]
+fn a_flat_record_written_under_the_key_of_a_node_takes_the_node() {
+    const KEYS: [&[u8]; 3] = [b"c", b"p", b"t"];
+    let node = |key: &'static [u8]| put(key, &[3; 32], ValuePut::Value(b"a node"), None);
+    // Whether a node is read under each key, by what the layer notes
+    // there and else by the pages, and the first key that a cursor of
+    // the nodes comes to.
+    let noted = |pages: &Pages, txn: &Txn<'_>| {
+        let has_node = KEYS.map(|key| match txn.noted(X, key).unwrap() {
+            Some(noted) => noted.is_some(),
+            None => pages.nodes.contains_key(&(X, key.to_vec())),
+        });
+        let from = std::ops::Bound::Unbounded;
+        let first = txn.step(&Asked(pages), &txn.pin(), X, from, false);
+        (has_node, first.unwrap())
+    };
+    let left = |puts: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let mut pages = Pages::default();
+        pages.cell(4, b"p", b"a value of the pages", None);
+        pages.root_of_x = Some(b"p".to_vec());
+        let first = session.begin();
+        apply(&first, &pages, &[node(b"c")], &[]).expect("the node is put");
+        assert_eq!(first.commit(), Ok(Committed::Published(1)));
+        let txn = session.begin();
+        apply(&txn, &pages, &[node(b"t")], &[]).expect("the node is put");
+        let before = noted(&pages, &txn);
+        assert_eq!(before.0, [true; 3]);
+        assert_eq!(before.1.as_deref(), Some(&b"c"[..]));
+        let records = KEYS.map(|key| match puts {
+            true => RecordWrite::put(Column::Data, X, key, b"a flat record"),
+            false => RecordWrite::delete(Column::Data, X, key),
+        });
+        let batch = Batch {
+            records: &records,
+            ..Batch::default()
+        };
+        plant(fault);
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &pages);
+        plant(None);
+        applied.expect("the records are written");
+        let own = (
+            noted(&pages, &txn),
+            KEYS.map(|key| has_data_record(&pages, &txn, key)),
+        );
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        let after = session.begin();
+        let committed = (
+            noted(&pages, &after),
+            KEYS.map(|key| has_data_record(&pages, &after, key)),
+        );
+        assert_eq!(own, committed, "the commit keeps what the transaction read");
+        own
+    };
+    // No node is read under a key, and no cursor of the nodes comes to
+    // one.
+    let gone = ([false; 3], None);
+    assert_eq!(left(true, None), (gone.clone(), [true; 3]));
+    assert_eq!(left(false, None), (gone, [false; 3]));
+    // Planted: the nodes stay as they were, beside the flat records.
+    let stay = ([true; 3], Some(b"c".to_vec()));
+    let planted = left(true, Some(Fault::FlatRecordLeavesNode));
+    assert_eq!(planted, (stay, [true; 3]));
+}
+
+/// A batch that puts a node and writes a flat record under one key of
+/// one subtree: its records are applied after its change sets, so the
+/// flat record takes the node that the batch itself put. Under the key
+/// of a node that the batch replaces, and under a key that had none;
+/// with the record put and with it removed. With the planted fault the
+/// node of the batch stays.
+#[test]
+fn a_flat_record_takes_the_node_that_its_own_batch_puts() {
+    const KEYS: [&[u8]; 2] = [b"m", b"n"];
+    let node = |key: &'static [u8]| put(key, &[3; 32], ValuePut::Value(b"a node"), None);
+    let left = |puts: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let pages = Pages::default();
+        let txn = session.begin();
+        // A node under the first key before the batch, and none under
+        // the second.
+        apply(&txn, &pages, &[node(b"m")], &[]).expect("the node is put");
+        let nodes = KEYS.map(node);
+        let merk = MerkWrite {
+            subtree: X,
+            nodes: &nodes,
+            removed: &[],
+            root: RootPut::Keep,
+            anchored: false,
+            whole: false,
+        };
+        let records = KEYS.map(|key| match puts {
+            true => RecordWrite::put(Column::Data, X, key, b"a flat record"),
+            false => RecordWrite::delete(Column::Data, X, key),
+        });
+        let batch = Batch {
+            merks: &[merk],
+            records: &records,
+            ..Batch::default()
+        };
+        plant(fault);
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &pages);
+        plant(None);
+        applied.expect("the batch is applied");
+        let read = |txn: &Txn<'_>| {
+            let has_node = KEYS.map(|key| txn.noted(X, key).unwrap().flatten().is_some());
+            let from = std::ops::Bound::Unbounded;
+            let first = txn
+                .step(&Asked(&pages), &txn.pin(), X, from, false)
+                .unwrap();
+            let records = KEYS.map(|key| has_data_record(&pages, txn, key));
+            (has_node, first, records)
+        };
+        let own = read(&txn);
+        assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+        assert_eq!(
+            read(&session.begin()),
+            own,
+            "the commit keeps what was read"
+        );
+        own
+    };
+    assert_eq!(left(true, None), ([false; 2], None, [true; 2]));
+    assert_eq!(left(false, None), ([false; 2], None, [false; 2]));
+    let planted = left(true, Some(Fault::FlatRecordLeavesNode));
+    assert_eq!(planted, ([true; 2], Some(b"m".to_vec()), [true; 2]));
+}
+
+/// A flat record takes a node that the pages alone hold: neither the
+/// transaction nor a commit has written a node of the Merk, and what
+/// says that its data column may hold one is the root that the entry of
+/// the pages names. The record is put or removed, the node is removed
+/// for the transaction and after its commit, and the flat record is
+/// read as it was written.
+#[test]
+fn a_flat_record_takes_a_node_that_the_pages_alone_hold() {
+    for puts in [true, false] {
+        let session = Session::over(2).unwrap();
+        let mut pages = Pages::default();
+        pages.cell(4, b"p", b"a value of the pages", None);
+        pages.root_of_x = Some(b"p".to_vec());
+        let txn = session.begin();
+        assert!(txn.holds_nodes(&Asked(&pages), X).unwrap());
+        assert_eq!(txn.noted(X, b"p").unwrap(), None, "the node is the pages'");
+        let record = [match puts {
+            true => RecordWrite::put(Column::Data, X, b"p", b"a flat record"),
+            false => RecordWrite::delete(Column::Data, X, b"p"),
+        }];
+        let batch = Batch {
+            records: &record,
+            ..Batch::default()
+        };
+        (txn.apply(&batch, &Staged::at(txn.stamp()), &pages)).expect("the record is written");
+        assert_eq!(txn.noted(X, b"p").unwrap(), Some(None), "puts {puts}");
+        assert_eq!(has_data_record(&pages, &txn, b"p"), puts);
+        assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+        let after = session.begin();
+        assert!(after.holds_nodes(&Asked(&pages), X).unwrap());
+        assert_eq!(after.noted(X, b"p").unwrap(), Some(None), "puts {puts}");
+        assert_eq!(has_data_record(&pages, &after, b"p"), puts);
+    }
+}
+
+/// Whether the data column of a subtree may hold a node is asked of
+/// what the transaction and its view note of the Merk, and of the root
+/// that the pages have for it: none while the subtree holds flat
+/// records alone, whoever wrote them, and from the write of a node on,
+/// for the transaction that wrote it and, after its commit, for every
+/// other. A rollback takes the answer back with the node. The planted
+/// fault answers that there is none.
+#[test]
+fn the_data_column_may_hold_a_node_from_the_first_write_of_one_on() {
+    let session = Session::over(2).unwrap();
+    let mut pages = Pages::default();
+    (pages.flat).insert((Unit::data(X), b"p".to_vec()), b"a flat record".to_vec());
+    let holds = |txn: &Txn<'_>| txn.holds_nodes(&Asked(&pages), X).unwrap();
+    let record = [RecordWrite::put(Column::Data, X, b"c", b"a flat record")];
+    let batch = Batch {
+        records: &record,
+        ..Batch::default()
+    };
+    let node = put(b"t", &[3; 32], ValuePut::Value(b"a node"), None);
+    let txn = session.begin();
+    let beside = session.begin();
+    assert!(!holds(&txn));
+    (txn.apply(&batch, &Staged::at(txn.stamp()), &pages)).expect("the record is put");
+    assert!(!holds(&txn), "flat records alone");
+    txn.set_savepoint().expect("a savepoint");
+    apply(&txn, &pages, &[node], &[]).expect("the node is put");
+    assert!(holds(&txn));
+    assert!(!holds(&beside), "nothing of it is committed");
+    plant(Some(Fault::NoNodeBesideFlatRecords));
+    let planted = holds(&txn);
+    plant(None);
+    assert!(!planted);
+    txn.rollback_to_savepoint().expect("the savepoint stands");
+    assert!(!holds(&txn), "the rollback took the node");
+    let node = put(b"t", &[3; 32], ValuePut::Value(b"a node"), None);
+    apply(&txn, &pages, &[node], &[]).expect("the node is put");
+    // A cursor that a transaction opened before the commit reads the
+    // view of its open, which holds no node.
+    let view_before = beside.pin();
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert!(holds(&session.begin()));
+    let at_its_view = beside.holds_nodes_at(&Asked(&pages), &view_before, X);
+    assert!(!at_its_view.unwrap(), "the view of the cursor's open");
+    assert!(holds(&beside), "its next operation reads the commit");
 }
 
 /// A transaction that reads one version reads the view it was made at,
