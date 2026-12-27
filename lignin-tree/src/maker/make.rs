@@ -221,6 +221,11 @@ struct Rec {
     /// The image of the page that it was read from, among the images
     /// that the layout keeps: where its bytes lie that are not its own.
     home: u32,
+    /// It is as that image has it: the group stated nothing of it, and
+    /// its value's page and what it says of the Merks it hosts are what
+    /// they were. Where it and what it names keep their places too, it
+    /// goes into the new image of its page by its bytes.
+    kept: bool,
     /// The page it lies in, by its index here, and its slot once it has
     /// one.
     page: usize,
@@ -348,6 +353,8 @@ impl Rec {
 struct Pg {
     /// Its number in the epoch below, or `None` for a new page.
     number: Option<PageNumber>,
+    /// Its image as it was read, among the images that the layout keeps.
+    home: Option<u32>,
     recs: Vec<usize>,
     /// It is made again.
     dirty: bool,
@@ -632,6 +639,7 @@ impl Layout {
         let mut image: Box<Image> = Box::new([0; PAGE_SIZE]);
         image.copy_from_slice(&pages.page(number)?[..]);
         let home = self.images.len() as u32;
+        held.home = Some(home);
         let page = SpinePage::from_opened(&image)?;
         for found in page.nodes() {
             let (slot, node) = found?;
@@ -678,6 +686,7 @@ impl Layout {
                 },
                 was: Some(place),
                 home,
+                kept: true,
                 page: index,
                 slot: Some(slot),
                 above: None,
@@ -1327,6 +1336,7 @@ fn lay_out_with<P: Pages, G: Group>(
                 Some(index),
             ) => {
                 let rec = &mut layout.recs[index];
+                rec.kept = false;
                 for (link, hash) in [(&mut rec.left, left), (&mut rec.right, right)] {
                     match (link, hash) {
                         (Some(link), Some(hash)) => link.hash = *hash,
@@ -1641,6 +1651,7 @@ impl Layout {
                     value: Val::Inline(Bytes::own(&[])),
                     was: None,
                     home: NO_IMAGE,
+                    kept: false,
                     page,
                     slot: None,
                     above: from,
@@ -1663,6 +1674,7 @@ impl Layout {
         rec.value_hash = record.value_hash.copied();
         rec.hosting = hosting;
         rec.value = value;
+        rec.kept = false;
         // A value that stays under a record of another length: its entry
         // is made again with the length (two bytes that stand for the
         // same are no other length).
@@ -1837,27 +1849,61 @@ impl Layout {
                     members.sort_unstable_by_key(|&index| self.recs[index].slot);
                     let mut builder = SpineBuilder::new(number);
                     let mut merks = Vec::new();
+                    // The page as it was read: a record that stays as it
+                    // is, in its slot, and that names every record at the
+                    // place it had, goes into the new image by its bytes.
+                    let home = self.pages[page].home;
+                    let read = match home.and_then(|home| self.images.get(home as usize)) {
+                        Some(image) => Some(SpinePage::from_opened(image)?),
+                        None => None,
+                    };
+                    let place_of = |to| {
+                        self.place_of(to)
+                            .unwrap_or(NodePlace::new(number, Slot::MIN))
+                    };
+                    let value_page_of = |page| self.value_page_of(page).unwrap_or(number);
                     for &index in &members {
                         let rec = &self.recs[index];
+                        let slot = rec
+                            .slot
+                            .ok_or(MakeError::Broken("a record without a slot"))?;
+                        let mut as_read = rec.kept
+                            && Some(rec.home) == home
+                            && rec.was == Some(NodePlace::new(number, slot));
                         for to in rec.names() {
-                            self.place_of(to)?;
+                            as_read &= To::Page(self.place_of(to)?) == to;
                         }
                         if let Val::Outside { page, .. } = rec.value {
                             self.value_page_of(page)?;
                         }
-                        let node = rec.node(
-                            self.image_of(rec),
-                            &|to| {
-                                self.place_of(to)
-                                    .unwrap_or(NodePlace::new(number, Slot::MIN))
-                            },
-                            &|page| self.value_page_of(page).unwrap_or(number),
-                            &mut merks,
-                        );
-                        let slot = rec
-                            .slot
-                            .ok_or(MakeError::Broken("a record without a slot"))?;
-                        builder.push(slot, &node)?;
+                        let record = match (as_read, &read) {
+                            (true, Some(read)) => read.record(slot)?,
+                            _ => None,
+                        };
+                        match record {
+                            Some(record) => {
+                                debug_assert_eq!(
+                                    record.node().ok(),
+                                    Some(rec.node(
+                                        self.image_of(rec),
+                                        &place_of,
+                                        &value_page_of,
+                                        &mut merks
+                                    )),
+                                    "a record that goes by its bytes is the one that would be made"
+                                );
+                                builder.push_record(slot, &record)?;
+                            }
+                            None => {
+                                let node = rec.node(
+                                    self.image_of(rec),
+                                    &place_of,
+                                    &value_page_of,
+                                    &mut merks,
+                                );
+                                builder.push(slot, &node)?;
+                            }
+                        }
                     }
                     self.report.made += 1;
                     builder.finish(place)?

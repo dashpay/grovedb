@@ -448,6 +448,7 @@ impl Layout {
             Val::Outside { page: at, .. } => *at = Vat::In(page),
             Val::Inline(_) => return Err(MakeError::Broken("a value in its record has a page")),
         }
+        self.recs[rec].kept = false;
         let spine = self.recs[rec].page;
         self.report.spine_for_values += u64::from(!self.pages[spine].dirty);
         self.touch(rec);
@@ -1254,6 +1255,7 @@ impl Layout {
                 _ => false,
             };
             if changes {
+                self.recs[host].kept = false;
                 self.touch(host);
             }
         }
