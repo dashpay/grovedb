@@ -25,7 +25,9 @@ documents are cited by their letters with the document's name.
 
 The code is `grovedb_merk::store::lignin::reader::Spine`
 (`merk/src/store/lignin/reader/spine.rs`), behind the trait of the seam
-(`reader::Lower`, `seam.rs`), which it leaves as it is. The join is
+(`reader::Lower`, `seam.rs`). A walk of a Merk's values shows the upper
+half rows (`seam::Row`): of each node its key, its value and the length of
+Merk's record of it, and no record, on every lower half. The join is
 `lignindb::epoch` and `LigninEngine::read_from_epoch`. Nothing uses either
 but the tests and the bench: no view is joined to a new engine, and the
 engine's own store is read as before.
@@ -39,7 +41,14 @@ engine's own store is read as before.
 - **Kept page.** The spine page of the last record that the lower half read
   by its place or by its key. It stays pinned until another takes its place.
 - **Handed out.** A record that the upper half holds: the answer of a read
-  by key or by place, and what a walk shows for each of its rows.
+  by key or by place. A walk hands out no record: it shows rows.
+- **Row.** What a walk shows of a node: its key, its value, and the length
+  of Merk's record of it, by which the row is charged.
+- **Pass.** One call of the walk of a Merk's values. The upper half reads a
+  range in passes. It keeps at most 8 rows of the first, then 32, then 128;
+  a pass after the first goes on for as long as the range takes each row
+  where the pass shows it. It begins each pass at the key
+  of the last row of the pass before.
 - **Root Merk.** The Merk that no element hosts.
 
 ## 2. Where a Merk and a node are
@@ -77,11 +86,12 @@ engine's own store is read as before.
   from another page: subtrees that share a page hang under records of
   different pages (the maker's M9). The pins a walk holds are those of the
   pages on its way down.
-- **Q7. A walk shows the records of its span in their order, each with its
-  value, and then the first record past the end with no value.** It enters
-  no subtree whose keys all lie before the start of the span, and stops at
-  that first record past the end. It also ends where the upper half says
-  so, and says whether it ended by itself.
+- **Q7. A walk shows a row for each node of its span in their order, with
+  its value and the length of Merk's record of the node, and then a row of
+  the first node past the end, with no value and no length.** It stops at
+  that row. It also ends where the upper half says so, and says whether it
+  ended by itself. A walk through the spine enters no subtree whose keys
+  all lie before the start of the span.
 - **Q8. A record that is handed out holds a pin of its page and what one
   reading of the record gave:** where its key lies, the places of its two
   children, the length of Merk's record of the node, and where its value
@@ -94,13 +104,92 @@ engine's own store is read as before.
   last value that was read outside its record. The rows of a range in a
   Merk with value pages of its own (the maker's M14) follow each other in
   one such page.
+- **Q21. The rows of a Merk whose values all lie in value pages of its own
+  are read from those pages.** The record of the Merk's host says so of
+  the Merk, and for the root Merk the entry of its namespace
+  (`v2-spine-page.md`, 2.5; `v2-flat-page.md`, 8.1); the lower half takes
+  the word as it stands. A walk of such a Merk reads the spine for the way
+  to its first row, whose record names the page of its value. From there
+  it reads the entries of the Merk's value pages by their positions, one
+  page behind the other (`v2-value-page.md`, V4, R13): an entry holds the
+  key, the value and the length of Merk's record of its node (V2, V12).
+  It reads the record of no other row. Forward, the next page is the one
+  that the page names.
+
+  The walk relies on the writer's rules for these pages, as a read by key
+  relies on the links of the records: the next page of a page of a Merk
+  is that Merk's next and no other page, and the keys of a page ascend
+  (V4). A value page does not say which Merk it is of, and the page's own
+  check is not the reader's (`v2-value-page.md`, R14). So the walk holds
+  to its node the entry of its first row, which it finds by the identity
+  that the node's record names, and an entry whose length it reads from
+  the record (Q23), and no other. On a store that does not keep V4 it can
+  show a row that the Merk does not hold; what it does see of such a
+  store fails the read (Q14).
+- **Q22. Backward, the page before is found as the value page's V5 says.**
+  It is the page that the hint names, where the next page of that page is
+  the one the walk is in. Where it is not, the next page of the hinted one
+  is asked the same: after one split it is the page before. Where neither
+  holds, the page before is the one that holds the value of the last node
+  before the first key of the page, which is found through the spine. A
+  hint that names a page of another kind, or a number that the state has
+  no page of, leads nowhere and is no error. A page that states no page
+  before it may have one, so a walk that comes to it reads the spine once
+  to see that none lies before.
+- **Q23. A length that an entry does not state is read from the record.**
+  An entry states `FF FF` for a record of 65,535 bytes or more (V12). The
+  node is then found by its key through the spine, and its record gives
+  the length.
+- **Q24. A walk keeps its place between the passes of one range.** A pass
+  that the upper half ends at a row leaves the place of that row: its key,
+  the value page of its entry, the position of the entry in the page, and
+  the epoch of the state that the page was read of. The next pass goes on
+  there, and reads no way through the spine, where it begins at that key,
+  the pages are of that epoch, and the entry at the position still is that
+  key's. In every other case the place is dropped and the pass begins with
+  the read by key: a pass from another key, pages of another state, and a
+  page that is another image than the one the place was left in. The place
+  holds no pin. Where the lower half let go of the page meanwhile, it asks
+  the store for it again. So a range of 100 rows reads the spine for the
+  way to its first row and for nothing else.
+- **Q25. No walk goes deeper than a Merk can be.** A way from the root of
+  a Merk to a leaf passes at most 257 records
+  (`lignin_format::v2::spine::DEEPEST`): a link states the heights of the
+  two subtrees under its child in one byte each, so a child is at most 256
+  levels and the root over it 257, and no deeper Merk can be written
+  down, on any engine. The maker's walk over a store and the cursor over
+  today's pages (`Cursor::MAX_DEPTH`) have the bound by the same name.
+  Records that are each in their form, in pages under a right checksum,
+  can still have links that lead in a round, and a walk that followed
+  them would not end. So every walk is held to that depth, or to what
+  takes its place:
+  - a read by key and the search of a walk's first row come to at most
+    257 pages on their way, and in a page they pass at most one record
+    more than the page has slots before they fail the read; a read by
+    key fails at once at a link that names its own record;
+  - the walk through the spine carries how deep it is, and so do the walk
+    of a proof and the walk of an aggregate's proof, on every lower half;
+  - a walk from the value pages goes on to a page only where the keys go
+    on (Q14), and backward it asks at most two pages by their hints
+    before it asks the spine (Q22);
+  - the descent of the flat tree goes from a branch only to a page below
+    the level that the branch states;
+  - the pages of a long value are read by their levels, which fall.
+
+  A walk that would go further fails the read (`Stop::Failed`, Q14), and
+  the upper half passes it on. The three walks that call themselves go
+  257 records deep on the stack of an ordinary thread (section 8).
 
 ## 4. What it answers from
 
-- **Q10. The length of Merk's record of a node comes from one function**
-  (`merk_len_of`), which reads it as the record states it
-  (`v2-spine-page.md`, R9). A read of a node and a row of a range are
-  charged by it, so every charge of a length goes through that function.
+- **Q10. The length of Merk's record of a node is the one its record
+  states** (`v2-spine-page.md`, R9), read by one function (`merk_len_of`).
+  A read of a node is charged by it, and so is a row of a walk through the
+  spine. A row that is read from a value page is charged by the length
+  that its entry states, which is the record's by the rule of the writer
+  (`v2-value-page.md`, V12); the walk over the pages of a store holds each
+  entry to its record (`v2-maker.md`, M31). Where the entry states none,
+  the row is charged by the record's (Q23).
 - **Q11. A value in its record is the bytes of the page.** A value outside
   it is found in its value page by the identity of its node
   (`v2-value-page.md`, V2), and one that is longer than a page is put
@@ -118,7 +207,11 @@ engine's own store is read as before.
 - **Q14. What does not read is an error of the read.** A link that names a
   slot with no record, a page of another kind than the read is of, a value
   page that holds no value of the node that names it, a value of another
-  length than its record says: the read fails (`Stop::Failed`). It is not
+  length than its record says: the read fails (`Stop::Failed`). So does a
+  walk from the value pages that meets a value in its record, a shared
+  page among the Merk's own, a page that it comes to whose first key does
+  not lie behind the last key of the page it left, or an entry that
+  states no length under a key that the Merk has no node of. It is not
   passed on, and nothing is answered from such a page. That an image is
   the one of its number is the store's to hold (the store's S1).
 
@@ -199,8 +292,9 @@ store's (S9).
 
 ## 8. Measured
 
-Counts, on Linux on x86-64. The warm and the cold rows are of one virtual
-machine of 8 cores with nothing beside the run. The stores were made by
+Counts, on Linux on x86-64. The warm and the cold rows are of virtual
+machines of 8 cores, with nothing beside the run but where a row says
+otherwise. The stores were made by
 `lignin-testkit`'s example `v2_bulk` at a fill of 90% from kept RocksDB
 stores of two states of the reference workload of one million documents,
 each aged by two million steps: the reference state (211,067 pages) and
@@ -208,9 +302,11 @@ the state with two indexed properties ("two-property", 254,134 pages;
 `v2-maker.md`, section 9). The reads were made by a driver that is not in
 this tree: the prototype's account of reads, put on this tree, with the
 view of the store joined to the engine of a LigninDB store of the same
-state. In every warm and cold row below the answers and the costs of the
-reads were those of the same reads through Merk's path, and no read was
-passed on.
+state, or for the cold rows of this document to an engine with an empty
+grove. In every warm and cold row below no read was passed on, and the
+answers and the costs of the reads were those of the same reads through
+Merk's path on RocksDB, but for the proofs of the aged stores, of which
+the cold rows say more.
 
 ### A page of the pool
 
@@ -263,6 +359,19 @@ The prototype of the redesign's reads took 429,983 instructions for
 `range` and 7,360,596 for `opens` in the same sitting: the new pages are
 at 0.80 and 0.44 of it.
 
+The table is from before the rows of a range were read from the value
+pages (Q21). With them `range` takes 269,182 instructions a read where it
+took 344,458: two builds that differ in that change alone, in a later
+sitting, two rounds each, the first of them beside another run; the
+rounds differed by less than one instruction.
+That is 0.78 of the figure before. The counted reads of the later build
+brought in 1.9 spine pages a read from the system's cache, which are in
+its figure: the driver's walk over the documents before the reads goes
+through their value pages now, and brings in no spine page below the kept
+top but those on the way of its first row. The cold range of the same two
+builds on the fresh reference store is 20.945 pages (85,791 bytes) and
+15.615 (63,959 bytes).
+
 The three proofs of single keys are above today's reader. A record of the
 new pages keeps no hash of its key and value (Q12), and a proof asks for
 one of every node on its way: by a profile of the same binary, 22,767 of
@@ -275,54 +384,149 @@ them.
 cache, and the store was opened anew with an empty pool and the top of its
 spine kept (three levels of pages from the root Merk's root:
 `v2-maker.md`, M36). Images are the pages the store read from its file
-for the read, by kind. The bytes of RocksDB are what the process read for
-the same read after an open of the same state.
+for the read, by kind, and the bytes are theirs. The process read for a
+read what its images hold, to within 0.5%. Two rows of the aged
+two-property store, the range and the proof, read 3.6% and 5.7% more in
+their first run and what their images hold in a second one (74,711 and
+13,148 bytes), whose read calls were traced: in a read they are the
+reads of its images and no other. The bytes of RocksDB are what the
+process read for the same read after an open of a RocksDB store of the
+same state, at the point of its compaction cycle where that store stood.
 
-| | two-property: spine + value pages | bytes | RocksDB's bytes | reference: spine + value pages | bytes | RocksDB's bytes |
+"Fresh" is the store as `v2_bulk` made it. "Aged" is that store after two
+million further steps of the workload, which `lignin-testkit`'s example
+`v2_age` wrote in a hundred thousand commits and ten thousand write-backs.
+Its value pages are 80.6% full in both states, after 94.8%, and its spine
+pages 85.3% (two-property, 280,545 pages) and 87.1% (reference, 234,080
+pages). The rows of an aged store are held to a RocksDB store that took
+the same further steps. They were read on a copy of the aged store on
+which one base had been made, which reads the same pages ("The open",
+below).
+
+The two-property state:
+
+| | fresh: spine + value pages | bytes | RocksDB's bytes | aged: spine + value pages | bytes | RocksDB's bytes |
 | --- | --- | --- | --- | --- | --- | --- |
-| get | 2.010 + 1.000 | 12,329 | 54,948 | 2.040 + 1.000 | 12,452 | 26,010 |
-| point, with proof | 2.010 + 1.000 | 12,329 | 163,430 | 2.040 + 1.000 | 12,452 | 154,460 |
-| range of 100 | 7.345 + 13.575 | 85,688 | 119,501 | 7.370 + 13.575 | 85,791 | 102,113 |
-| 100 keys | 202.370 + 99.970 | 1,238,385 | 3,579,986 | 204.745 + 99.970 | 1,248,113 | 1,365,729 |
-| the open before each read | 588 spine pages and 1 flat leaf | 2,412,544 | | 532 and 1 | 2,183,168 | |
+| get | 2.010 + 1.000 | 12,329 | 53,084 | 2.220 + 1.000 | 13,189 | 39,219 |
+| point, with proof | 2.010 + 1.000 | 12,329 | 161,792 | 2.220 + 1.000 | 13,189 | 149,770 |
+| range of 100 | 2.010 + 13.575 | 63,836 | 119,419 | 2.220 + 16.040 | 74,793 | 103,322 |
+| 100 keys | 202.370 + 99.970 | 1,238,385 | 3,579,986 | 223.415 + 99.960 | 1,324,544 | 2,237,112 |
+| the open before each read | 588 spine pages and 1 flat leaf | 2,412,544 | | 564 and 1 | 2,314,240 | |
 
-The open's bytes are those of the kept top and of the leaf of the flat
-tree that holds the root Merk's entry. The process read 3.47 to 3.49 MB
-for an open of the two-property store and 3.07 to 3.08 MB for one of the
-reference store: the manifest, the table and the free map are in that and
-not in the images.
+The reference state:
 
-A range of 100 documents reads 13.6 value pages and 7.3 spine pages. The
-values lie in value pages of the Merk's own, eight documents a page. The
-spine pages are those of the start key's way, 2.0, and 5.3 that hold the
-records of the hundred rows: a row of a range is charged by the length of
-Merk's record of its node (Q10), which the node's record holds and the
-entry of a value page does not, so the walk reads the record of every row.
+| | fresh: spine + value pages | bytes | RocksDB's bytes | aged: spine + value pages | bytes | RocksDB's bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| get | 2.040 + 1.000 | 12,452 | 26,030 | 2.180 + 1.000 | 13,025 | 33,198 |
+| point, with proof | 2.040 + 1.000 | 12,452 | 154,460 | 2.180 + 1.000 | 13,025 | 135,741 |
+| range of 100 | 2.040 + 13.575 | 63,959 | 102,113 | 2.180 + 16.040 | 74,629 | 105,615 |
+| 100 keys | 204.745 + 99.970 | 1,248,113 | 1,365,729 | 211.975 + 99.960 | 1,277,686 | 2,028,728 |
+| the open before each read | 532 spine pages and 1 flat leaf | 2,183,168 | | 529 and 1 | 2,170,880 | |
+
+The proofs of the aged stores are not those of the RocksDB store, in
+either state; their costs are. `v2_age` writes with the driver of
+`lignin_testkit::maker::drive`, which keeps the trees in Merk's shape and
+the values as GroveDB writes them, and makes no hash. A proof of an aged
+store reads the pages and is charged the cost of a proof of a grove that
+took the steps, and its hashes are not that grove's. The gets, the ranges
+and the hundred keys of the aged stores answer as the RocksDB store does.
+
+**A range.** A range of 100 documents reads the spine pages of its start
+key's way and the value pages of its rows, and no record of a row: the
+entry of a value page holds the key, the value and the length of Merk's
+record (Q21). On the fresh store the hundred rows lie in 13.3 value pages,
+eight documents a page between the first page and the last. Before the
+rows were read from the value pages the same range read 7.3 spine pages,
+5.3 of them for the records of its rows, and 85,688 bytes on the
+two-property store.
+
+On the aged stores the hundred rows lie in 15.7 value pages: 12.6 with
+six or more of them, 2.5 with three to five, 0.3 with two and 0.3 with
+one. The pages between the first and the last of a range hold three of
+its rows or more each.
+
+The range also reads the row behind its hundredth, which adds 0.260 value
+pages a range on the fresh stores and 0.315 on the aged ones. That row is
+read for the answer and not for the cost. The loop of Merk's path moves
+its cursor from the last row it takes and fails the range where the
+storage cannot make the move; the reader reads the row, so that such a
+range is passed on and fails as through Merk
+(`a_range_reads_the_row_behind_its_last_and_is_passed_on_where_that_row_cannot_be_read`,
+in GroveDB's tests of the reader). The hundred rows alone are 15.325
+pages on the fresh two-property store (62,771 bytes) and 17.945 on the
+aged one (73,503 bytes).
+
+**The open.** The open's bytes in the tables are those of the kept top
+and of the leaf of the flat tree that holds the root Merk's entry. The
+process read more for an open: 3.47 to 3.49 MB on the fresh two-property
+store and 3.08 MB on the fresh reference store, 3.57 to 3.58 MB and
+3.23 to 3.24 MB on the aged ones. The manifest, the table and the free
+map are in that and not in the images.
+
+An open also reads the journal of every write-back since the last base
+(`v2-store.md`, RC1). The aging made ten thousand write-backs and no
+base. The journal of the aged two-property store was 996 MB: an open of
+that store read 999 MB and the process held 4.5 GB, where an open of the
+copy with one base read 3.58 MB and the process held 42 MB. The base
+moved no page of a node or of a value: the range of 100 read the same
+18.260 pages on both, with the same answers. Nothing but the tests and
+the crash campaign calls `Store::base` (W10); a caller that makes
+write-backs bounds the journal by calling it.
+
+### The stack of a walk
+
+Three walks call themselves once for each record on their way: the walk
+through the spine, the walk of a proof and the walk of an aggregate's
+proof. Bytes of stack between the call of the walk and its lowest call,
+257 records deep (Q25), on a thread with a stack of 2 MiB, on Linux on
+x86-64:
+
+| | a debug build | a release build |
+| --- | --- | --- |
+| the walk of a proof, in either order | 1,624,216 | 415,151 |
+| the walk of an aggregate's proof | 791,992 | 267,487 |
+| the walk through the spine | 1,098,552 | 308,935 |
+
+The tests that print them hold that a release build leaves half of that
+stack to the callers of a walk, and a debug build an eighth. The two
+walks of proofs were measured on a lower half that is one way down and
+keeps no page, so the frames are theirs and not those of a lower half.
+The figures are of one build of each kind, by rustc 1.101.0. What a
+compiler puts into a frame moves them: rustc 1.99.1 gives the same but
+for the two walks of proofs in a release build, which take 468,574 and
+222,286 bytes there. The tests hold the room that is left, not the
+figures.
 
 ## 9. Code and tests
 
 The tests are in `lignin-testkit/tests/v2_reader.rs` unless a file is
-named. Those of Q1 to Q16 read through the lower half alone, on a store
-in memory that the bulk builder made from a grove on RocksDB; the five
-of the join read through a grove on LigninDB with a view joined.
+named. Those of Q1 to Q16 and of Q21 to Q24 read through the lower half
+alone, on a store in memory that the bulk builder made from a grove on
+RocksDB; the six of the join read through a grove on LigninDB with a view
+joined.
 
 | Rule | Code | Tests |
 | --- | --- | --- |
 | Q1 | `Spine::reads_one_state` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` |
 | Q2 | `Spine::base`, `base_root_key`, `namespace`, `row_from` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it`, `a_root_merk_with_no_node_is_read_and_a_store_with_none_is_passed_on`, `a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on` (prefixes on both sides of a namespace) |
 | Q3 | `Spine::hosted` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (a Merk of many pages, a small one, one with no node, a tree that sums) |
-| Q4, Q7 | `Spine::find`, `record`, `values`, `visit_from` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (by key, by place, walks in both orders and over parts) |
-| Q5, Q6 | `Spine::turn_to`, `pin_of`, `visit_child` | `a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk` |
+| Q4, Q7 | `Spine::find`, `record`, `values`, `visit_from`, `seam::Row` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (by key, by place, walks in both orders and over parts; the length that each row states against its record's, and none for the row past the end); on today's lower halves `merk/src/store/lignin/tests/reader.rs` |
+| Q5, Q6 | `Spine::turn_to`, `pin_of`, `visit_child` | `a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk` (the walk through the spine, of a Merk that holds one value in its record) |
 | Q8 | `SpineNode` | `a_record_that_is_handed_out_keeps_its_size` |
 | Q9, Q11 | `Spine::value_of`, `whole`, `gather` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (values in records, in value pages, in long pages) |
-| Q10 | `merk_len_of` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it`; the costs that the two tests of the reads against Merk's path hold equal (below) |
+| Q10 | `merk_len_of`, the entry's length in `Spine::rows_of_value_pages` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it`; the costs that the three tests of the reads against Merk's path hold equal (below) |
 | Q12 | `Spine::hash`, `kv_hash` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (every key against Merk's function, keys of 127, 128 and 255 bytes, the grove's root hash) |
 | Q13 | `SpineNode::feature`, `child_aggregate` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it`, `an_element_of_every_kind_is_read_from_the_pages_of_the_new_store_as_through_merk` |
-| Q14 | `Spine::node`, `value_of` | `a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read` |
+| Q14 | `Spine::node`, `value_of`, `rows_of_value_pages` | `a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read`; `a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold` (a page out of the order of the keys; an entry with no length under a key with no node; with the host's record made to say so of a Merk that is none such, a value in its record and a value in a shared page) |
 | Q15 | `Spine::base`, `none_at`, `find`, `keys` | `a_root_merk_with_no_node_is_read_and_a_store_with_none_is_passed_on`, `a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on`, `a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on` |
 | Q16 | `Spine::beside` | `a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on`, `the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk` (20 of its reads meet it) |
 | Q17, Q18 | `LigninEngine::read_from_epoch`, `joined_to` | `a_view_is_read_by_a_snapshot_of_the_commit_it_holds_and_by_no_other_read` (with no transaction, in a snapshot, in a write transaction and a scope of it, by a proof, with the reader off, after a later commit), `a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view`, `reads_beside_a_view_that_is_joined_and_taken_away_are_each_of_one_store` (a run of reads beside a thread that joins a view and takes it away; how the two overlap is not held) |
 | Q19, Q20 | `Joined`, `SpineBase` | `the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk` |
+| Q21 | `SpineMerk::rows_from_value_pages`, `Spine::values`, `rows_of_value_pages`, `first_of`, `value_pin` | `a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk` (the spine pages of a walk are those of a read of its first key, each value page is asked for once, the same pages in both orders, a hundred rows), `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (a Merk with a value that is longer than a page among its own pages), `a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk`, `a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold` (a span with no node of the Merk, in both orders) |
+| Q22 | `Spine::page_before` | `a_walk_goes_back_through_value_pages_whose_hints_do_not_hold` (a page that states none, the page before the page before, pages of the Merk further back and further on, a page of another kind, a number with no page); `a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk` (the read of the spine at the Merk's first page) |
+| Q23 | `Spine::under` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (a value of 70,000 bytes among a Merk's own pages: the spine is asked for the way to it and for no other row), `a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk` |
+| Q25 | `lignin_format::v2::spine::DEEPEST`; `Spine::under`, `first_of`, `visit_from`, `row_from`; `reader::prove`, `reader::prove_aggregate` | `no_walk_goes_deeper_than_a_merk_is_and_links_that_lead_in_a_round_fail_the_read` (a Merk built by hand, one way down, the link of its root stating 255 for what hangs under its child: 257 records deep by key and through the spine in both orders, on a thread of 2 MiB; 258 fail the walks; rounds of 2, 40 and 257 nodes, in one page and through several, fail the read by key, the walks and the search of a first row; a record that names its own slot, in an image made by hand, fails the read by key and the walks; each walk that fails went as deep as the sound one and no deeper; two branches of the flat tree that name each other fail the read); in `merk/src/store/lignin/tests/reader.rs` `the_walks_of_proofs_go_as_deep_as_a_merk_is_and_fail_the_read_on_a_round` (a proof in both orders and an aggregate's proof on a lower half that is one way down: 257 deep on a thread of 2 MiB; 258, and rounds of 1, 2, 7 and 257 nodes, fail the read, as deep as the sound walk and no deeper); in `lignin-format`, `a_search_ends_in_a_page_whose_links_go_round` (the search inside a page); in `lignin-tree`, `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused` (the maker's walk) and `a_way_that_is_longer_than_any_tree_is_refused` (the cursor) |
+| Q24 | `LeftAt`, `SpineKeys`, `Spine::rows_of_value_pages` | `a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended` (passes of 8, 32 and 128 rows in both orders; a pass that ends on the last row of a value page and on the last row of the Merk, in both orders; the place dropped at another key, at another epoch and at another image of its page, and held where the lower half let go of the page) |
 
 **The reads against Merk's path.** A grove on RocksDB and one on LigninDB
 take the same operations. The first is fed to the making of a store of
@@ -343,6 +547,13 @@ are encoded and the costs are held equal:
   through, and the keys of each tree in both orders, as stored, with
   references followed and with their proof, on every grove version. The
   reader on today's pages is held to the same answers.
+- `a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk`:
+  a Merk whose rows are read from its value pages, on every grove
+  version: the whole of it in both orders, as stored, with references
+  followed and with its proof, and five parts of it under limits and
+  offsets. Among its values are one that is longer than a page, one of
+  60,000 bytes whose entry states the length of Merk's record, and one of
+  70,000 whose entry does not. No read is passed on.
 
 **The store's side.** `lignin-store`: a view of the background
 (`a_view_of_the_background_takes_no_frame_of_the_pool`,
