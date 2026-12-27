@@ -266,8 +266,7 @@ impl Layout {
             To::New(identity) => return Err(GroupFault::NoEntry { identity }.into()),
         };
         self.read_for_pass(pages, place.page())?;
-        (self.by_place.get(&place).copied())
-            .ok_or(MakeError::Broken("a record names a place that holds none"))
+        (self.rec_of(to)).ok_or(MakeError::Broken("a record names a place that holds none"))
     }
 
     /// Reads a page for the relayout.

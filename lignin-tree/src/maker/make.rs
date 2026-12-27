@@ -49,13 +49,12 @@ use lignin_format::v2::{
     long_index_page, long_page,
     rows::Row as FlatRow,
     spine::{
-        self, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpinePage, Value,
-        ValueKind,
+        self, Heights, HostedMerk, HostedMerks, Hosting, Lengths, Link, Node, SpinePage,
+        SpineRecord, Value, ValueKind,
     },
     value::{EntryValue, ValueBuilder},
     Columns, Dropped, Error as FormatError, FlatBranchBuilder, FlatLeafBuilder, Generation, Hash,
     Identity, Image, MerkLen, NamespaceEntry, NodePlace, PageNumber, Slot, SpineBuilder, Unhosted,
-    PAGE_SIZE,
 };
 use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
 
@@ -204,11 +203,20 @@ enum Val {
     },
 }
 
-/// One record in memory: a record of a page that was read, or one that
-/// the group made.
+/// How many nodes a record names at the most: two children and the
+/// roots of the Merks it may host.
+const NAMES: usize = 2 + spine::MAX_HOSTED;
+/// The parts of no record: what a record says of its parts that was not
+/// taken apart.
+const NO_PARTS: u32 = u32::MAX;
+/// No record: what a free slot of a page that was read holds.
+const NO_REC: u32 = u32::MAX;
+
+/// What a record holds, part by part: of a record that the group states
+/// or made, and of a record that was read once something of it is asked
+/// for that the nodes it names and its length do not say.
 #[derive(Debug)]
-struct Rec {
-    identity: Identity,
+struct Parts {
     key: Bytes,
     left: Option<Lk>,
     right: Option<Lk>,
@@ -216,36 +224,52 @@ struct Rec {
     value_hash: Option<Hash>,
     hosting: Host,
     value: Val,
-    /// Where the record lay in the epoch below.
-    was: Option<NodePlace>,
-    /// The image of the page that it was read from, among the images
-    /// that the layout keeps: where its bytes lie that are not its own.
-    home: u32,
-    /// It is as that image has it: the group stated nothing of it, and
-    /// its value's page and what it says of the Merks it hosts are what
-    /// they were. Where it and what it names keep their places too, it
-    /// goes into the new image of its page by its bytes.
-    kept: bool,
-    /// The page it lies in, by its index here, and its slot once it has
-    /// one.
-    page: usize,
-    slot: Option<Slot>,
-    /// The record that names it, where that one is in memory.
-    above: Option<usize>,
-    /// A root of the group names it.
-    rooted: bool,
-    /// The group changed it or made it, or the relayout gave it another
-    /// page: it is written anew, and so is the record that names it.
-    at_hand: bool,
-    /// The relayout took a record from under it: it is written again.
-    relinked: bool,
-    /// It is in no page any more.
-    gone: bool,
-    /// The bytes of the record with everything it names in other pages.
-    alone: usize,
 }
 
-impl Rec {
+impl Parts {
+    /// The parts of `node`, a record of the page whose image is `image`.
+    fn of(image: &Image, node: &Node<'_>) -> Self {
+        let link = |link: Option<Link<'_>>| {
+            link.map(|link| Lk {
+                to: To::Page(link.child),
+                key_len: link.key_len,
+                heights: link.heights,
+                hash: hash_of(link.hash),
+                aggregate: Bytes::of(image, link.aggregate),
+            })
+        };
+        Self {
+            key: Bytes::of(image, node.key),
+            left: link(node.left),
+            right: link(node.right),
+            feature: Bytes::of(image, node.feature),
+            value_hash: node.value_hash.copied(),
+            hosting: match node.hosting {
+                Hosting::Nothing => Host::Nothing,
+                Hosting::Under => Host::Under,
+                Hosting::Merks(merks) => Host::Merks(
+                    (merks.iter())
+                        .map(|merk| Mk {
+                            tree_type: merk.tree_type,
+                            generation: merk.generation,
+                            unlinked: merk.unlinked,
+                            own_value_pages: merk.own_value_pages,
+                            root: merk.root.map(To::Page),
+                        })
+                        .collect(),
+                ),
+            },
+            value: match node.value {
+                Value::Inline(bytes) => Val::Inline(Bytes::of(image, bytes)),
+                Value::Outside { page, len, kind } => Val::Outside {
+                    page: Vat::At(page),
+                    len,
+                    kind,
+                },
+            },
+        }
+    }
+
     /// What two bytes state of the length of Merk's record of the node
     /// with a value of `value_len` bytes, by the links and the feature
     /// that the record has now.
@@ -261,31 +285,27 @@ impl Rec {
         MerkLen::of(lengths.merk_record_len())
     }
 
-    fn names(&self) -> impl Iterator<Item = To> + '_ {
-        let links = (self.left.iter().chain(&self.right)).map(|link| link.to);
-        let roots = match &self.hosting {
-            Host::Merks(merks) => merks.as_slice(),
-            _ => &[],
-        };
-        links.chain(roots.iter().filter_map(|merk| merk.root))
-    }
-
-    /// What [`Self::names`] gives, held: a record names at most two
-    /// children and the roots of as many Merks as it may host.
-    fn named(&self) -> [Option<To>; 2 + spine::MAX_HOSTED] {
-        let mut named = [None; 2 + spine::MAX_HOSTED];
-        for (at, to) in self.names().take(named.len()).enumerate() {
-            named[at] = Some(to);
+    /// The nodes that the record names: its two children, and behind
+    /// them the root of each Merk it hosts.
+    fn names(&self) -> [Option<To>; NAMES] {
+        let mut names = [None; NAMES];
+        names[0] = self.left.as_ref().map(|link| link.to);
+        names[1] = self.right.as_ref().map(|link| link.to);
+        if let Host::Merks(merks) = &self.hosting {
+            for (name, merk) in names[2..].iter_mut().zip(merks) {
+                *name = merk.root;
+            }
         }
-        named
+        names
     }
 
-    /// The record as a page takes it, with the place of each record it
-    /// names by `place` and the number of its value's page by
-    /// `value_page`. `image` is the image of the page that the record
-    /// was read from.
+    /// The record of the node `identity` as a page takes it, with the
+    /// place of each record it names by `place` and the number of its
+    /// value's page by `value_page`. `image` is the image of the page
+    /// that the record was read from.
     fn node<'a>(
         &'a self,
+        identity: Identity,
         image: Option<&'a Image>,
         place: &dyn Fn(To) -> NodePlace,
         value_page: &dyn Fn(Vat) -> PageNumber,
@@ -317,7 +337,7 @@ impl Rec {
             }
         };
         Node {
-            identity: self.identity,
+            identity,
             key: self.key.get(image),
             left: link(&self.left),
             right: link(&self.right),
@@ -335,16 +355,66 @@ impl Rec {
         }
     }
 
-    /// Works out [`Rec::alone`]. `image` is the image of the page that
-    /// the record was read from.
-    fn measure(&mut self, image: Option<&Image>) -> Result<(), MakeError> {
+    /// The bytes of the record of the node `identity` with everything it
+    /// names in other pages. `image` is the image of the page that the
+    /// record was read from.
+    fn alone(&self, identity: Identity, image: Option<&Image>) -> Result<usize, MakeError> {
         let own = PageNumber::MIN;
         let away = PageNumber::new(2).ok_or(MakeError::Broken("no second page number"))?;
         let elsewhere = NodePlace::new(away, Slot::MIN);
         let mut merks = Vec::new();
-        let node = self.node(image, &|_| elsewhere, &|_| away, &mut merks);
-        self.alone = (node.encoded_len(own)).map_err(FormatError::Page)?;
-        Ok(())
+        let node = self.node(identity, image, &|_| elsewhere, &|_| away, &mut merks);
+        Ok((node.encoded_len(own)).map_err(FormatError::Page)?)
+    }
+}
+
+/// One record in memory: a record of a page that was read, or one that
+/// the group made.
+///
+/// Of a record that is read the layout takes what it plans with: the
+/// node, the nodes it names, and its length. Its other parts stay in the
+/// image of its page until one of them is asked for.
+#[derive(Debug)]
+struct Rec {
+    identity: Identity,
+    /// The nodes it names: its two children, and behind them the root of
+    /// each Merk it hosts.
+    names: [Option<To>; NAMES],
+    /// Its parts among those that the layout holds, once it is taken
+    /// apart.
+    parts: u32,
+    /// Where the record lay in the epoch below.
+    was: Option<NodePlace>,
+    /// The image of the page that it was read from, among the images
+    /// that the layout keeps: where its bytes lie that are not its own.
+    home: u32,
+    /// It is as that image has it: the group stated nothing of it, and
+    /// its value's page and what it says of the Merks it hosts are what
+    /// they were. Where it and what it names keep their places too, it
+    /// goes into the new image of its page by its bytes.
+    kept: bool,
+    /// The page it lies in, by its index here, and its slot once it has
+    /// one.
+    page: usize,
+    slot: Option<Slot>,
+    /// The record that names it, where that one is in memory.
+    above: Option<usize>,
+    /// A root of the group names it.
+    rooted: bool,
+    /// The group changed it or made it, or the relayout gave it another
+    /// page: it is written anew, and so is the record that names it.
+    at_hand: bool,
+    /// The relayout took a record from under it: it is written again.
+    relinked: bool,
+    /// It is in no page any more.
+    gone: bool,
+    /// The bytes of the record with everything it names in other pages.
+    alone: usize,
+}
+
+impl Rec {
+    fn names(&self) -> impl Iterator<Item = To> + '_ {
+        self.names.iter().flatten().copied()
     }
 }
 
@@ -355,6 +425,10 @@ struct Pg {
     number: Option<PageNumber>,
     /// Its image as it was read, among the images that the layout keeps.
     home: Option<u32>,
+    /// Where its slots begin among the slots of the pages that were
+    /// read, and how many slots it had.
+    slots_at: usize,
+    slots: usize,
     recs: Vec<usize>,
     /// It is made again.
     dirty: bool,
@@ -558,8 +632,11 @@ pub struct Layout {
     /// The images of the spine pages that were read, each kept for the
     /// bytes of its records.
     images: Vec<Box<Image>>,
-    /// The records that were read, by their place in the epoch below.
-    by_place: HashMap<NodePlace, usize>,
+    /// The parts of the records that were taken apart.
+    parts: Vec<Parts>,
+    /// The records that were read, by the slot each had in its page: the
+    /// slots of one page that was read behind those of another.
+    by_slot: Vec<u32>,
     /// The records that the group made, by their identity.
     fresh: HashMap<Identity, usize>,
     /// Once every record is told which record names it: the records
@@ -611,15 +688,75 @@ impl Layout {
         self.images.get(rec.home as usize).map(|image| &**image)
     }
 
-    /// The key of the record `index`.
-    fn key(&self, index: usize) -> &[u8] {
+    /// The record `index` as the image has it that it was read from.
+    fn read_of(&self, index: usize) -> Result<SpineRecord<'_>, MakeError> {
         let rec = &self.recs[index];
-        rec.key.get(self.image_of(rec))
+        let none = MakeError::Broken("a record that was not read is asked for its bytes");
+        let (Some(image), Some(was)) = (self.images.get(rec.home as usize), rec.was) else {
+            return Err(none);
+        };
+        SpinePage::from_opened(image)?
+            .record(was.slot())?
+            .ok_or(none)
+    }
+
+    /// The parts of the record `index`, which was taken apart.
+    fn parts_of(&self, index: usize) -> Result<&Parts, MakeError> {
+        (self.parts.get(self.recs[index].parts as usize)).ok_or(MakeError::Broken(
+            "a record that was not taken apart is asked for a part",
+        ))
+    }
+
+    /// Takes the record `index` apart, where it was not, and gives its
+    /// parts by their index: all of the record is read, and held to the
+    /// one form a record has.
+    fn apart(&mut self, index: usize) -> Result<usize, MakeError> {
+        let held = self.recs[index].parts;
+        if held != NO_PARTS {
+            return Ok(held as usize);
+        }
+        let image = (self.images.get(self.recs[index].home as usize))
+            .ok_or(MakeError::Broken("a record that was not read has no parts"))?;
+        let parts = Parts::of(image, &self.read_of(index)?.node()?);
+        let at = self.parts.len();
+        self.recs[index].parts = at as u32;
+        self.parts.push(parts);
+        Ok(at)
+    }
+
+    /// The key of the record `index`.
+    fn key(&self, index: usize) -> Result<&[u8], MakeError> {
+        let rec = &self.recs[index];
+        match self.parts.get(rec.parts as usize) {
+            Some(parts) => Ok(parts.key.get(self.image_of(rec))),
+            None => Ok(self.read_of(index)?.key()?),
+        }
+    }
+
+    /// The value page that the record `index` names for its value, or
+    /// `None` where the value lies in the record.
+    fn outside(&self, index: usize) -> Result<Option<Vat>, MakeError> {
+        let rec = &self.recs[index];
+        Ok(match self.parts.get(rec.parts as usize) {
+            Some(parts) => match parts.value {
+                Val::Inline(_) => None,
+                Val::Outside { page, .. } => Some(page),
+            },
+            None => match self.read_of(index)?.value()? {
+                Value::Inline(_) => None,
+                Value::Outside { page, .. } => Some(Vat::At(page)),
+            },
+        })
     }
 
     fn rec_of(&self, to: To) -> Option<usize> {
         match to {
-            To::Page(place) => self.by_place.get(&place).copied(),
+            To::Page(place) => {
+                let held = &self.pages[*self.by_number.get(&place.page())?];
+                let slot = place.slot().index();
+                let rec = *(self.by_slot).get(held.slots_at + slot)?;
+                (slot < held.slots && rec != NO_REC).then_some(rec as usize)
+            }
             To::New(identity) => self.fresh.get(&identity).copied(),
         }
     }
@@ -630,60 +767,45 @@ impl Layout {
             return Ok(index);
         }
         let index = self.pages.len();
-        let mut held = Pg {
-            number: Some(number),
-            ..Pg::default()
-        };
         // The image stays with the layout: the bytes of its records are
         // read from it where they are needed.
-        let mut image: Box<Image> = Box::new([0; PAGE_SIZE]);
-        image.copy_from_slice(&pages.page(number)?[..]);
+        let image: Box<Image> = Box::new(*pages.page(number)?);
         let home = self.images.len() as u32;
-        held.home = Some(home);
         let page = SpinePage::from_opened(&image)?;
-        for found in page.nodes() {
-            let (slot, node) = found?;
-            let here = node.encoded_len(number).map_err(FormatError::Page)?;
-            let link = |link: Option<Link<'_>>| {
-                link.map(|link| Lk {
-                    to: To::Page(link.child),
-                    key_len: link.key_len,
-                    heights: link.heights,
-                    hash: hash_of(link.hash),
-                    aggregate: Bytes::of(&image, link.aggregate),
-                })
+        let mut held = Pg {
+            number: Some(number),
+            home: Some(home),
+            slots_at: self.by_slot.len(),
+            slots: page.slots(),
+            ..Pg::default()
+        };
+        self.by_slot.resize(held.slots_at + held.slots, NO_REC);
+        for slot in (0..held.slots).filter_map(Slot::new) {
+            let Some(record) = page.record(slot)? else {
+                continue;
             };
             let place = NodePlace::new(number, slot);
-            let mut rec = Rec {
-                identity: node.identity,
-                key: Bytes::of(&image, node.key),
-                left: link(node.left),
-                right: link(node.right),
-                feature: Bytes::of(&image, node.feature),
-                value_hash: node.value_hash.copied(),
-                hosting: match node.hosting {
-                    Hosting::Nothing => Host::Nothing,
-                    Hosting::Under => Host::Under,
-                    Hosting::Merks(merks) => Host::Merks(
-                        (merks.iter())
-                            .map(|merk| Mk {
-                                tree_type: merk.tree_type,
-                                generation: merk.generation,
-                                unlinked: merk.unlinked,
-                                own_value_pages: merk.own_value_pages,
-                                root: merk.root.map(To::Page),
-                            })
-                            .collect(),
-                    ),
-                },
-                value: match node.value {
-                    Value::Inline(bytes) => Val::Inline(Bytes::of(&image, bytes)),
-                    Value::Outside { page, len, kind } => Val::Outside {
-                        page: Vat::At(page),
-                        len,
-                        kind,
-                    },
-                },
+            // Of the record only what the layout plans with is read: the
+            // node, the nodes it names, and how long it is.
+            let mut names = [None; NAMES];
+            names[0] = record.left_child()?.map(To::Page);
+            names[1] = record.right_child()?.map(To::Page);
+            if let Hosting::Merks(merks) = record.hosting()? {
+                for (name, merk) in names[2..].iter_mut().zip(merks.iter()) {
+                    *name = merk.root.map(To::Page);
+                }
+            }
+            // The bytes it takes with everything it names in other
+            // pages: those it takes here, and as many more for each
+            // record of this page that it names as such a name is
+            // shorter by.
+            let near = (names.iter().flatten())
+                .filter(|to| matches!(to, To::Page(place) if place.page() == number))
+                .count();
+            let rec = Rec {
+                identity: record.identity()?,
+                names,
+                parts: NO_PARTS,
                 was: Some(place),
                 home,
                 kept: true,
@@ -694,23 +816,19 @@ impl Layout {
                 at_hand: false,
                 relinked: false,
                 gone: false,
-                alone: 0,
+                alone: record.bytes().len() + NEAR * near,
             };
-            // The bytes it takes with everything it names in other
-            // pages: those it takes here, and as many more for each
-            // record of this page that it names as such a name is
-            // shorter by.
-            let near = (rec.names())
-                .filter(|to| matches!(to, To::Page(place) if place.page() == number))
-                .count();
-            rec.alone = here + NEAR * near;
             if cfg!(debug_assertions) {
-                let counted = rec.alone;
-                rec.measure(Some(&image))?;
-                debug_assert_eq!(rec.alone, counted, "the record at {place}");
+                // A debug build reads all of every record, holds it to
+                // the one form a record has, and holds what was taken of
+                // it to that.
+                let parts = Parts::of(&image, &record.node()?);
+                debug_assert_eq!(parts.names(), rec.names, "the record at {place}");
+                let alone = parts.alone(rec.identity, Some(&image))?;
+                debug_assert_eq!(alone, rec.alone, "the record at {place}");
             }
+            self.by_slot[held.slots_at + slot.index()] = self.recs.len() as u32;
             held.recs.push(self.recs.len());
-            self.by_place.insert(place, self.recs.len());
             self.recs.push(rec);
         }
         self.images.push(image);
@@ -758,7 +876,7 @@ impl Layout {
     /// Says of the records that the record `index` names that it names
     /// them: of those in memory, and of the others when they are read.
     fn name(&mut self, index: usize) {
-        for to in self.recs[index].named().into_iter().flatten() {
+        for to in self.recs[index].names.into_iter().flatten() {
             match (self.rec_of(to), to) {
                 (Some(below), _) => self.recs[below].above = Some(index),
                 (None, To::Page(place)) => {
@@ -787,7 +905,7 @@ impl Layout {
             | Err(MakeError::Format(FormatError::WrongPageKind { .. })) => return Err(fault.into()),
             Err(error) => return Err(error),
         }
-        let index = (self.by_place.get(&place).copied()).ok_or(fault)?;
+        let index = self.rec_of(To::Page(place)).ok_or(fault)?;
         if self.recs[index].identity != named.identity {
             return Err(fault.into());
         }
@@ -863,7 +981,7 @@ impl Layout {
     fn in_page(&self, top: usize, page: usize, members: &mut Vec<usize>) -> usize {
         members.push(top);
         let mut bytes = self.size(top);
-        for to in self.recs[top].named().into_iter().flatten() {
+        for to in self.recs[top].names.into_iter().flatten() {
             if let Some(below) = self.rec_of(to) {
                 let other = &self.recs[below];
                 if !other.gone && other.page == page && !members.contains(&below) {
@@ -1171,7 +1289,8 @@ fn lay_out_with<P: Pages, G: Group>(
         recs: Vec::new(),
         pages: Vec::new(),
         images: Vec::new(),
-        by_place: HashMap::default(),
+        parts: Vec::new(),
+        by_slot: Vec::new(),
         fresh: HashMap::default(),
         naming: false,
         dangling: HashMap::default(),
@@ -1297,7 +1416,7 @@ fn lay_out_with<P: Pages, G: Group>(
             // The record at its place is its own, as far as the entries
             // and the pages that are read say.
             let there = (at_place.get(&place).copied()).or_else(|| {
-                (layout.by_place.get(&place)).map(|&index| layout.recs[index].identity)
+                (layout.rec_of(To::Page(place))).map(|index| layout.recs[index].identity)
             });
             if there.is_some_and(|there| there != identity) {
                 return Err(GroupFault::NoRecord { identity, place }.into());
@@ -1320,7 +1439,8 @@ fn lay_out_with<P: Pages, G: Group>(
         }
         let found = layout.find(pages, named)?;
         if let (Change::Record(_), Some(index)) = (entry.change, found) {
-            names_in(&layout.recs[index], entry.generation, &mut was_in);
+            let parts = layout.apart(index)?;
+            names_in(&layout.parts[parts], entry.generation, &mut was_in);
         }
         let index = match (entry.change, found) {
             (Change::Removed, _) => return Err(GroupFault::Removed { identity }.into()),
@@ -1335,8 +1455,9 @@ fn lay_out_with<P: Pages, G: Group>(
                 },
                 Some(index),
             ) => {
-                let rec = &mut layout.recs[index];
-                rec.kept = false;
+                let parts = layout.apart(index)?;
+                layout.recs[index].kept = false;
+                let rec = &mut layout.parts[parts];
                 for (link, hash) in [(&mut rec.left, left), (&mut rec.right, right)] {
                     match (link, hash) {
                         (Some(link), Some(hash)) => link.hash = *hash,
@@ -1355,8 +1476,6 @@ fn lay_out_with<P: Pages, G: Group>(
         };
         layout.recs[index].at_hand = true;
         layout.recs[index].rooted = from.is_none();
-        let image = (layout.images.get(layout.recs[index].home as usize)).map(|image| &**image);
-        layout.recs[index].measure(image)?;
         layout.touch(index);
         // The nodes that a stated record names, as it states them.
         let stated: Vec<Named> = match entry.change {
@@ -1374,7 +1493,7 @@ fn lay_out_with<P: Pages, G: Group>(
         };
         // Its children and the roots it hosts, where the group changed
         // them or the entry states them; and the Merks it hosts.
-        let rec = &layout.recs[index];
+        let rec = layout.parts_of(index)?;
         let mut named: Vec<(To, usize)> = (rec.left.iter().chain(&rec.right))
             .map(|link| (link.to, merk))
             .collect();
@@ -1433,15 +1552,16 @@ fn lay_out_with<P: Pages, G: Group>(
                     at: entry.at,
                 };
                 if let Some(index) = layout.find(pages, named)? {
-                    names_in(&layout.recs[index], entry.generation, &mut was_in);
+                    let parts = layout.apart(index)?;
+                    names_in(&layout.parts[parts], entry.generation, &mut was_in);
                     removed.extend(entry.at.map(|place| (identity, place, entry.generation)));
                     layout.take(index);
                     layout.recs[index].gone = true;
                     // Its value leaves the page it lay in.
-                    if let Val::Outside { page, .. } = layout.recs[index].value {
+                    if let Val::Outside { page, .. } = layout.parts[parts].value {
                         let merk = (layout.by_generation.get(&entry.generation).copied())
                             .ok_or(GroupFault::NoMerk { identity })?;
-                        let key = layout.key(index).to_vec();
+                        let key = layout.key(index)?.to_vec();
                         layout.merks[merk].ops.push(Vop {
                             key,
                             identity,
@@ -1519,7 +1639,7 @@ fn lay_out_with<P: Pages, G: Group>(
 /// Says of each node that the record `rec` names, as it was read, the
 /// generation of the Merk that the node is in: `generation` for a
 /// child, and for the root of a Merk that the record hosts that Merk's.
-fn names_in(rec: &Rec, generation: Generation, into: &mut HashMap<NodePlace, Generation>) {
+fn names_in(rec: &Parts, generation: Generation, into: &mut HashMap<NodePlace, Generation>) {
     for link in rec.left.iter().chain(&rec.right) {
         if let To::Page(place) = link.to {
             into.insert(place, generation);
@@ -1560,8 +1680,14 @@ impl Layout {
         merk: usize,
     ) -> Result<usize, MakeError> {
         let nothing_kept = GroupFault::NothingKept { identity };
-        let hosting = match (record.hosting, found) {
-            (HostingBy::Kept, Some(index)) => self.recs[index].hosting.clone(),
+        // The record of the epoch below, taken apart: what the entry
+        // keeps of it is read there.
+        let below = match found {
+            Some(index) => Some(self.apart(index)?),
+            None => None,
+        };
+        let hosting = match (record.hosting, below) {
+            (HostingBy::Kept, Some(below)) => self.parts[below].hosting.clone(),
             (HostingBy::Kept, None) | (HostingBy::Nothing, _) => Host::Nothing,
             (HostingBy::Under, _) => Host::Under,
             (HostingBy::Merks(merks), _) => {
@@ -1571,7 +1697,7 @@ impl Layout {
                 // Whether a Merk's values lie in pages of its own is said
                 // of the image: what the record had stays until the
                 // values are laid out.
-                let before = match found.map(|index| &self.recs[index].hosting) {
+                let before = match below.map(|below| &self.parts[below].hosting) {
                     Some(Host::Merks(before)) => before.as_slice(),
                     _ => &[],
                 };
@@ -1593,7 +1719,7 @@ impl Layout {
         // What the entry of a value that stays outside its record states
         // of the length of Merk's record: the two bytes of the record of
         // the epoch below.
-        let stated = match (record.value, found.map(|index| &self.recs[index])) {
+        let stated = match (record.value, below.map(|below| &self.parts[below])) {
             (ValueBy::Kept, Some(below)) => match below.value {
                 Val::Outside { len, .. } => Some((len, below.merk_len(len as usize))),
                 Val::Inline(_) => None,
@@ -1604,11 +1730,11 @@ impl Layout {
         // the value that goes into one now.
         let mut leaves: Option<Vat> = None;
         let mut enters: Option<Vec<u8>> = None;
-        let value = match (record.value, found) {
-            (ValueBy::Kept, Some(index)) => self.recs[index].value.clone(),
+        let value = match (record.value, below) {
+            (ValueBy::Kept, Some(below)) => self.parts[below].value.clone(),
             (ValueBy::Kept, None) => return Err(nothing_kept.into()),
-            (ValueBy::Stated(bytes, kind), found) => {
-                if let Some(Val::Outside { page, .. }) = found.map(|index| &self.recs[index].value)
+            (ValueBy::Stated(bytes, kind), below) => {
+                if let Some(Val::Outside { page, .. }) = below.map(|below| &self.parts[below].value)
                 {
                     leaves = Some(*page);
                 }
@@ -1626,9 +1752,22 @@ impl Layout {
                 }
             }
         };
-        let index = match found {
-            Some(index) => index,
-            None => {
+        let parts = Parts {
+            key: Bytes::own(record.key),
+            left: record.left.as_ref().map(link_of),
+            right: record.right.as_ref().map(link_of),
+            feature: Bytes::own(record.feature),
+            value_hash: record.value_hash.copied(),
+            hosting,
+            value,
+        };
+        let names = parts.names();
+        let (index, at) = match (found, below) {
+            (Some(index), Some(at)) => {
+                self.parts[at] = parts;
+                (index, at)
+            }
+            _ => {
                 // A new record goes into the page of the record that
                 // names it, and the root of a Merk that no record hosts
                 // into a new page.
@@ -1639,16 +1778,12 @@ impl Layout {
                         self.pages.len() - 1
                     }
                 };
-                let index = self.recs.len();
+                let (index, at) = (self.recs.len(), self.parts.len());
+                self.parts.push(parts);
                 self.recs.push(Rec {
                     identity,
-                    key: Bytes::own(&[]),
-                    left: None,
-                    right: None,
-                    feature: Bytes::own(&[]),
-                    value_hash: None,
-                    hosting: Host::Nothing,
-                    value: Val::Inline(Bytes::own(&[])),
+                    names,
+                    parts: at as u32,
                     was: None,
                     home: NO_IMAGE,
                     kept: false,
@@ -1663,23 +1798,19 @@ impl Layout {
                 });
                 self.fresh.insert(identity, index);
                 self.pages[page].recs.push(index);
-                index
+                (index, at)
             }
         };
+        let alone = self.parts[at].alone(identity, self.image_of(&self.recs[index]))?;
         let rec = &mut self.recs[index];
-        rec.key = Bytes::own(record.key);
-        rec.left = record.left.as_ref().map(link_of);
-        rec.right = record.right.as_ref().map(link_of);
-        rec.feature = Bytes::own(record.feature);
-        rec.value_hash = record.value_hash.copied();
-        rec.hosting = hosting;
-        rec.value = value;
+        rec.names = names;
         rec.kept = false;
+        rec.alone = alone;
         // A value that stays under a record of another length: its entry
         // is made again with the length (two bytes that stand for the
         // same are no other length).
         if let Some((len, before)) = stated
-            && rec.merk_len(len as usize) != before
+            && self.parts[at].merk_len(len as usize) != before
         {
             self.relen.push(index);
         }
@@ -1847,21 +1978,13 @@ impl Layout {
                 Job::Spine(page) => {
                     let mut members = self.pages[page].recs.clone();
                     members.sort_unstable_by_key(|&index| self.recs[index].slot);
-                    let mut builder = SpineBuilder::new(number);
-                    let mut merks = Vec::new();
                     // The page as it was read: a record that stays as it
                     // is, in its slot, and that names every record at the
                     // place it had, goes into the new image by its bytes.
+                    // Every other record is taken apart, where it was
+                    // not, and made from its parts.
                     let home = self.pages[page].home;
-                    let read = match home.and_then(|home| self.images.get(home as usize)) {
-                        Some(image) => Some(SpinePage::from_opened(image)?),
-                        None => None,
-                    };
-                    let place_of = |to| {
-                        self.place_of(to)
-                            .unwrap_or(NodePlace::new(number, Slot::MIN))
-                    };
-                    let value_page_of = |page| self.value_page_of(page).unwrap_or(number);
+                    let mut slots = Vec::with_capacity(members.len());
                     for &index in &members {
                         let rec = &self.recs[index];
                         let slot = rec
@@ -1873,37 +1996,58 @@ impl Layout {
                         for to in rec.names() {
                             as_read &= To::Page(self.place_of(to)?) == to;
                         }
-                        if let Val::Outside { page, .. } = rec.value {
-                            self.value_page_of(page)?;
+                        if !as_read || cfg!(debug_assertions) {
+                            self.apart(index)?;
                         }
+                        let parts = self.parts.get(self.recs[index].parts as usize);
+                        if let Some(Val::Outside { page, .. }) = parts.map(|parts| &parts.value) {
+                            self.value_page_of(*page)?;
+                        }
+                        slots.push((slot, as_read));
+                    }
+                    let read = match home.and_then(|home| self.images.get(home as usize)) {
+                        Some(image) => Some(SpinePage::from_opened(image)?),
+                        None => None,
+                    };
+                    let place_of = |to| {
+                        self.place_of(to)
+                            .unwrap_or(NodePlace::new(number, Slot::MIN))
+                    };
+                    let value_page_of = |page| self.value_page_of(page).unwrap_or(number);
+                    let mut builder = SpineBuilder::new(number);
+                    let mut merks = Vec::new();
+                    for (&index, (slot, as_read)) in members.iter().zip(slots) {
+                        let rec = &self.recs[index];
                         let record = match (as_read, &read) {
                             (true, Some(read)) => read.record(slot)?,
                             _ => None,
                         };
-                        match record {
-                            Some(record) => {
-                                debug_assert_eq!(
-                                    record.node().ok(),
-                                    Some(rec.node(
-                                        self.image_of(rec),
-                                        &place_of,
-                                        &value_page_of,
-                                        &mut merks
-                                    )),
-                                    "a record that goes by its bytes is the one that would be made"
-                                );
-                                builder.push_record(slot, &record)?;
-                            }
-                            None => {
-                                let node = rec.node(
-                                    self.image_of(rec),
-                                    &place_of,
-                                    &value_page_of,
-                                    &mut merks,
-                                );
-                                builder.push(slot, &node)?;
-                            }
+                        let Some(record) = record else {
+                            let node = self.parts_of(index)?.node(
+                                rec.identity,
+                                self.image_of(rec),
+                                &place_of,
+                                &value_page_of,
+                                &mut merks,
+                            );
+                            builder.push(slot, &node)?;
+                            continue;
+                        };
+                        if cfg!(debug_assertions) {
+                            let node = self.parts_of(index)?.node(
+                                rec.identity,
+                                self.image_of(rec),
+                                &place_of,
+                                &value_page_of,
+                                &mut merks,
+                            );
+                            debug_assert_eq!(
+                                record.node().ok(),
+                                Some(node),
+                                "a record that goes by its bytes is the one that would be made"
+                            );
                         }
+                        builder.push_record(slot, &record)?;
                     }
                     self.report.made += 1;
                     builder.finish(place)?

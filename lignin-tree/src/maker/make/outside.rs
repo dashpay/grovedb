@@ -251,8 +251,7 @@ impl Layout {
         match to {
             To::Page(place) => {
                 self.load(pages, place.page())?;
-                (self.by_place.get(&place).copied())
-                    .ok_or(MakeError::Broken("a record names a place with no record"))
+                (self.rec_of(to)).ok_or(MakeError::Broken("a record names a place with no record"))
             }
             To::New(identity) => Err(GroupFault::NoEntry { identity }.into()),
         }
@@ -268,13 +267,12 @@ impl Layout {
         let mut at = self.merks[merk].root;
         while let Some(to) = at {
             let index = self.rec_at(pages, to)?;
-            let rec = &self.recs[index];
-            let link = match key.cmp(rec.key.get(self.image_of(rec))) {
+            let side = match key.cmp(self.key(index)?) {
                 Ordering::Equal => return Ok(Some(index)),
-                Ordering::Less => &rec.left,
-                Ordering::Greater => &rec.right,
+                Ordering::Less => 0,
+                Ordering::Greater => 1,
             };
-            at = link.as_ref().map(|link| link.to);
+            at = self.recs[index].names[side];
         }
         Ok(None)
     }
@@ -292,8 +290,7 @@ impl Layout {
         let mut nearest = None;
         while let Some(to) = at {
             let index = self.rec_at(pages, to)?;
-            let rec = &self.recs[index];
-            let order = rec.key.get(self.image_of(rec)).cmp(key);
+            let order = self.key(index)?.cmp(key);
             let (is_nearer, goes_right) = match above {
                 false => (order == Ordering::Less, order == Ordering::Less),
                 true => (order == Ordering::Greater, order != Ordering::Greater),
@@ -301,8 +298,7 @@ impl Layout {
             if is_nearer {
                 nearest = Some(index);
             }
-            let link = if goes_right { &rec.right } else { &rec.left };
-            at = link.as_ref().map(|link| link.to);
+            at = self.recs[index].names[usize::from(goes_right)];
         }
         Ok(nearest)
     }
@@ -326,13 +322,13 @@ impl Layout {
                 }
                 let index = self.rec_at(pages, to)?;
                 stack.push(index);
-                at = self.recs[index].left.as_ref().map(|link| link.to);
+                at = self.recs[index].names[0];
             }
             let Some(index) = stack.pop() else {
                 return Ok(Some(order));
             };
             order.push(index);
-            at = self.recs[index].right.as_ref().map(|link| link.to);
+            at = self.recs[index].names[1];
         }
     }
 
@@ -433,18 +429,16 @@ impl Layout {
     /// The value page that the record's value lies in, or `None` for a
     /// value in its record and for one that waits for its place.
     fn vof<P: Pages>(&mut self, pages: &P, rec: usize) -> Result<Option<usize>, MakeError> {
-        match self.recs[rec].value {
-            Val::Inline(_)
-            | Val::Outside {
-                page: Vat::Waiting, ..
-            } => Ok(None),
-            Val::Outside { page, .. } => self.vpage(pages, page).map(Some),
+        match self.outside(rec)? {
+            None | Some(Vat::Waiting) => Ok(None),
+            Some(page) => self.vpage(pages, page).map(Some),
         }
     }
 
     /// Says that the record's value lies in `page`.
     fn name_value(&mut self, rec: usize, page: usize) -> Result<(), MakeError> {
-        match &mut self.recs[rec].value {
+        let parts = self.apart(rec)?;
+        match &mut self.parts[parts].value {
             Val::Outside { page: at, .. } => *at = Vat::In(page),
             Val::Inline(_) => return Err(MakeError::Broken("a value in its record has a page")),
         }
@@ -543,7 +537,7 @@ impl Layout {
             };
             match self.vof(pages, rec)? {
                 Some(below) if self.vps[below].own && below != page => break below,
-                _ => key = self.key(rec).to_vec(),
+                _ => key = self.key(rec)?.to_vec(),
             }
         };
         let mut steps = 0usize;
@@ -802,11 +796,11 @@ impl Layout {
     /// was, states the length of Merk's record as the record is now. A
     /// page that nothing else changed is made again for it.
     fn restate<P: Pages>(&mut self, pages: &P, rec: usize) -> Result<(), MakeError> {
-        let held = &self.recs[rec];
+        let held = self.parts_of(rec)?;
         let Val::Outside { page, len, .. } = held.value else {
             return Err(MakeError::Broken("a value in its record has an entry"));
         };
-        let (identity, merk_len) = (held.identity, held.merk_len(len as usize));
+        let (identity, merk_len) = (self.recs[rec].identity, held.merk_len(len as usize));
         let page = self.vpage(pages, page)?;
         let held = &mut self.vps[page];
         let entry = (held.entries.iter_mut())
@@ -825,8 +819,8 @@ impl Layout {
     /// The entry of the value `bytes` of the record `rec`. It states the
     /// length of Merk's record as the record is now.
     fn ventry(&self, rec: usize, bytes: Vec<u8>) -> Result<Ve, MakeError> {
-        let (identity, key) = (self.recs[rec].identity, self.key(rec));
-        let merk_len = self.recs[rec].merk_len(bytes.len());
+        let (identity, key) = (self.recs[rec].identity, self.key(rec)?);
+        let merk_len = self.parts_of(rec)?.merk_len(bytes.len());
         let (body, fresh) = match value::is_whole(key.len(), bytes.len()) {
             true => (Body::Whole(bytes.into_boxed_slice()), None),
             false => {
@@ -921,8 +915,8 @@ impl Layout {
         let mut seen: Vec<Vat> = Vec::new();
         for page in spine {
             for rec in self.pages[page].recs.clone() {
-                let at = match self.recs[rec].value {
-                    Val::Outside { page, .. } if page != Vat::Waiting => page,
+                let at = match self.outside(rec)? {
+                    Some(page) if page != Vat::Waiting => page,
                     _ => continue,
                 };
                 if seen.contains(&at) {
@@ -1069,20 +1063,14 @@ impl Layout {
     ) -> Result<(), MakeError> {
         let mut beside: [Option<usize>; 2] = [None, None];
         for (side, above) in [false, true].into_iter().enumerate() {
-            let mut key = self.key(rec).to_vec();
+            let mut key = self.key(rec)?.to_vec();
             while let Some(node) = self.beside(pages, merk, &key, above)? {
-                let waits = matches!(
-                    self.recs[node].value,
-                    Val::Outside {
-                        page: Vat::Waiting,
-                        ..
-                    }
-                );
+                let waits = self.outside(node)? == Some(Vat::Waiting);
                 if !waits {
                     beside[side] = self.vof(pages, node)?;
                     break;
                 }
-                key = self.key(node).to_vec();
+                key = self.key(node)?.to_vec();
             }
         }
         let own = (beside.iter().flatten().copied()).find(|&page| self.vps[page].own);
@@ -1203,8 +1191,13 @@ impl Layout {
             && !self.merks[merk].large
             && let Some(nodes) = self.whole(pages, merk, SMALL_MERK)?
         {
-            let outside = |rec: &usize| matches!(self.recs[*rec].value, Val::Outside { .. });
-            let mut own = !nodes.is_empty() && nodes.iter().all(outside);
+            let mut own = !nodes.is_empty();
+            for &node in &nodes {
+                if !own {
+                    break;
+                }
+                own = self.outside(node)?.is_some();
+            }
             for node in nodes {
                 if !own {
                     break;
@@ -1243,7 +1236,8 @@ impl Layout {
             let Ok((host, position)) = self.merks[merk].host else {
                 continue;
             };
-            let said = match &mut self.recs[host].hosting {
+            let parts = self.apart(host)?;
+            let said = match &mut self.parts[parts].hosting {
                 Host::Merks(hosted) => hosted.get_mut(position),
                 _ => None,
             };
