@@ -1240,3 +1240,101 @@ fn a_tree_that_comes_to_a_prefix_is_not_answered_for_by_what_stood_there() {
         "the plant is not found: {kept:?}"
     );
 }
+
+/// What the record of the host says of the Merk under a tree whose
+/// element names no Merk, before and after the tree is moved to
+/// another key: whether it carries the mark of that Merk, and whether
+/// it names a root for it. Then whether the commit is taken.
+///
+/// The tree is made under the first host key by a put that names no
+/// Merk, with a node under it that a write which is not tight puts, so
+/// that its Merk is marked and has a root. With `committed` that is
+/// committed before the move. The move puts the element under the
+/// second host key, again naming no Merk.
+fn what_hangs_is_stated_across_a_move(committed: bool) -> [(Option<bool>, bool); 2] {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    let mut txn = session.begin();
+    let says = |txn: &Txn<'_>, host: usize| {
+        let mark = txn.hosted_mark(X, HOSTS[host], outer(host)).unwrap();
+        let root = txn.hosted_root(X, HOSTS[host], outer(host)).unwrap();
+        (mark, root.is_some_and(|root| root != HostedRoot::Empty))
+    };
+    let made = [SubtreeWrite::Enter {
+        subtree: outer(0),
+        tree_type: &[0],
+        host: Some(at_host(0)),
+    }];
+    let changes = [
+        Change {
+            subtree: X,
+            nodes: vec![host_put(HOSTS[0], &[])],
+            removed: Vec::new(),
+            root: RootPut::Keep,
+        },
+        Change {
+            subtree: outer(0),
+            nodes: vec![put(b"n0", &[4; 32], ValuePut::Value(b"v"), None)],
+            removed: Vec::new(),
+            root: RootPut::Set(Some(b"n0")),
+        },
+    ];
+    apply_as(&txn, &pages, &made, &changes, &[], false).expect("a tree with a node under it");
+    let before = says(&txn, 0);
+    if committed {
+        txn.commit().expect("a commit");
+        txn = session.begin();
+    }
+    // The move names the read of the node that hosts the tree, where
+    // the transaction did not write that node itself.
+    let read = match committed {
+        true => handle(&txn, &pages, X, HOSTS[0]),
+        false => None,
+    };
+    let moved = [SubtreeWrite::Move {
+        from: outer(0),
+        to: outer(1),
+        host: at_host(1),
+        read,
+        below: &[],
+    }];
+    let changes = [Change {
+        subtree: X,
+        nodes: vec![host_put(HOSTS[1], &[])],
+        removed: vec![HOSTS[0]],
+        root: RootPut::Keep,
+    }];
+    apply(&txn, &pages, &moved, &changes, &[]).expect("a move");
+    let after = says(&txn, 1);
+    txn.commit().expect("the commit after the move");
+    [before, after]
+}
+
+/// A tree whose element names no Merk has one under it all the same,
+/// which the record of its host states at its place, with its root and
+/// its mark. A move takes the Merk to the prefix under another host,
+/// and the put of that host's node states it there as the put of the
+/// first host did: the element says nothing of it by itself. So it is
+/// where the mark was made in the transaction of the move, and where
+/// it was committed before. With the planted fault the record of the
+/// new host names nothing of the Merk; where the transaction of the
+/// move made the mark, a debug build ends at its check of the hosts.
+#[test]
+fn a_move_states_the_merk_under_an_element_that_names_none() {
+    for committed in [false, true] {
+        let said = what_hangs_is_stated_across_a_move(committed);
+        assert_eq!(said, [(Some(true), true); 2], "committed {committed}");
+        plant(Some(Fault::MoveSaysNothingOfWhatHangs));
+        let left = catch_unwind(|| what_hangs_is_stated_across_a_move(committed));
+        plant(None);
+        let found = match &left {
+            Ok(said) => *said == [(Some(true), true), (None, false)],
+            Err(ended) => (ended.downcast_ref::<String>())
+                .is_some_and(|said| said.contains("does not carry the mark of the Merk")),
+        };
+        assert!(
+            found,
+            "committed {committed}: the plant is not found: {left:?}"
+        );
+    }
+}

@@ -174,6 +174,15 @@ pub struct Counts {
     /// Of those, the asks for which the pages hold no Merk that the
     /// host could be in: no cell was read.
     pub hosts_absent: AtomicU64,
+    /// Reads and cursors of the flat records of a data column that
+    /// asked whether the subtree may hold a node
+    /// ([`Txn::holds_nodes`](super::Txn::holds_nodes)): a read that
+    /// found no flat record under its key, and a cursor at its first
+    /// move.
+    pub nodes_asked: AtomicU64,
+    /// Of those, the asks whose answer was worked out. The others were
+    /// answered as the last one was: the transaction stood as it was.
+    pub nodes_worked_out: AtomicU64,
 }
 
 /// Who asks what the pages hold of a prefix.

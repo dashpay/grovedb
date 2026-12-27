@@ -477,12 +477,19 @@ fn flat_walked(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// A keyed child under a tree that keeps flat records has its node in
 /// the keyspace of the tree's records, on the grove versions that take
-/// such a child. Both cursors of the subtree show the node and the
-/// records on the writer as on today's engine, after the child is made
-/// and after each value that is appended beside it, and the delete of
-/// the tree with what it holds is answered and charged the same.
+/// such a child. The cursor of the nodes shows the node and the records
+/// on the writer as on today's engine, after the child is made and
+/// after each value that is appended beside it, and the delete of the
+/// tree with what it holds is answered and charged the same.
+///
+/// The writer keeps one record under a key of that keyspace, as RocksDB
+/// does: its cursor of the records shows what its cursor of the nodes
+/// shows, the node of the child among the records with the bytes of
+/// Merk's record. Today's engine keeps the node in a Merk, and its
+/// cursor of the records passes it (`engine.md`, "a Merk under the
+/// prefix of a tree that keeps its data flat").
 #[test]
-fn a_keyed_child_beside_flat_records_is_walked_and_deleted_as_on_todays_engine() {
+fn a_keyed_child_beside_flat_records_is_walked_on_one_line_and_deleted_as_on_todays_engine() {
     use grovedb::batch::QualifiedGroveDbOp;
 
     let version = &grovedb_version::version::GROVE_VERSIONS[0];
@@ -499,9 +506,18 @@ fn a_keyed_child_beside_flat_records_is_walked_and_deleted_as_on_todays_engine()
     let alike = |stage: &str| {
         let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
         assert_eq!(got, wanted, "the cursor of the nodes, {stage}");
-        let (wanted, got) = (flat_walked(&kept, in_tree), flat_walked(&unkept, in_tree));
-        assert_eq!(got, wanted, "the cursor of the records, {stage}");
-        wanted.len()
+        let records = flat_walked(&unkept, in_tree);
+        assert_eq!(records, got, "the cursor of the records, {stage}");
+        let beside_the_child = |(key, _): &&(Vec<u8>, Vec<u8>)| key.as_slice() != b"child";
+        let beside: Vec<_> = records.iter().filter(beside_the_child).cloned().collect();
+        assert_eq!(
+            beside.len() + 1,
+            records.len(),
+            "the child is shown, {stage}"
+        );
+        let of_today = flat_walked(&kept, in_tree);
+        assert_eq!(of_today, beside, "the records beside the child, {stage}");
+        beside.len()
     };
     for db in [&kept, &unkept] {
         let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
@@ -788,18 +804,17 @@ fn in_its_own_order(shown: &EveryWay, sought: &[Vec<u8>], named: &str) {
 
 /// Holds both cursors of the subtree at `path` on the writer to
 /// RocksDB's. RocksDB has one keyspace and one cursor for the nodes and
-/// the flat records of a subtree: the writer's node cursor shows every
-/// key of it with its bytes, and the writer's cursor of the records
-/// shows those that are no node, which are the keys not among
-/// `children`. Each of the writer's cursors is held to its own order
-/// every way, with seeks at and beside every key that RocksDB shows.
-/// Gives the keys of the writer's node cursor and of its cursor of the
-/// records.
+/// the flat records of a subtree, and the writer keeps one record
+/// under a key of that keyspace too: its node cursor and its cursor of
+/// the records each show every key of it with its bytes, a node as the
+/// record that Merk makes of it. Each of the writer's cursors is held
+/// to its own order every way, with seeks at and beside every key that
+/// RocksDB shows. Gives the keys of the writer's node cursor and of its
+/// cursor of the records.
 fn as_on_rocksdb(
     (rocks, rocks_in): (&Rocks, In<'_, '_, RocksDbEngine>),
     (unkept, unkept_in): (&Grove, In<'_, '_>),
     path: &[&[u8]],
-    children: &[Vec<u8>],
     stage: &str,
 ) -> [Vec<Vec<u8>>; 2] {
     let [wanted, raw] = cursors_every_way(rocks, rocks_in, path, &[]);
@@ -807,9 +822,7 @@ fn as_on_rocksdb(
     let sought = sought_around(wanted.0.iter().map(|(key, _)| key.clone()));
     let [nodes, records] = cursors_every_way(unkept, unkept_in, path, &sought);
     assert_eq!(nodes.0, wanted.0, "the cursor of the nodes, {stage}");
-    let no_node = |(key, _): &&(Vec<u8>, Vec<u8>)| !children.contains(key);
-    let flat: Vec<_> = wanted.0.iter().filter(no_node).cloned().collect();
-    assert_eq!(records.0, flat, "the cursor of the records, {stage}");
+    assert_eq!(records.0, wanted.0, "the cursor of the records, {stage}");
     in_its_own_order(
         &nodes,
         &sought,
@@ -984,26 +997,17 @@ fn the_cursors_under_flat_records_seek_and_step_every_way_as_on_rocksdb() {
     for kind in FlatKind::ALL {
         let in_tree: &[&[u8]] = &[kind.key()];
         let mut children: Vec<Vec<u8>> = Vec::new();
-        let alike = |rocks_in: In<'_, '_, RocksDbEngine>,
-                     unkept_in: In<'_, '_>,
-                     children: &[Vec<u8>],
-                     stage: &str| {
+        let alike = |rocks_in: In<'_, '_, RocksDbEngine>, unkept_in: In<'_, '_>, stage: &str| {
             let stage = format!("{kind:?}, {stage}");
-            as_on_rocksdb(
-                (&rocks, rocks_in),
-                (&unkept, unkept_in),
-                in_tree,
-                children,
-                &stage,
-            )
+            as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), in_tree, &stage)
         };
-        let [_, in_the_pages] = alike(None, None, &children, "the records in the pages");
+        let [_, in_the_pages] = alike(None, None, "the records in the pages");
         assert!(!in_the_pages.is_empty(), "{kind:?}: records in the pages");
         for value in 4..=5 {
             kind.append(&rocks, in_tree, value, None, version);
             kind.append(&unkept, in_tree, value, None, version);
         }
-        let [nodes, records] = alike(None, None, &children, "values appended over the pages");
+        let [nodes, records] = alike(None, None, "values appended over the pages");
         assert_ne!(
             records, in_the_pages,
             "{kind:?}: the appends change the records"
@@ -1012,52 +1016,50 @@ fn the_cursors_under_flat_records_seek_and_step_every_way_as_on_rocksdb() {
         keyed_child(&rocks, in_tree, b"child", None, version);
         keyed_child(&unkept, in_tree, b"child", None, version);
         children.push(b"child".to_vec());
-        let [with_a_child, flat] = alike(None, None, &children, "a keyed child beside the records");
+        let [with_a_child, flat] = alike(None, None, "a keyed child beside the records");
         assert_eq!(
             with_a_child.len(),
             nodes.len() + 1,
             "{kind:?}: the child is a node"
         );
-        assert_eq!(flat, records, "{kind:?}: the records beside the child");
+        assert_eq!(
+            flat.len(),
+            records.len() + 1,
+            "{kind:?}: the child among the records"
+        );
         // Its own writes in a transaction, and a reader beside it.
         let (rocks_in, unkept_in) = (rocks.start_transaction(), unkept.start_transaction());
         kind.append(&rocks, in_tree, 6, Some(&rocks_in), version);
         kind.append(&unkept, in_tree, 6, Some(&unkept_in), version);
         keyed_child(&rocks, in_tree, b"late", Some(&rocks_in), version);
         keyed_child(&unkept, in_tree, b"late", Some(&unkept_in), version);
-        let both = [b"child".to_vec(), b"late".to_vec()];
         let stage = "inside a transaction that appended and made a child";
-        let [inside, inside_flat] = alike(Some(&rocks_in), Some(&unkept_in), &both, stage);
+        let [inside, inside_flat] = alike(Some(&rocks_in), Some(&unkept_in), stage);
         assert!(
             inside.contains(&b"late".to_vec()),
             "{kind:?}: its own child"
         );
         assert_ne!(inside_flat, flat, "{kind:?}: its own append");
-        let [beside, _] = alike(None, None, &children, "beside the transaction");
+        let [beside, _] = alike(None, None, "beside the transaction");
         assert_eq!(beside, with_a_child, "{kind:?}: nothing of it is committed");
         (rocks.commit_transaction(rocks_in).unwrap()).expect("a commit");
         (unkept.commit_transaction(unkept_in).unwrap()).expect("a commit");
         children.push(b"late".to_vec());
-        let [after, records] = alike(None, None, &children, "after the commit");
+        let [after, records] = alike(None, None, "after the commit");
         assert_eq!(
             after, inside,
             "{kind:?}: the commit is what the transaction read"
         );
-        // A node where a flat record stood.
-        let under = records.first().expect("a record").clone();
+        // A node where a flat record stood: the key holds one record
+        // still, with the bytes that RocksDB has under it.
+        let no_child = |key: &&Vec<u8>| !children.contains(key);
+        let under = records.iter().find(no_child).expect("a record").clone();
         keyed_child(&rocks, in_tree, &under, None, version);
         keyed_child(&unkept, in_tree, &under, None, version);
-        children.push(under.clone());
         let stage = "a keyed child under the key of a record";
-        let [nodes, records] = alike(None, None, &children, stage);
-        assert!(
-            nodes.contains(&under),
-            "{kind:?}: the child's node under the record's key"
-        );
-        assert!(
-            !records.contains(&under),
-            "{kind:?}: no flat record under the child's key"
-        );
+        let [nodes, with_the_node] = alike(None, None, stage);
+        assert_eq!(nodes, records, "{kind:?}: the keys are those before");
+        assert_eq!(with_the_node, records, "{kind:?}: one record under the key");
     }
 }
 
@@ -1095,8 +1097,7 @@ fn the_cursors_under_flat_records_follow_a_moved_tree_as_on_rocksdb() {
                      stage: &str| {
             let at: &[&[u8]] = &[under, kind.key()];
             let stage = format!("{kind:?}, {stage}");
-            let [_, records] =
-                as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), at, &[], &stage);
+            let [_, records] = as_on_rocksdb((&rocks, rocks_in), (&unkept, unkept_in), at, &stage);
             records
         };
         let mut in_the_pages = Vec::new();
@@ -1803,4 +1804,1334 @@ fn two_trees_that_change_places_are_written_and_read_as_on_rocksdb() {
         ran >= 28,
         "the cases on the grove versions that take a move: {ran}"
     );
+}
+
+/// What stands under a tree that keeps flat records before it is acted
+/// on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beneath {
+    /// Nothing but the tree's own records.
+    Nothing,
+    /// Two keyed children, each put by a step of its own: no node
+    /// links the node of the first.
+    TwoChildren,
+    /// The same, and the second child deleted by a batch, which is
+    /// taken and leaves both nodes under their keys.
+    AChildDeleted,
+    /// A keyed child that is a tree with an item under it, made with
+    /// the tree by one batch, and a second child put after it: no node
+    /// links a node that hosts a Merk.
+    AChildTree,
+}
+
+/// What is done to the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Dropped,
+    Cleared,
+    AnItemOver,
+    ItsOwnKindOver,
+    DeletedByABatch,
+    Moved,
+    Dumped,
+}
+
+const ACTS: [Act; 7] = [
+    Act::Dropped,
+    Act::Cleared,
+    Act::AnItemOver,
+    Act::ItsOwnKindOver,
+    Act::DeletedByABatch,
+    Act::Moved,
+    Act::Dumped,
+];
+
+#[derive(Debug, Clone, Copy)]
+struct Acted {
+    kind: FlatKind,
+    /// Whether the tree holds three records of its own.
+    records: bool,
+    beneath: Beneath,
+    /// Whether the tree and what is beneath it are committed before the
+    /// act.
+    committed: bool,
+    act: Act,
+}
+
+/// One call of a history: its name, what it answered and what it was
+/// charged.
+type Call = (String, String, String);
+
+/// The history of [`Acted`] on one engine: the tree `f` under the tree
+/// `h` with what the case puts beneath it; reads; the act; reads at the
+/// tree's path and at the path that a move takes it to; a tree made
+/// again at the path, a keyed child and an append; a commit; and the
+/// reads again. Every call with its answer and its cost.
+fn acted_on<E: Engine>(db: &GroveDb<E>, case: Acted, version: &GroveVersion) -> Vec<Call> {
+    use grovedb::{batch::QualifiedGroveDbOp, operations::delete::ClearOptions, Element};
+
+    const TOP: &[&[u8]] = &[b"h"];
+    const IN_TREE: &[&[u8]] = &[b"h", b"f"];
+    const IN_MOVED: &[&[u8]] = &[b"h", b"g"];
+    const IN_CHILD: &[&[u8]] = &[b"h", b"f", b"t"];
+    const IN_MOVED_CHILD: &[&[u8]] = &[b"h", b"g", b"t"];
+    let at = |path: &[&[u8]]| -> Vec<Vec<u8>> { path.iter().map(|part| part.to_vec()).collect() };
+    let item = |n: u8| Element::new_item(vec![n; 12 + usize::from(n)]);
+    let mut said: Vec<Call> = Vec::new();
+    let mut transaction = db.start_transaction();
+    macro_rules! call {
+        ($what:expr, $call:expr) => {{
+            let got = $call;
+            let answer = match &got.value {
+                Ok(value) => format!("ok {value:?}"),
+                Err(error) => format!("refused: {error:?}").replace("lignindb: ", ""),
+            };
+            said.push(($what.to_string(), answer, format!("{:?}", got.cost)));
+        }};
+    }
+    macro_rules! commit {
+        ($what:expr) => {{
+            let answer = match db.commit_transaction(transaction).unwrap() {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("refused: {error:?}"),
+            };
+            said.push(($what.to_string(), answer, String::new()));
+            transaction = db.start_transaction();
+        }};
+    }
+    macro_rules! append {
+        ($n:expr) => {{
+            let (value, through) = (vec![$n; 20], Some(&transaction));
+            match case.kind {
+                FlatKind::Mmr => call!(
+                    "append",
+                    db.mmr_tree_append(TOP, b"f", value, through, version)
+                ),
+                FlatKind::Bulk => {
+                    call!("append", db.bulk_append(TOP, b"f", value, through, version))
+                }
+                FlatKind::Dense => call!(
+                    "append",
+                    db.dense_tree_insert(TOP, b"f", value, through, version)
+                ),
+            }
+        }};
+    }
+    macro_rules! looks {
+        ($phase:expr, $tree:expr, $child:expr) => {{
+            let through = Some(&transaction);
+            for key in [&b"a"[..], b"ac", b"t", b"u", b"z"] {
+                let name = String::from_utf8_lossy(key).into_owned();
+                call!(
+                    format!("{}: has_raw {name}", $phase),
+                    db.has_raw($tree, key, through, version)
+                );
+            }
+            call!(
+                format!("{}: get a", $phase),
+                db.get($tree, b"a", through, version)
+            );
+            call!(
+                format!("{}: get t/y", $phase),
+                db.get($child, b"y", through, version)
+            );
+            call!(
+                format!("{}: is_empty_tree", $phase),
+                db.is_empty_tree($tree, through, version)
+            );
+        }};
+    }
+    macro_rules! above {
+        ($phase:expr) => {{
+            let through = Some(&transaction);
+            call!(
+                format!("{}: get f", $phase),
+                db.get(TOP, b"f", through, version)
+            );
+            call!(
+                format!("{}: get g", $phase),
+                db.get(TOP, b"g", through, version)
+            );
+            call!(format!("{}: root", $phase), db.root_hash(through, version));
+        }};
+    }
+    let nowhere: &[&[u8]] = &[];
+    let tree = Element::empty_tree();
+    call!(
+        "the tree above",
+        db.insert(nowhere, b"h", tree, None, Some(&transaction), version)
+    );
+    match case.beneath {
+        Beneath::AChildTree => {
+            let ops = vec![
+                QualifiedGroveDbOp::insert_or_replace_op(at(TOP), b"f".to_vec(), case.kind.empty()),
+                QualifiedGroveDbOp::insert_or_replace_op(
+                    at(IN_TREE),
+                    b"t".to_vec(),
+                    Element::empty_tree(),
+                ),
+                QualifiedGroveDbOp::insert_or_replace_op(at(IN_CHILD), b"y".to_vec(), item(9)),
+            ];
+            call!(
+                "the tree with a child tree",
+                db.apply_batch(ops, None, Some(&transaction), version)
+            );
+            call!(
+                "a second child",
+                db.insert(IN_TREE, b"u", item(1), None, Some(&transaction), version)
+            );
+        }
+        _ => call!(
+            "the tree",
+            db.insert(
+                TOP,
+                b"f",
+                case.kind.empty(),
+                None,
+                Some(&transaction),
+                version
+            )
+        ),
+    }
+    if matches!(case.beneath, Beneath::TwoChildren | Beneath::AChildDeleted) {
+        call!(
+            "a child",
+            db.insert(IN_TREE, b"a", item(1), None, Some(&transaction), version)
+        );
+        call!(
+            "a second child",
+            db.insert(IN_TREE, b"ac", item(2), None, Some(&transaction), version)
+        );
+    }
+    if case.beneath == Beneath::AChildDeleted {
+        let ops = vec![QualifiedGroveDbOp::delete_op(at(IN_TREE), b"ac".to_vec())];
+        call!(
+            "the second child deleted by a batch",
+            db.apply_batch(ops, None, Some(&transaction), version)
+        );
+    }
+    if case.records {
+        for n in 0..3u8 {
+            append!(n);
+        }
+    }
+    if case.committed {
+        commit!("the commit before the act");
+    }
+    looks!("before", IN_TREE, IN_CHILD);
+    above!("before");
+    match case.act {
+        Act::Dropped => {
+            let whole = DeleteOptions {
+                allow_deleting_non_empty_trees: true,
+                deleting_non_empty_trees_returns_error: false,
+                ..Default::default()
+            };
+            call!(
+                "the act",
+                db.delete(TOP, b"f", Some(whole), Some(&transaction), version)
+            );
+        }
+        Act::Cleared => {
+            let options = ClearOptions {
+                check_for_subtrees: false,
+                allow_deleting_subtrees: true,
+                trying_to_clear_with_subtrees_returns_error: false,
+                ..Default::default()
+            };
+            let cleared = db.clear_subtree(IN_TREE, Some(options), Some(&transaction), version);
+            let answer = match cleared {
+                Ok(cleared) => format!("ok {cleared}"),
+                Err(error) => format!("refused: {error:?}").replace("lignindb: ", ""),
+            };
+            said.push(("the act".to_owned(), answer, String::new()));
+        }
+        Act::AnItemOver | Act::ItsOwnKindOver | Act::DeletedByABatch | Act::Moved => {
+            let (path, key) = (at(TOP), b"f".to_vec());
+            let op = match case.act {
+                Act::AnItemOver => QualifiedGroveDbOp::insert_or_replace_op(path, key, item(5)),
+                Act::ItsOwnKindOver => {
+                    QualifiedGroveDbOp::insert_or_replace_op(path, key, case.kind.empty())
+                }
+                Act::DeletedByABatch => QualifiedGroveDbOp::delete_op(path, key),
+                _ => QualifiedGroveDbOp::move_op(path, key, b"g".to_vec()),
+            };
+            call!(
+                "the act",
+                db.apply_batch(vec![op], None, Some(&transaction), version)
+            );
+        }
+        Act::Dumped => {
+            let mut out = Vec::new();
+            let dumped = db.dump_subtree(TOP, b"f", &mut out, Some(&transaction), version);
+            let answer = match dumped {
+                Ok(dump) => format!("ok {dump:?}, {} bytes", out.len()),
+                Err(error) => format!("refused: {error}").replace("lignindb: ", ""),
+            };
+            said.push(("the act".to_owned(), answer, String::new()));
+        }
+    }
+    looks!("after", IN_TREE, IN_CHILD);
+    looks!("after, where a move takes it", IN_MOVED, IN_MOVED_CHILD);
+    above!("after");
+    call!(
+        "again: the tree",
+        db.insert(
+            TOP,
+            b"f",
+            case.kind.empty(),
+            None,
+            Some(&transaction),
+            version
+        )
+    );
+    looks!("again", IN_TREE, IN_CHILD);
+    call!(
+        "again: a child",
+        db.insert(IN_TREE, b"z", item(7), None, Some(&transaction), version)
+    );
+    append!(9u8);
+    looks!("at the end", IN_TREE, IN_CHILD);
+    above!("at the end");
+    commit!("the last commit");
+    looks!("committed", IN_TREE, IN_CHILD);
+    looks!("committed, where a move takes it", IN_MOVED, IN_MOVED_CHILD);
+    above!("committed");
+    drop(transaction);
+    said
+}
+
+/// Whether a call that RocksDB and another engine answer otherwise is a
+/// read under the path of a tree that was removed with its element,
+/// where RocksDB finds a record that it kept under the prefix and the
+/// other engine, which dropped the subtree, finds none (`engine.md`, "A
+/// subtree leaves with its element"). The read is of a keyed child that
+/// stood `beneath` the tree, under the tree's own path, after the act:
+/// the raw read of a child's key, which RocksDB answers with yes and
+/// the other engine with no, or the read of the item under a child
+/// tree, which RocksDB answers with the item and the other engine with
+/// a path that is not found. No other call is one.
+fn kept_by_rocksdb(beneath: Beneath, rocks: &Call, here: &Call) -> bool {
+    let Some((phase, read)) = rocks.0.split_once(": ") else {
+        return false;
+    };
+    let after_the_act = ["after", "again", "at the end", "committed"].contains(&phase);
+    let children: &[&str] = match beneath {
+        Beneath::Nothing => &[],
+        Beneath::TwoChildren | Beneath::AChildDeleted => &["has_raw a", "has_raw ac"],
+        Beneath::AChildTree => &["has_raw t", "has_raw u", "get t/y"],
+    };
+    let differs_so = match read {
+        "get t/y" => rocks.1.starts_with("ok item") && here.1.starts_with("refused: Path"),
+        _ => rocks.1 == "ok true" && here.1 == "ok false",
+    };
+    rocks.0 == here.0 && after_the_act && children.contains(&read) && differs_so
+}
+
+/// A tree that keeps flat records, with and without records of its own
+/// and with nothing, two keyed children, a keyed child that a batch
+/// deleted, or a keyed child tree beneath it, is dropped, cleared,
+/// written over with an item and with a tree of its own kind, deleted
+/// and moved by a batch, and dumped: in the transaction that made it
+/// and after a commit, on every grove version, for the kinds of such a
+/// tree in turn. Every call of [`acted_on`] is compared with RocksDB's,
+/// with its cost, on today's engine and on the writer.
+///
+/// **The writer** answers and is charged as RocksDB in every call but
+/// the reads under a tree that was removed with keyed children beneath
+/// it: RocksDB keeps their records under the prefix, and an engine that
+/// drops a subtree with its element holds none (`engine.md`, "A subtree
+/// leaves with its element"). There it answers as today's engine does.
+/// A clear takes the records of the tree with the nodes of its
+/// children, a move takes both, and a dump shows both or is refused as
+/// RocksDB refuses it.
+///
+/// **Today's engine** differs from RocksDB in those reads too, and in
+/// three more calls, each of which this test holds to what it says:
+/// the second child beside a child tree, whose batch would leave a
+/// node that hosts a Merk with no link to it (`node-store.md`,
+/// "Unlinked records"); the move of the tree where it has a keyed
+/// child, which names a host that hosts no Merk (`transactions.md`,
+/// MV3); and the dump where the tree has records and a keyed child
+/// (`engine.md`, "a Merk under the prefix of a tree that keeps its data
+/// flat").
+#[test]
+fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
+    let nothing = [false, true].map(|records| (Beneath::Nothing, records, false));
+    let beneath = [
+        Beneath::TwoChildren,
+        Beneath::AChildDeleted,
+        Beneath::AChildTree,
+    ];
+    let mut states = nothing.to_vec();
+    for beneath in beneath {
+        for (records, committed) in [(false, false), (false, true), (true, false), (true, true)] {
+            states.push((beneath, records, committed));
+        }
+    }
+    let only = setting("KEEPS_NOTHING_GROVE_VERSION", 0) as usize;
+    let mut wrong: Vec<String> = Vec::new();
+    // How many cases showed each named difference, and how many ran.
+    let (mut kept, mut unlinked_host, mut move_host, mut dump, mut ran) = (0, 0, 0, 0, 0);
+    let (mut cleared, mut moved, mut dumped) = (0, 0, 0);
+    for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
+        if only != 0 && only != number + 1 {
+            continue;
+        }
+        for (state, (beneath, records, committed)) in states.iter().copied().enumerate() {
+            for (which, act) in ACTS.into_iter().enumerate() {
+                let case = Acted {
+                    kind: FlatKind::ALL[(number + state + which) % FlatKind::ALL.len()],
+                    records,
+                    beneath,
+                    committed,
+                    act,
+                };
+                let named = format!("grove version {}, {case:?}", number + 1);
+                let scratch = tempfile::tempdir().expect("a directory");
+                let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
+                let wanted = acted_on(&rocks.expect("a database on RocksDB"), case, version);
+                let today =
+                    LigninEngine::open_with(scratch.path().join("today"), &Options::default());
+                let today: Grove = GroveDb::from_engine(today.expect("a database"));
+                let of_today = acted_on(&today, case, version);
+                drop(today);
+                let unkept = scratch.path().join("unkept");
+                let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
+                let got = acted_on(&unkept, case, version);
+                ran += 1;
+                assert_eq!(got.len(), wanted.len(), "{named}");
+                assert_eq!(of_today.len(), wanted.len(), "{named}");
+                let taken = |call: &str| {
+                    let answered = wanted.iter().find(|(name, ..)| name == call);
+                    answered.is_some_and(|(_, answer, _)| answer.starts_with("ok"))
+                };
+                // Whether the tree has a keyed child beneath it on
+                // RocksDB, and whether the act removes the tree.
+                let children = taken("a child") || taken("the tree with a child tree");
+                let removes = matches!(act, Act::Dropped | Act::AnItemOver | Act::DeletedByABatch);
+                let differing = |here: &[Call]| -> Vec<usize> {
+                    let places = 0..wanted.len();
+                    places.filter(|at| here[*at] != wanted[*at]).collect()
+                };
+                // The writer.
+                let differs = differing(&got);
+                let as_named = children
+                    && removes
+                    && differs
+                        .iter()
+                        .all(|at| kept_by_rocksdb(beneath, &wanted[*at], &got[*at]));
+                if !differs.is_empty() && !as_named {
+                    let at = differs[0];
+                    wrong.push(format!(
+                        "{named}: the writer differs in {} calls, first in `{}`:\n  RocksDB: {} {}\n  \
+                         the writer: {} {}",
+                        differs.len(),
+                        wanted[at].0,
+                        wanted[at].1,
+                        wanted[at].2,
+                        got[at].1,
+                        got[at].2
+                    ));
+                }
+                kept += usize::from(!differs.is_empty() && as_named);
+                if children && taken("the act") {
+                    cleared += usize::from(act == Act::Cleared);
+                    moved += usize::from(act == Act::Moved);
+                    dumped += usize::from(act == Act::Dumped);
+                }
+                // Today's engine: as RocksDB, as the writer where the
+                // tree was removed with children beneath it, or with
+                // one of its three named calls first.
+                let differs = differing(&of_today);
+                let first = differs
+                    .first()
+                    .map(|at| (&of_today[*at].0, &of_today[*at].1));
+                let said = |call: &str, words: &str| {
+                    first.is_some_and(|(name, answer)| name == call && answer.contains(words))
+                };
+                let right = if differs.is_empty() || (children && removes && of_today == got) {
+                    true
+                } else if said(
+                    "a second child",
+                    "that its tree does not reach hosts a Merk",
+                ) {
+                    unlinked_host += 1;
+                    beneath == Beneath::AChildTree
+                } else if said("the act", "is moved to a host it cannot have") {
+                    move_host += 1;
+                    children && act == Act::Moved
+                } else if children && act == Act::Dumped && records {
+                    dump += 1;
+                    differs.iter().all(|at| of_today[*at].0 == "the act")
+                } else {
+                    false
+                };
+                if !right {
+                    let at = differs[0];
+                    wrong.push(format!(
+                        "{named}: today's engine differs in {} calls, first in `{}`:\n  RocksDB: \
+                         {} {}\n  today's engine: {} {}",
+                        differs.len(),
+                        wanted[at].0,
+                        wanted[at].1,
+                        wanted[at].2,
+                        of_today[at].1,
+                        of_today[at].2
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "{ran} cases; with children beneath: {cleared} cleared, {moved} moved, {dumped} dumped as \
+         on RocksDB; {kept} with reads of what RocksDB kept under a removed tree; today's engine: \
+         {unlinked_host} refuse the second child beside a child tree, {move_host} the move, \
+         {dump} differ in the dump"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    if only == 0 {
+        assert!(ran >= 490, "the cases: {ran}");
+        for (count, what) in [
+            (cleared, "a clear with children beneath"),
+            (moved, "a move with children beneath"),
+            (dumped, "a dump with children beneath"),
+            (kept, "reads of what RocksDB kept under a removed tree"),
+            (
+                unlinked_host,
+                "today's refusal of a child beside a child tree",
+            ),
+            (move_host, "today's refusal of the move"),
+            (dump, "today's dump of records with a keyed child"),
+        ] {
+            assert!(count > 0, "no case showed {what}");
+        }
+    }
+}
+
+/// The call that moves a tree which keeps flat records and has a keyed
+/// child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    /// A batch in the transaction that made the tree.
+    InItsTransaction,
+    /// A batch in a transaction, after a commit.
+    Committed,
+    /// A batch with no transaction.
+    NoTransaction,
+    /// A batch in which a second such tree takes its key.
+    Swapped,
+    /// A batch in which a tree whose data is a Merk takes its key.
+    SwappedWithATree,
+    /// A batch that inserts an item beside the move.
+    BesideAnInsert,
+    /// The operations without batching.
+    WithoutBatching,
+    /// A batch, after a delete of the second child, which is answered
+    /// as the grove version answers it.
+    AChildDeleted,
+    /// Not the tree itself: the tree above it is moved.
+    TheTreeAbove,
+    /// A batch whose target holds a tree: no engine takes it.
+    OntoATree,
+}
+
+const MOVES: [Moves; 10] = [
+    Moves::InItsTransaction,
+    Moves::Committed,
+    Moves::NoTransaction,
+    Moves::Swapped,
+    Moves::SwappedWithATree,
+    Moves::BesideAnInsert,
+    Moves::WithoutBatching,
+    Moves::AChildDeleted,
+    Moves::TheTreeAbove,
+    Moves::OntoATree,
+];
+
+/// The history of [`Moves`] on one engine: the tree `f` of `kind` with
+/// two keyed children and an appended value, under `h` or under a tree
+/// `p` of `h`; reads at every path of the history; the act; the same
+/// reads; a child and an append at the tree's first path; a commit; and
+/// the reads again. Every call with its answer and its cost.
+fn moved_by<E: Engine>(
+    db: &GroveDb<E>,
+    kind: FlatKind,
+    case: Moves,
+    version: &GroveVersion,
+) -> Vec<Call> {
+    use grovedb::{batch::QualifiedGroveDbOp, Element};
+
+    const TOP: &[&[u8]] = &[b"h"];
+    const IN_F: &[&[u8]] = &[b"h", b"f"];
+    const IN_G: &[&[u8]] = &[b"h", b"g"];
+    const IN_P: &[&[u8]] = &[b"h", b"p"];
+    const IN_PF: &[&[u8]] = &[b"h", b"p", b"f"];
+    const IN_QF: &[&[u8]] = &[b"h", b"q", b"f"];
+    let at = |path: &[&[u8]]| -> Vec<Vec<u8>> { path.iter().map(|part| part.to_vec()).collect() };
+    let item = |n: u8| Element::new_item(vec![n; 12 + usize::from(n)]);
+    let mut said: Vec<Call> = Vec::new();
+    let mut transaction = db.start_transaction();
+    macro_rules! call {
+        ($what:expr, $call:expr) => {{
+            let got = $call;
+            let answer = match &got.value {
+                Ok(value) => format!("ok {value:?}"),
+                Err(error) => format!("refused: {error:?}").replace("lignindb: ", ""),
+            };
+            said.push(($what.to_string(), answer, format!("{:?}", got.cost)));
+        }};
+    }
+    macro_rules! commit {
+        ($what:expr) => {{
+            let answer = match db.commit_transaction(transaction).unwrap() {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("refused: {error:?}"),
+            };
+            said.push(($what.to_string(), answer, String::new()));
+            transaction = db.start_transaction();
+        }};
+    }
+    macro_rules! append {
+        ($what:expr, $above:expr, $n:expr) => {{
+            let (value, through) = (vec![$n; 20], Some(&transaction));
+            match kind {
+                FlatKind::Mmr => call!(
+                    $what,
+                    db.mmr_tree_append($above, b"f", value, through, version)
+                ),
+                FlatKind::Bulk => {
+                    call!($what, db.bulk_append($above, b"f", value, through, version))
+                }
+                FlatKind::Dense => call!(
+                    $what,
+                    db.dense_tree_insert($above, b"f", value, through, version)
+                ),
+            }
+        }};
+    }
+    macro_rules! looks {
+        ($phase:expr) => {{
+            let through = Some(&transaction);
+            for (name, tree) in [("f", IN_F), ("g", IN_G), ("p/f", IN_PF), ("q/f", IN_QF)] {
+                for key in [&b"a"[..], b"ac", b"z"] {
+                    let key_name = String::from_utf8_lossy(key).into_owned();
+                    call!(
+                        format!("{}: has_raw {name}/{key_name}", $phase),
+                        db.has_raw(tree, key, through, version)
+                    );
+                }
+            }
+            for key in [&b"f"[..], b"g", b"p", b"q", b"x"] {
+                let name = String::from_utf8_lossy(key).into_owned();
+                call!(
+                    format!("{}: get h/{name}", $phase),
+                    db.get(TOP, key, through, version)
+                );
+            }
+            call!(format!("{}: root", $phase), db.root_hash(through, version));
+        }};
+    }
+    let nowhere: &[&[u8]] = &[];
+    let tree = Element::empty_tree();
+    call!(
+        "h",
+        db.insert(
+            nowhere,
+            b"h",
+            tree.clone(),
+            None,
+            Some(&transaction),
+            version
+        )
+    );
+    let (above, in_tree) = match case {
+        Moves::TheTreeAbove => {
+            call!(
+                "p",
+                db.insert(TOP, b"p", tree.clone(), None, Some(&transaction), version)
+            );
+            (IN_P, IN_PF)
+        }
+        _ => (TOP, IN_F),
+    };
+    call!(
+        "f",
+        db.insert(above, b"f", kind.empty(), None, Some(&transaction), version)
+    );
+    call!(
+        "f/a",
+        db.insert(in_tree, b"a", item(1), None, Some(&transaction), version)
+    );
+    call!(
+        "f/ac",
+        db.insert(in_tree, b"ac", item(2), None, Some(&transaction), version)
+    );
+    append!("an append", above, 7);
+    match case {
+        Moves::Swapped | Moves::SwappedWithATree | Moves::OntoATree => {
+            let other = match case {
+                Moves::SwappedWithATree => tree.clone(),
+                _ => kind.empty(),
+            };
+            call!(
+                "g",
+                db.insert(TOP, b"g", other, None, Some(&transaction), version)
+            );
+            if case != Moves::OntoATree {
+                call!(
+                    "g/a",
+                    db.insert(IN_G, b"a", item(3), None, Some(&transaction), version)
+                );
+            }
+        }
+        Moves::AChildDeleted => call!(
+            "the delete of f/ac",
+            db.delete(IN_F, b"ac", None, Some(&transaction), version)
+        ),
+        _ => {}
+    }
+    if case != Moves::InItsTransaction {
+        commit!("the commit of the tree");
+    }
+    looks!("before");
+    let moved =
+        |from: &[u8], to: &[u8]| QualifiedGroveDbOp::move_op(at(TOP), from.to_vec(), to.to_vec());
+    match case {
+        Moves::NoTransaction => {
+            drop(transaction);
+            call!(
+                "the act",
+                db.apply_batch(vec![moved(b"f", b"g")], None, None, version)
+            );
+            transaction = db.start_transaction();
+        }
+        Moves::TheTreeAbove => call!(
+            "the act",
+            db.apply_batch(vec![moved(b"p", b"q")], None, Some(&transaction), version)
+        ),
+        Moves::Swapped | Moves::SwappedWithATree => {
+            let ops = vec![moved(b"f", b"g"), moved(b"g", b"f")];
+            call!(
+                "the act",
+                db.apply_batch(ops, None, Some(&transaction), version)
+            );
+        }
+        Moves::BesideAnInsert => {
+            let insert = QualifiedGroveDbOp::insert_or_replace_op(at(TOP), b"x".to_vec(), item(4));
+            let ops = vec![insert, moved(b"f", b"g")];
+            call!(
+                "the act",
+                db.apply_batch(ops, None, Some(&transaction), version)
+            );
+        }
+        Moves::WithoutBatching => {
+            let ops = vec![moved(b"f", b"g")];
+            call!(
+                "the act",
+                db.apply_operations_without_batching(ops, None, Some(&transaction), version)
+            );
+        }
+        _ => call!(
+            "the act",
+            db.apply_batch(vec![moved(b"f", b"g")], None, Some(&transaction), version)
+        ),
+    }
+    looks!("after");
+    call!(
+        "later: a child",
+        db.insert(in_tree, b"z", item(7), None, Some(&transaction), version)
+    );
+    append!("later: an append", above, 9);
+    commit!("the last commit");
+    looks!("committed");
+    drop(transaction);
+    said
+}
+
+/// Runs [`moved_by`] on RocksDB for every call of [`Moves`], on the
+/// grove versions that take a move and for each kind of tree that keeps
+/// flat records, and gives `held` the case, a directory for a second
+/// engine and what RocksDB answered. RocksDB takes every write before
+/// the act but the delete of a child, and the act but where its target
+/// holds a tree. Returns how many cases ran.
+fn every_call_that_moves(
+    mut held: impl FnMut(&str, FlatKind, Moves, &GroveVersion, &Path, &[Call]),
+) -> usize {
+    let takes_moves =
+        |version: &GroveVersion| version.grovedb_versions.apply_batch.move_element >= 1;
+    let mut ran = 0;
+    for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
+        if !takes_moves(version) {
+            continue;
+        }
+        for kind in FlatKind::ALL {
+            for case in MOVES {
+                let named = format!("grove version {}, {kind:?}, {case:?}", number + 1);
+                let scratch = tempfile::tempdir().expect("a directory");
+                let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
+                let wanted = moved_by(&rocks.expect("a database on RocksDB"), kind, case, version);
+                let made = wanted.iter().position(|(call, ..)| call == "the act");
+                let made = made.expect("the act");
+                for call in &wanted[..made] {
+                    let its_own = call.0.starts_with("before: ") || call.0 == "the delete of f/ac";
+                    assert!(
+                        its_own || call.1.starts_with("ok"),
+                        "{named}: RocksDB: {call:?}"
+                    );
+                }
+                let act = &wanted[made].1;
+                let moves = case != Moves::OntoATree;
+                assert_eq!(act.starts_with("ok"), moves, "{named}: RocksDB: {act}");
+                held(&named, kind, case, version, scratch.path(), &wanted);
+                ran += 1;
+            }
+        }
+    }
+    ran
+}
+
+/// A tree that keeps flat records and has a keyed child is moved by
+/// every call that moves a tree: a batch in the transaction that made
+/// it, after a commit and with no transaction, a batch in which a tree
+/// of either kind takes its key, a batch with an insert beside the
+/// move, the operations without batching, and a batch after a delete
+/// of a child. Beside them the move of the tree above it, and a move
+/// onto a key that holds a tree. The writer answers and is charged as
+/// RocksDB in every call of [`moved_by`].
+#[test]
+fn a_tree_of_flat_records_with_a_keyed_child_is_moved_as_on_rocksdb_by_every_call_that_moves() {
+    let ran = every_call_that_moves(|named, kind, case, version, scratch, wanted| {
+        let unkept =
+            LigninEngine::open_keeping_nothing(scratch.join("unkept"), &Options::default());
+        let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
+        let got = moved_by(&unkept, kind, case, version);
+        assert_eq!(got.len(), wanted.len(), "{named}");
+        for (got, wanted) in got.iter().zip(wanted) {
+            assert_eq!(got, wanted, "{named}");
+        }
+    });
+    assert!(
+        ran >= 60,
+        "the cases on the grove versions that take a move: {ran}"
+    );
+}
+
+/// Today's engine does not move a tree that keeps flat records and has
+/// a keyed child (`engine.md`, "Moving a subtree on LigninDB"). Each of
+/// the eight calls of [`Moves`] that move the tree itself is refused
+/// with the words of the batch's refusal, and nothing of the batch is
+/// kept: every read through the transaction answers and is charged
+/// after the refusal as before it, a child and an append at the tree's
+/// path are taken, the transaction commits with the tree and its
+/// children at the first path, and the close of a debug build finds
+/// nothing. Up to the act every call is RocksDB's. The move of the tree
+/// above such a tree, and a move onto a key that holds a tree, are
+/// RocksDB's in every call.
+#[test]
+fn todays_engine_moves_no_tree_of_flat_records_with_a_keyed_child_and_keeps_nothing_of_the_batch() {
+    let mut refused = 0;
+    let ran = every_call_that_moves(|named, kind, case, version, scratch, wanted| {
+        let today = LigninEngine::open_with(scratch.join("today"), &Options::default());
+        let today: Grove = GroveDb::from_engine(today.expect("a database"));
+        let got = moved_by(&today, kind, case, version);
+        drop(today);
+        assert_eq!(got.len(), wanted.len(), "{named}");
+        if matches!(case, Moves::TheTreeAbove | Moves::OntoATree) {
+            for (got, wanted) in got.iter().zip(wanted) {
+                assert_eq!(got, wanted, "{named}");
+            }
+            return;
+        }
+        let answer_of = |name: &str| -> &str {
+            let found = got.iter().find(|(call, ..)| call == name);
+            &found.unwrap_or_else(|| panic!("{named}: no call {name}")).1
+        };
+        let made = wanted.iter().position(|(call, ..)| call == "the act");
+        let made = made.expect("the act");
+        assert_eq!(got[..made], wanted[..made], "{named}: before the act");
+        let act = answer_of("the act");
+        assert!(
+            act.starts_with("refused") && act.contains("is moved to a host it cannot have"),
+            "{named}: {act}"
+        );
+        let reads = |phase: &str| -> Vec<Call> {
+            let of_phase = got.iter().filter(|(call, ..)| call.starts_with(phase));
+            of_phase
+                .map(|(call, answer, cost)| {
+                    (call[phase.len()..].to_owned(), answer.clone(), cost.clone())
+                })
+                .collect()
+        };
+        let (before, after) = (reads("before: "), reads("after: "));
+        assert_eq!(before.len(), 18, "{named}");
+        assert_eq!(after, before, "{named}: the reads after the refused move");
+        for call in ["later: a child", "later: an append", "the last commit"] {
+            let answer = answer_of(call);
+            assert!(answer.starts_with("ok"), "{named}: {call}: {answer}");
+        }
+        for call in ["committed: has_raw f/a", "committed: has_raw f/z"] {
+            assert_eq!(answer_of(call), "ok true", "{named}: {call}");
+        }
+        refused += 1;
+    });
+    assert!(
+        ran >= 60,
+        "the cases on the grove versions that take a move: {ran}"
+    );
+    assert_eq!(refused * 10, ran * 8, "the cases that are refused");
+}
+
+/// How a keyed child and the append that writes a record under the
+/// child's key come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Together {
+    /// In one batch that names the child first.
+    OneBatchChildFirst,
+    /// In one batch that names the append first.
+    OneBatchAppendFirst,
+    /// In two calls, the child first.
+    ChildThenAppend,
+    /// In two calls, the append first.
+    AppendThenChild,
+}
+
+const TOGETHER: [Together; 4] = [
+    Together::OneBatchChildFirst,
+    Together::OneBatchAppendFirst,
+    Together::ChildThenAppend,
+    Together::AppendThenChild,
+];
+
+/// The history of [`Together`] on one engine: the tree `f` of `kind`,
+/// an MMR tree or a dense tree, with `earlier` values appended; reads;
+/// a keyed child under the key of the first record that the next
+/// append writes, and that append; the reads; another append; a commit;
+/// and the reads again. The reads are of the key, of the tree's element
+/// and of the tree by its typed calls. Every call with its answer and
+/// its cost.
+fn child_and_append<E: Engine>(
+    db: &GroveDb<E>,
+    kind: FlatKind,
+    order: Together,
+    (earlier, committed): (u8, bool),
+    version: &GroveVersion,
+) -> Vec<Call> {
+    use grovedb::{batch::QualifiedGroveDbOp, Element};
+
+    const TOP: &[&[u8]] = &[b"h"];
+    const IN_F: &[&[u8]] = &[b"h", b"f"];
+    let at = |path: &[&[u8]]| -> Vec<Vec<u8>> { path.iter().map(|part| part.to_vec()).collect() };
+    // The key of the first record that the next append writes: the
+    // position of the next leaf of an MMR, with the first bit set, and
+    // the position of the next value of a dense tree.
+    let key: Vec<u8> = match kind {
+        FlatKind::Mmr => {
+            let position: u64 = match earlier {
+                0 => 0,
+                3 => 4,
+                _ => unreachable!("the leaves before: none or three"),
+            };
+            ((1u64 << 63) | position).to_be_bytes().to_vec()
+        }
+        FlatKind::Dense => u16::from(earlier).to_be_bytes().to_vec(),
+        FlatKind::Bulk => unreachable!("an MMR tree or a dense tree"),
+    };
+    let mut said: Vec<Call> = Vec::new();
+    let mut transaction = db.start_transaction();
+    macro_rules! call {
+        ($what:expr, $call:expr) => {{
+            let got = $call;
+            let answer = match &got.value {
+                Ok(value) => format!("ok {value:?}"),
+                Err(error) => format!("refused: {error:?}").replace("lignindb: ", ""),
+            };
+            said.push(($what.to_string(), answer, format!("{:?}", got.cost)));
+        }};
+    }
+    macro_rules! commit {
+        ($what:expr) => {{
+            let answer = match db.commit_transaction(transaction).unwrap() {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("refused: {error:?}"),
+            };
+            said.push(($what.to_string(), answer, String::new()));
+            transaction = db.start_transaction();
+        }};
+    }
+    macro_rules! append {
+        ($what:expr, $n:expr) => {{
+            let (value, through) = (vec![$n; 20], Some(&transaction));
+            match kind {
+                FlatKind::Mmr => call!(
+                    $what,
+                    db.mmr_tree_append(TOP, b"f", value, through, version)
+                ),
+                _ => call!(
+                    $what,
+                    db.dense_tree_insert(TOP, b"f", value, through, version)
+                ),
+            }
+        }};
+    }
+    macro_rules! looks {
+        ($phase:expr) => {{
+            let through = Some(&transaction);
+            call!(
+                format!("{}: has_raw", $phase),
+                db.has_raw(IN_F, &key, through, version)
+            );
+            call!(
+                format!("{}: get", $phase),
+                db.get(IN_F, &key, through, version)
+            );
+            call!(
+                format!("{}: get f", $phase),
+                db.get(TOP, b"f", through, version)
+            );
+            match kind {
+                FlatKind::Mmr => {
+                    call!(
+                        format!("{}: count", $phase),
+                        db.mmr_tree_leaf_count(TOP, b"f", through, version)
+                    );
+                    for leaf in 0..=u64::from(earlier) + 1 {
+                        call!(
+                            format!("{}: value {leaf}", $phase),
+                            db.mmr_tree_get_value(TOP, b"f", leaf, through, version)
+                        );
+                    }
+                    call!(
+                        format!("{}: root of the tree", $phase),
+                        db.mmr_tree_root_hash(TOP, b"f", through, version)
+                    );
+                }
+                _ => {
+                    call!(
+                        format!("{}: count", $phase),
+                        db.dense_tree_count(TOP, b"f", through, version)
+                    );
+                    for place in 0..=u16::from(earlier) + 1 {
+                        call!(
+                            format!("{}: value {place}", $phase),
+                            db.dense_tree_get(TOP, b"f", place, through, version)
+                        );
+                    }
+                    call!(
+                        format!("{}: root of the tree", $phase),
+                        db.dense_tree_root_hash(TOP, b"f", through, version)
+                    );
+                }
+            }
+            call!(format!("{}: root", $phase), db.root_hash(through, version));
+        }};
+    }
+    let nowhere: &[&[u8]] = &[];
+    call!(
+        "h",
+        db.insert(
+            nowhere,
+            b"h",
+            Element::empty_tree(),
+            None,
+            Some(&transaction),
+            version
+        )
+    );
+    call!(
+        "f",
+        db.insert(TOP, b"f", kind.empty(), None, Some(&transaction), version)
+    );
+    for n in 0..earlier {
+        append!("an earlier append", 40 + n);
+    }
+    if committed {
+        commit!("the commit of the tree");
+    }
+    looks!("before");
+    let child = || {
+        QualifiedGroveDbOp::insert_or_replace_op(at(IN_F), key.clone(), {
+            Element::new_item(b"a keyed child".to_vec())
+        })
+    };
+    let appended = || match kind {
+        FlatKind::Mmr => QualifiedGroveDbOp::mmr_tree_append_op(at(IN_F), vec![7; 20]),
+        _ => QualifiedGroveDbOp::dense_tree_insert_op(at(IN_F), vec![7; 20]),
+    };
+    match order {
+        Together::OneBatchChildFirst | Together::OneBatchAppendFirst => {
+            let mut ops = vec![child(), appended()];
+            if order == Together::OneBatchAppendFirst {
+                ops.reverse();
+            }
+            call!(
+                "the batch",
+                db.apply_batch(ops, None, Some(&transaction), version)
+            );
+        }
+        Together::ChildThenAppend => {
+            call!(
+                "the child",
+                db.apply_batch(vec![child()], None, Some(&transaction), version)
+            );
+            append!("the append", 7);
+        }
+        Together::AppendThenChild => {
+            append!("the append", 7);
+            call!(
+                "the child",
+                db.apply_batch(vec![child()], None, Some(&transaction), version)
+            );
+        }
+    }
+    looks!("after");
+    append!("a later append", 9);
+    looks!("again");
+    commit!("the last commit");
+    looks!("committed");
+    drop(transaction);
+    said
+}
+
+/// A keyed child goes under the key of the first record that the next
+/// append to its tree writes, and that append is made: in one batch,
+/// which names the child or the append first, and in two calls in both
+/// orders. The key holds one record, the one that RocksDB has there:
+/// where one batch brings both and is taken, the child's node, which
+/// GroveDB writes after the records of the append. With no value in the
+/// tree and with three, in the transaction that made the tree and after
+/// a commit, on every grove version, under an MMR tree and a dense
+/// tree. The writer answers and is charged as RocksDB in every call of
+/// [`child_and_append`], the typed reads of the tree that find the
+/// child's node where a record of the tree stood among them.
+#[test]
+fn a_child_under_the_key_that_an_append_writes_stands_as_on_rocksdb_in_one_batch_and_in_two() {
+    let (mut ran, mut in_one_batch) = (0, 0);
+    for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
+        for kind in [FlatKind::Mmr, FlatKind::Dense] {
+            for order in TOGETHER {
+                for before in [(0, false), (0, true), (3, false), (3, true)] {
+                    let named = format!(
+                        "grove version {}, {kind:?}, {order:?}, {} values before, committed {}",
+                        number + 1,
+                        before.0,
+                        before.1
+                    );
+                    let scratch = tempfile::tempdir().expect("a directory");
+                    let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
+                    let rocks = rocks.expect("a database on RocksDB");
+                    let wanted = child_and_append(&rocks, kind, order, before, version);
+                    let unkept = scratch.path().join("unkept");
+                    let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                    let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
+                    let got = child_and_append(&unkept, kind, order, before, version);
+                    assert_eq!(got.len(), wanted.len(), "{named}");
+                    for (got, wanted) in got.iter().zip(&wanted) {
+                        assert_eq!(got, wanted, "{named}");
+                    }
+                    ran += 1;
+                    let answer_of = |name: &str| -> Option<&str> {
+                        let found = wanted.iter().find(|(call, ..)| call == name);
+                        found.map(|(_, answer, _)| answer.as_str())
+                    };
+                    if answer_of("the batch").is_some_and(|answer| answer.starts_with("ok")) {
+                        // The node stands: it is found by its key.
+                        assert_eq!(answer_of("after: has_raw"), Some("ok true"), "{named}");
+                        in_one_batch += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran >= 160, "the cases: {ran}");
+    assert!(
+        in_one_batch > 0,
+        "no grove version took the child and the append in one batch"
+    );
+}
+
+/// The history of a dump and a load in the transaction that makes
+/// keyed children under a tree that keeps flat records and holds no
+/// record of its own: at each stage the tree is dumped through the
+/// transaction and a dump of the empty tree is loaded into it. Both ask
+/// the data keyspace of the subtree whether it holds a record, through
+/// a cursor of the writing transaction. Then the same after the commit.
+/// Every call with its answer, and the stream of each dump by its
+/// length and a digest.
+fn dumped_and_loaded<E: Engine>(
+    db: &GroveDb<E>,
+    kind: FlatKind,
+    version: &GroveVersion,
+) -> Vec<Call> {
+    use grovedb::Element;
+
+    const TOP: &[&[u8]] = &[b"top"];
+    const IN_TREE: &[&[u8]] = &[b"top", b"fed"];
+    let nowhere: &[&[u8]] = &[];
+    let mut said: Vec<Call> = Vec::new();
+    let answered = |answer: String| answer.replace("lignindb: ", "");
+    let made = [
+        db.insert(nowhere, b"top", Element::empty_tree(), None, None, version),
+        db.insert(TOP, b"fed", kind.empty(), None, None, version),
+    ];
+    for made in made {
+        made.unwrap().expect("a tree");
+    }
+    macro_rules! dumped {
+        ($stage:expr, $through:expr) => {{
+            let mut out = Vec::new();
+            let answer = match db.dump_subtree(TOP, b"fed", &mut out, $through, version) {
+                Ok(dump) => format!("ok {dump:?}"),
+                Err(error) => format!("refused: {error}"),
+            };
+            let digest = out.iter().fold(0xcbf2_9ce4_8422_2325_u64, |digest, byte| {
+                (digest ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let stream = format!("{} bytes, digest {digest:016x}", out.len());
+            said.push((format!("{}: dump", $stage), answered(answer), stream));
+            out
+        }};
+    }
+    macro_rules! loaded {
+        ($stage:expr, $dump:expr, $through:expr) => {{
+            let dump: &[u8] = $dump;
+            let answer = match db.load_subtree(TOP, b"fed", dump, $through, version) {
+                Ok(loaded) => format!("ok {loaded:?}"),
+                Err(error) => format!("refused: {error}"),
+            };
+            said.push((format!("{}: load", $stage), answered(answer), String::new()));
+        }};
+    }
+    macro_rules! put {
+        ($key:expr, $n:expr, $through:expr) => {{
+            let (key, n): (&[u8], u8) = ($key, $n);
+            let item = Element::new_item(vec![n; 8 + 7 * usize::from(n % 5)]);
+            let got = db.insert(IN_TREE, key, item, None, $through, version);
+            let answer = answered(format!("{:?}", got.value));
+            said.push((format!("insert {key:?}"), answer, format!("{:?}", got.cost)));
+        }};
+    }
+    macro_rules! delete {
+        ($key:expr, $through:expr) => {{
+            let key: &[u8] = $key;
+            let got = db.delete(IN_TREE, key, None, $through, version);
+            let answer = answered(format!("{:?}", got.value));
+            said.push((format!("delete {key:?}"), answer, format!("{:?}", got.cost)));
+        }};
+    }
+    macro_rules! looks {
+        ($stage:expr, $through:expr) => {{
+            let [nodes, records] = cursors_every_way(db, $through, IN_TREE, &[]);
+            let shown = format!("{:?}", (nodes.0, nodes.1));
+            let name = format!("{}: the cursor of the nodes", $stage);
+            said.push((name, shown, String::new()));
+            let shown = format!("{:?}", (records.0, records.1));
+            let name = format!("{}: the cursor of the records", $stage);
+            said.push((name, shown, String::new()));
+            let root = db.root_hash($through, version);
+            let answer = answered(format!("{:?}", root.value));
+            said.push((
+                format!("{}: root", $stage),
+                answer,
+                format!("{:?}", root.cost),
+            ));
+        }};
+    }
+    let empty = dumped!("empty", None);
+    {
+        let transaction = db.start_transaction();
+        let own = Some(&transaction);
+        dumped!("nothing yet", own);
+        put!(b"a", 1, own);
+        dumped!("one child", own);
+        loaded!("over one child", &empty, own);
+        put!(b"ac", 2, own);
+        dumped!("two children", own);
+        loaded!("over two children", &empty, own);
+        delete!(b"ac", own);
+        dumped!("the one that was left", own);
+        loaded!("over the one that was left", &empty, own);
+        delete!(b"a", own);
+        dumped!("none again", own);
+        loaded!("over none", &empty, own);
+        dumped!("loaded", own);
+        put!(b"b", 3, own);
+        put!(b"c", 4, own);
+        looks!("before the commit", own);
+        dumped!("before the commit", own);
+        let committed = db.commit_transaction(transaction).unwrap();
+        said.push(("commit".to_owned(), format!("{committed:?}"), String::new()));
+    }
+    dumped!("committed", None);
+    loaded!("over the committed", &empty, None);
+    looks!("committed", None);
+    said
+}
+
+/// Keyed children under a tree that keeps flat records and holds no
+/// record of its own, dumped and loaded in the transaction that makes
+/// them and after its commit: every call of [`dumped_and_loaded`] is
+/// answered on the writer as on RocksDB, with the stream of each dump,
+/// what both cursors of the subtree show, the root hashes and the
+/// costs. The data keyspace of such a tree holds the nodes of its
+/// children, which is a record under a key for whoever asks: a dump is
+/// refused where the element counts nothing and the keyspace holds a
+/// record, and a load is refused into a subtree that holds one. On
+/// every grove version, for each kind of such a tree.
+///
+/// Today's engine answers the dumps, the loads, the inserts, the
+/// deletes and the root hashes as RocksDB does. Its cursor of the
+/// records is not held here: in its own transaction it stands on the
+/// key of a node and gives no value (`engine.md`, "a Merk under the
+/// prefix of a tree that keeps its data flat").
+#[test]
+fn keyed_children_are_dumped_and_loaded_in_their_transaction_as_on_rocksdb() {
+    let mut refused = 0;
+    for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
+        for kind in FlatKind::ALL {
+            let named = format!("grove version {}, {kind:?}", number + 1);
+            let scratch = tempfile::tempdir().expect("a directory");
+            let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
+            let wanted = dumped_and_loaded(&rocks.expect("a database on RocksDB"), kind, version);
+            let unkept = scratch.path().join("unkept");
+            let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+            let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
+            let got = dumped_and_loaded(&unkept, kind, version);
+            assert_eq!(got.len(), wanted.len(), "{named}");
+            for (got, wanted) in got.iter().zip(&wanted) {
+                assert_eq!(got, wanted, "{named}: the writer");
+            }
+            let today = LigninEngine::open_with(scratch.path().join("today"), &Options::default());
+            let today: Grove = GroveDb::from_engine(today.expect("a database"));
+            let of_today = dumped_and_loaded(&today, kind, version);
+            assert_eq!(of_today.len(), wanted.len(), "{named}");
+            for (of_today, wanted) in of_today.iter().zip(&wanted) {
+                if !wanted.0.contains("the cursor of") {
+                    assert_eq!(of_today, wanted, "{named}: today's engine");
+                }
+            }
+            // The history is the one it says: with a child in the
+            // keyspace the dump and the load are refused.
+            let said = |call: &str| {
+                let answered = wanted.iter().find(|(name, ..)| name == call);
+                answered
+                    .map(|(_, answer, _)| answer.clone())
+                    .unwrap_or_default()
+            };
+            assert!(said("empty: dump").starts_with("ok"), "{named}");
+            let dump = said("one child: dump");
+            assert!(
+                dump.contains("the element does not name what its subtree holds"),
+                "{named}: {dump}"
+            );
+            let load = said("over one child: load");
+            assert!(
+                load.contains("the subtree holds a record"),
+                "{named}: {load}"
+            );
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 15, "every grove version and every kind");
 }
