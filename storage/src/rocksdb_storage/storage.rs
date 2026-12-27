@@ -116,6 +116,15 @@ lazy_static! {
     };
 }
 
+/// Indexes into [`undo::families`].
+const DEFAULT_FAMILY: usize = 0;
+const AUX_FAMILY: usize = 1;
+const ROOTS_FAMILY: usize = 2;
+const META_FAMILY: usize = 3;
+
+/// A write of a batch: the family, the key and the value, `None` to delete.
+type Record = (usize, Vec<u8>, Option<Vec<u8>>);
+
 /// Type alias for a database
 pub(crate) type Db = OptimisticTransactionDB;
 
@@ -339,6 +348,13 @@ impl<'db> Tx<'db> {
         self.refuse_snapshot_write("batch apply")?;
         self.record_before_batch(batch)?;
         self.written(self.tx.rebuild_from_writebatch(batch))
+    }
+
+    /// Write a batch's records in order. Refused on a snapshot read
+    /// transaction, like [`Tx::rebuild_from_writebatch`].
+    fn apply_records(&self, records: Vec<Record>) -> Result<(), Error> {
+        self.refuse_snapshot_write("batch apply")?;
+        self.write_records(records)
     }
 
     /// Consume and commit the transaction. Refused on a snapshot read
@@ -591,26 +607,86 @@ impl RocksDbStorage {
         storage_batch: StorageBatch,
     ) -> CostResult<OperationCost, Error> {
         let mut cost = OperationCost::default();
+        let (records, pending_costs) =
+            cost_return_on_error!(&mut cost, self.price_operations(storage_batch));
+        let handles = undo::families(&self.db);
+        for (family, key, value) in records {
+            let cf = handles[family];
+            match value {
+                Some(value) if family == DEFAULT_FAMILY => db_batch.put(&key, &value),
+                Some(value) => db_batch.put_cf(cf, &key, &value),
+                None if family == DEFAULT_FAMILY => db_batch.delete(&key),
+                None => db_batch.delete_cf(cf, &key),
+            }
+        }
+        Ok(pending_costs).wrap_with_cost(cost)
+    }
+
+    /// The writes a batch consists of, in the order they apply, and their
+    /// pending costs: see [`Self::continue_write_batch`].
+    fn price_operations(
+        &self,
+        storage_batch: StorageBatch,
+    ) -> CostResult<(Vec<Record>, OperationCost), Error> {
+        let mut cost = OperationCost::default();
         // Until batch is committed these costs are pending (should not be added in case
         // of early termination).
         let mut pending_costs = OperationCost::default();
+        let mut records = Vec::with_capacity(storage_batch.len());
 
         for op in storage_batch.into_iter() {
-            match op {
+            // We only add costs for put root if they are set, otherwise it is free
+            let free = matches!(
+                &op,
+                AbstractBatchOperation::PutRoot {
+                    cost_info: None,
+                    ..
+                }
+            );
+            let (family, key, value, children_sizes, cost_info) = match op {
                 AbstractBatchOperation::Put {
                     key,
                     value,
                     children_sizes,
                     cost_info,
-                } => {
-                    db_batch.put(&key, &value);
-                    // A fully prepaid put (`KeyValueStorageCost::prepaid`)
-                    // was billed by its owner in advance, the write
-                    // included: no seek here. Only the append-only family's
-                    // GROVE_V4 accounting issues such puts.
-                    if !cost_info.as_ref().is_some_and(|c| c.is_prepaid()) {
-                        cost.seek_count += 1;
-                    }
+                } => (DEFAULT_FAMILY, key, Some(value), children_sizes, cost_info),
+                AbstractBatchOperation::PutAux {
+                    key,
+                    value,
+                    cost_info,
+                } => (AUX_FAMILY, key, Some(value), None, cost_info),
+                AbstractBatchOperation::PutRoot {
+                    key,
+                    value,
+                    cost_info,
+                } => (ROOTS_FAMILY, key, Some(value), None, cost_info),
+                AbstractBatchOperation::PutMeta {
+                    key,
+                    value,
+                    cost_info,
+                } => (META_FAMILY, key, Some(value), None, cost_info),
+                AbstractBatchOperation::Delete { key, cost_info } => {
+                    (DEFAULT_FAMILY, key, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteAux { key, cost_info } => {
+                    (AUX_FAMILY, key, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteRoot { key, cost_info } => {
+                    (ROOTS_FAMILY, key, None, None, cost_info)
+                }
+                AbstractBatchOperation::DeleteMeta { key, cost_info } => {
+                    (META_FAMILY, key, None, None, cost_info)
+                }
+            };
+            if let Some(value) = &value {
+                // A fully prepaid put (`KeyValueStorageCost::prepaid`)
+                // was billed by its owner in advance, the write
+                // included: no seek here. Only the append-only family's
+                // GROVE_V4 accounting issues such puts.
+                if !cost_info.as_ref().is_some_and(|c| c.is_prepaid()) {
+                    cost.seek_count += 1;
+                }
+                if !free {
                     cost_return_on_error_no_add!(
                         cost,
                         pending_costs
@@ -623,192 +699,33 @@ impl RocksDbStorage {
                             .map_err(CostError)
                     );
                 }
-                AbstractBatchOperation::PutAux {
-                    key,
-                    value,
-                    cost_info,
-                } => {
-                    db_batch.put_cf(cf_aux(&self.db), &key, &value);
-                    if !cost_info.as_ref().is_some_and(|c| c.is_prepaid()) {
-                        cost.seek_count += 1;
-                    }
-                    cost_return_on_error_no_add!(
-                        cost,
-                        pending_costs
-                            .add_key_value_storage_costs(
-                                key.len() as u32,
-                                value.len() as u32,
-                                None,
-                                cost_info
-                            )
-                            .map_err(CostError)
-                    );
-                }
-                AbstractBatchOperation::PutRoot {
-                    key,
-                    value,
-                    cost_info,
-                } => {
-                    db_batch.put_cf(cf_roots(&self.db), &key, &value);
-                    if !cost_info.as_ref().is_some_and(|c| c.is_prepaid()) {
-                        cost.seek_count += 1;
-                    }
-                    // We only add costs for put root if they are set, otherwise it is free
-                    if cost_info.is_some() {
-                        cost_return_on_error_no_add!(
-                            cost,
-                            pending_costs
-                                .add_key_value_storage_costs(
-                                    key.len() as u32,
-                                    value.len() as u32,
-                                    None,
-                                    cost_info
-                                )
-                                .map_err(CostError)
-                        );
-                    }
-                }
-                AbstractBatchOperation::PutMeta {
-                    key,
-                    value,
-                    cost_info,
-                } => {
-                    db_batch.put_cf(cf_meta(&self.db), &key, &value);
-                    if !cost_info.as_ref().is_some_and(|c| c.is_prepaid()) {
-                        cost.seek_count += 1;
-                    }
-                    cost_return_on_error_no_add!(
-                        cost,
-                        pending_costs
-                            .add_key_value_storage_costs(
-                                key.len() as u32,
-                                value.len() as u32,
-                                None,
-                                cost_info
-                            )
-                            .map_err(CostError)
-                    );
-                }
-                AbstractBatchOperation::Delete { key, cost_info } => {
-                    db_batch.delete(&key);
-
-                    // Non-atomic freed-size fallback: reads committed state.
-                    // See method-level doc comment for rationale.
-
-                    if let Some(key_value_removed_bytes) = cost_info {
-                        cost.seek_count += 1;
-                        pending_costs.storage_cost.removed_bytes +=
-                            key_value_removed_bytes.combined_removed_bytes();
-                    } else {
-                        cost.seek_count += 2;
-                        // lets get the values
-                        let value_len = cost_return_on_error_no_add!(
-                            cost,
-                            self.db.get(&key).map_err(RocksDBError)
-                        )
-                        .map(|x| x.len() as u32)
-                        .unwrap_or(0);
-                        cost.storage_loaded_bytes += value_len as u64;
-                        let key_len = key.len() as u32;
-                        pending_costs.storage_cost.removed_bytes += BasicStorageRemoval(
-                            key_len
-                                + value_len
-                                + key_len.required_space() as u32
-                                + value_len.required_space() as u32,
-                        );
-                    }
-                }
-                AbstractBatchOperation::DeleteAux { key, cost_info } => {
-                    db_batch.delete_cf(cf_aux(&self.db), &key);
-
-                    // Non-atomic freed-size fallback: reads committed state.
-                    // See method-level doc comment for rationale.
-                    if let Some(key_value_removed_bytes) = cost_info {
-                        cost.seek_count += 1;
-                        pending_costs.storage_cost.removed_bytes +=
-                            key_value_removed_bytes.combined_removed_bytes();
-                    } else {
-                        cost.seek_count += 2;
-                        let value_len = cost_return_on_error_no_add!(
-                            cost,
-                            self.db.get_cf(cf_aux(&self.db), &key).map_err(RocksDBError)
-                        )
-                        .map(|x| x.len() as u32)
-                        .unwrap_or(0);
-                        cost.storage_loaded_bytes += value_len as u64;
-
-                        let key_len = key.len() as u32;
-                        pending_costs.storage_cost.removed_bytes += BasicStorageRemoval(
-                            key_len
-                                + value_len
-                                + key_len.required_space() as u32
-                                + value_len.required_space() as u32,
-                        );
-                    }
-                }
-                AbstractBatchOperation::DeleteRoot { key, cost_info } => {
-                    db_batch.delete_cf(cf_roots(&self.db), &key);
-
-                    // Non-atomic freed-size fallback: reads committed state.
-                    // See method-level doc comment for rationale.
-                    if let Some(key_value_removed_bytes) = cost_info {
-                        cost.seek_count += 1;
-                        pending_costs.storage_cost.removed_bytes +=
-                            key_value_removed_bytes.combined_removed_bytes();
-                    } else {
-                        cost.seek_count += 2;
-                        let value_len = cost_return_on_error_no_add!(
-                            cost,
-                            self.db
-                                .get_cf(cf_roots(&self.db), &key)
-                                .map_err(RocksDBError)
-                        )
-                        .map(|x| x.len() as u32)
-                        .unwrap_or(0);
-                        cost.storage_loaded_bytes += value_len as u64;
-
-                        let key_len = key.len() as u32;
-                        pending_costs.storage_cost.removed_bytes += BasicStorageRemoval(
-                            key_len
-                                + value_len
-                                + key_len.required_space() as u32
-                                + value_len.required_space() as u32,
-                        );
-                    }
-                }
-                AbstractBatchOperation::DeleteMeta { key, cost_info } => {
-                    db_batch.delete_cf(cf_meta(&self.db), &key);
-
-                    // Non-atomic freed-size fallback: reads committed state.
-                    // See method-level doc comment for rationale.
-                    if let Some(key_value_removed_bytes) = cost_info {
-                        cost.seek_count += 1;
-                        pending_costs.storage_cost.removed_bytes +=
-                            key_value_removed_bytes.combined_removed_bytes();
-                    } else {
-                        cost.seek_count += 2;
-                        let value_len = cost_return_on_error_no_add!(
-                            cost,
-                            self.db
-                                .get_cf(cf_meta(&self.db), &key)
-                                .map_err(RocksDBError)
-                        )
-                        .map(|x| x.len() as u32)
-                        .unwrap_or(0);
-                        cost.storage_loaded_bytes += value_len as u64;
-
-                        let key_len = key.len() as u32;
-                        pending_costs.storage_cost.removed_bytes += BasicStorageRemoval(
-                            key_len
-                                + value_len
-                                + key_len.required_space() as u32
-                                + value_len.required_space() as u32,
-                        );
-                    }
-                }
+            } else if let Some(key_value_removed_bytes) = cost_info {
+                cost.seek_count += 1;
+                pending_costs.storage_cost.removed_bytes +=
+                    key_value_removed_bytes.combined_removed_bytes();
+            } else {
+                // Non-atomic freed-size fallback: reads committed state. See
+                // `continue_write_batch` for the rationale.
+                cost.seek_count += 2;
+                let cf = undo::families(&self.db)[family];
+                let value_len = cost_return_on_error_no_add!(
+                    cost,
+                    self.db.get_cf(cf, &key).map_err(RocksDBError)
+                )
+                .map(|x| x.len() as u32)
+                .unwrap_or(0);
+                cost.storage_loaded_bytes += value_len as u64;
+                let key_len = key.len() as u32;
+                pending_costs.storage_cost.removed_bytes += BasicStorageRemoval(
+                    key_len
+                        + value_len
+                        + key_len.required_space() as u32
+                        + value_len.required_space() as u32,
+                );
             }
+            records.push((family, key, value));
         }
-        Ok(pending_costs).wrap_with_cost(cost)
+        Ok((records, pending_costs)).wrap_with_cost(cost)
     }
 
     /// Commits a write batch
@@ -1266,11 +1183,17 @@ impl<'db> Storage<'db> for RocksDbStorage {
         transaction: Option<&'db Self::Transaction>,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
-        let (db_batch, pending_costs) =
-            cost_return_on_error!(&mut cost, self.build_write_batch(batch));
-
-        self.commit_db_write_batch(db_batch, pending_costs, transaction)
-            .add_cost(cost)
+        let Some(transaction) = transaction else {
+            let (db_batch, pending_costs) =
+                cost_return_on_error!(&mut cost, self.build_write_batch(batch));
+            return self
+                .commit_db_write_batch(db_batch, pending_costs, None)
+                .add_cost(cost);
+        };
+        let (records, pending_costs) =
+            cost_return_on_error!(&mut cost, self.price_operations(batch));
+        cost_return_on_error_no_add!(cost, transaction.apply_records(records));
+        Ok(()).wrap_with_cost(pending_costs).add_cost(cost)
     }
 
     fn get_storage_context_cost<L: WorstKeyLength>(path: &[L]) -> OperationCost {

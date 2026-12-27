@@ -10,7 +10,9 @@ use indexmap::{
 use integer_encoding::VarInt;
 use rocksdb::{ColumnFamily, ReadOptions, WriteBatchIteratorCf, WriteBatchWithTransaction};
 
-use super::{cf_aux, cf_default, cf_meta, cf_roots, Db, RocksDbStorage, Tx};
+use super::{
+    cf_aux, cf_default, cf_meta, cf_roots, Db, Record, RocksDbStorage, Tx, DEFAULT_FAMILY,
+};
 use crate::error::Error::{self, StorageError};
 
 type Journal = IndexMap<(usize, Vec<u8>), Option<Vec<u8>>>;
@@ -66,27 +68,40 @@ impl Written {
         WRITTEN_ENTRY_OVERHEAD + key.len() + value.map_or(0, <[u8]>::len)
     }
 
-    fn set(&mut self, key: &[u8], value: Option<&[u8]>) {
-        let size = Self::size(key, value);
+    /// [`Written::set`] that copies only what is retained.
+    fn set_copied(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if Self::size(key, value) > WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES {
+            self.forget(key);
+        } else {
+            self.set(key.to_vec(), value.map(<[u8]>::to_vec));
+        }
+    }
+
+    fn forget(&mut self, key: &[u8]) {
+        if let Some(old) = self.values.remove(key) {
+            self.bytes -= Self::size(key, old.as_deref());
+        }
+    }
+
+    fn set(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let size = Self::size(&key, value.as_deref());
         if size > WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES {
-            if let Some(old) = self.values.remove(key) {
-                self.bytes -= Self::size(key, old.as_deref());
-            }
+            self.forget(&key);
             return;
         }
         let replaced = self
             .values
-            .get(key)
-            .map_or(0, |old| Self::size(key, old.as_deref()));
+            .get(&key)
+            .map_or(0, |old| Self::size(&key, old.as_deref()));
         if self.bytes - replaced + size > MAX_WRITTEN_BYTES {
             *self = Self::default();
         }
         self.bytes += size;
-        if let Some(old) = self.values.get_mut(key) {
-            self.bytes -= Self::size(key, old.as_deref());
-            *old = value.map(<[u8]>::to_vec);
+        if let Some(old) = self.values.get_mut(&key) {
+            self.bytes -= Self::size(&key, old.as_deref());
+            *old = value;
         } else {
-            self.values.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+            self.values.insert(key, value);
         }
     }
 }
@@ -139,7 +154,7 @@ impl State {
     }
 }
 
-fn families(db: &Db) -> [&ColumnFamily; 4] {
+pub(super) fn families(db: &Db) -> [&ColumnFamily; 4] {
     [cf_default(db), cf_aux(db), cf_roots(db), cf_meta(db)]
 }
 
@@ -319,7 +334,7 @@ impl Tx<'_> {
             if slot == 0
                 && let Some(written) = &mut state.written
             {
-                written.set(&key, value.as_deref());
+                written.set(key, value);
             }
         }
         // The child's cache was dropped with its scope. The parent's cache
@@ -451,7 +466,47 @@ impl Tx<'_> {
             self.capture(scope, written, slot, cf, key)?;
         }
         if slot == 0 {
-            written.set(key, value);
+            written.set_copied(key, value);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_records(&self, records: Vec<Record>) -> Result<(), Error> {
+        let mut state = self.undo.borrow_mut();
+        state.check()?;
+        let handles = families(&self.storage.db);
+        let State {
+            scopes,
+            written,
+            #[cfg(test)]
+            fail_on_key,
+            ..
+        } = &mut *state;
+        // Capture everything before the first write: a read that fails here
+        // must leave the transaction untouched.
+        if let (Some(scope), Some(written)) = (scopes.last_mut(), written.as_ref()) {
+            for (family, key, _) in &records {
+                #[cfg(test)]
+                if fail_on_key.as_ref() == Some(key) {
+                    return Err(StorageError("injected capture error".into()));
+                }
+                self.capture(scope, written, *family, Some(handles[*family]), key)?;
+            }
+        }
+        for (family, key, value) in records {
+            let outcome = match &value {
+                Some(value) => self.tx.put_cf(handles[family], &key, value),
+                None => self.tx.delete_cf(handles[family], &key),
+            };
+            if let Err(error) = outcome {
+                state.forget_written();
+                return Err(error.into());
+            }
+            if family == DEFAULT_FAMILY
+                && let Some(written) = written
+            {
+                written.set(key, value);
+            }
         }
         Ok(())
     }
@@ -486,7 +541,7 @@ impl Tx<'_> {
             // cannot account for is still accepted.
             let noted = visit(batch, |id, key, value| {
                 if slot_for(id)? == 0 {
-                    written.set(key, value);
+                    written.set_copied(key, value);
                 }
                 Ok(())
             });
@@ -506,7 +561,7 @@ impl Tx<'_> {
             }
             self.capture(scope, written, slot, Some(handles[slot]), key)?;
             if slot == 0 {
-                written.set(key, value);
+                written.set_copied(key, value);
             }
             Ok(())
         });

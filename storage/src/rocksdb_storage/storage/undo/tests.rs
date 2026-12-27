@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     rocksdb_storage::test_utils::TempStorage, Batch, Storage, StorageBatch, StorageContext,
 };
+use grovedb_costs::storage_cost::key_value_cost::KeyValueStorageCost;
 
 type Dump = Vec<(usize, Vec<u8>, Vec<u8>)>;
 
@@ -703,7 +704,7 @@ fn small_pending_values_are_charged_for_their_bookkeeping() {
     let mut written = Written::default();
     let most = MAX_WRITTEN_BYTES / WRITTEN_ENTRY_OVERHEAD;
     for i in 0..=most as u32 {
-        written.set(&i.to_be_bytes(), None);
+        written.set(i.to_be_bytes().to_vec(), None);
         assert!(written.values.len() * WRITTEN_ENTRY_OVERHEAD < MAX_WRITTEN_BYTES);
     }
     assert!(written.values.len() < most);
@@ -726,4 +727,145 @@ fn failed_batch_capture_does_not_publish_unapplied_values() {
     tx.undo.borrow_mut().fail_on_key = None;
     tx.rollback_undo_scope().unwrap();
     assert_eq!(dump(&tx), before);
+}
+
+fn every_family_batch(refused: bool) -> StorageBatch {
+    let batch = StorageBatch::new();
+    let (key, value) = (|k: &[u8]| k.to_vec(), |v: &[u8]| v.to_vec());
+    batch.put(key(b"replaced"), value(b"new"), None, None);
+    batch.put(key(b"large"), vec![9; MAX_SAMPLE_BYTES], None, None);
+    batch.delete(key(b"deleted"), None);
+    batch.delete(key(b"priced"), Some(KeyValueStorageCost::default()));
+    batch.put_aux(key(b"replaced"), value(b"aux"), None);
+    batch.delete_aux(key(b"deleted"), None);
+    batch.put_root(key(b"replaced"), value(b"free root"), None);
+    batch.delete_root(key(b"deleted"), None);
+    batch.put_meta(
+        key(b"replaced"),
+        value(b"meta"),
+        Some(KeyValueStorageCost::prepaid()),
+    );
+    batch.delete_meta(key(b"deleted"), None);
+    if refused {
+        // A new node whose key cost does not cover its key fails to price.
+        let cost = KeyValueStorageCost {
+            new_node: true,
+            ..Default::default()
+        };
+        batch.put(key(b"zz"), value(b"refused"), None, Some(cost));
+    }
+    batch
+}
+
+#[test]
+fn applying_records_matches_replaying_a_write_batch() {
+    let store = TempStorage::new();
+    let seed = store.start_transaction();
+    for cf in families(&store.db) {
+        for key in [b"replaced".as_slice(), b"deleted", b"priced"] {
+            seed.put_cf(cf, key, b"committed").unwrap();
+        }
+    }
+    seed.commit().unwrap();
+    for (scoped, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut outcomes = Vec::new();
+        for direct in [false, true] {
+            let tx = store.start_transaction();
+            let before = dump(&tx);
+            if scoped {
+                tx.begin_undo_scope().unwrap();
+            }
+            let batch = every_family_batch(refused);
+            let result = if direct {
+                store.commit_multi_context_batch(batch, Some(&tx))
+            } else {
+                store
+                    .build_write_batch(batch)
+                    .flat_map_ok(|(batch, pending)| {
+                        store.commit_db_write_batch(batch, pending, Some(&tx))
+                    })
+            };
+            assert_eq!(result.value.is_err(), refused);
+            let after = dump(&tx);
+            assert_eq!(after == before, refused);
+            outcomes.push((after, result.cost));
+            if scoped {
+                tx.rollback_undo_scope().unwrap();
+                assert_eq!(dump(&tx), before);
+            }
+        }
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "scoped {scoped}, refused {refused}"
+        );
+    }
+}
+
+#[test]
+fn applied_records_survive_eviction_and_foreign_commits_until_undone() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.put(b"kept", b"prefix").unwrap();
+    let before = dump(&tx);
+    tx.begin_undo_scope().unwrap();
+    let batch = StorageBatch::new();
+    batch.put(b"kept".to_vec(), b"applied".to_vec(), None, None);
+    batch.delete(b"gone".to_vec(), None);
+    batch.put(b"large".to_vec(), vec![1; MAX_SAMPLE_BYTES], None, None);
+    store
+        .commit_multi_context_batch(batch, Some(&tx))
+        .unwrap()
+        .unwrap();
+    for key in [b"kept", b"gone"] {
+        store.db.put(key, b"foreign").unwrap();
+    }
+    let check = || {
+        assert_eq!(tx.get(b"kept").unwrap().unwrap(), b"applied");
+        assert_eq!(tx.get(b"gone").unwrap(), None);
+        assert_eq!(tx.get(b"large").unwrap().unwrap().len(), MAX_SAMPLE_BYTES);
+    };
+    check();
+    let filler = StorageBatch::new();
+    for i in 0..=(MAX_WRITTEN_BYTES / 1024) {
+        filler.put(i.to_be_bytes().to_vec(), vec![2; 1024], None, None);
+    }
+    store
+        .commit_multi_context_batch(filler, Some(&tx))
+        .unwrap()
+        .unwrap();
+    assert!(!tx
+        .undo
+        .borrow()
+        .written
+        .as_ref()
+        .unwrap()
+        .values
+        .contains_key(b"kept".as_slice()));
+    check();
+    for key in [b"kept", b"gone"] {
+        store.db.delete(key).unwrap();
+    }
+    tx.rollback_undo_scope().unwrap();
+    assert_eq!(dump(&tx), before);
+}
+
+#[test]
+fn failed_capture_leaves_the_transaction_untouched() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.put(b"first", b"before").unwrap();
+    let before = dump(&tx);
+    tx.begin_undo_scope().unwrap();
+    let pending = tx.tx.get_writebatch().len();
+    tx.undo.borrow_mut().fail_on_key = Some(b"second".to_vec());
+    let batch = StorageBatch::new();
+    batch.put(b"first".to_vec(), b"after".to_vec(), None, None);
+    batch.put(b"second".to_vec(), b"after".to_vec(), None, None);
+    let refused = store.commit_multi_context_batch(batch, Some(&tx));
+    assert!(refused.unwrap().is_err());
+    assert_eq!(tx.tx.get_writebatch().len(), pending);
+    assert_eq!(dump(&tx), before);
+    tx.finish_undo_scope().unwrap();
+    tx.commit().unwrap();
+    assert_eq!(dump(&store.start_transaction()), before);
 }
