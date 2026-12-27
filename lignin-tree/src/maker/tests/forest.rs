@@ -7,7 +7,7 @@ use lignin_format::{
     v2::{
         rows::Row,
         spine::{Link, ValueKind},
-        Columns, Generation, Identity,
+        Columns, Generation, Identity, PageKind,
     },
     CommitVersion,
 };
@@ -366,5 +366,48 @@ fn a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told
             (b"c".to_vec(), vec![7, 1, 2, 3], None, None),
             (b"x".to_vec(), vec![0], None, None),
         ]
+    );
+}
+
+#[test]
+fn a_host_that_goes_takes_the_merks_under_its_merk_with_it() {
+    let kind = ValueKind([0, 0]);
+    let mut bench = Bench::new(4, (40, 6));
+    let forest = &mut bench.forest;
+    let base = forest.base();
+    // A host whose Merk holds a host, whose Merk holds a hundred and
+    // twenty nodes: at each level values that lie outside their records.
+    let outer = forest.put(base, b"outer", b"a tree", kind, true);
+    let first = forest.host(outer, 3);
+    forest.put(first, b"a", &[1; 300], kind, true);
+    let inner = forest.put(first, b"inner", b"a tree", kind, true);
+    let second = forest.host(inner, 3);
+    for at in 0u8..120 {
+        forest.put(second, &[b'k', at], &[at; 200], kind, true);
+    }
+    forest.put(base, b"stays", b"here", kind, true);
+    let made = bench.write_back(None);
+    let (held, _) = read(&bench.store, &made);
+    assert_eq!(
+        (held[&b"outer"[..]].len(), held[&b"inner"[..]].len()),
+        (2, 120)
+    );
+    let values = |bench: &Bench| {
+        bench.store.count_of(PageKind::ValueOwn) + bench.store.count_of(PageKind::ValueShared)
+    };
+    assert!(values(&bench) >= 3 && bench.store.count_of(PageKind::Spine) >= 2);
+    // The outer host goes. Both Merks have ended and are named so, the
+    // one under the other too; no page of their records or of their
+    // values stays, and none is left that nothing names.
+    assert!(bench.forest.remove(base, b"outer"));
+    let made = bench.write_back(None);
+    let (held, _) = read(&bench.store, &made);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[&b""[..]].keys().collect::<Vec<_>>(), [b"stays"]);
+    assert_eq!(made.roots().len(), 3);
+    assert!(made.roots()[1..].iter().all(|root| root.root.is_none()));
+    assert_eq!(
+        (values(&bench), bench.store.count_of(PageKind::Spine)),
+        (0, 1)
     );
 }
