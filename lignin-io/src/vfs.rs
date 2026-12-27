@@ -475,6 +475,16 @@ pub trait VfsFile: Any + fmt::Debug + Send + Sync {
         let _ = (offset, len);
     }
 
+    /// Tells the file layer that the reads through this handle come at
+    /// offsets that follow no order, so that it brings in no more than a
+    /// read asks for: nothing ahead of one.
+    ///
+    /// It is a hint and no more, as [`Self::will_read`] is: it changes no
+    /// byte and no length, it reports nothing, and a read gives what it
+    /// gives without it. A file layer need not act on it, and neither
+    /// need the system it passes it to, as this default does nothing.
+    fn reads_at_random(&self) {}
+
     /// Writes all of `buf` at `offset`. The file grows if the write ends past
     /// its length, and a gap this leaves reads as zeros.
     ///

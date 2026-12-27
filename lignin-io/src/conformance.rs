@@ -446,8 +446,17 @@ pub(crate) fn a_hint_of_a_read_changes_nothing(vfs: &dyn Vfs, root: &Path) {
         assert_eq!(reader.len().unwrap(), 10_000);
     }
     assert_eq!(read_all(&*reader), content);
+    // So is the hint that the reads follow no order, before reads and
+    // between them.
+    reader.reads_at_random();
+    assert_eq!(reader.len().unwrap(), 10_000);
+    assert_eq!(read_all(&*reader), content);
+    let mut part = [0; 100];
+    reader.read_exact_at(&mut part, 4_096).unwrap();
+    assert!(part[..] == content[4_096..4_196]);
 
     let writer = open(vfs, &path, OpenMode::Write(Create::Never));
+    writer.reads_at_random();
     for (offset, len) in ranges {
         writer.will_read(offset, len);
     }
@@ -458,6 +467,7 @@ pub(crate) fn a_hint_of_a_read_changes_nothing(vfs: &dyn Vfs, root: &Path) {
     drop(writer);
 
     let appender = open(vfs, &path, OpenMode::Append(Create::Never));
+    appender.reads_at_random();
     for (offset, len) in ranges {
         appender.will_read(offset, len);
     }

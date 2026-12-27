@@ -19,6 +19,7 @@
 //! | [`Vfs::rename`] | `rename` | the same |
 //! | [`VfsFile::read_at`], [`VfsFile::write_at`] | `pread64`, `pwrite64` | `pread`, `pwrite` |
 //! | [`VfsFile::will_read`] | `posix_fadvise(POSIX_FADV_WILLNEED)` on the range | `fcntl(F_RDADVISE)` on the range; neither under Miri, which has no such call |
+//! | [`VfsFile::reads_at_random`] | `posix_fadvise(POSIX_FADV_RANDOM)` on the whole file; not under Miri | nothing |
 //! | [`VfsFile::append`] | `write` on an `O_APPEND` descriptor | the same |
 //! | [`VfsFile::set_len`] | `ftruncate` | the same |
 //!
@@ -418,6 +419,10 @@ impl VfsFile for StdFile {
 
     fn will_read(&self, offset: u64, len: u64) {
         hint_read(&self.file, offset, len);
+    }
+
+    fn reads_at_random(&self) {
+        hint_random(&self.file);
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
@@ -871,6 +876,20 @@ fn hint_read(file: &File, offset: u64, len: u64) {
 /// Miri has neither call, and a hint is nothing a read depends on.
 #[cfg(miri)]
 fn hint_read(_file: &File, _offset: u64, _len: u64) {}
+
+/// Tells the system that the reads of `file` come at offsets that follow
+/// no order: `posix_fadvise(POSIX_FADV_RANDOM)` on the whole file, after
+/// which Linux reads nothing ahead of a read through this open file. What
+/// the call answers is not looked at: it is advice.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn hint_random(file: &File) {
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Random);
+}
+
+/// No other system is told, and Miri has no such call: a hint is nothing
+/// a read depends on.
+#[cfg(not(all(target_os = "linux", not(miri))))]
+fn hint_random(_file: &File) {}
 
 #[cfg(test)]
 mod tests;
