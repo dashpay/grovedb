@@ -278,7 +278,11 @@ impl View {
         if let Some(frame) = inner.top.get(page) {
             return Ok(Arc::clone(frame));
         }
-        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
         match inner.core.pool.find(page, place)? {
             Some(frame) => Ok(frame),
             None => inner.core.bring_in(page, place),
@@ -299,7 +303,11 @@ impl Pages for View {
         if let Some(frame) = inner.top.get(page) {
             return Ok(Pin::kept(frame.image()));
         }
-        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
         match inner.core.pool.find(page, place)? {
             Some(frame) => Ok(Pin::frame(frame)),
             None => inner.core.bring_in(page, place).map(Pin::frame),
@@ -360,7 +368,11 @@ impl Pages for Background {
         if let Some(frame) = inner.top.get(page) {
             return Ok(Pin::kept(frame.image()));
         }
-        let place = inner.table.place(page).ok_or(Error::NoPage { page })?;
+        // Made where the number is missing: an error that is made before
+        // the look is dropped at every read, and its drop is a call.
+        let Some(place) = inner.table.place(page) else {
+            return Err(Error::NoPage { page });
+        };
         match inner.core.pool.peek(page, place)? {
             Some(frame) => Ok(Pin::frame(frame)),
             None => inner.core.read_in(page, place).map(Pin::frame),
