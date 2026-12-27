@@ -201,3 +201,83 @@ fn late_missing_or_corrupt_parent_is_only_read_when_selected() {
         }
     }
 }
+
+#[test]
+fn references_into_many_sibling_subtrees_read_their_own_target() {
+    // More targets than are kept open, all with the same key and path length.
+    const TREES: u8 = 13;
+    for v in GROVE_VERSIONS {
+        let db = make_test_grovedb(v);
+        for i in 0..TREES {
+            insert(&db, ANOTHER_TEST_LEAF, i, Element::empty_tree(), v);
+            db.insert(
+                &[ANOTHER_TEST_LEAF, &[i]],
+                b"k",
+                Element::new_item(vec![i; i as usize + 1]),
+                None,
+                None,
+                v,
+            )
+            .value
+            .unwrap();
+            let target =
+                AbsolutePathReference(vec![ANOTHER_TEST_LEAF.to_vec(), vec![i], b"k".to_vec()]);
+            for k in [i, i + 100] {
+                insert(&db, TEST_LEAF, k, Element::new_reference(target.clone()), v);
+            }
+        }
+        let run = |p: &PathQuery| db.query(p, true, true, true, ITEMS, None, v);
+        let order: Vec<u8> = (0..TREES).chain(100..100 + TREES).collect();
+        let mut cost = OperationCost::default();
+        let mut expected = Vec::new();
+        for &k in &order {
+            let (rows, _) = run(&keys(&[k])).unwrap_add_cost(&mut cost).unwrap();
+            assert_eq!(
+                rows.clone().to_elements(),
+                vec![Element::new_item(vec![k % 100; (k % 100) as usize + 1])]
+            );
+            expected.extend(rows.to_elements());
+        }
+        let result = run(&keys(&order));
+        assert_eq!(result.cost, cost);
+        assert_eq!(result.value.unwrap().0.to_elements(), expected);
+    }
+}
+
+#[test]
+fn a_write_by_the_push_function_is_seen_by_the_next_key() {
+    thread_local! {
+        static DB: TempGroveDb = make_test_grovedb(GroveVersion::latest());
+    }
+    let v = GroveVersion::latest();
+    DB.with(|db| {
+        for k in 0..3 {
+            insert(db, TEST_LEAF, k, Element::new_item(vec![k]), v);
+        }
+        let tx = db.start_transaction();
+        let result = Element::get_query_apply_function(
+            &db.db,
+            &[TEST_LEAF],
+            &keys(&[0, 1]).query,
+            QueryOptions::default(),
+            ITEMS,
+            Some(&tx),
+            |args: PathQueryPushArgs, v| {
+                if args.key == Some(&[0]) {
+                    let item = Element::new_item(vec![9; 256]);
+                    DB.with(|db| {
+                        db.insert(&[TEST_LEAF], &[1], item, None, args.transaction, v)
+                            .value
+                            .unwrap()
+                    });
+                }
+                Element::basic_push(args, v).wrap_with_cost(Default::default())
+            },
+            v,
+        );
+        assert_eq!(
+            result.value.unwrap().0.to_elements(),
+            vec![Element::new_item(vec![0]), Element::new_item(vec![9; 256])]
+        );
+    });
+}

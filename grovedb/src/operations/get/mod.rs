@@ -732,3 +732,19 @@ impl GroveDb {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_merks_keep_a_bounded_number_of_subtrees() {
+        let mut merks = ReferenceMerks::default();
+        for i in 0..MAX_REFERENCE_HOPS {
+            assert!(merks.slot(&[vec![i as u8]]).is_some());
+        }
+        assert!(merks.slot(&[vec![0]]).is_some());
+        assert!(merks.slot(&[vec![MAX_REFERENCE_HOPS as u8]]).is_none());
+        assert_eq!(merks.0.len(), MAX_REFERENCE_HOPS);
+    }
+}
