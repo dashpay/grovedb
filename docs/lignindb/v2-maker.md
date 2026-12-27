@@ -16,7 +16,8 @@ section "The redesign"):
 - the maker of one group, which makes of the changes of some commits and
   the pages below them the pages that changed: what it is given, how it
   restores the layout of the spine, where it puts values, how it changes
-  the flat tree, and what it hands the store (section 9)
+  the flat tree, what it hands the store, and the relayout that it goes
+  on with beside the groups (section 9)
 - what was measured (section 10)
 
 It builds on the formats: [`v2-format.md`](v2-format.md),
@@ -27,7 +28,8 @@ those documents are cited by their letters with the document's name.
 
 The code is `lignin_tree::maker`. It knows no file, no rule of Merk's
 hashes and no cost: a hash is 32 bytes that were given. The feeder that
-reads a grove of the RocksDB engine and the measurement are in
+reads a grove of the RocksDB engine, the measurement, and the runs that
+drive the maker of one group over a store (section 9.7) are in
 `lignin_testkit::maker`.
 
 ## 1. Terms
@@ -256,6 +258,10 @@ lay_out(pages, flat_root, group) -> Layout      reads, decides, takes nothing
 Layout::write(places)            -> Written     takes numbers and places, makes the images
 Written::name_top(pages)         -> Made        names the top of the spine
 Made::back()                     -> WriteBack   what the store carries out
+
+lay_out_relaying(pages, flat_root, group, pass, count) -> Layout
+                                                the same, and the next pages of a pass (9.6)
+Pass::taken(made)                               when the write-back is carried out
 ```
 
 ### 9.1 What it is given
@@ -489,10 +495,145 @@ nearest value in a page of its own.
 `MakeReport` counts what a layout read, made, gave up and moved, by kind
 of page.
 
-The layout of the spine from the top, level by level, and an order of
-images that lets the store write several at once are not rules of this
-document: `lay_out` restores the layout where a group changed it, and
-`Layout::write` gives its images lowest number first.
+An order of images that lets the store write several at once is no rule
+of the maker. `Layout::write` gives its images lowest number first, each
+at the next place that the store gives, and the page store writes the
+images whose places lie one behind the other with one call.
+
+### 9.6 The relayout
+
+Groups put a new record beside the record that names it and share out
+pages that hold too much. Over many groups a way from the root then
+passes more pages than it has to, and the pages are less full. A *pass*
+takes that back: it puts the records of the tree into new pages from the
+top, level by level. `lay_out_relaying` lays a group out as `lay_out`
+does and goes on with a pass, by as many pages as its caller states.
+
+- **M65. Where a pass stands is a `Pass`, which the caller keeps between
+  the groups** and gives to `lay_out_relaying` with the number of pages
+  to make. The layout does not change it. When the write-back is carried
+  out, the caller tells the pass with `Pass::taken`: of every write-back,
+  also one that `lay_out` made. A pass holds page numbers and no record:
+  the pages it made that are still there, *the pages of the pass*, and
+  those of them whose records may still name records that wait, the one
+  made first at the front. It is never written to a file.
+- **M66. A pass begins with the record of the root Merk's root, which
+  goes into a new page. From then on a record waits** where a record in
+  a page of the pass names it, as its left child, its right child or the
+  root of a Merk it hosts, and it lies in no page of the pass itself.
+  That is decided from the place that the link states: no page is read
+  for it.
+- **M67. A new page takes first what waits under its own records,** those
+  in the order they came into the page, and under each the left child,
+  the right child and the hosted roots in their order; **then what waits
+  under the records of the page at the front of the pages that wait,**
+  its records in the order the page holds them. The page of a record
+  that is taken is read when it is not in memory.
+- **M68. A page of a pass is filled to nine tenths.** A record goes in
+  while the page then holds no more than nine tenths of what the records
+  of a page may take with their slots, counted as M41 counts, and no more
+  than 255 records. The first record of a page goes in: no record is as
+  long as nine tenths of a page. The record that does not fit ends the
+  page and waits on. A page that ends with records waiting under its own
+  goes behind the pages that wait, and a page at the front under which
+  nothing waits any more is done with.
+- **M69. A layout makes no more pages of a pass than it is given.** When
+  nothing waits, the pass is at its end and the next begins with the
+  root, at most one in a layout; the pages of the pass before are then
+  pages like any other. A root Merk with no node begins no pass.
+- **M70. The record that names a record the pass took is written again,**
+  with the new place. Where its page was made again for nothing else,
+  that page is made for this alone, and counted (M74). A record that a
+  pass took is at hand in the sense of M43, and what hangs from the
+  record that names it may leave its page as if the group had changed
+  that record: both are written anyway.
+- **M71. A page that lost records to the pass goes whole into one that
+  lost records before it,** once the pages of the layout are made: each
+  such page that still holds records, in the order they lost their
+  first, goes into the first of the last sixteen before it that stayed
+  and that then holds no more than nine tenths, counted as M41 counts,
+  and no more than 255 records; where every record of it that no record
+  of it names may leave (M43). Its records are then at hand. A page that
+  goes nowhere stays, and is one that the pages after it may go into.
+  M41 and M42 apply after that: a page that the pass left under half
+  goes into a page near it, which may be a page of the pass, to nineteen
+  twentieths.
+- **M72. The pages are ones a reader may rely on whatever the pass was
+  told.** What waits is found through the links of the records that the
+  pages hold when their turn comes, and a number of the pass that is no
+  spine page of the epoch is passed over. A pass that was not told of a
+  write-back, or that is of another store, takes records that need not
+  move, or leaves records to the pass after it.
+- **M73. The same pages, group, pass and count, with the same numbers
+  and places to take, give the same write-back and the same pass after
+  it** (M63).
+- **M74. `MakeReport` counts a pass apart:** the pages it made, the
+  records it gave another page, the spine pages it read, the pages made
+  for nothing but a record that names what it took, and the pages that
+  went whole into another. With a pass the spine pages that are made are
+  no more than those of M44, the records that the pass moved, and the
+  pages made for a record that names one of them, together.
+
+What a pass does not do, and what it leaves owed:
+
+- **A pass does not reach a Merk that no element hosts, or a subtree
+  that was dropped.** No record names their roots. Their records stay
+  where the groups put them.
+- **A store with fewer spine pages than a layout is given is relaid
+  whole with every group:** a pass begins when none goes on.
+- **A pass is in memory alone. After an open the caller has none, and
+  the first begins at the root.** A pass over a spine of *P* pages at one
+  page for a state transition takes *P* transitions, so a node that
+  restarts more often than a pass takes never has the low levels of its
+  spine relaid. This is owed. It can be paid with no byte in a file: by
+  a pass that begins, after an open, at another place than the root, one
+  that differs from open to open. The rules need no root: a pass whose
+  lists name one spine page goes on under the records of that page.
+  `Pass` has no call that makes such a pass.
+
+### 9.7 What drives the maker
+
+Nothing in the engine gives the maker groups yet. Three pieces stand in
+for it, for the tests and for the measurements:
+
+- **`maker::forest::Forest`** is a forest in memory: nodes by their
+  identities, each with its key, its links, the Merks it hosts and the
+  place of its record, and a value only from when it is given until the
+  group that states it is taken. It keeps each Merk in Merk's shape (the
+  same rotations on a put and on a removal), makes hashes of its own,
+  since the maker makes none, and gives what changed since the last
+  group as a `group::Group`. `Forest::from_pages` reads a forest from
+  the pages of a store.
+- **`lignin_testkit::maker::drive::Driver`** puts the writes of a
+  workload into a forest: an insert or a delete at a path and a key. An
+  element that hosts is given its Merks, and when a write gives a Merk
+  another root, the element that hosts the Merk is written again with
+  the key of that root, as GroveDB writes it.
+- **`lignin_testkit::maker::run::Run`** writes the groups of a forest
+  back: twenty state transitions are a commit and two hundred a
+  write-back, with the pages of a pass beside it, to a store in memory
+  or to a store of pages in a directory, where each commit is a group of
+  the log, each write-back is carried out and handed over, and the log
+  is cut behind it. A state is aged by the steps of the run that ages
+  the reference workload, or grown: its nodes, read from the pages of a
+  store that holds it, are put one by one into a forest with no node,
+  in the order of their keys or in a random order in which no node
+  comes before its host. A node has the feature it has in the state and
+  the aggregate that the link to it states there; the root of a Merk,
+  which no link names, takes the longer of the aggregates that its own
+  links state.
+
+A run counts what each layout counted (`MakeReport`), the images of each
+write-back, and the runs they make where their places lie one behind
+the other. The ways to the records and what a get, a hundred separate
+keys and a range of a hundred pass are measured from the forest, which
+knows the place of every record; how full the spine and value pages are,
+and by Merk the values that lie outside their records, from the pages.
+
+What the driver does not carry: a Merk that no element hosts, a subtree
+that is dropped, flat rows other than the root Merk's, and a tree
+element other than the plain one whose root changes. The reference
+workload and its aging run need none of them.
 
 ## 10. Measured
 
@@ -655,6 +796,16 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M60, M61, M62 | `Layout::write`, `Written::name_top`, `Made::roots` | `a_forest_that_groups_change_reads_back_after_every_write_back`: the images of every write-back ascend by number and by place, the top that was named is the top of the table that came of it, and each root is said at the place of its node; `a_group_that_changes_rows_alone_names_the_top_of_the_spine_as_it_is` |
 | M63 | `lay_out`, `Layout::write` | `a_forest_that_groups_change_reads_back_after_every_write_back`: every group is made twice, and the images, the moved list, the numbers given up, the top and the root of the flat tree are the same |
 | M64 | `mem::MemStore::carry_out` | `the_store_in_memory_carries_a_write_back_out_or_changes_nothing` |
+| M65 | `Pass`, `Pass::taken`, `lay_out_relaying` (`make/relay.rs`) | `a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`: a pass beside the groups of a forest, none to six pages with each, and after every group the pages hold what the forest holds; `a_layout_without_the_pass_tells_it_the_pages_that_are_given_up` |
+| M66, M67 | `Layout::{relay, of_pass, waits_under}` | `a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_once`: after one pass every record of the root Merk and of the Merks that nodes host lies in a page of the pass, each moved once; the first page holds the top of the tree, and a way passes fewer pages than before |
+| M68 | `Layout::relay` | `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`, `a_page_under_which_nothing_waits_any_more_is_done_with` |
+| M69 | `Layout::relay` | the first test of M68 and the test of M66; `a_forest_with_no_node_begins_no_pass_and_one_node_makes_one_page` |
+| M70, M71 | `Layout::{take_for_pass, join_lost, movable}` | `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`: a page that took records is no more than nine tenths full, or nineteen twentieths by M42; every page that was there before the pass is given up; the pages that went into another, the records that moved and the subtrees that stayed are counted on two forests |
+| M72 | `Layout::front`, `Pass::taken` | `a_pass_that_was_told_nothing_or_is_of_another_store_makes_pages_as_good` |
+| M73 | `lay_out_relaying`, `Pass::taken` | `a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`: every group is made twice, and the write-backs and the passes after them are the same |
+| M74 | `MakeReport` | the same test: the bound of each group; the test of M66: one layout that makes a whole pass reads every spine page once |
+| The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
+| The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
 
 M22 and M26 state what the builder does not do; no test holds them.
@@ -717,3 +868,51 @@ refusal test" is `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`.
 | M61 | the write-back names no root of the flat tree | every test of the maker of one group that was run: no row is read back |
 | M61 | the top of the spine is not named | twelve tests: the top that the store was given is not the top of its table |
 | M64 | a place that was given and not written is kept when a write-back is carried out | `the_store_in_memory_carries_a_write_back_out_or_changes_nothing` |
+
+### Each rule of section 9.6 taken out
+
+Each line is one change of the code, made alone, with the tests of the
+relayout run over it. Every one makes a test fail. Two parts of M68 and
+M71 have no line. The first record of a page goes in by how the page is
+made. And the bound of 255 records was not reached: most records lie
+beside the records that name them, which are longer, and in one pass
+over a Merk of 59,904 records as short as records are (a key of two
+bytes, a value of one) the fullest of its 820 pages held 144. A page
+that held more than 255 would be shared out by M41 like any other.
+The tests, by what they hold: *beside the groups*
+(`a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`),
+*the fill*
+(`a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`),
+*one pass*
+(`a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_once`),
+*the queue* (`a_page_under_which_nothing_waits_any_more_is_done_with`),
+*no node* (`a_forest_with_no_node_begins_no_pass_and_one_node_makes_one_page`),
+*told nothing*
+(`a_pass_that_was_told_nothing_or_is_of_another_store_makes_pages_as_good`)
+and *given up*
+(`a_layout_without_the_pass_tells_it_the_pages_that_are_given_up`).
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M65 | the pages that a layout made for the pass are not taken into it | all seven |
+| M65 | the pages that are given up are not taken out of the pass | given up |
+| M66 | a page that the pass made in a layout before is not known as one of its pages | beside the groups, the fill, the queue, told nothing |
+| M67 | a new page takes what waits under the pages before it first, and under its own records after | the fill, one pass, the queue |
+| M68 | a page is filled to the whole of what it may hold | the fill |
+| M68 | a page is filled to half | beside the groups, the fill, one pass, the queue |
+| M68 | the record that names a record that comes into its page is not counted as shorter | all but no node: the layout holds its count of the page to the page, in a build that checks |
+| M68 | a page that ends with records waiting under it is not put behind the pages that wait | all but no node |
+| M68 | a page under which nothing waits stays at the front | the queue |
+| M69 | a page that is made is not counted against what the layout was given | beside the groups, the fill, the queue, told nothing, given up |
+| M69 | another pass begins whenever nothing waits | one pass, no node |
+| M70 | the record that names a record the pass took is not written | beside the groups, the fill, the queue, told nothing, given up |
+| M70 | a record that the pass took is not at hand | the fill: its counts of two forests |
+| M70 | what hangs from a record that names a taken one may not leave | the fill: its counts |
+| M71 | the pages that lost records are not put into one another | beside the groups, the fill |
+| M71 | a page goes into another whatever names its records | beside the groups, the fill, the queue, told nothing, given up |
+| M71 | a page goes into another up to the whole of what it may hold | the fill |
+| M71 | the records of a page that went into another are not at hand | the fill: its counts |
+| M71 | one page stays open for the pages after it, not sixteen | the fill: its counts |
+| M72 | a number of the pass that is no spine page of the epoch is a fault | told nothing |
+| M74 | the pages that the pass read are not counted | one pass |
+| M43 | a page that is read is not told which records in memory name its records | all but no node: the layout holds that after every layout, in a build that checks |
