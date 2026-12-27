@@ -4,14 +4,18 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lignin_format::{
-    v2::{rows::Row, spine::ValueKind, Columns, Generation, Identity},
+    v2::{
+        rows::Row,
+        spine::{Link, ValueKind},
+        Columns, Generation, Identity,
+    },
     CommitVersion,
 };
 
 use super::model::Rng;
 use crate::maker::{
     check::{Seen, Walk},
-    forest::{BaseRow, Forest, MerkId},
+    forest::{BaseRow, Forest, MerkId, Shape},
     group::Group,
     lay_out, lay_out_relaying,
     mem::MemStore,
@@ -285,4 +289,71 @@ fn a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended() {
     assert_eq!(made.roots()[1].root, None);
     // The value's page went with it.
     assert_eq!(made.report().value_given_up, 1);
+}
+
+#[test]
+fn a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told() {
+    let kind = ValueKind([0, 0]);
+    let mut bench = Bench::new(2, (40, 6));
+    let forest = &mut bench.forest;
+    let base = forest.base();
+    let counter = forest.counter();
+    // Three nodes of the root Merk, the one in the middle at the root;
+    // it hosts a Merk of one node. The last is given a feature and the
+    // aggregate that a link to it states.
+    let b = forest.put(base, b"b", b"one", kind, true);
+    let a = forest.put(base, b"a", b"two", kind, true);
+    let shape = Shape {
+        feature: &[7, 1, 2, 3],
+        aggregate: &[9; 5],
+    };
+    let c = forest.put_shaped(base, b"c", b"three", kind, true, shape);
+    let merk = forest.host(b, 3);
+    let x = forest.put(merk, b"x", b"four", kind, true);
+    assert_ne!(forest.counter(), counter);
+    assert_eq!(forest.root(base), Some(b));
+    assert_eq!(forest.children(b), [Some(a), Some(c)]);
+    assert_eq!(forest.children(a), [None, None]);
+    assert_eq!(
+        (forest.above(a), forest.above(c), forest.above(b)),
+        (Some(b), Some(b), None)
+    );
+    assert_eq!((forest.hosts(b), forest.hosts(a)), (1, 0));
+    assert_eq!((forest.merk_of(a), forest.merk_of(x)), (base, merk));
+    assert_eq!(
+        (forest.host_of(merk), forest.host_of(base)),
+        (Some(b), None)
+    );
+    assert_eq!(forest.node_of(forest.identity(x)), Some(x));
+    assert_eq!((forest.key(c), forest.place(c)), (&b"c"[..], None));
+    let made = bench.write_back(None);
+    let forest = &bench.forest;
+    assert!(forest.place(c).is_some() && !forest.base_own());
+    // The pages have the record with its feature, and the link to it
+    // with the aggregate; a node that was told nothing has the short
+    // ones.
+    let root = made.roots()[0].root.unwrap();
+    let mut seen = Vec::new();
+    Walk::new(&bench.store)
+        .merk(root, false, &mut |record: &Seen<'_>| {
+            let aggregate = |link: Option<Link<'_>>| link.map(|link| link.aggregate.to_vec());
+            seen.push((
+                record.node.key.to_vec(),
+                record.node.feature.to_vec(),
+                aggregate(record.node.left),
+                aggregate(record.node.right),
+            ));
+        })
+        .unwrap();
+    seen.sort();
+    let short = || Some(vec![0]);
+    assert_eq!(
+        seen,
+        [
+            (b"a".to_vec(), vec![0], None, None),
+            (b"b".to_vec(), vec![0], short(), Some(vec![9; 5])),
+            (b"c".to_vec(), vec![7, 1, 2, 3], None, None),
+            (b"x".to_vec(), vec![0], None, None),
+        ]
+    );
 }
