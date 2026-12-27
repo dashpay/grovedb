@@ -99,6 +99,18 @@ Which subtree is before or after another is the order of their prefixes, which a
 
 **On LigninDB** the records of a column are not one keyspace: the nodes of a Merk are in the Merk's own tree. The store's cursors keep the place a cursor of RocksDB has, and ask the engine what lies beside the subtree when a step is made from no key ([node-store.md](node-store.md#the-cursor)). That question is a read of the subtrees beside, so inside a transaction with open write scopes it can be refused as any read can (`transactions.md` SC3), which RocksDB has no word for; the cursor's `status()` gives the refusal.
 
+**On the writer that keeps nothing** (`lignindb::writer`, [test-engines.md](test-engines.md)) the question is answered by `Txn::beside`. It counts what the column family of RocksDB holds beside the subtree, whoever wrote a record and wherever it stands: in the pages the writer was opened over, in a commit of its session, or among the transaction's own writes. The kinds of record on the line, and how the writer comes to each:
+
+| Kind of record | The writer |
+| --- | --- |
+| A node of a Merk, in the data column | Counted. `Txn::step`: what the layer notes of the Merk, over the pages' cursor. |
+| A flat record, in every column | Counted. `Txn::flat_step`: the layer's flat records over the pages'. In the data column the nodes and the flat records of a subtree are one line, in the order of their keys (`Txn::data_step`). A flat record of the pages that the layer removed is no record, although the pages' cursor still comes to it. |
+| A mark of a flat drop | Counted as one record. The store's cursor passes the keys that stand for records (`StandIns`), and they are counted after the subtrees. |
+| What a drop took out | Not counted, as on RocksDB once the records are deleted: nothing stands under a dropped prefix for the transaction, whatever the pages still hold under it. |
+| What a plain delete of a batch leaves behind on RocksDB: the records under the prefix of a tree that it removed with what the tree held | Not counted. The engine drops that subtree, here as on today's pages, and RocksDB keeps the records: the stated difference of [engine.md](engine.md#a-subtree-leaves-with-its-element), "A plain delete of a batch removes a tree with what it holds". |
+
+`each_kind_of_record_is_counted_beside_a_subtree_on_each_side`, `what_a_drop_takes_out_is_not_counted_beside_a_subtree` and `keys_that_stand_for_records_are_counted_beside_a_subtree` (`lignindb/src/writer/tests/cursors.rs`) hold a kind at a time on each side of a subtree, and `the_count_beside_a_subtree_is_that_of_a_map_of_the_column` holds the count to a map of the column in random histories. `a_cursor_that_leaves_its_subtree_stands_as_on_rocksdb_whatever_lies_beside` (`lignin-testkit/tests/keeps_nothing.rs`) holds the place of a cursor and the rows and the cost of a descending read to RocksDB and to today's engine, and to today's engine alone after a plain delete of a batch.
+
 Of the line itself, these are not reproduced:
 
 - `seek_to_last()` on RocksDB seeks back from the prefix's bound. If another subtree has exactly the bound as its prefix and a record under the empty key, the iterator stands on that record, and the cursor is invalid although its subtree has records. For the prefix of all `0xFF` bytes the bound has wrapped, and the iterator stands on no record of the subtree either. On LigninDB `seek_to_last()` stands on the subtree's last key in both cases, and in a subtree with no record on the last record before its place. Prefixes are Blake3 hashes: two of them are consecutive, and one is all `0xFF` bytes, with probability 2^-256 each, which is the case the RocksDB engine's own `seek_to_last` leaves out.

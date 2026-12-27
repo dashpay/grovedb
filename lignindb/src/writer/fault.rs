@@ -95,6 +95,12 @@ pub(super) enum Fault {
     /// a subtree that only the transaction or a commit of its view
     /// wrote a record under is passed.
     BesideAsksThePagesAlone,
+    /// A step of a cursor from no key counts, in the data column, the
+    /// nodes of the Merks beside its subtree alone, as the cursor of
+    /// the nodes comes to them: a flat record of that column which the
+    /// layer holds is not counted, and one of the pages which the layer
+    /// removed is.
+    BesideCountsNodesAlone,
     /// The committed read of a key shows what the transaction wrote
     /// under it.
     CommittedReadShowsItsWrites,

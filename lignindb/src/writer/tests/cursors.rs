@@ -360,6 +360,382 @@ fn what_lies_beside_a_subtree_is_counted_as_the_transaction_has_it() {
     assert_eq!(beside(&after, X, false, 2), 2);
 }
 
+/// One count beside the subtree under `Y`, which nothing is entered
+/// under: `X` lies before it and `Z` after it.
+fn beside_y(txn: &Txn<'_>, pages: &Pages, back: bool) -> usize {
+    let at = txn.pin();
+    txn.beside(&Asked(pages), &at, Unit::data(Y), back, 9, None)
+        .expect("a count")
+}
+
+/// What the column of RocksDB holds beside a subtree is counted,
+/// whoever wrote it and wherever it stands: one kind of record at a
+/// time, on the side after the subtree and on the side before it. The
+/// kinds: a node of the pages and one that the transaction wrote, a
+/// flat record of the data column that the transaction wrote, one that
+/// a commit of the session wrote, one of the pages, and one of the
+/// pages that the transaction removed, which is no record. The keys
+/// that stand for records have a test of their own
+/// (`keys_that_stand_for_records_are_counted_beside_a_subtree`), and so
+/// has what a drop takes out
+/// (`what_a_drop_takes_out_is_not_counted_beside_a_subtree`).
+///
+/// With the flat records of the data column taken out of the count,
+/// each of them is passed, and the removed one of the pages is counted.
+#[test]
+fn each_kind_of_record_is_counted_beside_a_subtree_on_each_side() {
+    // Each side: the subtree there, and how many nodes the pages have
+    // under it.
+    for (back, there, nodes) in [(false, Z, 0), (true, X, 2)] {
+        let side = match back {
+            false => "after",
+            true => "before",
+        };
+        let put_flat = |key: &'static [u8]| [RecordWrite::put(Column::Data, there, key, b"flat")];
+        let unit = Unit::data(there);
+        let nodes_alone = |txn: &Txn<'_>, pages: &Pages| {
+            plant(Some(Fault::BesideCountsNodesAlone));
+            let counted = beside_y(txn, pages, back);
+            plant(None);
+            counted
+        };
+
+        // A node of the pages.
+        let session = Session::over(3).unwrap();
+        let mut pages = pages();
+        let (record, value) = pages.nodes[&(X, b"g".to_vec())].clone();
+        pages.nodes.insert((there, b"m".to_vec()), (record, value));
+        let txn = session.begin();
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes + 1,
+            "{side}: a node of the pages"
+        );
+
+        // A node that the transaction wrote.
+        let session = Session::over(3).unwrap();
+        let pages = self::pages();
+        let txn = session.begin();
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes,
+            "{side}: the pages alone"
+        );
+        let made = [put(b"n", &[3; 32], ValuePut::Value(b"v"), None)];
+        apply(&txn, &pages, &[], &[merk(there, &made, &[])], &[]).expect("a put");
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes + 1,
+            "{side}: a node it wrote"
+        );
+
+        // A flat record of the data column that the transaction wrote,
+        // and the same once it is committed, for a transaction that
+        // begins then.
+        let session = Session::over(3).unwrap();
+        let pages = self::pages();
+        let txn = session.begin();
+        apply(&txn, &pages, &[], &[], &put_flat(b"r")).expect("a flat record");
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes + 1,
+            "{side}: a flat record it wrote"
+        );
+        assert_eq!(
+            nodes_alone(&txn, &pages),
+            nodes,
+            "{side}: the flat record left out"
+        );
+        assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+        let later = session.begin();
+        assert_eq!(
+            beside_y(&later, &pages, back),
+            nodes + 1,
+            "{side}: a committed flat record"
+        );
+        assert_eq!(
+            nodes_alone(&later, &pages),
+            nodes,
+            "{side}: the committed one left out"
+        );
+
+        // A flat record of the data column in the pages, and the same
+        // once the transaction removed it.
+        let session = Session::over(3).unwrap();
+        let mut pages = self::pages();
+        pages.flat.insert((unit, b"r".to_vec()), b"flat".to_vec());
+        let txn = session.begin();
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes + 1,
+            "{side}: a flat record of the pages"
+        );
+        let removed = [RecordWrite::delete(Column::Data, there, b"r")];
+        apply(&txn, &pages, &[], &[], &removed).expect("a removal");
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes,
+            "{side}: the removed one is no record"
+        );
+        assert_eq!(
+            nodes_alone(&txn, &pages),
+            nodes + 1,
+            "{side}: the removed one counted"
+        );
+
+        // Both kinds under one prefix are counted in the order of their
+        // keys, each once, up to the limit.
+        let session = Session::over(3).unwrap();
+        let mut pages = self::pages();
+        pages.flat.insert((unit, b"a".to_vec()), b"flat".to_vec());
+        let txn = session.begin();
+        let made = [put(b"n", &[3; 32], ValuePut::Value(b"v"), None)];
+        apply(
+            &txn,
+            &pages,
+            &[],
+            &[merk(there, &made, &[])],
+            &put_flat(b"z"),
+        )
+        .expect("two writes");
+        assert_eq!(
+            beside_y(&txn, &pages, back),
+            nodes + 3,
+            "{side}: nodes and flat records"
+        );
+        let at = txn.pin();
+        let two = txn.beside(&Asked(&pages), &at, Unit::data(Y), back, 2, None);
+        assert_eq!(two, Ok(2), "{side}: up to the limit");
+    }
+}
+
+/// What a drop takes out is no record beside a subtree, whatever the
+/// pages hold under the dropped prefix: nodes, and flat records of the
+/// data column. On the side after the subtree and on the side before
+/// it.
+#[test]
+fn what_a_drop_takes_out_is_not_counted_beside_a_subtree() {
+    // After: the subtree under Z, which the pages have entered, with a
+    // node and a flat record of the pages under it.
+    let session = Session::over(3).unwrap();
+    let mut pages = pages();
+    let (record, value) = pages.nodes[&(X, b"g".to_vec())].clone();
+    pages.nodes.insert((Z, b"m".to_vec()), (record, value));
+    let flat = (Unit::data(Z), b"r".to_vec());
+    pages.flat.insert(flat, b"flat".to_vec());
+    let txn = session.begin();
+    assert_eq!(beside_y(&txn, &pages, false), 2);
+    let dropped = [SubtreeWrite::Drop { subtree: Z }];
+    apply(&txn, &pages, &dropped, &[], &[]).expect("a drop");
+    assert_eq!(beside_y(&txn, &pages, false), 0);
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert_eq!(beside_y(&session.begin(), &pages, false), 0);
+
+    // Before: a subtree that the transaction enters under Y and writes
+    // a node and a flat record into, seen from Z, and dropped.
+    let session = Session::over(3).unwrap();
+    let pages = self::pages();
+    let txn = session.begin();
+    let before_z = |txn: &Txn<'_>| {
+        let at = txn.pin();
+        txn.beside(&Asked(&pages), &at, Unit::data(Z), true, 9, None)
+            .expect("a count")
+    };
+    assert_eq!(before_z(&txn), 2);
+    let enter = [SubtreeWrite::Enter {
+        subtree: Y,
+        tree_type: &[0],
+        host: None,
+    }];
+    let under = [put(b"n", &[3; 32], ValuePut::Value(b"v"), None)];
+    let record = [RecordWrite::put(Column::Data, Y, b"r", b"flat")];
+    apply(&txn, &pages, &enter, &[merk(Y, &under, &[])], &record).expect("entered and written");
+    assert_eq!(before_z(&txn), 4);
+    let dropped = [SubtreeWrite::Drop { subtree: Y }];
+    apply(&txn, &pages, &dropped, &[], &[]).expect("a drop");
+    assert_eq!(before_z(&txn), 2);
+}
+
+/// A map of two columns as RocksDB would hold them: for each subtree
+/// the keys of its nodes and of its flat records of the data column,
+/// which are one column there, and the keys of its flat records of the
+/// aux column.
+#[derive(Default)]
+struct Columns {
+    nodes: std::collections::BTreeSet<(Subtree, Vec<u8>)>,
+    flat: std::collections::BTreeSet<(Subtree, Vec<u8>)>,
+    aux: std::collections::BTreeSet<(Subtree, Vec<u8>)>,
+}
+
+impl Columns {
+    /// How many records the column holds in the subtrees on one side of
+    /// `subtree`.
+    fn beside(&self, column: Column, subtree: Subtree, back: bool) -> usize {
+        let that_way = |(of, _): &&(Subtree, Vec<u8>)| match back {
+            false => *of > subtree,
+            true => *of < subtree,
+        };
+        match column {
+            Column::Data => {
+                self.nodes.iter().filter(that_way).count()
+                    + self.flat.iter().filter(that_way).count()
+            }
+            _ => self.aux.iter().filter(that_way).count(),
+        }
+    }
+
+    fn of(&mut self, column: Column) -> &mut std::collections::BTreeSet<(Subtree, Vec<u8>)> {
+        match column {
+            Column::Data => &mut self.flat,
+            _ => &mut self.aux,
+        }
+    }
+
+    fn drop_under(&mut self, subtree: Subtree) {
+        for records in [&mut self.nodes, &mut self.flat, &mut self.aux] {
+            records.retain(|(of, _)| *of != subtree);
+        }
+    }
+}
+
+/// One history of the case `seed`: pages with nodes and flat records
+/// under two subtrees, then nodes and flat records of two columns put
+/// and removed through transactions of one session, a subtree entered,
+/// a subtree dropped, and commits between. After every write, the count
+/// beside each of the three subtrees, on each side, in each of the two
+/// columns and up to three limits is held to the map.
+fn counts_beside_are_the_maps(seed: u64) -> Result<(), String> {
+    const NODES: [&[u8]; 3] = [b"n0", b"n1", b"n2"];
+    const FLAT: [&[u8]; 3] = [b"f0", b"f1", b"f2"];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut below = |count: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % count
+    };
+    let session = Session::over(3).unwrap();
+    let mut pages = pages();
+    let mut map = Columns::default();
+    map.nodes.extend([(X, b"g".to_vec()), (X, b"h".to_vec())]);
+    if below(2) == 0 {
+        let (record, value) = pages.nodes[&(X, b"g".to_vec())].clone();
+        pages.nodes.insert((Z, b"m".to_vec()), (record, value));
+        map.nodes.insert((Z, b"m".to_vec()));
+    }
+    for subtree in [X, Z] {
+        for column in [Column::Data, Column::Aux] {
+            for key in FLAT {
+                if below(3) == 0 {
+                    let unit = Unit::new(column, subtree);
+                    pages.flat.insert((unit, key.to_vec()), b"flat".to_vec());
+                    map.of(column).insert((subtree, key.to_vec()));
+                }
+            }
+        }
+    }
+    let pages = pages;
+    let mut stands = vec![X, Z];
+    let (mut entered, mut dropped) = (false, false);
+    let mut txn = session.begin();
+    for step in 0..14 {
+        let subtree = stands[below(stands.len() as u64) as usize];
+        let column = [Column::Data, Column::Aux][below(2) as usize];
+        let node = NODES[below(3) as usize];
+        let flat = FLAT[below(3) as usize];
+        let did = match below(9) {
+            0 | 1 if !map.nodes.contains(&(subtree, node.to_vec())) => {
+                let made = [put(node, &[3; 32], ValuePut::Value(b"v"), None)];
+                map.nodes.insert((subtree, node.to_vec()));
+                apply(&txn, &pages, &[], &[merk(subtree, &made, &[])], &[]).map(|_| "a node")
+            }
+            2 if map.nodes.contains(&(subtree, node.to_vec())) => {
+                map.nodes.remove(&(subtree, node.to_vec()));
+                apply(&txn, &pages, &[], &[merk(subtree, &[], &[node])], &[])
+                    .map(|_| "a node removed")
+            }
+            3 | 4 => {
+                let record = [RecordWrite::put(column, subtree, flat, b"flat")];
+                map.of(column).insert((subtree, flat.to_vec()));
+                apply(&txn, &pages, &[], &[], &record).map(|_| "a flat record")
+            }
+            5 | 6 if map.of(column).contains(&(subtree, flat.to_vec())) => {
+                let record = [RecordWrite::delete(column, subtree, flat)];
+                map.of(column).remove(&(subtree, flat.to_vec()));
+                apply(&txn, &pages, &[], &[], &record).map(|_| "a flat record removed")
+            }
+            7 if !entered => {
+                entered = true;
+                stands.push(Y);
+                let enter = [SubtreeWrite::Enter {
+                    subtree: Y,
+                    tree_type: &[0],
+                    host: None,
+                }];
+                apply(&txn, &pages, &enter, &[], &[]).map(|_| "a subtree entered")
+            }
+            7 if !dropped && subtree != X => {
+                dropped = true;
+                stands.retain(|of| *of != subtree);
+                map.drop_under(subtree);
+                let drop = [SubtreeWrite::Drop { subtree }];
+                apply(&txn, &pages, &drop, &[], &[]).map(|_| "a subtree dropped")
+            }
+            8 => {
+                let committed = txn.commit();
+                txn = session.begin();
+                committed.map(|_| "a commit")
+            }
+            _ => continue,
+        };
+        let did = did.map_err(|error| format!("case {seed}, step {step}: refused: {error}"))?;
+        let at = txn.pin();
+        for of in [X, Y, Z] {
+            for column in [Column::Data, Column::Aux] {
+                for back in [false, true] {
+                    let there = map.beside(column, of, back);
+                    for limit in [1, 2, 9] {
+                        let unit = Unit::new(column, of);
+                        let counted = txn.beside(&Asked(&pages), &at, unit, back, limit, None);
+                        if counted != Ok(there.min(limit)) {
+                            return Err(format!(
+                                "case {seed}, step {step}, after {did}: beside {unit} (back: \
+                                 {back}, up to {limit}) the transaction counts {counted:?}, where \
+                                 the map has {there}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The count beside a subtree is the count of a map of the column, in
+/// random histories: a kind of record that the count leaves out, or
+/// takes where there is none, fails a case. The plant that takes the
+/// flat records of the data column out of the count fails a share of
+/// the cases.
+#[test]
+fn the_count_beside_a_subtree_is_that_of_a_map_of_the_column() {
+    const CASES: u64 = 400;
+    for seed in 0..CASES {
+        if let Err(differs) = counts_beside_are_the_maps(seed) {
+            panic!("{differs}");
+        }
+    }
+    plant(Some(Fault::BesideCountsNodesAlone));
+    let failing = (0..CASES).filter(|seed| counts_beside_are_the_maps(*seed).is_err());
+    let failing = failing.count() as u64;
+    plant(None);
+    println!("BesideCountsNodesAlone: {failing} of {CASES} cases fail");
+    assert!(
+        failing * 2 > CASES,
+        "the plant fails {failing} of {CASES} cases"
+    );
+}
+
 /// Keys of one unit can stand for records beside a subtree: they are
 /// counted after the records of the subtrees, within their range, and
 /// the subtree of their unit is passed where the unit is of the

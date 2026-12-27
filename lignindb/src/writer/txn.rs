@@ -3260,6 +3260,59 @@ impl<'s> Txn<'s> {
         Ok(found?)
     }
 
+    /// The key that a cursor over the data column of `subtree` comes to
+    /// from `from` on, or with `back` from `from` back, as the
+    /// transaction reads it over the view `at`: the nearest key on that
+    /// side under which the column has a record, which is a node of the
+    /// Merk ([`Self::step`]) or a flat record ([`Self::flat_step`]).
+    /// RocksDB keeps both in one column family, in the order of their
+    /// keys, and so does this step.
+    ///
+    /// The pages keep both under one prefix too, and their cursor of
+    /// the nodes comes to a flat record of theirs, whatever the layer
+    /// did to it since. A key of that cursor under which the layer
+    /// notes no node, and under which it removed a flat record, holds
+    /// no record and is stepped over.
+    pub fn data_step<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, P::Error> {
+        let unit = Unit::data(subtree);
+        let record = self.flat_step(pages, at, unit, from, back)?;
+        let past_the_record = |key: &[u8]| match (&record, back) {
+            (Some(record), false) => key >= record.as_slice(),
+            (Some(record), true) => key <= record.as_slice(),
+            (None, _) => false,
+        };
+        let mut over: Option<Vec<u8>> = None;
+        let node = loop {
+            let on = match &over {
+                Some(key) => Bound::Excluded(key.as_slice()),
+                None => from,
+            };
+            let Some(key) = self.step(pages, at, subtree, on, back)? else {
+                break None;
+            };
+            if past_the_record(&key) {
+                break None;
+            }
+            // Nearer than every flat record that the layer shows: a
+            // node, or a flat record of the pages that the layer
+            // removed.
+            let removed = !self.listed(pages, at, subtree, &key)?
+                && matches!(self.flat_at(pages, at, unit, &key)?, Flat::Held(None));
+            if !removed {
+                break Some(key);
+            }
+            over = Some(key);
+        };
+        Ok(node.or(record))
+    }
+
     /// How many records the column of `unit` holds in the subtrees
     /// after the unit's own in the order of their prefixes, or with
     /// `back` in those before it, as a cursor of the transaction over
@@ -3276,8 +3329,32 @@ impl<'s> Txn<'s> {
     /// [`StandIns::low`] on and below [`StandIns::high`] counts as one
     /// record, after those of the subtrees and up to `limit` with them.
     ///
-    /// In the data column the nodes of the Merks are counted, and no
-    /// flat record of that column.
+    /// **What is counted.** What the column family of RocksDB holds
+    /// beside the subtree, whoever wrote a record and wherever it
+    /// stands: in the pages, in a commit of the session, or among the
+    /// transaction's own writes. The kinds of record, and how each is
+    /// come to:
+    ///
+    /// - a node of a Merk, in the data column: [`Self::step`], which
+    ///   merges what the layer notes of the Merk with the pages'
+    ///   cursor;
+    /// - a flat record, in every column: [`Self::flat_step`], which
+    ///   merges the layer's flat records with the pages'. In the data
+    ///   column the nodes and the flat records of a subtree lie on one
+    ///   line, in the order of their keys ([`Self::data_step`]), and a
+    ///   flat record of the pages that the layer removed is no record;
+    /// - a key that stands for a record (`stand_ins`), which whoever
+    ///   asks passes: the marks of a flat drop, counted after the
+    ///   subtrees;
+    /// - what a drop took out is no record: nothing stands under a
+    ///   dropped prefix for the transaction, whatever the pages still
+    ///   hold under it, and neither step comes to a key there;
+    /// - what a plain delete of a batch leaves behind on RocksDB, the
+    ///   records under the prefix of a tree that it removed with what
+    ///   the tree held: **not counted**. The engine drops that subtree,
+    ///   here as on today's pages, and RocksDB keeps its records: the
+    ///   stated difference of `engine.md` ("A plain delete of a batch
+    ///   removes a tree with what it holds").
     ///
     /// The subtrees it comes to are those the pages have a record
     /// under ([`Pages::neighbour`]), those that the transaction or a
@@ -3352,7 +3429,10 @@ impl<'s> Txn<'s> {
                 Bound::Unbounded => Bound::Unbounded,
             };
             let came = match unit.column {
-                Column::Data => self.step(pages, at, unit.subtree, bound, false)?,
+                Column::Data if planted(Fault::BesideCountsNodesAlone) => {
+                    self.step(pages, at, unit.subtree, bound, false)?
+                }
+                Column::Data => self.data_step(pages, at, unit.subtree, bound, false)?,
                 Column::Aux | Column::Roots | Column::Meta => {
                     self.flat_step(pages, at, unit, bound, false)?
                 }
