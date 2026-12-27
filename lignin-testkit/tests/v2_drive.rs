@@ -300,6 +300,32 @@ impl OverPages for Checked<'_> {
         assert_eq!(scanned.records, forest.len() as u64);
         assert_eq!(scanned.spine.pages, self.held.spine);
         assert_eq!(scanned.own.pages + scanned.shared.pages, self.held.value);
+        // Every value outside its record has one entry, in a page of one
+        // of the two kinds, and the entries take no more than their pages
+        // hold.
+        let merks = || scanned.merks.values();
+        let outside: u64 = merks().map(|merk| merk.outside).sum();
+        let (in_own, in_shared): (u64, u64) = (
+            merks().map(|merk| merk.in_own.count).sum(),
+            merks().map(|merk| merk.in_shared.count).sum(),
+        );
+        assert_eq!(in_own + in_shared, outside);
+        assert!(merks().map(|merk| merk.in_own.bytes).sum::<u64>() <= scanned.own.bytes);
+        assert!(merks().map(|merk| merk.in_shared.bytes).sum::<u64>() <= scanned.shared.bytes);
+        assert_eq!(in_own == 0, scanned.own.bytes == 0);
+        assert_eq!(in_shared == 0, scanned.shared.bytes == 0);
+        let (with_own, with_shared) = scanned.merks_with_values();
+        let with_a_value = merks().filter(|merk| merk.outside > 0).count() as u64;
+        assert!(with_own <= with_a_value && with_shared <= with_a_value);
+        assert!(with_own + with_shared >= with_a_value);
+        // Of the Merks of any size: those with half a page in shared
+        // pages are among those with a value there, and the one with the
+        // most is one of them.
+        let (large, bytes, most) = scanned.large_in_shared(0);
+        assert!(large <= with_shared);
+        assert!(bytes <= scanned.shared.bytes && most[2] <= bytes);
+        assert_eq!(large == 0, most == [0; 4]);
+        assert_eq!(scanned.large_in_shared(u64::MAX), (0, 0, [0; 4]));
         assert!(scanned.spine.percent() > 50.0 && scanned.spine.percent() <= 100.0);
         let measured = ways(forest).unwrap();
         assert_eq!(measured.all.values().sum::<u64>(), forest.len() as u64);

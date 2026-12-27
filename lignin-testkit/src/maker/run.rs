@@ -604,6 +604,23 @@ pub struct MerkValues {
     pub pages: HashSet<PageNumber>,
     /// What the Merk's host says: every value lies in pages of its own.
     pub own: bool,
+    /// The entries of its values that lie in value pages of a Merk's
+    /// own, and those that lie in shared pages, by the kind of the page
+    /// that holds each.
+    pub in_own: Entries,
+    /// See [`Self::in_own`].
+    pub in_shared: Entries,
+}
+
+/// The entries of one Merk in the value pages of one kind.
+#[derive(Debug, Clone, Default)]
+pub struct Entries {
+    /// How many they are.
+    pub count: u64,
+    /// The bytes they take in their pages, each with its slot.
+    pub bytes: u64,
+    /// The pages they lie in.
+    pub pages: HashSet<PageNumber>,
 }
 
 /// What the pages of a store hold, read page by page.
@@ -627,31 +644,38 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// The Merks whose values lie in pages of their own, and those whose
-    /// values lie in shared pages.
+    /// The Merks that have a value in a page of a Merk's own, and those
+    /// that have one in a shared page, by the kind of the pages. A Merk
+    /// with values in both is in both.
     pub fn merks_with_values(&self) -> (u64, u64) {
-        let own = self.merks.values().filter(|merk| merk.own).count() as u64;
-        (own, self.merks.len() as u64 - own)
+        let (mut own, mut shared) = (0, 0);
+        for merk in self.merks.values() {
+            own += u64::from(merk.in_own.count > 0);
+            shared += u64::from(merk.in_shared.count > 0);
+        }
+        (own, shared)
     }
 
-    /// The Merks of more than `nodes` nodes that hold more than a page
-    /// of values in shared pages: how many, the bytes of those values,
-    /// and of the one with the most bytes its nodes, its values, their
-    /// bytes and the value pages they lie in.
+    /// The Merks of more than `nodes` nodes whose entries in shared
+    /// pages take half the room of a page of a Merk's own or more, which
+    /// is what gives a Merk that is read whole pages of its own: how
+    /// many, the bytes of those entries, and of the one with the most
+    /// its nodes, its entries in shared pages, their bytes and the
+    /// shared pages they lie in.
     pub fn large_in_shared(&self, nodes: u64) -> (u64, u64, [u64; 4]) {
-        let large = |merk: &&MerkValues| {
-            !merk.own && merk.nodes > nodes && merk.bytes > value::SHARED_ROOM as u64
-        };
+        let half = value::OWN_ROOM as u64 / 2;
+        let large = |merk: &&MerkValues| merk.nodes > nodes && merk.in_shared.bytes >= half;
         let (mut count, mut bytes, mut worst) = (0, 0, [0; 4]);
         for merk in self.merks.values().filter(large) {
+            let shared = &merk.in_shared;
             count += 1;
-            bytes += merk.bytes;
-            if merk.bytes > worst[2] {
+            bytes += shared.bytes;
+            if shared.bytes > worst[2] {
                 worst = [
                     merk.nodes,
-                    merk.outside,
-                    merk.bytes,
-                    merk.pages.len() as u64,
+                    shared.count,
+                    shared.bytes,
+                    shared.pages.len() as u64,
                 ];
             }
         }
@@ -712,7 +736,21 @@ pub fn scan<P: Pages>(pages: &P, forest: &Forest, base_own: bool) -> Result<Scan
                 let mut bytes = 0;
                 for entry in page.entries() {
                     let entry = entry.map_err(format(number))?;
-                    bytes += 2 + entry.encoded_len().map_err(fault(number))?;
+                    let len = 2 + entry.encoded_len().map_err(fault(number))?;
+                    bytes += len;
+                    // The entry of a node that the forest does not hold
+                    // is of no Merk here.
+                    let Some(held) = forest.node_of(entry.identity) else {
+                        continue;
+                    };
+                    let values = scan.merks.entry(forest.merk_of(held)).or_default();
+                    let kind = match page.is_own() {
+                        true => &mut values.in_own,
+                        false => &mut values.in_shared,
+                    };
+                    kind.count += 1;
+                    kind.bytes += len as u64;
+                    kind.pages.insert(number);
                 }
                 match page.is_own() {
                     true => scan.own.take(bytes, value::OWN_ROOM),

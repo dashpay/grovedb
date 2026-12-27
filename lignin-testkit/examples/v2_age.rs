@@ -460,14 +460,16 @@ fn line<T: Target>(name: &str, run: &mut Run<T>, options: &Options) {
         run.pass.waiting(),
         run.pass.held(),
     );
-    // The Merks of more than 64 nodes whose values lie in shared pages
-    // and are more than a page.
+    // The Merks of more than 64 nodes whose entries in shared pages are
+    // half a page or more, by the kind of the pages.
     let (count, bytes, worst) = scanned.large_in_shared(64);
-    let values: u64 = scanned.merks.values().map(|merk| merk.bytes).sum();
+    let values: u64 = (scanned.merks.values())
+        .map(|merk| merk.in_shared.bytes)
+        .sum();
     println!(
-        "{name} merks of more than 64 nodes with more than a page of values in shared pages: \
-         merks={count} bytes={bytes} of {values} bytes of values outside records | the one with \
-         the most: nodes={} values={} bytes={} in value_pages={} (pages of its own would be {})",
+        "{name} merks of more than 64 nodes with half a page or more of values in shared pages: \
+         merks={count} bytes={bytes} of {values} bytes of entries in shared pages | the one with \
+         the most: nodes={} values={} bytes={} in shared_pages={} (pages of its own would be {})",
         worst[0],
         worst[1],
         worst[2],
