@@ -13,9 +13,9 @@ use crate::maker::{
     check::{Seen, Walk},
     forest::{BaseRow, Forest, MerkId},
     group::Group,
-    lay_out,
+    lay_out, lay_out_relaying,
     mem::MemStore,
-    Made,
+    Made, Pass,
 };
 
 const BASE: u64 = 1 << 39;
@@ -35,32 +35,20 @@ fn base_row() -> BaseRow {
 
 /// The nodes of the model: under the key of the node that hosts their
 /// Merk, or under no key for the root Merk, each key with its value.
-type Model = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
-
-/// Makes the forest's group over the store, carries it out, and gives
-/// the forest what was made.
-fn write_back(store: &mut MemStore, forest: &mut Forest, covers: u64) -> Made {
-    let made = {
-        let group = forest.group(CommitVersion::new(covers).unwrap());
-        let layout = lay_out(store, store.flat_root(), &group)
-            .unwrap_or_else(|error| panic!("group {covers} of {} entries: {error}", group.len()));
-        layout.write(store).unwrap().name_top(store).unwrap()
-    };
-    store.carry_out(made.back()).unwrap();
-    forest.taken(&made);
-    made
-}
+pub(super) type Model = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
 
 /// What the pages hold, as a model: every record under the key of the
-/// node that hosts its Merk, with its value.
-fn read(store: &MemStore, made: &Made) -> Model {
+/// node that hosts its Merk, with its value; and of every record how
+/// many pages the way to it passes.
+pub(super) fn read(store: &MemStore, made: &Made) -> (Model, Vec<Way>) {
     let mut model = Model::new();
     let base = made.roots()[0];
     let Some(root) = base.root else {
-        return model;
+        return (model, Vec::new());
     };
     let mut keys: HashMap<Identity, Vec<u8>> = HashMap::new();
     let mut seen: Vec<(Option<Identity>, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut ways = Vec::new();
     let mut walk = Walk::new(store);
     walk.merk(root, base.own_value_pages, &mut |record: &Seen<'_>| {
         keys.insert(record.node.identity, record.node.key.to_vec());
@@ -69,6 +57,10 @@ fn read(store: &MemStore, made: &Made) -> Model {
             record.node.key.to_vec(),
             record.value.to_vec(),
         ));
+        ways.push(Way {
+            page: record.place.page(),
+            pages: record.pages,
+        });
     })
     .expect("the pages are ones a reader may rely on");
     assert_eq!(walk.unnamed_values(), 0);
@@ -76,101 +68,221 @@ fn read(store: &MemStore, made: &Made) -> Model {
         let under = host.map_or(Vec::new(), |host| keys[&host].clone());
         assert!(model.entry(under).or_default().insert(key, value).is_none());
     }
-    model
+    (model, ways)
+}
+
+/// The page of a record, and how many pages the way to it passes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Way {
+    pub page: lignin_format::v2::PageNumber,
+    pub pages: u32,
+}
+
+/// A forest with a model of what it holds and a store of its pages,
+/// which random changes go to.
+pub(super) struct Bench {
+    pub store: MemStore,
+    pub forest: Forest,
+    pub rng: Rng,
+    /// The groups that were written back.
+    pub groups: u64,
+    model: Model,
+    /// The Merk that each host hosts, by the host's key.
+    hosts: BTreeMap<Vec<u8>, MerkId>,
+    /// A key is of two bytes, each below one of these.
+    spread: (u64, u64),
+}
+
+impl Bench {
+    pub fn new(seed: u64, spread: (u64, u64)) -> Self {
+        Self {
+            store: MemStore::new(),
+            forest: Forest::new(Generation::new(BASE).unwrap(), base_row()),
+            rng: Rng::new(seed),
+            groups: 0,
+            model: Model::new(),
+            hosts: BTreeMap::new(),
+            spread,
+        }
+    }
+
+    fn key(&mut self) -> Vec<u8> {
+        let (high, low) = self.spread;
+        vec![b'k', self.rng.below(high) as u8, self.rng.below(low) as u8]
+    }
+
+    fn value(&mut self) -> Vec<u8> {
+        let len = match self.rng.below(4) {
+            0 => 150 + self.rng.below(700),
+            _ => 1 + self.rng.below(100),
+        };
+        self.rng.bytes(len as usize)
+    }
+
+    /// One change of the forest and the model: a node comes, gets
+    /// another value or goes, in the root Merk or in a Merk that a node
+    /// of it hosts; or a node of the root Merk gets a Merk to host.
+    pub fn change(&mut self) {
+        let kind = ValueKind([0, 0]);
+        let under = match self.rng.below(3) {
+            0 if !self.hosts.is_empty() => {
+                let at = self.rng.below(self.hosts.len() as u64) as usize;
+                self.hosts.keys().nth(at).cloned()
+            }
+            _ => None,
+        };
+        let merk = match &under {
+            Some(host) => self.hosts[host],
+            None => self.forest.base(),
+        };
+        let held = (self.model.entry(under.clone().unwrap_or_default())).or_default();
+        match self.rng.below(10) {
+            // A node goes, and with a host what it hosts.
+            0..=2 => {
+                let at = self.rng.below(held.len() as u64) as usize;
+                let Some(gone) = held.keys().nth(at).cloned() else {
+                    return;
+                };
+                assert!(self.forest.remove(merk, &gone));
+                held.remove(&gone);
+                if under.is_none() && self.hosts.remove(&gone).is_some() {
+                    self.model.remove(&gone);
+                }
+            }
+            // A node of the root Merk gets a Merk to host.
+            3 if under.is_none() => {
+                let host = [&b"h"[..], &self.key()].concat();
+                if self.hosts.contains_key(&host) {
+                    return;
+                }
+                let bytes = self.value();
+                let node = self.forest.put(merk, &host, &bytes, kind, true);
+                (self.model.entry(Vec::new()).or_default()).insert(host.clone(), bytes);
+                self.hosts.insert(host, self.forest.host(node, 3));
+            }
+            // A node comes, or one that is there gets another value.
+            _ => {
+                let key = self.key();
+                let bytes = self.value();
+                self.forest.put(merk, &key, &bytes, kind, true);
+                (self.model.entry(under.unwrap_or_default()).or_default()).insert(key, bytes);
+            }
+        }
+    }
+
+    /// A node of the root Merk goes, and with a host what it hosts.
+    pub fn take_away(&mut self) {
+        let held = self.model.entry(Vec::new()).or_default();
+        let at = self.rng.below(held.len() as u64) as usize;
+        let Some(gone) = held.keys().nth(at).cloned() else {
+            return;
+        };
+        assert!(self.forest.remove(self.forest.base(), &gone));
+        held.remove(&gone);
+        if self.hosts.remove(&gone).is_some() {
+            self.model.remove(&gone);
+        }
+    }
+
+    /// Makes the forest's group over the store, with the next `count`
+    /// pages of a pass where one is given, carries it out, and gives the
+    /// forest and the pass what was made.
+    pub fn write_back(&mut self, pass: Option<(&mut Pass, u32)>) -> Made {
+        assert!(self.forest.is_balanced());
+        self.groups += 1;
+        let covers = CommitVersion::new(self.groups).unwrap();
+        let made = {
+            let group = self.forest.group(covers);
+            let store = &self.store;
+            let layout = match &pass {
+                None => lay_out(store, store.flat_root(), &group),
+                Some((pass, count)) => {
+                    lay_out_relaying(store, store.flat_root(), &group, pass, *count)
+                }
+            };
+            let layout = layout.unwrap_or_else(|error| {
+                panic!("group {covers:?} of {} entries: {error}", group.len())
+            });
+            let written = layout.write(&mut self.store).unwrap();
+            written.name_top(&self.store).unwrap()
+        };
+        self.store.carry_out(made.back()).unwrap();
+        self.forest.taken(&made);
+        if let Some((pass, _)) = pass {
+            pass.taken(&made);
+        }
+        made
+    }
+
+    /// Holds the pages to the model, and a forest that is read from
+    /// them to the forest: the same nodes, links, places and Merks. It
+    /// gives the ways to the records.
+    pub fn holds(&mut self, made: &Made, what: &str) -> Vec<Way> {
+        self.model
+            .retain(|under, within| !within.is_empty() || under.is_empty());
+        let (mut held, ways) = read(&self.store, made);
+        held.entry(Vec::new()).or_default();
+        self.model.entry(Vec::new()).or_default();
+        assert_eq!(held, self.model, "{what}");
+        let base = made.roots()[0];
+        let covers = CommitVersion::new(self.groups).unwrap();
+        let again = Forest::from_pages(
+            &self.store,
+            base.root,
+            base.own_value_pages,
+            Generation::new(BASE).unwrap(),
+            base_row(),
+            self.forest.group(covers).counter(),
+        )
+        .unwrap();
+        let (one, other) = (again.shape(), self.forest.shape());
+        let differs = one.iter().zip(&other).find(|(one, other)| one != other);
+        assert_eq!(differs, None, "{what}");
+        assert_eq!(one.len(), other.len());
+        assert_eq!(again.len(), self.forest.len());
+        ways
+    }
 }
 
 #[test]
 fn what_a_forest_holds_is_what_the_pages_hold_after_every_group() {
-    let kind = ValueKind([0, 0]);
     for seed in 0..6u64 {
-        let mut rng = Rng::new(seed + 40);
-        let mut store = MemStore::new();
-        let mut forest = Forest::new(Generation::new(BASE).unwrap(), base_row());
-        let mut model = Model::new();
-        // The Merk that each host hosts, by the host's key.
-        let mut hosts: BTreeMap<Vec<u8>, MerkId> = BTreeMap::new();
-        let key = |rng: &mut Rng| vec![b'k', rng.below(40) as u8, rng.below(6) as u8];
-        let value = |rng: &mut Rng| {
-            let len = match rng.below(4) {
-                0 => 150 + rng.below(700),
-                _ => 1 + rng.below(100),
-            };
-            rng.bytes(len as usize)
-        };
+        let mut bench = Bench::new(seed + 40, (40, 6));
         for group in 1..=30u64 {
-            for _ in 0..1 + rng.below(40) {
-                // Where: the root Merk, or a Merk that a node of it hosts.
-                let under = match rng.below(3) {
-                    0 if !hosts.is_empty() => {
-                        let at = rng.below(hosts.len() as u64) as usize;
-                        hosts.keys().nth(at).cloned()
-                    }
-                    _ => None,
-                };
-                let merk = match &under {
-                    Some(host) => hosts[host],
-                    None => forest.base(),
-                };
-                let within = model.entry(under.clone().unwrap_or_default()).or_default();
-                match rng.below(10) {
-                    // A node goes, and with a host what it hosts.
-                    0..=2 => {
-                        let Some(gone) = within.keys().nth(rng.below(within.len() as u64) as usize)
-                        else {
-                            continue;
-                        };
-                        let gone = gone.clone();
-                        assert!(forest.remove(merk, &gone));
-                        within.remove(&gone);
-                        if under.is_none() && hosts.remove(&gone).is_some() {
-                            model.remove(&gone);
-                        }
-                    }
-                    // A node of the root Merk gets a Merk to host.
-                    3 if under.is_none() => {
-                        let host = [&b"h"[..], &key(&mut rng)].concat();
-                        if hosts.contains_key(&host) {
-                            continue;
-                        }
-                        let bytes = value(&mut rng);
-                        let node = forest.put(merk, &host, &bytes, kind, true);
-                        within.insert(host.clone(), bytes);
-                        hosts.insert(host, forest.host(node, 3));
-                    }
-                    // A node comes, or one that is there gets another value.
-                    _ => {
-                        let key = key(&mut rng);
-                        let bytes = value(&mut rng);
-                        forest.put(merk, &key, &bytes, kind, true);
-                        within.insert(key, bytes);
-                    }
-                }
+            for _ in 0..1 + bench.rng.below(40) {
+                bench.change();
             }
-            assert!(forest.is_balanced());
-            let made = write_back(&mut store, &mut forest, group);
-            // The pages hold the model, and a forest read from them is
-            // the forest: the same nodes, links, places and Merks.
-            model.retain(|under, within| !within.is_empty() || under.is_empty());
-            let mut held = read(&store, &made);
-            held.entry(Vec::new()).or_default();
-            model.entry(Vec::new()).or_default();
-            assert_eq!(held, model, "seed {seed}, group {group}");
-            let base = made.roots()[0];
-            let again = Forest::from_pages(
-                &store,
-                base.root,
-                base.own_value_pages,
-                Generation::new(BASE).unwrap(),
-                base_row(),
-                forest.group(CommitVersion::new(group).unwrap()).counter(),
-            )
-            .unwrap();
-            let (one, other) = (again.shape(), forest.shape());
-            let differs = one.iter().zip(&other).find(|(one, other)| one != other);
-            assert_eq!(differs, None, "seed {seed}, group {group}");
-            assert_eq!(one.len(), other.len());
-            assert_eq!(again.len(), forest.len());
+            let made = bench.write_back(None);
+            bench.holds(&made, &format!("seed {seed}, group {group}"));
         }
-        assert!(forest.len() > 20, "{}", forest.len());
+        assert!(bench.forest.len() > 20, "{}", bench.forest.len());
     }
+}
+
+#[test]
+fn a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended() {
+    let kind = ValueKind([0, 0]);
+    let mut bench = Bench::new(1, (40, 6));
+    let base = bench.forest.base();
+    // A host with a Merk of one node, whose value lies outside its
+    // record, and a node beside the host.
+    let host = bench.forest.put(base, b"host", b"a tree", kind, true);
+    let merk = bench.forest.host(host, 3);
+    bench.forest.put(merk, b"within", &[7; 300], kind, true);
+    bench.forest.put(base, b"beside", b"stays", kind, true);
+    let made = bench.write_back(None);
+    let (held, _) = read(&bench.store, &made);
+    assert_eq!(held[&b"host"[..]][&b"within"[..]], vec![7; 300]);
+    // The node goes, and then the host: the group removes a node of a
+    // Merk that no record names any more, and names the Merk as ended.
+    assert!(bench.forest.remove(merk, b"within"));
+    assert!(bench.forest.remove(base, b"host"));
+    let made = bench.write_back(None);
+    let (held, _) = read(&bench.store, &made);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[&b""[..]].keys().collect::<Vec<_>>(), [b"beside"]);
+    assert_eq!(made.roots().len(), 2);
+    assert_eq!(made.roots()[1].root, None);
+    // The value's page went with it.
+    assert_eq!(made.report().value_given_up, 1);
 }

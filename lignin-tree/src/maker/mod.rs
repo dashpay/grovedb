@@ -10,6 +10,9 @@
 //! - [`lay_out`] makes of the pages of an epoch and the changes of a
 //!   group of commits ([`group::Group`]) the pages of the next epoch:
 //!   each page that changes, once.
+//! - [`lay_out_relaying`] does the same and goes on with a relayout: a
+//!   [`Pass`] from the top of the spine that puts the records into new
+//!   pages level by level, a number of pages with each group.
 //! - [`check`] walks the pages of one state of the table and holds them
 //!   to what a reader relies on, and names the pages of the top of the
 //!   spine.
@@ -39,5 +42,5 @@ pub use bulk::{
 };
 pub use error::{GroupFault, MakeError, ShapeError};
 pub use flat::{FlatBulk, FlatCounts};
-pub use make::{lay_out, Layout, Made, MakeReport, RootMade, Written};
+pub use make::{lay_out, lay_out_relaying, Layout, Made, MakeReport, Pass, RootMade, Written};
 pub use values::ValueCounts;
