@@ -75,7 +75,7 @@ use std::collections::VecDeque;
 use lignin_format::v2::{Error as FormatError, PageNumber, Slot};
 use lignin_store::v2::Pages;
 
-use super::{fast::Set as HashSet, Layout, Made, Pg, To, CAP, NEAR, SLOT_ENTRY};
+use super::{fast::Set as HashSet, Layout, Made, Pg, To, CAP, NAMES, NEAR, SLOT_ENTRY};
 use crate::maker::{
     error::{GroupFault, MakeError},
     group::RootKind,
@@ -224,9 +224,10 @@ struct Scan {
 }
 
 impl Layout {
-    /// Whether the record that `to` names lies in a page of the pass.
-    fn of_pass(&self, to: To, pass: &Pass, doing: &Doing) -> bool {
-        let number = match (self.rec_of(to), to) {
+    /// Whether the record that `to` names, which is the record `found`
+    /// where it is in memory, lies in a page of the pass.
+    fn of_pass(&self, found: Option<usize>, to: To, pass: &Pass, doing: &Doing) -> bool {
+        let number = match (found, to) {
             (Some(index), _) => {
                 let held = &self.pages[self.recs[index].page];
                 if held.relaid {
@@ -246,8 +247,12 @@ impl Layout {
     fn waits_under(&self, scan: &mut Scan, pass: &Pass, doing: &Doing) -> Option<(To, usize)> {
         let held = &self.pages[scan.page].recs;
         while let Some(&above) = held.get(scan.from) {
-            let waits = (self.recs[above].names()).find(|&to| !self.of_pass(to, pass, doing));
-            if let Some(to) = waits {
+            let waits = (0..NAMES)
+                .filter_map(|position| Some((position, self.recs[above].names[position]?)))
+                .find(|&(position, to)| {
+                    !self.of_pass(self.below(above, position), to, pass, doing)
+                });
+            if let Some((_, to)) = waits {
                 return Some((to, above));
             }
             scan.from += 1;

@@ -41,7 +41,7 @@
 //! when such pages share out what they hold, and when a Merk gets pages
 //! of its own.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
 
 use lignin_format::v2::{
     flat,
@@ -71,7 +71,7 @@ mod rows;
 
 pub use relay::Pass;
 
-use fast::{Map as HashMap, Set as HashSet};
+use fast::{Lowest, Map as HashMap, Set as HashSet};
 
 use outside::{Mrk, Next, Vop, Vp};
 use rows::{Fe, Fk, Fp, Fref};
@@ -380,6 +380,9 @@ struct Rec {
     /// The nodes it names: its two children, and behind them the root of
     /// each Merk it hosts.
     names: [Option<To>; NAMES],
+    /// The record in memory that each of them stands for, once it was
+    /// looked up and found.
+    found: [Cell<u32>; NAMES],
     /// Its parts among those that the layout holds, once it is taken
     /// apart.
     parts: u32,
@@ -412,10 +415,10 @@ struct Rec {
     alone: usize,
 }
 
-impl Rec {
-    fn names(&self) -> impl Iterator<Item = To> + '_ {
-        self.names.iter().flatten().copied()
-    }
+/// What a record says of the records that its names stand for before
+/// any of them is looked up.
+fn not_found() -> [Cell<u32>; NAMES] {
+    [const { Cell::new(NO_REC) }; NAMES]
 }
 
 /// One page in memory.
@@ -649,8 +652,8 @@ pub struct Layout {
     /// into or whose record was stated, until it is found to hold no
     /// more than it may. And the pages that lost a record, until they
     /// are looked at. Each is looked at lowest first.
-    suspect: BTreeSet<usize>,
-    sparse: BTreeSet<usize>,
+    suspect: Lowest,
+    sparse: Lowest,
     /// The roots of the group, as it named them.
     roots: Vec<Rooted>,
     /// The flat pages in memory, those that were read by their number,
@@ -749,6 +752,26 @@ impl Layout {
         })
     }
 
+    /// The record in memory that the record `index` names at `position`
+    /// among its names. A record that was found once is not looked up
+    /// again: the record of a place and that of a new node stay the same
+    /// for as long as the layout lives.
+    fn below(&self, index: usize, position: usize) -> Option<usize> {
+        let rec = &self.recs[index];
+        let known = rec.found[position].get();
+        if known != NO_REC {
+            return Some(known as usize);
+        }
+        let found = self.rec_of(rec.names[position]?)?;
+        rec.found[position].set(found as u32);
+        Some(found)
+    }
+
+    /// The records in memory that the record `index` names.
+    fn belows(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..NAMES).filter_map(move |position| self.below(index, position))
+    }
+
     fn rec_of(&self, to: To) -> Option<usize> {
         match to {
             To::Page(place) => {
@@ -777,6 +800,7 @@ impl Layout {
             home: Some(home),
             slots_at: self.by_slot.len(),
             slots: page.slots(),
+            recs: Vec::with_capacity(page.slots()),
             ..Pg::default()
         };
         self.by_slot.resize(held.slots_at + held.slots, NO_REC);
@@ -805,6 +829,7 @@ impl Layout {
             let rec = Rec {
                 identity: record.identity()?,
                 names,
+                found: not_found(),
                 parts: NO_PARTS,
                 was: Some(place),
                 home,
@@ -866,18 +891,18 @@ impl Layout {
     /// told so: what a pass over all of them would say.
     fn named_right(&self) -> bool {
         self.recs.iter().enumerate().all(|(index, rec)| {
-            rec.gone
-                || (rec.names())
-                    .filter_map(|to| self.rec_of(to))
-                    .all(|below| self.recs[below].above == Some(index))
+            rec.gone || (self.belows(index)).all(|below| self.recs[below].above == Some(index))
         })
     }
 
     /// Says of the records that the record `index` names that it names
     /// them: of those in memory, and of the others when they are read.
     fn name(&mut self, index: usize) {
-        for to in self.recs[index].names.into_iter().flatten() {
-            match (self.rec_of(to), to) {
+        for position in 0..NAMES {
+            let Some(to) = self.recs[index].names[position] else {
+                continue;
+            };
+            match (self.below(index, position), to) {
                 (Some(below), _) => self.recs[below].above = Some(index),
                 (None, To::Page(place)) => {
                     self.dangling.insert(place, index);
@@ -915,12 +940,8 @@ impl Layout {
     /// The bytes the record takes in the page it lies in, with its slot.
     fn size(&self, index: usize) -> usize {
         let rec = &self.recs[index];
-        let near = (rec.names())
-            .filter(|&to| {
-                self.rec_of(to).is_some_and(|other| {
-                    !self.recs[other].gone && self.recs[other].page == rec.page
-                })
-            })
+        let near = (self.belows(index))
+            .filter(|&other| !self.recs[other].gone && self.recs[other].page == rec.page)
             .count();
         rec.alone + SLOT_ENTRY - NEAR * near
     }
@@ -981,8 +1002,8 @@ impl Layout {
     fn in_page(&self, top: usize, page: usize, members: &mut Vec<usize>) -> usize {
         members.push(top);
         let mut bytes = self.size(top);
-        for to in self.recs[top].names.into_iter().flatten() {
-            if let Some(below) = self.rec_of(to) {
+        for position in 0..NAMES {
+            if let Some(below) = self.below(top, position) {
                 let other = &self.recs[below];
                 if !other.gone && other.page == page && !members.contains(&below) {
                     bytes += self.in_page(below, page, members);
@@ -1025,8 +1046,11 @@ impl Layout {
     fn near(&self, top: usize, members: &[usize]) -> Vec<Result<usize, PageNumber>> {
         let own = self.recs[top].page;
         let mut near: Vec<Result<usize, PageNumber>> = Vec::new();
-        let add = |to: To, near: &mut Vec<Result<usize, PageNumber>>| {
-            let page = match (self.rec_of(to), to) {
+        let add = |rec: usize, position: usize, near: &mut Vec<Result<usize, PageNumber>>| {
+            let Some(to) = self.recs[rec].names[position] else {
+                return;
+            };
+            let page = match (self.below(rec, position), to) {
                 (Some(other), _) if !self.recs[other].gone => Ok(self.recs[other].page),
                 (_, To::Page(place)) => Err(place.page()),
                 _ => return,
@@ -1040,8 +1064,8 @@ impl Layout {
             }
         };
         for &member in members {
-            for to in self.recs[member].names() {
-                add(to, &mut near);
+            for position in 0..NAMES {
+                add(member, position, &mut near);
             }
         }
         if let Some(above) = self.recs[top].above.filter(|&above| !self.recs[above].gone) {
@@ -1050,8 +1074,8 @@ impl Layout {
                 near.push(Ok(upper));
             }
             for &beside in &self.pages[upper].recs {
-                for to in self.recs[beside].names() {
-                    add(to, &mut near);
+                for position in 0..NAMES {
+                    add(beside, position, &mut near);
                 }
             }
         }
@@ -1201,13 +1225,13 @@ impl Layout {
             // The lowest page that holds too much: a page that no record
             // came into and whose records are as they were holds no
             // more than it did.
-            while let Some(&page) = self.suspect.first() {
+            while let Some(page) = self.suspect.first() {
                 if self.over(page) {
                     break;
                 }
-                self.suspect.remove(&page);
+                self.suspect.remove(page);
             }
-            if let Some(&page) = self.suspect.first() {
+            if let Some(page) = self.suspect.first() {
                 self.split(pages, page)?;
                 continue;
             }
@@ -1286,17 +1310,19 @@ fn lay_out_with<P: Pages, G: Group>(
     relay: Option<(&Pass, u32)>,
 ) -> Result<Layout, MakeError> {
     let mut layout = Layout {
-        recs: Vec::new(),
-        pages: Vec::new(),
-        images: Vec::new(),
+        // Room for what a layout of a few pages holds, so that it does
+        // not grow step by step.
+        recs: Vec::with_capacity(256),
+        pages: Vec::with_capacity(32),
+        images: Vec::with_capacity(32),
         parts: Vec::new(),
-        by_slot: Vec::new(),
+        by_slot: Vec::with_capacity(1024),
         fresh: HashMap::default(),
         naming: false,
         dangling: HashMap::default(),
         by_number: HashMap::default(),
-        suspect: BTreeSet::new(),
-        sparse: BTreeSet::new(),
+        suspect: Lowest::default(),
+        sparse: Lowest::default(),
         roots: Vec::new(),
         merks: Vec::new(),
         by_generation: HashMap::default(),
@@ -1316,11 +1342,16 @@ fn lay_out_with<P: Pages, G: Group>(
     // entry that states hashes alone.
     let mut at_place: HashMap<NodePlace, Identity> = HashMap::default();
     let mut last: Option<Identity> = None;
+    // Whether the group removes a node: only then is it asked in which
+    // Merk the epoch below named a node, and whether a record that stays
+    // names one that is gone.
+    let mut removes = false;
     for entry in group.entries() {
         if last.is_some_and(|last| last >= entry.identity) {
             return Err(GroupFault::Order.into());
         }
         last = Some(entry.identity);
+        removes |= matches!(entry.change, Change::Removed);
         if let Some(place) = entry.at {
             at_place.insert(place, entry.identity);
         }
@@ -1438,7 +1469,7 @@ fn lay_out_with<P: Pages, G: Group>(
             return Err(GroupFault::ReachedTwice { identity }.into());
         }
         let found = layout.find(pages, named)?;
-        if let (Change::Record(_), Some(index)) = (entry.change, found) {
+        if removes && let (Change::Record(_), Some(index)) = (entry.change, found) {
             let parts = layout.apart(index)?;
             names_in(&layout.parts[parts], entry.generation, &mut was_in);
         }
@@ -1584,11 +1615,11 @@ fn lay_out_with<P: Pages, G: Group>(
             return Err(GroupFault::Generation { identity }.into());
         }
     }
-    // No record that stays names one that is gone.
-    let gone = (layout.recs.iter())
-        .filter(|rec| !rec.gone)
-        .flat_map(|rec| rec.names())
-        .filter_map(|to| layout.rec_of(to))
+    // No record that stays names one that is gone: a record is gone
+    // only where the group removed its node.
+    let gone = (0..layout.recs.len())
+        .filter(|&index| removes && !layout.recs[index].gone)
+        .flat_map(|index| layout.belows(index))
         .find(|&below| layout.recs[below].gone);
     if let Some(below) = gone {
         let identity = layout.recs[below].identity;
@@ -1783,6 +1814,7 @@ impl Layout {
                 self.recs.push(Rec {
                     identity,
                     names,
+                    found: not_found(),
                     parts: at as u32,
                     was: None,
                     home: NO_IMAGE,
@@ -1804,6 +1836,7 @@ impl Layout {
         let alone = self.parts[at].alone(identity, self.image_of(&self.recs[index]))?;
         let rec = &mut self.recs[index];
         rec.names = names;
+        rec.found = not_found();
         rec.kept = false;
         rec.alone = alone;
         // A value that stays under a record of another length: its entry
@@ -1993,8 +2026,11 @@ impl Layout {
                         let mut as_read = rec.kept
                             && Some(rec.home) == home
                             && rec.was == Some(NodePlace::new(number, slot));
-                        for to in rec.names() {
-                            as_read &= To::Page(self.place_of(to)?) == to;
+                        for position in 0..NAMES {
+                            if let Some(to) = rec.names[position] {
+                                let found = self.below(index, position);
+                                as_read &= To::Page(self.place_found(found, to)?) == to;
+                            }
                         }
                         if !as_read || cfg!(debug_assertions) {
                             self.apart(index)?;
@@ -2277,7 +2313,13 @@ impl Layout {
 
     /// The place, after the write-back, of the record that `to` names.
     fn place_of(&self, to: To) -> Result<NodePlace, MakeError> {
-        match (self.rec_of(to), to) {
+        self.place_found(self.rec_of(to), to)
+    }
+
+    /// The place, after the write-back, of the record that `to` names,
+    /// which is the record `found` where it is in memory.
+    fn place_found(&self, found: Option<usize>, to: To) -> Result<NodePlace, MakeError> {
+        match (found, to) {
             (Some(index), _) if self.recs[index].gone => {
                 Err(MakeError::Broken("a record names one that is gone"))
             }

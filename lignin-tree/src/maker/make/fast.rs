@@ -1,4 +1,4 @@
-//! The hash of a layout's tables.
+//! The hash of a layout's tables, and its sets of pages.
 //!
 //! The keys of those tables are numbers that the store and the engine
 //! give out one after the other: page numbers, places, identities and
@@ -77,11 +77,80 @@ pub(super) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
 /// A set of a layout.
 pub(super) type Set<K> = HashSet<K, BuildHasherDefault<Mix>>;
 
+/// Some of the pages of a layout, by their index there, of which the
+/// lowest is asked for: a bit for each page. A layout holds tens of
+/// pages, so that the lowest is found in a word or two.
+#[derive(Debug, Default)]
+pub(super) struct Lowest(Vec<u64>);
+
+impl Lowest {
+    pub(super) fn insert(&mut self, page: usize) {
+        let word = page / 64;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (page % 64);
+    }
+
+    pub(super) fn remove(&mut self, page: usize) {
+        if let Some(word) = self.0.get_mut(page / 64) {
+            *word &= !(1 << (page % 64));
+        }
+    }
+
+    /// The lowest page of the set.
+    pub(super) fn first(&self) -> Option<usize> {
+        let (at, word) = (self.0.iter().enumerate()).find(|(_, word)| **word != 0)?;
+        Some(at * 64 + word.trailing_zeros() as usize)
+    }
+
+    /// Takes the lowest page out of the set.
+    pub(super) fn pop_first(&mut self) -> Option<usize> {
+        let page = self.first()?;
+        self.remove(page);
+        Some(page)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::hash::{BuildHasher, BuildHasherDefault};
 
-    use super::{Map, Mix};
+    use super::{Lowest, Map, Mix};
+
+    #[test]
+    fn the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives() {
+        // Pages put and taken in an order that is fixed here, some of
+        // them twice and some that are not there: after each step the
+        // lowest is the one that an ordered set of the same pages has.
+        let mut lowest = Lowest::default();
+        let mut ordered = std::collections::BTreeSet::new();
+        assert_eq!(lowest.first(), None);
+        assert_eq!(lowest.pop_first(), None);
+        let mut state = 12345u64;
+        for step in 0..4000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let page = (state >> 33) as usize % 300;
+            match step % 5 {
+                0..=2 => {
+                    lowest.insert(page);
+                    ordered.insert(page);
+                }
+                3 => {
+                    lowest.remove(page);
+                    ordered.remove(&page);
+                }
+                _ => assert_eq!(lowest.pop_first(), ordered.pop_first()),
+            }
+            assert_eq!(lowest.first(), ordered.first().copied());
+        }
+        while let Some(page) = ordered.pop_first() {
+            assert_eq!(lowest.pop_first(), Some(page));
+        }
+        assert_eq!(lowest.first(), None);
+    }
 
     #[test]
     fn numbers_in_a_row_have_places_of_their_own_in_a_table() {
