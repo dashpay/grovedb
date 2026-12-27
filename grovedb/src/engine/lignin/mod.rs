@@ -282,10 +282,19 @@ impl LigninEngine {
         options: &Options,
         told: impl FnOnce(lignindb::writer::Session) -> lignindb::writer::Session,
     ) -> Result<Self, Error> {
+        /// How many Merks the element with the bytes `value` hosts by
+        /// its kind: none for what is no tree, one for a tree that is
+        /// no indexed tree, and for an indexed tree its primary and the
+        /// secondary of each axis. Bytes of an indexed tree that does
+        /// not say its axes leave every position a place.
+        fn places(value: &[u8]) -> usize {
+            enter::hosted_by(value, [0; 32]).map_or(usize::MAX, |hosted| hosted.len())
+        }
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
         let session = session.map_err(|error| failed(error.to_string()))?;
         let session = told(session).with_flat_kinds(keeps_flat_records);
+        let session = session.with_places(places);
         // The Merk at the root of a grove is the base Merk of the store.
         let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
         let lease = lignin_tree::node::Lease::take();

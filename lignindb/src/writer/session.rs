@@ -386,6 +386,9 @@ pub struct Session {
     /// Which tree types keep their data as flat records, where the
     /// session was told ([`Self::with_flat_kinds`]).
     pub(super) flat_kinds: Option<crate::txn::FlatKinds>,
+    /// How many Merks an element hosts by its kind, where the session
+    /// was told ([`Self::with_places`]).
+    places: Option<crate::txn::Places>,
     /// The transactions that are open, each by what it holds: a commit
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
@@ -427,6 +430,7 @@ impl Session {
             group: Mutex::default(),
             base: None,
             flat_kinds: None,
+            places: None,
             open: Mutex::default(),
             counts: Counts::default(),
         })
@@ -555,6 +559,33 @@ impl Session {
     pub fn with_flat_kinds(mut self, kinds: crate::txn::FlatKinds) -> Self {
         self.flat_kinds = Some(kinds);
         self
+    }
+
+    /// The session, told how many Merks an element hosts by its kind:
+    /// `places` says it of the bytes of a node's value. A put that says
+    /// what its node hosts and leaves out a Merk which hangs under the
+    /// node has its record name that Merk all the same where the
+    /// element has a place for it, with no root. A Merk at a place that
+    /// the element has not is one that no element hosts: no record of a
+    /// host says anything of it. A session that is told nothing takes
+    /// every position as a place.
+    #[must_use]
+    pub fn with_places(mut self, places: crate::txn::Places) -> Self {
+        self.places = Some(places);
+        self
+    }
+
+    /// Whether the element of a node whose record states `value` has
+    /// the place `position` for a Merk. A record whose value is its
+    /// cell's is of an element that no entry wrote again: what hangs
+    /// under it hangs at a place it has.
+    pub(super) fn has_place(&self, value: &lignin_tree::layer::Value, position: u8) -> bool {
+        match (self.places, value) {
+            (Some(places), lignin_tree::layer::Value::Bytes(bytes)) => {
+                usize::from(position) < places(bytes)
+            }
+            (Some(_), lignin_tree::layer::Value::Cell) | (None, _) => true,
+        }
     }
 
     /// The group of the newest commit, as the log of the new store

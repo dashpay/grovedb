@@ -105,6 +105,9 @@ pub(super) enum Fault {
     /// not say so of its own: a put is noted for its length only where
     /// it changes the length itself.
     LengthOfThisWriteAlone,
+    /// A put that says what its node hosts and leaves out a Merk which
+    /// hangs under the node does not name that Merk.
+    LeftOutUnnamed,
     /// A change set of a batch whose stamp stands is applied as its
     /// handle read whatever the subtrees of the batch did under its
     /// prefix: into a Merk that the batch made again, cleared or

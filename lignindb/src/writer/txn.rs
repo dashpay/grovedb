@@ -2062,6 +2062,11 @@ struct Planned<'a> {
     /// moves: where each is among the puts, the Merks by position, and
     /// what the node's record said of them before.
     owed: Vec<(usize, Vec<Subtree>, Hosts)>,
+    /// The Merks that a change of the batch asks a put for which says
+    /// itself what its node hosts, and leaves them out: where each such
+    /// put is among the puts, the subtree, and its position under the
+    /// node (`Txn::left_out`).
+    left_out: Vec<(usize, Subtree, u8)>,
     /// Whether a change set of a batch whose stamp stands is applied
     /// by key: its Merk is not the one that its handle read.
     by_key: bool,
@@ -4839,8 +4844,11 @@ impl<'s> Txn<'s> {
         // A host that the batch puts states the root of each Merk it
         // hosts as the whole batch leaves it, wherever the host stands
         // in the batch: so after every change set is planned.
+        let left_asked = std::mem::take(&mut planned.left_out);
         for (at, hosted, before) in std::mem::take(&mut planned.hosts) {
-            let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
+            let put = (at, hosted, &before);
+            let left = self.left_out(state, base, &told, &mut planned, put, &left_asked)?;
+            let hosts = self.state_hosts(state, base, hosted, &before, &left, &planned, &told)?;
             if let (_, _, Entry::Record(record) | Entry::Hashes(record), _) = &mut planned.put[at] {
                 let record = Arc::make_mut(record);
                 // What a node hosts is stated by its whole record.
@@ -4852,7 +4860,7 @@ impl<'s> Txn<'s> {
         }
         for (at, hosted, before) in std::mem::take(&mut planned.owed) {
             let hosted = Some(hosted.as_slice());
-            let hosts = self.state_hosts(state, base, hosted, &before, &planned, &told)?;
+            let hosts = self.state_hosts(state, base, hosted, &before, &[], &planned, &told)?;
             let (_, _, entry, noted) = &mut planned.put[at];
             // A record that states what its element hosts is a record,
             // and is noted under its key.
@@ -6068,9 +6076,13 @@ impl<'s> Txn<'s> {
                 (true, true) => planned.said.push(subtree),
                 (true, false) => {}
                 // What a put says of its hosts itself is taken as said
-                // for the batch that marks.
+                // for the batch that marks. A Merk at a place that the
+                // element of its host has not is one that no element
+                // hosts: no record has a word to say of it.
                 (false, false) if marks && says == Says::Nothing => {
-                    planned.unsaid.push((subtree, host));
+                    if Self::has_place_under(state, self.session, &host)? {
+                        planned.unsaid.push((subtree, host));
+                    }
                 }
                 (false, _) => {}
             }
@@ -6122,7 +6134,23 @@ impl<'s> Txn<'s> {
         }
         let said = planned.hosts.iter().position(|(put, ..)| *put == at);
         if let Some(named) = said.and_then(|said| planned.hosts[said].1) {
-            return Ok(Says::Itself(named.contains(&subtree)));
+            if named.contains(&subtree) {
+                return Ok(Says::Itself(true));
+            }
+            // The put leaves the Merk out. Where it hangs under the
+            // node still, the record of the node names it at its place
+            // all the same, or the element has no place for it and no
+            // record names it (`Self::left_out`): either way nothing of
+            // it is left for a later put to say.
+            let stands = state.hosted(self.session, subtree)?.is_some();
+            if !stands || planted(Fault::LeftOutUnnamed) {
+                return Ok(Says::Itself(false));
+            }
+            let known = |(put, known, _): &(usize, Subtree, u8)| *put == at && *known == subtree;
+            if !planned.left_out.iter().any(known) {
+                planned.left_out.push((at, subtree, host.position));
+            }
+            return Ok(Says::Itself(true));
         }
         let before = match said {
             Some(said) => planned.hosts.remove(said).2,
@@ -6157,6 +6185,152 @@ impl<'s> Txn<'s> {
         })
     }
 
+    /// The Merks that hang under the node of the put `at`, which says
+    /// itself what its node hosts (`named`), and that the put leaves
+    /// out: those that a change of this batch asked the put for
+    /// (`asked`, [`Self::plan_host`]), and those that the node's record
+    /// named `before` and that hang there still. Each with its
+    /// generation and its tree type, in the order of their places, and
+    /// only where the element as the put writes it has the place
+    /// ([`Session::with_places`]) and the place is the next behind
+    /// those that the record states.
+    ///
+    /// An element is written as one that hosts nothing where its Merks
+    /// are to be emptied: its node names no root. The Merks stay
+    /// entered under it, so the record names each of them with no
+    /// root, and with its mark. A Merk that has a root once the batch
+    /// is applied holds nodes that its tree, by the word of its host,
+    /// does not reach: it is marked with this batch, and a later batch
+    /// that removes those nodes by their keys finds it marked.
+    ///
+    /// A Merk at a place that the element has not, as a secondary under
+    /// what is written as a tree of one Merk, is named by no record: no
+    /// element hosts it from here on.
+    #[allow(clippy::type_complexity)]
+    fn left_out(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        told: &Told<'_, '_>,
+        planned: &mut Planned<'_>,
+        (at, named, before): (usize, Option<&[Subtree]>, &Hosts),
+        asked: &[(usize, Subtree, u8)],
+    ) -> Result<Vec<(Subtree, Generation, Option<Small>)>, WriterError> {
+        let Some(named) = named else {
+            return Ok(Vec::new());
+        };
+        if planted(Fault::LeftOutUnnamed) {
+            return Ok(Vec::new());
+        }
+        let mut hang: Vec<(u8, Subtree)> = (asked.iter())
+            .filter(|(put, ..)| *put == at)
+            .map(|(_, subtree, position)| (*position, *subtree))
+            .collect();
+        if let Hosts::These(before) = before {
+            for (position, merk) in before.iter().enumerate() {
+                let subtree = Subtree::new(merk.subtree);
+                let position = u8::try_from(position).unwrap_or(u8::MAX);
+                if hang.iter().all(|(_, known)| *known != subtree) {
+                    hang.push((position, subtree));
+                }
+            }
+        }
+        if hang.is_empty() {
+            return Ok(Vec::new());
+        }
+        hang.sort_by_key(|(position, _)| *position);
+        let (above, _, entry, _) = &planned.put[at];
+        let (above, host_key) = (*above, Key::new(entry.key()));
+        let Some(value) = entry.record().map(|record| record.value.clone()) else {
+            return Ok(Vec::new());
+        };
+        let mut left = Vec::new();
+        for (position, subtree) in hang {
+            if named.contains(&subtree) || usize::from(position) != named.len() + left.len() {
+                continue;
+            }
+            if !self.session.has_place(&value, position) {
+                continue;
+            }
+            self.session
+                .of_pages(subtree, &OfBase(base, Asker::Write))?;
+            let Some((generation, tree_type, _)) = state.hosted(self.session, subtree)? else {
+                continue;
+            };
+            // It hangs under this node, at this place.
+            let Some(host) = state.host_of(self.session, subtree)? else {
+                continue;
+            };
+            let here = *host.key == *host_key
+                && host.position == position
+                && self.written_under(state, base, host.subtree, told)?.own == above;
+            if !here {
+                continue;
+            }
+            if self.rooted_after(state, base, subtree, told)?
+                && !planned.unreached.contains(&generation)
+            {
+                planned.unreached.push(generation);
+            }
+            left.push((subtree, generation, tree_type));
+        }
+        Ok(left)
+    }
+
+    /// Whether the Merk under `subtree` has a root once the batch is
+    /// applied: by the change set of the batch that states one, else by
+    /// the write before it that did, else as the Merk was entered.
+    fn rooted_after(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        subtree: Subtree,
+        told: &Told<'_, '_>,
+    ) -> Result<bool, WriterError> {
+        if let Some(root) = (told.root_of)(subtree) {
+            return Ok(root.is_some());
+        }
+        if let Some(root) = self.root_before(state, base, subtree)? {
+            return Ok(root.is_some());
+        }
+        let stood = state.stood(self.session, subtree)?;
+        Ok(stood.merk().is_some_and(|merk| merk.root.is_some()))
+    }
+
+    /// Whether the element of the node that `host` names has the place
+    /// of `host` for a Merk ([`Session::with_places`]), as the record
+    /// of the node states its value: the transaction's own newest write
+    /// of the node, else the node that the layer notes under the key.
+    /// A node that no entry states is as its page has it, and what
+    /// hangs under it hangs at a place it has.
+    fn has_place_under(
+        state: &State,
+        session: &Session,
+        host: &HostName,
+    ) -> Result<bool, WriterError> {
+        let identity = match state.newest(Unit::data(host.subtree), &host.key) {
+            Some(Held::Node { identity, .. }) => identity,
+            Some(Held::Removed) => return Ok(true),
+            Some(Held::Flat) | None => {
+                let Some(under) = state.under(session, host.subtree)? else {
+                    return Ok(true);
+                };
+                match Self::noted_in(state, &under, &host.key) {
+                    Some(Some(identity)) => identity,
+                    Some(None) | None => return Ok(true),
+                }
+            }
+        };
+        let entry = state.own.get(identity);
+        let entry = entry.or_else(|| state.view.nodes.get(identity));
+        Ok(match entry {
+            Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                session.has_place(&record.value, host.position)
+            }
+            _ => true,
+        })
+    }
+
     /// What the record of a host states of the Merks that its element
     /// hosts, by position: `hosted` where the batch names them, and
     /// those that `before` named where it does not. Of each it states
@@ -6166,13 +6340,17 @@ impl<'s> Txn<'s> {
     /// Merk that the record did not name takes the generation and the
     /// tree type of the Merk that stands under its prefix; its root is
     /// not stated, unless the batch states one or entered the Merk,
-    /// which has no node then.
+    /// which has no node then. Behind them it states the Merks that the
+    /// put leaves out and that hang under the node still (`left`,
+    /// [`Self::left_out`]), each with no root and with its mark.
+    #[allow(clippy::too_many_arguments)]
     fn state_hosts(
         &self,
         state: &State,
         base: &dyn Base,
         hosted: Option<&[Subtree]>,
         before: &Hosts,
+        left: &[(Subtree, Generation, Option<Small>)],
         planned: &Planned<'_>,
         told: &Told<'_, '_>,
     ) -> Result<Hosts, WriterError> {
@@ -6233,6 +6411,20 @@ impl<'s> Txn<'s> {
                         unreached: marked(generation),
                     }
                 }
+            });
+        }
+        for (subtree, generation, tree_type) in left {
+            let named = (named.iter())
+                .find(|merk| merk.subtree == *subtree.as_bytes() && merk.generation == *generation);
+            stated.push(HostedMerk {
+                subtree: *subtree.as_bytes(),
+                generation: *generation,
+                tree_type: match named {
+                    Some(named) => named.tree_type.clone(),
+                    None => tree_type.clone(),
+                },
+                root: HostedRoot::Empty,
+                unreached: named.is_some_and(|named| named.unreached) || marked(*generation),
             });
         }
         // What is stated again as it was shares what was stated.
@@ -6304,6 +6496,11 @@ impl<'s> Txn<'s> {
             let Some(host) = &merk.host else {
                 continue;
             };
+            // A Merk at a place that the element of its host has not is
+            // one that no element hosts: no record says anything of it.
+            if !Self::has_place_under(state, self.session, host).unwrap_or(true) {
+                continue;
+            }
             // A Merk that the transaction marked as one that may hold a
             // record which its tree does not reach: the record of its
             // host says so, which is where a store that was opened
