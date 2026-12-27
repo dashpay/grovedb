@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are open, and whether a failed rewind or a native savepoint set inside a
   scope left it usable only for a full `rollback`.
 - `ClientPersistentCommitmentTree::append_batch` appends many notes in one
-  SQLite commit. The tree is the same as after appending them one by one.
+  SQLite commit, or as part of the caller's transaction if one is open. The
+  tree is the same as after appending them one by one.
 
 ### Changed
 - Only for a transaction that uses undo scopes: a commit with a scope open is
