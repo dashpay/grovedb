@@ -292,7 +292,7 @@ fn a_commit_ends_the_reuse_except_on_a_snapshot() {
     insert(&db, TEST_LEAF, 0, Element::new_item(vec![0]), v);
     let live = db.start_transaction();
     let snapshot = db.start_snapshot_read_transaction();
-    for (tx, expected_reuses, expected_value) in [(&snapshot, 1, 0), (&live, 0, 2)] {
+    for (tx, expected_reuses, written, expected_value) in [(&snapshot, 1, 2, 0), (&live, 0, 3, 3)] {
         REUSED_MERKS.set(0);
         let mut slot = None;
         let mut read = || {
@@ -304,7 +304,7 @@ fn a_commit_ends_the_reuse_except_on_a_snapshot() {
             )
         };
         let first = read();
-        insert(&db, TEST_LEAF, 0, Element::new_item(vec![2]), v);
+        insert(&db, TEST_LEAF, 0, Element::new_item(vec![written]), v);
         let second = read();
         assert_eq!(
             second.value.unwrap(),
