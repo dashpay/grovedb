@@ -45,7 +45,7 @@ use lignin_format::v2::{
     long::{LongIndexPage, LongPage, PageList},
     page::PageKind,
     rows::{Column, NamespaceEntry},
-    spine::{Found, Hosting, SpinePage, SpineRecord, Value, SHORT_FEATURE},
+    spine::{Found, Hosting, SpinePage, SpineRecord, Value, DEEPEST, SHORT_FEATURE},
     value::{EntryValue, ValuePage},
     Epoch, Generation, Identity, Image, NodePlace, PageNumber, Slot,
 };
@@ -55,6 +55,7 @@ use super::{
     super::refused,
     pages::{FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED},
     seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
+    too_deep,
 };
 use crate::{
     merk::defaults::ROOT_KEY_KEY,
@@ -469,16 +470,26 @@ where
         let mut key = key;
         // The page whose rows follow those of the page the way goes down
         // to: the child behind the one taken, at the lowest branch that
-        // has one.
+        // has one, with that branch's level.
         let mut behind = None;
+        // The level of the branch that named the page the way is at. A
+        // branch lies below the one that names it, so a way ends.
+        let mut above = None;
         loop {
             let pin = self.pages.page(number).map_err(unread)?;
             match PageKind::from_code(pin[0]).map_err(unread)? {
                 PageKind::FlatBranch => {
                     let branch = FlatBranch::from_opened(&pin).map_err(unread)?;
+                    let level = branch.level();
+                    if above.is_some_and(|above| level >= above) {
+                        return Err(unread(
+                            "a branch of the flat tree is not below the branch that names it",
+                        ));
+                    }
+                    above = Some(level);
                     let index = branch.child_index(key).map_err(unread)?;
                     if let Some(next) = branch.child(index + 1).map_err(unread)? {
-                        behind = Some(next);
+                        behind = Some((next, level));
                     }
                     number = (branch.child(index).map_err(unread)?)
                         .ok_or_else(|| unread("a branch of the flat tree names no child"))?;
@@ -495,8 +506,9 @@ where
                         }
                         // Every row of the page behind is above the key:
                         // its first row is the one.
-                        (None, Some(next)) => {
+                        (None, Some((next, level))) => {
                             number = next;
+                            above = Some(level);
                             key = &[];
                         }
                         (None, None) => return Ok(None),
@@ -553,7 +565,14 @@ where
         key: &[u8],
     ) -> Result<Option<SpineNode<P::Pin<'v>>>, Stop> {
         let mut at = root;
+        // A way passes a record in every page it comes to, so it comes
+        // to no more pages than a Merk is deep.
+        let mut pages = 0;
         while let Some(place) = at {
+            pages += 1;
+            if pages > DEEPEST {
+                return Err(too_deep());
+            }
             self.turn_to(place.page())?;
             let Some((_, pin)) = &self.page else {
                 return Err(unread("no page is kept"));
@@ -584,7 +603,14 @@ where
     ) -> Result<Option<SpineNode<P::Pin<'v>>>, Stop> {
         let mut at = Some(root);
         let mut first = None;
+        // As in a descent by key, a way comes to no more pages than a
+        // Merk is deep.
+        let mut pages = 0;
         'pages: while let Some(mut place) = at.take() {
+            pages += 1;
+            if pages > DEEPEST {
+                return Err(too_deep());
+            }
             self.turn_to(place.page())?;
             let Some((_, pin)) = &self.page else {
                 return Err(unread("no page is kept"));
@@ -890,16 +916,24 @@ where
 
     /// Shows `visit` the node in `slot` of `page`, which `pin` holds, and
     /// the nodes below it that are at or after `from` in the order of
-    /// `span`, and answers whether the walk goes on.
+    /// `span`, and answers whether the walk goes on. The node is the
+    /// `depth`th record on its way from the root of its Merk, the root's
+    /// being the first: a way of more records than a Merk is deep fails
+    /// the read.
+    #[allow(clippy::too_many_arguments)]
     fn visit_from(
         &mut self,
         pin: &P::Pin<'v>,
         page: &SpinePage<'_>,
         slot: Slot,
+        depth: usize,
         from: Option<&[u8]>,
         span: &Span<'_>,
         visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
+        if depth > DEEPEST {
+            return Err(too_deep());
+        }
         let record = (page.record(slot).map_err(unread)?)
             .ok_or_else(|| unread("a link names a slot that holds no record"))?;
         let key = record.key().map_err(unread)?;
@@ -921,7 +955,7 @@ where
             // `from`, and none is where this key is `from`.
             let exact = from.is_some() && own == Ordering::Equal;
             if let (false, Some(child)) = (exact, before)
-                && !self.visit_child(pin, page, child, from, span, visit)?
+                && !self.visit_child(pin, page, child, depth + 1, from, span, visit)?
             {
                 return Ok(false);
             }
@@ -948,30 +982,33 @@ where
             // Every key after a node within the walk is within it.
             Some(child) => {
                 let from = if within { None } else { from };
-                self.visit_child(pin, page, child, from, span, visit)
+                self.visit_child(pin, page, child, depth + 1, from, span, visit)
             }
             None => Ok(true),
         }
     }
 
-    /// [`Self::visit_from`] of the child at `child` of a record of `page`:
-    /// in that page where the child lies in it, and in the child's own
-    /// page, held for as long as the walk is in it or below it, otherwise.
+    /// [`Self::visit_from`] of the child at `child` of a record of `page`,
+    /// the `depth`th record on its way: in that page where the child lies
+    /// in it, and in the child's own page, held for as long as the walk
+    /// is in it or below it, otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn visit_child(
         &mut self,
         pin: &P::Pin<'v>,
         page: &SpinePage<'_>,
         child: NodePlace,
+        depth: usize,
         from: Option<&[u8]>,
         span: &Span<'_>,
         visit: &mut Visit<'_>,
     ) -> Result<bool, Stop> {
         if child.page() == page.number() {
-            return self.visit_from(pin, page, child.slot(), from, span, visit);
+            return self.visit_from(pin, page, child.slot(), depth, from, span, visit);
         }
         let pin = self.pin_of(child.page())?;
         let page = SpinePage::from_opened(&pin).map_err(unread)?;
-        self.visit_from(&pin, &page, child.slot(), from, span, visit)
+        self.visit_from(&pin, &page, child.slot(), depth, from, span, visit)
     }
 }
 
@@ -1146,7 +1183,7 @@ where
         }
         let pin = self.pin_of(root.page())?;
         let page = SpinePage::from_opened(&pin).map_err(unread)?;
-        self.visit_from(&pin, &page, root.slot(), span.from, &span, visit)
+        self.visit_from(&pin, &page, root.slot(), 1, span.from, &span, visit)
     }
 
     fn beside(&mut self, _keys: &mut SpineKeys, _back: bool, _limit: usize) -> Result<usize, Stop> {

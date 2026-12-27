@@ -251,8 +251,10 @@ impl Cursor {
     /// The most nodes on one way down, the node it ends at among them. A
     /// link holds the heights of the child's two subtrees in one byte each
     /// (`tree-page.md`), so a child is at most 256 nodes high and the node
-    /// above it 257: no way from a root to a node is longer.
-    pub const MAX_DEPTH: usize = u8::MAX as usize + 2;
+    /// above it 257: no way from a root to a node is longer. The walks
+    /// over the pages of the new store have the same bound, and this is
+    /// theirs by name.
+    pub const MAX_DEPTH: usize = lignin_format::v2::spine::DEEPEST;
 
     /// The room a cursor's way down is opened with, so that a way down a
     /// Merk of a few million nodes does not grow it.

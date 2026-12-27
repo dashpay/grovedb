@@ -65,11 +65,14 @@ use lignin_format::{
     v2::{
         flat,
         rows::{Column, Columns, NamespaceEntry, Unhosted},
-        spine::{HostedMerks, Hosting, SpineBuilder, SpinePage},
+        spine::{
+            Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpineBuilder, SpinePage, Value,
+            DEEPEST, SHORT_FEATURE,
+        },
         value::{ValueBuilder, ValuePage},
-        Generation, PageKind,
+        FlatBranchBuilder, Generation, PageKind, Slot, PAGE_SIZE,
     },
-    CommitVersion,
+    Checksum, CommitVersion,
 };
 use lignin_io::StdVfs;
 use lignin_store::v2::{
@@ -1161,10 +1164,24 @@ fn put_under(store: &mut MemStore, page: PageNumber, key: &[u8], renamed: &[u8])
     stated
 }
 
-/// Writes the spine page `page` of `store` again with the record under
-/// `host` saying of the Merk it hosts that all its values lie in value
-/// pages of its own.
-fn said_to_keep_pages_of_its_own(store: &mut MemStore, page: PageNumber, host: &[u8]) {
+/// The spine page of `store` that holds the record under the key `host`.
+fn page_of_host(store: &MemStore, host: &[u8]) -> PageNumber {
+    (store.numbers())
+        .filter(|page| store.page(*page).expect("a page")[0] == PageKind::Spine.code())
+        .find(|page| {
+            let image = store.page(*page).expect("a page");
+            let page = SpinePage::from_opened(image).expect("a spine page");
+            let mut nodes = page.nodes();
+            nodes.any(|node| node.expect("a node").1.key == host)
+        })
+        .expect("the page of the host's record")
+}
+
+/// Writes the spine page of `store` that holds the record under `host`
+/// again, with what the record says of the Merk it hosts changed by
+/// `change`.
+fn host_says(store: &mut MemStore, host: &[u8], change: impl Fn(&mut HostedMerk)) {
+    let page = page_of_host(store, host);
     let image: Image = *store.get(page).expect("the page").1;
     let read = SpinePage::from_opened(&image).expect("a spine page");
     let mut builder = SpineBuilder::new(page);
@@ -1177,8 +1194,7 @@ fn said_to_keep_pages_of_its_own(store: &mut MemStore, page: PageNumber, host: &
                 panic!("the node hosts no Merk");
             };
             let mut merk = hosted.get(0).expect("a Merk");
-            assert!(!merk.own_value_pages);
-            merk.own_value_pages = true;
+            change(&mut merk);
             merks = [merk];
             node.hosting = Hosting::Merks(HostedMerks::new(&merks).expect("one Merk"));
             said = true;
@@ -1312,21 +1328,351 @@ fn a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold
     // all its values lie in value pages of its own. Forward the walk
     // begins at the value in its record, backward at one in the shared
     // page.
-    let of_host = (store.numbers())
-        .filter(|page| store.page(*page).expect("a page")[0] == PageKind::Spine.code())
-        .find(|page| {
-            let image = store.page(*page).expect("a page");
-            let page = SpinePage::from_opened(image).expect("a spine page");
-            let mut nodes = page.nodes();
-            nodes.any(|node| node.expect("a node").1.key == b"mixed")
-        })
-        .expect("the page of the host's record");
-    said_to_keep_pages_of_its_own(&mut store, of_host, b"mixed");
+    host_says(&mut store, b"mixed", |merk| {
+        assert!(!merk.own_value_pages);
+        merk.own_value_pages = true;
+    });
     let counted = Counted::of(&store);
     let read = all_rows(&counted, fed.flat_root, b"mixed", true);
     failed_with(read, "a value lies in its record");
     let read = all_rows(&counted, fed.flat_root, b"mixed", false);
     failed_with(read, "lies in a shared page");
+}
+
+/// Writes a Merk that is one way down into `store`, and answers the place
+/// of its root: each of its `nodes` nodes hangs from the one before on
+/// the right, the keys ascending, and with `round` the last names the
+/// first as its child on the right. A link states what hangs under its
+/// child, so the link of the root of 257 nodes states 255, the most that
+/// a link can state; a longer way states 255 where more hangs there. The
+/// records lie 32 to a page.
+fn one_way_down(store: &mut MemStore, nodes: usize, round: bool) -> NodePlace {
+    const A_PAGE: usize = 32;
+    let numbers: Vec<PageNumber> = (0..nodes.div_ceil(A_PAGE))
+        .map(|_| store.number().expect("a number"))
+        .collect();
+    let place_of = |at: usize| {
+        let slot = Slot::new(at % A_PAGE).expect("a slot");
+        NodePlace::new(numbers[at / A_PAGE], slot)
+    };
+    let keys: Vec<Vec<u8>> = (0..nodes as u32).map(key).collect();
+    let value = item(8, 1)
+        .serialize(version())
+        .expect("an item has its bytes");
+    let hash = [7; 32];
+    for (page, number) in numbers.iter().enumerate() {
+        let mut builder = SpineBuilder::new(*number);
+        for at in (page * A_PAGE..nodes).take(A_PAGE) {
+            let below = match (at + 1 == nodes, round) {
+                (false, _) => Some(at + 1),
+                (true, true) => Some(0),
+                (true, false) => None,
+            };
+            // What hangs under the right side of the child: the nodes
+            // below it on the way, and nothing true where the way goes
+            // round.
+            let under = u8::try_from(nodes.saturating_sub(at + 2)).unwrap_or(u8::MAX);
+            let right = below.map(|below| Link {
+                child: place_of(below),
+                heights: Heights {
+                    left: 0,
+                    right: under,
+                },
+                key_len: keys[below].len() as u8,
+                hash: &hash,
+                aggregate: SHORT_FEATURE,
+            });
+            let node = Node {
+                identity: Identity::new((1 << 32) + at as u64).expect("an identity"),
+                key: &keys[at],
+                left: None,
+                right,
+                feature: SHORT_FEATURE,
+                value_hash: None,
+                hosting: Hosting::Nothing,
+                value: Value::Inline(&value),
+            };
+            let slot = Slot::new(at % A_PAGE).expect("a slot");
+            builder.push(slot, &node).expect("the record has room");
+        }
+        let place = store.place().expect("a place");
+        let image = builder.finish(place).expect("a page");
+        store
+            .write(*number, place, &image)
+            .expect("the page is written");
+    }
+    place_of(0)
+}
+
+/// Writes a record into `store` that names its own slot as its child on
+/// the right, and answers its place. No builder of a page writes such a
+/// record: the image is the one of a record that names the slot beside
+/// it, with the one byte changed that says which slot, and its checksum
+/// made again.
+fn names_itself(store: &mut MemStore) -> NodePlace {
+    let number = store.number().expect("a number");
+    let place = store.place().expect("a place");
+    let slot = |at: usize| Slot::new(at).expect("a slot");
+    let keys = [key(0), key(1), key(2)];
+    let value = item(8, 1)
+        .serialize(version())
+        .expect("an item has its bytes");
+    let hash = [7; 32];
+    let naming = |named: usize| {
+        let mut builder = SpineBuilder::new(number);
+        for (at, key) in keys.iter().enumerate() {
+            let right = (at == 0).then(|| Link {
+                child: NodePlace::new(number, slot(named)),
+                heights: Heights { left: 0, right: 0 },
+                key_len: key.len() as u8,
+                hash: &hash,
+                aggregate: SHORT_FEATURE,
+            });
+            let node = Node {
+                identity: Identity::new((2 << 32) + at as u64).expect("an identity"),
+                key,
+                left: None,
+                right,
+                feature: SHORT_FEATURE,
+                value_hash: None,
+                hosting: Hosting::Nothing,
+                value: Value::Inline(&value),
+            };
+            builder.push(slot(at), &node).expect("the record has room");
+        }
+        builder.finish(place).expect("a page")
+    };
+    let (mut image, other) = (naming(1), naming(2));
+    let body = PAGE_SIZE - 4;
+    let differ: Vec<usize> = (0..body).filter(|&at| image[at] != other[at]).collect();
+    let [at] = differ[..] else {
+        panic!("the slot that a link names is one byte: {differ:?}");
+    };
+    image[at] = slot(0).encode();
+    let checksum = Checksum::of(&[&place.encode(), &image[..body]]);
+    image[body..].copy_from_slice(&checksum.encode());
+    store
+        .write(number, place, &image)
+        .expect("the page is written");
+    NodePlace::new(number, slot(0))
+}
+
+/// The stack of an ordinary thread: what a thread is given that asks for
+/// no other.
+const ORDINARY_STACK: usize = 2 << 20;
+
+/// Whether a walk that took `stack` bytes of the stack of an ordinary
+/// thread left its callers theirs: half of it in a release build, and an
+/// eighth in a debug build, whose frames are several times as large.
+fn leaves_room(stack: usize) -> bool {
+    match cfg!(debug_assertions) {
+        true => stack < ORDINARY_STACK / 8 * 7,
+        false => stack < ORDINARY_STACK / 2,
+    }
+}
+
+/// The address of `here`, which lies on the stack of its thread.
+fn on_the_stack(here: &u8) -> usize {
+    std::ptr::from_ref(here) as usize
+}
+
+/// What the lower half answers on a Merk that is one way down
+/// ([`one_way_down`]), which the element under `deep` of `store` is made
+/// to host, on a thread with the stack of an ordinary thread: a read by
+/// a key behind every key, the walk of the whole Merk in each order, each
+/// as it prints, and the bytes of stack between the call of a walk and
+/// its lowest row. With `of_its_own` the host's record says that the
+/// values of the Merk lie in value pages of its own, so that a walk
+/// searches its first row.
+fn down_the_way(
+    store: &MemStore,
+    flat_root: Option<PageNumber>,
+    nodes: usize,
+    of_its_own: bool,
+) -> ([String; 3], usize) {
+    let walked = || {
+        let top = 0;
+        let path = [b"deep".to_vec()];
+        let mut lower = Spine::new(store, flat_root);
+        let base = lower.base().expect("the root Merk");
+        let host = lower.find(&base, &[] as &[Vec<u8>], b"deep");
+        let host = host.expect("a read").expect("the host");
+        let merk = lower.hosted(&host, 0, &path).expect("the Merk of a host");
+        assert_eq!(merk.rows_from_value_pages(), of_its_own);
+        let shown = |read: Result<String, Stop>| match read {
+            Ok(answer) => answer,
+            Err(Stop::Failed(error)) => format!("failed: {error}"),
+            Err(Stop::Passed(rule)) => format!("passed on: {rule}"),
+        };
+        let behind = key(nodes as u32);
+        let found = lower.find(&merk, &path, &behind);
+        let by_key = shown(found.map(|found| format!("found: {}", found.is_some())));
+        let mut lowest = on_the_stack(&top);
+        let mut walk = |ascending: bool| {
+            let span = Span {
+                from: None,
+                to: None,
+                ascending,
+            };
+            let mut keys = lower.keys(Some(&merk), &path).expect("a walk begins");
+            let mut rows = 0;
+            let ended = lower.values(&mut keys, span, &mut |_| {
+                let here = 0;
+                lowest = lowest.min(on_the_stack(&here));
+                rows += 1;
+                Ok(true)
+            });
+            shown(ended.map(|ended| format!("{rows} rows, ended: {ended}")))
+        };
+        let (forward, backward) = (walk(true), walk(false));
+        ([by_key, forward, backward], on_the_stack(&top) - lowest)
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(ORDINARY_STACK);
+        let thread = thread.spawn_scoped(scope, walked).expect("a thread");
+        thread.join().expect("the walks overflowed no stack")
+    })
+}
+
+/// No walk of the lower half goes deeper than a Merk can be
+/// (`lignin_format::v2::spine::DEEPEST`), and each goes that deep on the
+/// stack of an ordinary thread, with room left for its callers. A Merk
+/// that is one way down, its last node the 257th on the way, is read by
+/// key and walked through the spine in both orders. One of a record more
+/// is still read by key,
+/// whose way comes to few pages, and its walks fail the read. Where the
+/// last node names the first as its child, the links lead in a round:
+/// the read by key, the walks through the spine, and the search of a
+/// walk's first row all fail the read, whether the round lies in one
+/// page or goes through several, and none goes on until the stack is
+/// used up. A record that names its own slot, in an image made by hand,
+/// fails them alike. A flat tree whose branches name each other fails
+/// the read of the root Merk.
+#[test]
+fn no_walk_goes_deeper_than_a_merk_is_and_links_that_lead_in_a_round_fail_the_read() {
+    // Whether a read failed because its way led deeper than a Merk is.
+    let too_deep = |answer: &str| {
+        answer.starts_with("failed: ")
+            && answer.ends_with("the links of a Merk lead deeper than a Merk is")
+    };
+    let (_dir, db) = empty();
+    put(&db, &[], b"deep", Element::empty_tree());
+    put(&db, &[b"deep".to_vec()], b"one", item(8, 0));
+    let mut fed_to = MemStore::new();
+    let fed = feed(&db, version(), &mut fed_to, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    // A store whose element `deep` hosts a Merk that is one way down.
+    let with = |nodes: usize, round: bool, of_its_own: bool| {
+        let mut store = fed_to.clone();
+        let root = one_way_down(&mut store, nodes, round);
+        host_says(&mut store, b"deep", |merk| {
+            merk.root = Some(root);
+            merk.own_value_pages = of_its_own;
+        });
+        store
+    };
+
+    let store = with(DEEPEST, false, false);
+    let (answers, full) = down_the_way(&store, fed.flat_root, DEEPEST, false);
+    let whole = format!("{DEEPEST} rows, ended: true");
+    assert_eq!(answers, ["found: false".to_string(), whole.clone(), whole]);
+    println!("the walk through the spine: {DEEPEST} records deep on {full} bytes of stack");
+    assert!(leaves_room(full), "{full} bytes");
+    // Whether a walk that failed went as deep as that one and no deeper:
+    // to within the frames of two records.
+    let as_deep = |stack: usize| stack.abs_diff(full) <= 2 * full / DEEPEST;
+
+    let store = with(DEEPEST + 1, false, false);
+    let (answers, stack) = down_the_way(&store, fed.flat_root, DEEPEST + 1, false);
+    let [by_key, forward, backward] = &answers;
+    assert_eq!(by_key, "found: false");
+    assert!(too_deep(forward) && too_deep(backward), "{answers:?}");
+    assert!(as_deep(stack), "{stack} bytes for {full}");
+
+    // A round of two nodes lies in one page, one of forty in two, and
+    // one of 257 in nine.
+    for nodes in [2, 40, DEEPEST] {
+        let within_a_page = nodes <= 32;
+        let store = with(nodes, true, false);
+        let (answers, stack) = down_the_way(&store, fed.flat_root, nodes, false);
+        let [by_key, forward, backward] = &answers;
+        match within_a_page {
+            true => assert!(
+                by_key.contains("lead back to a record already passed"),
+                "{by_key}"
+            ),
+            false => assert!(too_deep(by_key), "{nodes} nodes: {by_key}"),
+        }
+        assert!(
+            too_deep(forward) && too_deep(backward),
+            "{nodes} nodes: {answers:?}"
+        );
+        assert!(
+            as_deep(stack),
+            "a round of {nodes}: {stack} bytes for {full}"
+        );
+
+        // The search of a walk's first row, which a walk from the value
+        // pages makes: backward it goes to the right for ever.
+        let store = with(nodes, true, true);
+        let (answers, _) = down_the_way(&store, fed.flat_root, nodes, true);
+        let backward = &answers[2];
+        match within_a_page {
+            true => assert!(
+                backward.contains("the links of a spine page go round"),
+                "{backward}"
+            ),
+            false => assert!(too_deep(backward), "{nodes} nodes: {backward}"),
+        }
+    }
+
+    // A record that names its own slot is the round of one record. No
+    // builder of a page writes it: it lies in an image made by hand.
+    let mut store = fed_to.clone();
+    let root = names_itself(&mut store);
+    host_says(&mut store, b"deep", |merk| {
+        merk.root = Some(root);
+        merk.own_value_pages = false;
+    });
+    let (answers, stack) = down_the_way(&store, fed.flat_root, 3, false);
+    let [by_key, forward, backward] = &answers;
+    assert!(
+        by_key.contains("lead back to a record already passed"),
+        "{by_key}"
+    );
+    assert!(too_deep(forward) && too_deep(backward), "{answers:?}");
+    assert!(as_deep(stack), "{stack} bytes for {full}");
+    // The search of a walk's first row over the same record. Forward it
+    // ends at the record, whose value is none of a value page.
+    host_says(&mut store, b"deep", |merk| merk.own_value_pages = true);
+    let (answers, _) = down_the_way(&store, fed.flat_root, 3, true);
+    let [_, forward, backward] = &answers;
+    assert!(forward.contains("a value lies in its record"), "{forward}");
+    assert!(
+        backward.contains("the links of a spine page go round"),
+        "{backward}"
+    );
+
+    // Two branches of the flat tree, each the child of the other.
+    let mut store = MemStore::new();
+    let numbers = [(); 2].map(|()| store.number().expect("a number"));
+    for (at, level) in [(0, 2), (1, 1)] {
+        let (own, other) = (numbers[at], numbers[1 - at]);
+        let mut branch = FlatBranchBuilder::new(own, level, &[], other).expect("a branch");
+        branch.push(&[0x80], other).expect("a separator");
+        let place = store.place().expect("a place");
+        let image = branch.finish(place).expect("a page");
+        store
+            .write(own, place, &image)
+            .expect("the page is written");
+    }
+    let mut lower = Spine::new(&store, Some(numbers[0]));
+    match lower.base() {
+        Err(Stop::Failed(error)) => assert!(
+            (error.to_string()).contains("is not below the branch that names it"),
+            "{error}"
+        ),
+        other => panic!("the root Merk of a flat tree that goes round: {other:?}"),
+    }
 }
 
 /// Writes a record into the data records of the namespace under `path`,

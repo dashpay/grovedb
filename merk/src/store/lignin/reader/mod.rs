@@ -37,3 +37,16 @@ pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
 pub use prove::{prove, root_hash, Paid, Proof, GONE};
 pub use seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit};
 pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode, BESIDE};
+
+// The walks of proofs take the bound from here: they are of the upper
+// half, which names nothing of a store.
+use lignin_format::v2::spine::DEEPEST;
+
+/// The read of a walk that came deeper than a Merk is
+/// (`lignin_format::v2::spine::DEEPEST`): its links lead in a round. The
+/// read fails, and the upper half passes it on.
+fn too_deep() -> Stop {
+    Stop::Failed(super::refused(
+        "the links of a Merk lead deeper than a Merk is",
+    ))
+}

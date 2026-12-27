@@ -26,10 +26,7 @@ use lignin_format::v2::{
 
 use lignin_store::v2::{Error as StoreError, Pages};
 
-/// The records that a way from a root passes at most. A link states
-/// the heights of the two sides of its child in a byte each, so a child
-/// has 256 levels at most, and the Merk from its root 257.
-pub(super) const DEEPEST: usize = 257;
+pub(super) use lignin_format::v2::spine::DEEPEST;
 
 /// What a walk found that a reader may not find.
 #[derive(Debug)]

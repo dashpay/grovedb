@@ -506,7 +506,7 @@ impl<L: Load> Feeder<'_, L> {
                 let waiting = fetch(&key)?;
                 down = waiting.tree.link(true).map(|link| link.key().to_vec());
                 stack.push(waiting);
-                if stack.len() > 512 {
+                if stack.len() > lignin_format::v2::spine::DEEPEST {
                     return Err(source("the links of a Merk lead deeper than a Merk is"));
                 }
             }

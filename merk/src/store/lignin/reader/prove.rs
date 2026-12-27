@@ -30,6 +30,7 @@ use grovedb_version::{error::GroveVersionError, version::GroveVersion};
 use super::{
     super::MODEL,
     seam::{Answer, HashOf, Lower, Record, Rule, Stop},
+    too_deep, DEEPEST,
 };
 use crate::{
     proofs::{Node, Op},
@@ -322,6 +323,9 @@ struct Prover<'p, L: Lower> {
     grove_version: &'p GroveVersion,
     ops: Vec<Op>,
     cost: OperationCost,
+    /// The records on the way from the root to the node the walk is at,
+    /// the root's being one.
+    depth: usize,
 }
 
 impl<L: Lower> Prover<'_, L> {
@@ -512,6 +516,10 @@ impl<L: Lower> Prover<'_, L> {
             let Some(link) = record.child(left) else {
                 return Ok(((true, true), status));
             };
+            // A way of more records than a Merk is deep goes round.
+            if self.depth == DEEPEST {
+                return Err(too_deep());
+            }
             // The walk fetches the child, and is charged its record, once
             // for a Merk that proves more than once.
             let Answer::Record(child) = self.lower.record(self.merk, &link)? else {
@@ -524,7 +532,10 @@ impl<L: Lower> Prover<'_, L> {
             if charged {
                 self.cost += MODEL.read(Some(child.record_len()?));
             }
-            self.node(&child, items, status)
+            self.depth += 1;
+            let proved = self.node(&child, items, status);
+            self.depth -= 1;
+            proved
         } else if record.has_child(left) {
             let hash = self.lower.hash(self.merk, record, HashOf::Child { left })?;
             let op = self.push(Node::Hash(hash));
@@ -567,6 +578,7 @@ pub fn prove<L: Lower>(
         grove_version,
         ops: Vec::new(),
         cost: OperationCost::default(),
+        depth: 1,
     };
     let proved = prover.node(root, &proof_items, status);
     // A walk that ends early is charged what it read until then.
