@@ -6,6 +6,9 @@
 //!   flat tree.
 //! - [`measure`] holds the pages that were built to the grove they were
 //!   built from, record by record, and counts what a read of them passes.
+//! - [`drive`] puts the writes of a workload into a forest in memory,
+//!   which gives each group of them to the maker of one group.
 
+pub mod drive;
 pub mod feed;
 pub mod measure;
