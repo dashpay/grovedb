@@ -662,6 +662,92 @@ that is dropped, flat rows other than the root Merk's, and a tree
 element other than the plain one whose root changes. The reference
 workload and its aging run need none of them.
 
+### 9.8 What a layout keeps of a page, and what a page is held to
+
+A group changes a few records of each page that it touches. So a layout
+works on the bytes of the pages that it reads and takes a record apart
+only where it must.
+
+- **M77. A layout holds no pin, and keeps a copy of each page that it
+  reads.** Of a record of a spine page it takes the node, the places of
+  the records that the record names (its two children, and the roots of
+  the Merks it hosts), and how long the record is. Of an entry of a value
+  page it takes the node, the length of Merk's record that the entry
+  states, how long the entry is, and where its key lies. Everything else
+  stays in the copy and is read there when it is asked for: the key of a
+  record on the way to the place of a value, the page of a value. A
+  record is taken apart, which reads all of it and holds it to the one
+  form that a record has, when the group states it or removes it, when
+  its value goes to another value page, when what it says of a Merk that
+  it hosts changes, and when an entry states the hash of a value of which
+  the record kept none. An entry that states other hashes and nothing
+  else takes no record apart: the hashes wait for the image.
+- **M78. A record goes into the image of its page in one of three ways,
+  and the image is the one that its parts would make.** A record that the
+  group left as it is, that keeps its slot, and of which every record
+  that it names has the place it had, goes by its bytes: all such records
+  that lie one behind another in the page, with no slot between them
+  whose record left the page or changed, go in one copy. A record that
+  was taken apart is made from its parts. Every other record goes by the
+  bytes it was read with, with the places that the records it names have
+  now and the hashes that an entry stated. A place in the record's own
+  page takes one byte and a place in another page five, so such a record
+  may be longer or shorter than it was read. The format crate holds that
+  what is written so is what a builder writes for the node with those
+  places and hashes (`SpineBuilder::push_patched`), and a build that
+  checks takes every record of each page that it made apart and holds
+  the record in the image to what the parts make.
+- **M79. A release build holds a page that it reads to its checksum, its
+  kind and its number, and not to the form of its records.** The store
+  holds each image that comes from a page file to the checksum with its
+  place, to its kind and to the number it was asked by (`v2-store.md`,
+  3.3), and reads no record. A layout reads of a record that stays no
+  more than M77 says, and of a record that it patches where its fields
+  lie, the places it names and the Merks it hosts. Neither goes through
+  the check of a record's form, which holds the stored length of Merk's
+  record, the form of the heights and of the features, and the form of
+  the value and of its hash. None of these says where a layout goes
+  next: what a layout follows from record to record are the places, and
+  those it holds as before. A page with a right checksum and a wrong
+  record comes from no builder, so what stands against one is this:
+  - a build that checks reads every record of every page that a layout
+    takes, whole, and holds what the layout took of it to that; it holds
+    every image to its parts (M78) and every sum that is kept to the sum
+    (M80);
+  - the walk (section 8) reads every record of a store whole, holds each
+    page to its form (`SpinePage::check`), and each record to its Merk
+    and to what names it;
+  - a wrong record ends in a refusal or goes into the new image byte for
+    byte: no input makes a layout write bytes that the record did not
+    hold, or read past it. The places of a record refuse a length that
+    leads past the record's end, a link or a root that names no page or
+    no slot, one in the form for another page that names the record's own
+    page, a hosting of no form, and a record that names its own slot. A
+    patch refuses the same of the record, and a place that it is given
+    for the slot it writes. A copy looks at nothing of a record, in a
+    release build, and takes its bytes.
+
+  What no build of the maker finds, now as before: records that are each
+  in their form and whose links lead in a round through records that the
+  group does not state. The walk refuses such a store (M31); a layout
+  that follows those links to the place of a value does not end.
+- **M80. What a layout works out twice it keeps, and no page depends on
+  it.** The record in memory that a name of a record stands for is
+  looked up once, since the record of a place and that of a new node
+  stay the same while the layout lives. The bytes that the records of a
+  page take are summed once and kept until a record comes into the page,
+  leaves it or is stated. The tables of a layout hash their keys, which
+  are numbers that the store and the engine give out one after the
+  other, by a multiplication, and the pages that may hold too much or
+  too little are bits by the page's index. The images, the moved list
+  and the counts of a layout are what they are without any of this.
+- **M81. The boxes of the images that a layout keeps go to the next
+  layout of its thread.** A layout of a group of two hundred state
+  transitions keeps some megabytes of copies and gives them back at its
+  end. A thread keeps up to 4,096 such boxes, 16 MiB, for its next
+  layout, so that this memory does not go back to the system and come
+  from it again each time. A box is written over whole when it is taken.
+
 ## 10. Measured
 
 One run each of `lignin-testkit`'s example `v2_bulk` on a kept RocksDB store
@@ -834,6 +920,11 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M74 | `MakeReport` | the same test: the bound of each group; the test of M66: one layout that makes a whole pass reads every spine page once |
 | M75 | `Bulk::push`, `LinkIn`, `values::entry` | `groves_of_every_shape_read_back_as_they_were_given`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`: the walk holds every entry to the length that its record states (M31); `nodes_that_form_no_tree_are_refused_by_name` |
 | M76 | `Layout::{state, restate}` (`make.rs`, `make/outside.rs`) | `a_value_that_stays_under_a_record_of_another_length_has_its_page_made_again`, `an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_two_bytes_hold`; `a_forest_that_groups_change_reads_back_after_every_write_back` and `what_a_forest_holds_is_what_the_pages_hold_after_every_group`: the walk holds every entry to its record after every group |
+| M77 | `Layout::{load, apart, read_of, key, outside, hosted_of}`, `Rec`, `Parts`, `outside::{Ve, Vb}` (`make.rs`, `make/outside.rs`) | every test of the maker of one group, in a build that checks: each record of a page that is read is read whole and what was taken of it held to that; `the_hash_of_a_value_that_an_entry_states_of_a_record_that_keeps_none_makes_the_record_longer` |
+| M78 | `Layout::write`, `Way`, `Hashes`; `SpineBuilder::{push_records, push_patched}`, `Patch`, `SpineRecord::{bytes, places}` (`lignin-format/src/v2/spine.rs`) | the format crate: `the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes`, `a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes`; `a_forest_that_groups_change_reads_back_after_every_write_back` and `a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`: after every group the pages hold what the model holds, hashes and places among it, and in a build that checks every image is held to its parts |
+| M79 | `SpineRecord::places`, `SpineBuilder::{push_records, push_patched}`; `check::Walk` | the format crate: `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte`, in a debug and in a release build; its fuzz target `v2_spine`, which puts every record of every page that opens through the copy and the patch |
+| M80 | `Layout::{below, used, sum}`, `make/fast.rs` | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives`, `numbers_in_a_row_have_places_of_their_own_in_a_table`; every test of the maker of one group, in a build that checks: a sum that is kept is held to the sum |
+| M81 | `make/spare.rs` | `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
@@ -946,6 +1037,47 @@ and *given up*
 | M72 | a number of the pass that is no spine page of the epoch is a fault | told nothing |
 | M74 | the pages that the pass read are not counted | one pass |
 | M43 | a page that is read is not told which records in memory name its records | all but no node: the layout holds that after every layout, in a build that checks |
+
+### Each rule of section 9.8 taken out
+
+Each line is one change of the code, made alone. Over a change of the
+format crate its tests of the spine page were run; over a change of the
+maker its tests, in a build that checks and in a release build; and
+over the change of the sets of pages their own tests alone, since with
+it a layout that looks at a page which lost a record does not end.
+Every one makes a test fail, and where the two builds differ the line
+says how. "The model test" is
+`a_forest_that_groups_change_reads_back_after_every_write_back`. "The
+six of the relayout" are its tests that lay groups out:
+`a_layout_without_the_pass_tells_it_the_pages_that_are_given_up`,
+`a_page_under_which_nothing_waits_any_more_is_done_with`,
+`a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`,
+`a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`,
+`a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_once`
+and
+`a_pass_that_was_told_nothing_or_is_of_another_store_makes_pages_as_good`.
+"The eight" are the model test,
+`what_a_forest_holds_is_what_the_pages_hold_after_every_group` and those
+six: after a group the pages do not hold what the model holds.
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M78 | a slot of a run is not told where its record lies in the new image | the format crate: `the_records_of_a_page_go_into_another_image_of_it_in_runs_by_their_bytes` |
+| M78 | a patch does not write the hash of a link | the format crate: `a_record_goes_into_an_image_by_its_bytes_with_other_places_and_hashes` |
+| M78 | a run of records goes on over a slot whose record left the page | the eight, in both builds |
+| M78 | a record goes by its bytes as it was though a record that it names has another place | the eight, in both builds |
+| M78 | the hash that an entry states of a left link does not reach the image | twelve tests in a build that checks; in a release build the model test, `a_node_with_something_under_it_though_its_element_is_no_tree_comes_through` and `a_record_that_stays_in_its_page_keeps_its_slot_and_one_that_comes_takes_the_lowest_free` |
+| M77 | a record that is taken apart after an entry stated its hashes has the hashes it was read with | fifteen tests in a build that checks; the model test in a release build |
+| M77 | a record that is read is as long as its bytes, whatever it names in its page | 24 tests in a build that checks, which holds what it took of a record to the record read whole; the eight in a release build |
+| M77 | an entry of a value page that was read goes with the length of Merk's record that it was read with | fourteen tests in both builds, the two tests of the length (the next section) among them |
+| M77 | the hash of a value of which the record keeps none waits for the image like any other | `the_hash_of_a_value_that_an_entry_states_of_a_record_that_keeps_none_makes_the_record_longer`, in both builds |
+| M79 | a patch takes a link in the form for another page that names the record's own page | the format crate: `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte` |
+| M79 | the places of a record whose link names its own slot are given | the same test |
+| M79 | the places of a record that hosts a root in its own slot are given | the same test |
+| M80 | the bytes of a page are not summed anew when a record came into it | nine tests in a build that checks, seven in a release build: the model test and the six of the relayout |
+| M80 | the bytes of a page are not summed anew when a record left it | the eight, in both builds |
+| M80 | the lowest page of a set stays in it when it is taken | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives` |
+| M81 | a box that a layout gave back is taken with what it held | 21 tests in both builds, `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` among them |
 
 ### The length that an entry states, taken out
 

@@ -102,6 +102,18 @@ exists only once the record is durable.
 | O2 | The base is what its table and its own pages say, and a free map that says otherwise is damage. | `base`: `a_base_is_laid_out_and_read_back`, `a_free_map_that_says_otherwise_than_the_table_is_damage`, `a_base_that_does_not_read_is_refused`, `the_free_map_has_a_page_for_every_32672_places_of_each_file`; `store`: `a_store_at_the_last_entry_of_a_table_page_opens`, `a_store_at_the_last_place_of_a_page_of_the_free_map_opens`; the campaign: `clean-free-map` |
 | O3 | A view reads its own images. | `store`: `a_store_is_made_opened_and_read`, `a_page_whose_image_is_damaged_is_refused_by_the_name_of_its_place`, `a_page_file_that_is_shorter_than_the_manifest_says_is_damage`; `write`: `a_commit_adopts_the_pages_of_its_load_and_an_open_finds_them` (a view that was taken before); the campaign: views that are held are read back. A view of the background (`Background`) takes no frame of the pool and counts none as asked for, so a reader's pool is what it is without it: `store`: `a_view_of_the_background_takes_no_frame_of_the_pool`, `a_background_view_beside_a_reader_changes_nothing_of_a_small_pool` (a pool of a twentieth and of a fifth of the pages) |
 
+**What a read holds an image to.** An image that comes from a page file
+is held to its checksum with the place it was read from, to its kind, to
+what the opener of its kind holds the header to, and to the number that
+it was asked by (`image::held`). No record of a spine page, no entry of
+a value page and no row of a flat page is read when the page comes into
+memory, in a debug build or in a release build: whoever reads a field of
+one reads that field and holds it to its form. `Store::verify` reads
+every page of the newest state at its place and holds it to the same.
+The check that reads every record of a store and holds it to its form,
+to its Merk and to what names it is the walk of the maker
+(`lignin_tree::maker::check::Walk`; `v2-maker.md`, section 8 and M79).
+
 ### 3.4 The log (`log`)
 
 | Rule | What it says | Tests |
