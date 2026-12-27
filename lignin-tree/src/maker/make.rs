@@ -41,7 +41,7 @@
 //! when such pages share out what they hold, and when a Merk gets pages
 //! of its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lignin_format::v2::{
     flat,
@@ -250,8 +250,6 @@ struct Pg {
     recs: Vec<usize>,
     /// It is made again.
     dirty: bool,
-    /// It lost a record.
-    lost: bool,
     /// The relayout made it, for the pass that goes on.
     relaid: bool,
     /// It is among the pages that lost a record to the relayout.
@@ -453,6 +451,12 @@ pub struct Layout {
     dangling: HashMap<NodePlace, usize>,
     /// The pages that were read, by their number.
     by_number: HashMap<PageNumber, usize>,
+    /// The pages that may hold too much: every page that a record came
+    /// into or whose record was stated, until it is found to hold no
+    /// more than it may. And the pages that lost a record, until they
+    /// are looked at. Each is looked at lowest first.
+    suspect: BTreeSet<usize>,
+    sparse: BTreeSet<usize>,
     /// The roots of the group, as it named them.
     roots: Vec<Rooted>,
     /// The flat pages in memory, those that were read by their number,
@@ -682,21 +686,25 @@ impl Layout {
         self.recs[index].slot = None;
         self.pages[page].recs.push(index);
         self.pages[page].dirty = true;
+        self.suspect.insert(page);
     }
 
-    /// Takes the record out of its page.
+    /// Takes the record out of its page. The page then holds less: the
+    /// record that named it there is longer by a place, and the record
+    /// is gone with its slot.
     fn take(&mut self, index: usize) {
         let page = self.recs[index].page;
         let held = &mut self.pages[page];
         held.recs.retain(|&other| other != index);
         held.dirty = true;
-        held.lost = true;
+        self.sparse.insert(page);
     }
 
-    /// The record's page is made again.
+    /// The record's page is made again: the record may be longer.
     fn touch(&mut self, index: usize) {
         let page = self.recs[index].page;
         self.pages[page].dirty = true;
+        self.suspect.insert(page);
     }
 
     /// The records of `page` at and under `top` that the page holds, and
@@ -922,16 +930,23 @@ impl Layout {
     /// lost a record and hold little are joined.
     fn settle<P: Pages>(&mut self, pages: &P) -> Result<(), MakeError> {
         loop {
-            let over = (0..self.pages.len()).find(|&page| self.over(page));
-            if let Some(page) = over {
+            // The lowest page that holds too much: a page that no record
+            // came into and whose records are as they were holds no
+            // more than it did.
+            while let Some(&page) = self.suspect.first() {
+                if self.over(page) {
+                    break;
+                }
+                self.suspect.remove(&page);
+            }
+            if let Some(&page) = self.suspect.first() {
                 self.split(pages, page)?;
                 continue;
             }
-            let sparse = (0..self.pages.len()).find(|&page| self.pages[page].lost);
-            let Some(page) = sparse else {
+            let Some(page) = self.sparse.pop_first() else {
+                debug_assert!((0..self.pages.len()).all(|page| !self.over(page)));
                 return Ok(());
             };
-            self.pages[page].lost = false;
             self.join(pages, page)?;
         }
     }
@@ -1010,6 +1025,8 @@ fn lay_out_with<P: Pages, G: Group>(
         naming: false,
         dangling: HashMap::new(),
         by_number: HashMap::new(),
+        suspect: BTreeSet::new(),
+        sparse: BTreeSet::new(),
         roots: Vec::new(),
         merks: Vec::new(),
         by_generation: HashMap::new(),
