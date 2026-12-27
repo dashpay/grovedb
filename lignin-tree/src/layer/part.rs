@@ -128,8 +128,18 @@ impl Part {
     }
 
     /// Notes that the node under `key` of the Merk `merk` is now the node
-    /// `identity`, whose value is not its page's, or with `None` that the
-    /// key has no node. Gives back what was noted before.
+    /// `identity`, which a reader of rows does not take from a page, or
+    /// with `None` that the key has no node. Gives back what was noted
+    /// before.
+    ///
+    /// A reader of rows takes a node's key, its value and the length of
+    /// Merk's record of it from the pages, with no look at the node's
+    /// record in the layer. A node is noted where one of the three is not
+    /// its page's: a node that is made, one whose value is not its
+    /// page's, and one whose record is of another length with its value
+    /// kept ([`super::Record::other_length`]), which is where a child is
+    /// gained, lost or another. A node that states what its element hosts
+    /// is noted too.
     pub fn note(
         &mut self,
         merk: Generation,
@@ -441,6 +451,7 @@ mod tests {
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
+            other_length: false,
         })
     }
 

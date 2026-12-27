@@ -222,6 +222,7 @@ impl World {
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
+            other_length: false,
         })
     }
 
@@ -423,6 +424,8 @@ struct Shown {
     /// The node's identity, and the identity its link names.
     identity: Option<Identity>,
     child: Option<Identity>,
+    /// The length of Merk's record of the node, as its record gives it.
+    len: u64,
     /// The version the read was made at.
     version: u64,
 }
@@ -505,6 +508,7 @@ fn shown_of(
         next,
         identity,
         child: record.right.as_ref().and_then(|link| link.child),
+        len: record.merk_record_len(),
         version,
     }))
 }
@@ -1071,6 +1075,9 @@ struct Tally {
     /// The reads by a handle that was given before a rewind of the
     /// transaction which reads by it, in the same life of it.
     handles_across_a_rewind: u32,
+    /// The nodes under a cursor that keep the value of their page, have
+    /// a record of another length than the page's, and are in the list.
+    listed_for_its_length: u32,
 }
 
 impl Tally {
@@ -1110,6 +1117,7 @@ impl Tally {
                 &mut self.handles_across_a_rewind,
                 other.handles_across_a_rewind,
             ),
+            (&mut self.listed_for_its_length, other.listed_for_its_length),
         ];
         for (mine, theirs) in pairs {
             *mine += theirs;
@@ -1273,6 +1281,7 @@ impl<'s> Case<'s> {
                     let read = txn.read_at(self.world, &view, m.subtree(), &[key], true);
                     let read = read.map_err(|error| format!("{who}: a read of {key}: {error}"))?;
                     let shown = shown_of(txn, self.world, m, key, read, 0)?;
+                    let len = shown.as_ref().map(|shown| shown.len);
                     let (got, owed) = (
                         shown.map(|shown| shown.rec),
                         self.node_at(t, opened, m, key),
@@ -1281,6 +1290,30 @@ impl<'s> Case<'s> {
                         return Err(format!(
                             "{who} reads {key} as {got:?}, where the map has {owed:?}"
                         ));
+                    }
+                    // A reader of rows has a node's key, its value and
+                    // the length of Merk's record of it from the page,
+                    // unless the Merk's list of changed nodes has the
+                    // key: where it has not, the page has the node as
+                    // the cursor reads it, or none where it reads none.
+                    let listed = txn.listed(self.world, &view, m.subtree(), &sought);
+                    let listed = listed.map_err(|error| format!("{who}: the list: {error}"))?;
+                    let page = self.world.records.nodes.get(&(m, key));
+                    let of_page = self.world.record(m, key).map(|page| page.merk_record_len());
+                    let of_page = page.map(|page| &page.value).zip(of_page);
+                    let read = got.as_ref().map(|got| &got.value).zip(len);
+                    if !listed && of_page != read {
+                        return Err(format!(
+                            "{who} has {key} from its page, with the value and the length \
+                             {of_page:?}, where it reads {read:?}"
+                        ));
+                    }
+                    if let (true, Some((value, of_page)), Some((kept, len))) =
+                        (listed, of_page, read)
+                        && value == kept
+                        && of_page != len
+                    {
+                        self.tally.listed_for_its_length += 1;
                     }
                 }
                 // What the cursor is worth: the committed Merk of its
@@ -2794,6 +2827,10 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             "a read by a handle from before a rewind of its transaction",
             tally.handles_across_a_rewind,
         ),
+        (
+            "a node that is listed for the length of its record alone",
+            tally.listed_for_its_length,
+        ),
     ];
     for (what, count) in made {
         assert!(
@@ -2801,6 +2838,80 @@ fn the_writer_reads_and_commits_as_a_map_by_record_key_does() {
             "{count} cases made {what}, of {floor}: {tally:?}"
         );
     }
+}
+
+/// A write over a committed record whose length is not its page's is in
+/// the list of its own transaction, whatever the write itself changes.
+///
+/// A cursor reads the committed side as it was at its open, and its
+/// transaction's own writes first (`transactions.md` RD6). The
+/// transaction 1 opens a cursor over `Y`. The transaction 0 then puts
+/// the node 2 and commits: the node 1 of the pages links it from here
+/// on, so Merk's record of the node 1 is longer than its page states,
+/// and the commit notes the node. The transaction 1 puts the node 3
+/// after that, which writes the node 1 with a new hash of its child and
+/// nothing else. Its cursor reads the node 1 as that write left it, and
+/// the view of its open has no note of the commit: a reader of rows has
+/// the node from the layer only where the transaction's own list has
+/// the key. The record that the commit left says of itself that its
+/// length is not its page's, and the write over it is noted for that.
+///
+/// With the fault planted that notes a put for its length only where
+/// the put itself changes the length, the list of the cursor's view
+/// does not have the key, and the reader of rows takes the page's
+/// length where the node's record has another.
+#[test]
+fn a_write_over_a_committed_record_of_another_length_is_in_the_list_of_a_cursor_opened_before() {
+    let (y, key) = (M::Y, 1);
+    // Whether the list has the node 1 of `Y` for the cursor that was
+    // opened before the commit and for one that is opened afterwards,
+    // and the length of Merk's record of the node as the first reads it.
+    let through = |fault: Option<Fault>| -> Result<([bool; 2], u64), String> {
+        plant(fault);
+        let world = World::new();
+        let session = Session::over(2).map_err(|error| error.to_string())?;
+        let session = session.with_hosts_left_behind();
+        let mut case = Case::new(&world, &session);
+        let before = case.txns[1].pin();
+        for step in [Step::Put(0, y, 2), Step::Commit(0), Step::Put(1, y, 3)] {
+            case.step(&step)?;
+        }
+        let txn = &case.txns[1];
+        let after = txn.pin();
+        assert!(!Arc::ptr_eq(&before, &after), "the commit made a version");
+        let mut listed = [false; 2];
+        for (has, view) in listed.iter_mut().zip([&before, &after]) {
+            let answer = txn.listed(&world, view, y.subtree(), &[key]);
+            *has = answer.map_err(|error| error.to_string())?;
+        }
+        let read = txn.read_at(&world, &before, y.subtree(), &[key], true);
+        let read = read.map_err(|error| error.to_string())?;
+        let shown = shown_of(txn, &world, y, key, read, 0)?.ok_or("the node 1 is read")?;
+        // The node keeps the value of its page and links the node 2.
+        let page = &world.records.nodes[&(y, key)];
+        assert_eq!(shown.rec.value, page.value);
+        assert_eq!(shown.rec.right.map(|(child, _)| child), Some(2));
+        plant(None);
+        Ok((listed, shown.len))
+    };
+    let of_page = World::new()
+        .record(y, key)
+        .map(|page| page.merk_record_len());
+    let of_page = of_page.expect("the pages have the node 1");
+    let (listed, len) = through(None).expect("the case runs");
+    assert_eq!(
+        len,
+        of_page + 35 + 1 + 1,
+        "a link more: its key and no aggregate"
+    );
+    assert_eq!(listed, [true, true]);
+    let (listed, planted_len) = through(Some(Fault::LengthOfThisWriteAlone)).expect("it runs");
+    assert_eq!(planted_len, len);
+    assert_eq!(
+        listed,
+        [false, true],
+        "the transaction's own list has the key by the record's word alone"
+    );
 }
 
 /// A handle that its transaction keeps across a rewind

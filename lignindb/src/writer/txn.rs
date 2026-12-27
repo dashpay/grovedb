@@ -2982,6 +2982,35 @@ impl<'s> Txn<'s> {
         }
     }
 
+    /// Whether a reader of rows over the view `at` has the node under
+    /// `key` of the Merk under `subtree` from the layer and not from a
+    /// page: the key is one under which that Merk has a node otherwise
+    /// than the pages have it, or none ([`Self::step`]). Such a reader
+    /// takes a node's key, its value and the length of Merk's record of
+    /// it from the pages, so a key that this answers `false` for has all
+    /// three as the pages have them.
+    pub fn listed<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+        key: &[u8],
+    ) -> Result<bool, P::Error> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
+        state.cursor_beside_a_move(session, at, subtree)?;
+        self.claim_read(&mut state, Unit::data(subtree), |of| {
+            session.of_pages(of, &OfPages(pages, Asker::Cursor))
+        })?;
+        let beside = state.at_view(at, |state| {
+            state.changed_beside(session, subtree, Bound::Included(key), false)
+        });
+        let nearest = beside?.and_then(|(_, changed)| changed);
+        Ok(nearest.is_some_and(|(found, _)| found == key))
+    }
+
     /// The node under `key` of the Merk under `subtree`, as a cursor
     /// that stands on the key reads it over the view `at` of its open
     /// ([`Self::step`]): by the key, the transaction's own newest write
@@ -5542,8 +5571,8 @@ impl<'s> Txn<'s> {
             // that its commit is laid over: what this write changes of
             // the record it replaces, and where that is the
             // transaction's own, what its writes before changed.
-            let (now, before) = match old {
-                Old::None => (Changed::VALUE, Changed::NOTHING),
+            let (now, before, other_length) = match old {
+                Old::None => (Changed::VALUE, Changed::NOTHING, false),
                 Old::Record(was) | Old::Page(was) => {
                     let before = match state.own.get(*identity) {
                         _ if planted(Fault::ChangeOfTheNewestWriteAlone) => Changed::NOTHING,
@@ -5552,10 +5581,23 @@ impl<'s> Txn<'s> {
                         }
                         _ => Changed::NOTHING,
                     };
-                    (record.changed_since(was), before)
+                    let now = record.changed_since(was);
+                    // Whether Merk's record of the node may be of
+                    // another length than its page states: the record
+                    // this write is laid over says so of itself, or
+                    // this write changes what the length is made from.
+                    // The record laid over is the page's own, which the
+                    // write read, or an entry's, which says how it
+                    // stands to the page: no page is read for it.
+                    let said = was.other_length && !planted(Fault::LengthOfThisWriteAlone);
+                    let other_length = (said
+                        || (now.bears_on_length() && record.may_differ_in_length(was)))
+                        && !planted(Fault::LengthUnnoted);
+                    (now, before, other_length)
                 }
             };
             record.changed = now.with(before);
+            record.other_length = other_length;
             let hashes_alone = matches!(old, Old::Page(_)) && now.is_hashes_alone();
             let states = match node.hosted {
                 Hosted::Keep => carried.then_some(None),
@@ -5584,8 +5626,16 @@ impl<'s> Txn<'s> {
             let made = matches!(old, Old::None);
             // A record that states what its element hosts is noted under
             // its key, as one that states its value is: a read of a Merk
-            // it hosts finds it by the host's key.
-            let noted = made || states.is_some() || !matches!(record.value, Value::Cell);
+            // it hosts finds it by the host's key. So is one that keeps
+            // the value of its cell and whose record Merk writes at
+            // another length than its page states: a reader that takes
+            // a row from a page takes the length of that record with
+            // the value, and has both from the record where the key is
+            // noted. A cursor reads the committed side as it was at its
+            // open, so the write of a transaction over a committed
+            // record of another length is noted as its own.
+            let noted =
+                made || states.is_some() || !matches!(record.value, Value::Cell) || other_length;
             let cell = record.cell;
             let entry = match old {
                 Old::Page(_) if states.is_none() && hashes_alone => {
@@ -5891,6 +5941,7 @@ impl<'s> Txn<'s> {
             brought,
             hosts: Hosts::Cell,
             changed: Default::default(),
+            other_length: false,
         };
         Ok(Laid {
             record,

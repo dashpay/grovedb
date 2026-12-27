@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use lignin_format::v2::spine::Lengths;
+
 use super::ids::{Generation, Identity};
 use crate::{inline::InlineBytes, node::NodeHandle};
 
@@ -211,6 +213,16 @@ impl Changed {
     pub const fn is_hashes_alone(self) -> bool {
         self.0 & !(Self::LEFT_HASH.0 | Self::RIGHT_HASH.0 | Self::VALUE_HASH.0) == 0
     }
+
+    /// Whether something changed that the length of Merk's record of the
+    /// node is made from: the aggregate of a link, the feature, or more
+    /// than a change entry names, which is where a child is gained, lost
+    /// or another, and where the value is another.
+    pub const fn bears_on_length(self) -> bool {
+        let bearing =
+            Self::LEFT_AGGREGATE.0 | Self::RIGHT_AGGREGATE.0 | Self::FEATURE.0 | Self::WHOLE.0;
+        self.0 & bearing != 0
+    }
 }
 
 impl PartialEq for Changed {
@@ -259,6 +271,14 @@ pub struct Record {
     pub hosts: Hosts,
     /// What the transaction that holds the record changed of the node.
     pub changed: Changed,
+    /// Whether Merk's record of the node may be of another length than
+    /// its page states: a write since the page gave the node another
+    /// child, another number of a link or of its feature, or a value of
+    /// another length ([`Self::may_differ_in_length`]). Like a value
+    /// that is not the cell's it stays with the records of the node
+    /// until its page is written again, and a reader of rows has such a
+    /// node from the layer.
+    pub other_length: bool,
 }
 
 impl Record {
@@ -339,6 +359,61 @@ impl Record {
     pub fn differs_in_hashes_alone(&self, page: &Self) -> bool {
         self.changed_since(page).is_hashes_alone()
     }
+
+    /// The lengths that the length of Merk's own record of the node is
+    /// made from (`docs/lignindb/v2-spine-page.md`, R9). A feature and
+    /// an aggregate of no bytes count one byte, as one that a page does
+    /// not write out does.
+    pub fn lengths(&self) -> Lengths {
+        let links = [self.left.as_ref(), self.right.as_ref()];
+        let mut lengths = Lengths {
+            links: 0,
+            child_keys: 0,
+            aggregates: 0,
+            feature: self.feature.len().max(1),
+            value: self.value_len as usize,
+        };
+        for link in links.into_iter().flatten() {
+            lengths.links += 1;
+            lengths.child_keys += link.key.len();
+            lengths.aggregates += link.side.aggregate.len().max(1);
+        }
+        lengths
+    }
+
+    /// The length of Merk's own record of the node as the record's own
+    /// lengths give it (R9), which is what a read of the node is charged.
+    ///
+    /// It is Merk's where the feature and the aggregates are Merk's own
+    /// bytes, as the pages of the second version of the format hold
+    /// them. A tree page holds them at their full width
+    /// (`docs/lignindb/tree-page.md`, TP12): over tree pages the length
+    /// is Merk's in a tree that counts and sums nothing, and the store's
+    /// to measure in any other.
+    pub fn merk_record_len(&self) -> u64 {
+        self.lengths().merk_record_len()
+    }
+
+    /// Whether Merk's record of the node may be of another length than
+    /// that of `before`, a record of the same node: a child gained or
+    /// lost, a child's key of another length, other bytes of a link's
+    /// aggregate or of the feature, or a value of another length.
+    ///
+    /// The bytes of an aggregate and of the feature are compared, and
+    /// not their lengths: where they stand at their full width
+    /// ([`Self::merk_record_len`]) a number that changed may be one
+    /// that Merk writes with more bytes or fewer. So this says yes for
+    /// every record whose length is another, and for some whose length
+    /// is the same.
+    pub fn may_differ_in_length(&self, before: &Self) -> bool {
+        fn of(link: Option<&Link>) -> Option<(usize, &Small)> {
+            link.map(|link| (link.key.len(), &link.side.aggregate))
+        }
+        self.value_len != before.value_len
+            || self.feature != before.feature
+            || of(self.left.as_ref()) != of(before.left.as_ref())
+            || of(self.right.as_ref()) != of(before.right.as_ref())
+    }
 }
 
 /// What a part or a group holds of one node.
@@ -389,5 +464,121 @@ mod tests {
         let counts = 2 * std::mem::size_of::<usize>();
         assert_eq!(std::mem::size_of::<Record>() + counts, 520);
         assert_eq!(std::mem::size_of::<Hosts>(), std::mem::size_of::<usize>());
+    }
+
+    /// A link to the child under `key`, with `aggregate`.
+    fn link(key: &[u8], aggregate: &[u8]) -> Link {
+        Link {
+            child: None,
+            hint: None,
+            key: Key::new(key),
+            side: Side {
+                hash: [0; 32],
+                heights: (1, 0),
+                aggregate: Small::new(aggregate),
+            },
+        }
+    }
+
+    /// A record with a value of ten bytes that its cell has.
+    fn record(left: Option<Link>, right: Option<Link>, feature: &[u8]) -> Record {
+        Record {
+            key: Key::new(b"node"),
+            feature: Small::new(feature),
+            value_hash: [1; 32],
+            kv_hash: [2; 32],
+            left,
+            right,
+            value: Value::Cell,
+            value_len: 10,
+            cell: None,
+            brought: Brought::default(),
+            hosts: Hosts::Cell,
+            changed: Changed::NOTHING,
+            other_length: false,
+        }
+    }
+
+    /// R9 of the spine page: two bytes, each link with 35 bytes, the
+    /// child's key and the aggregate, the feature, two hashes and the
+    /// value, where a feature and an aggregate of no bytes count one.
+    #[test]
+    fn the_length_of_merks_record_is_made_from_the_records_own_lengths() {
+        let leaf = record(None, None, &[0]);
+        assert_eq!(leaf.merk_record_len(), 2 + 1 + 64 + 10);
+        let one = record(Some(link(b"abc", &[0])), None, &[0]);
+        assert_eq!(one.merk_record_len(), 77 + 35 + 3 + 1);
+        let both = record(
+            Some(link(b"abc", &[0])),
+            Some(link(b"right", &[4; 9])),
+            &[0],
+        );
+        assert_eq!(both.merk_record_len(), 116 + 35 + 5 + 9);
+        let summed = record(
+            Some(link(b"abc", &[0])),
+            Some(link(b"right", &[4; 9])),
+            &[3; 9],
+        );
+        assert_eq!(summed.merk_record_len(), 165 + 8);
+        let unwritten = record(Some(link(b"abc", &[])), None, &[]);
+        assert_eq!(unwritten.merk_record_len(), one.merk_record_len());
+        let lengths = both.lengths();
+        assert_eq!((lengths.links, lengths.child_keys), (2, 8));
+        assert_eq!((lengths.aggregates, lengths.feature), (10, 1));
+        assert_eq!(lengths.value, 10);
+        let mut long = leaf.clone();
+        long.value_len = 70_000;
+        assert_eq!(long.merk_record_len(), 67 + 70_000);
+    }
+
+    /// The length may be another where a child is gained, lost or of a
+    /// key of another length, where an aggregate or the feature has
+    /// other bytes and where the value is of another length; it is the
+    /// same where hashes and heights change and where another child has
+    /// a key of the same length. Each record whose length is another is
+    /// one that the change bits say bears on the length.
+    #[test]
+    fn a_record_may_differ_in_length_where_a_child_a_number_or_the_value_does() {
+        let before = record(Some(link(b"abc", &[0])), None, &[0]);
+        let mut hashes = before.clone();
+        hashes.value_hash = [9; 32];
+        let left = hashes.left.as_mut().expect("a left link");
+        left.side.hash = [8; 32];
+        left.side.heights = (3, 2);
+        let another = record(Some(link(b"abd", &[0])), None, &[0]);
+        let mut again = before.clone();
+        again.left.as_mut().expect("a left link").child = Identity::new(7);
+        for same in [&before, &hashes, &another, &again] {
+            assert!(!same.may_differ_in_length(&before));
+            assert_eq!(same.merk_record_len(), before.merk_record_len());
+        }
+        assert!(!hashes.changed_since(&before).bears_on_length());
+
+        let gained = record(Some(link(b"abc", &[0])), Some(link(b"x", &[0])), &[0]);
+        let lost = record(None, None, &[0]);
+        let longer = record(Some(link(b"abcd", &[0])), None, &[0]);
+        let counted = record(Some(link(b"abc", &[1, 5])), None, &[0]);
+        let featured = record(Some(link(b"abc", &[0])), None, &[1, 5]);
+        for other in [&gained, &lost, &longer, &counted, &featured] {
+            assert!(other.may_differ_in_length(&before));
+            assert!(before.may_differ_in_length(other));
+            assert_ne!(other.merk_record_len(), before.merk_record_len());
+            assert!(other.changed_since(&before).bears_on_length());
+        }
+        // A number at its full width: the bytes are others, the lengths
+        // are not, and Merk's own bytes may be of another length.
+        let (few, many) = ([1u8, 5, 0, 0], [1u8, 5, 9, 0]);
+        let small = record(Some(link(b"abc", &few)), None, &few);
+        let large = record(Some(link(b"abc", &many)), None, &few);
+        let other_feature = record(Some(link(b"abc", &few)), None, &many);
+        for other in [&large, &other_feature] {
+            assert!(other.may_differ_in_length(&small));
+            assert_eq!(other.merk_record_len(), small.merk_record_len());
+            assert!(other.changed_since(&small).bears_on_length());
+        }
+        let mut longer_value = before.clone();
+        longer_value.value_len = 11;
+        assert!(longer_value.may_differ_in_length(&before));
+        assert!(longer_value.changed_since(&before).bears_on_length());
     }
 }

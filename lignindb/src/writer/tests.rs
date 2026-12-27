@@ -86,6 +86,7 @@ impl Pages {
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
+            other_length: false,
         };
         self.nodes
             .insert((X, key.to_vec()), (record, value.to_vec()));

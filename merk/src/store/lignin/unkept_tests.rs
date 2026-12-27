@@ -2,7 +2,7 @@
 //! the same Merk over the engine's transaction: with what the writer's
 //! access tells a handle, and with an access that tells it nothing.
 
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use grovedb_costs::OperationCost;
 use grovedb_path::SubtreePath;
@@ -2204,4 +2204,257 @@ fn a_handle_that_is_kept_across_a_rollback_to_a_savepoint_is_charged_as_on_rocks
     assert_eq!(on_rocks[2], on_rocks[0], "after the rollback");
     assert_eq!(on_rocks[3], on_rocks[0], "a handle that is opened after it");
     assert!(on_rocks[0].iter().all(|(cost, _)| cost.seek_count == 1));
+}
+
+/// What a reader has of one node: the length of the record Merk encodes
+/// of it, the keys of its children, its value, and what the read of it
+/// is charged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    len: usize,
+    children: [Option<Vec<u8>>; 2],
+    value: Vec<u8>,
+    cost: OperationCost,
+}
+
+/// Every node of the Merk under `root` by its key, as a handle that is
+/// opened now reads it, from the root along the links.
+fn rows<'db, S: NodeStore<'db>>(store: &S, root: &Option<Vec<u8>>) -> BTreeMap<Vec<u8>, Row> {
+    let mut found = BTreeMap::new();
+    let mut ahead: Vec<Vec<u8>> = root.clone().into_iter().collect();
+    while let Some(key) = ahead.pop() {
+        let read = store.get_node(&key, NO_VALUE_DEFINED_COST, version());
+        let node = read.value.expect("the node is read");
+        let node = node.expect("a node that is linked is stored");
+        let children = [true, false].map(|left| node.link(left).map(|link| link.key().to_vec()));
+        ahead.extend(children.iter().flatten().cloned());
+        let row = Row {
+            len: node.encode().len(),
+            children,
+            value: node.value_as_slice().to_vec(),
+            cost: read.cost,
+        };
+        found.insert(key, row);
+    }
+    found
+}
+
+/// The key of the node `n` in the Merk of [`listed_for_its_length`]: of
+/// one of five lengths, so that another child is often a key of another
+/// length.
+fn long_key(n: u64) -> Vec<u8> {
+    [be(n), vec![0xEE; (n % 5) as usize]].concat()
+}
+
+fn long_put(n: u64, round: u64) -> (Vec<u8>, Op) {
+    let value = value_of(n, round);
+    (long_key(n), Op::Put(value, TreeFeatureType::BasicMerkNode))
+}
+
+/// The makes and removals of one round over the Merk of 120 nodes: no
+/// node that stays is put, so each keeps its value.
+fn makes_and_removals(round: u64) -> Vec<(Vec<u8>, Op)> {
+    let mut batch = Vec::new();
+    for n in 0..360 {
+        let (made, removed) = match round {
+            1 => (n % 12 == 4, n % 15 == 0),
+            _ => (n % 12 == 5, n % 21 == 3 && n % 5 != 0),
+        };
+        if made {
+            batch.push(long_put(n, round));
+        } else if removed {
+            batch.push((long_key(n), Op::Delete));
+        }
+    }
+    batch
+}
+
+/// Holds a reader of rows over `unkept` to the pages and the list: a
+/// node that the list does not have is on its page with the value and
+/// the length of the record that it has now, and a node of the pages
+/// that is gone is in the list. Counts the nodes that keep the value of
+/// their page and are in the list for the length of their record: those
+/// that gained a child, lost one, and have another child with a key of
+/// another length.
+fn by_the_list(
+    unkept: &LigninUnkept<'_>,
+    pages: &BTreeMap<Vec<u8>, Row>,
+    now: &BTreeMap<Vec<u8>, Row>,
+    what: &str,
+) -> [usize; 3] {
+    let listed = |key: &[u8]| unkept.lists(&ROOT.prefix, key).expect("the list answers");
+    let mut counted = [0; 3];
+    for (key, row) in now {
+        let page = pages.get(key);
+        if !listed(key) {
+            let page = page.map(|page| (page.len, &page.value));
+            assert_eq!(
+                page,
+                Some((row.len, &row.value)),
+                "{what}: the row of {key:?} is taken from its page"
+            );
+            continue;
+        }
+        let Some(page) = page.filter(|page| page.value == row.value && page.len != row.len) else {
+            continue;
+        };
+        for (was, is) in page.children.iter().zip(&row.children) {
+            match (was, is) {
+                (None, Some(_)) => counted[0] += 1,
+                (Some(_), None) => counted[1] += 1,
+                (Some(was), Some(is)) if was.len() != is.len() => counted[2] += 1,
+                _ => {}
+            }
+        }
+    }
+    for key in pages.keys().filter(|key| !now.contains_key(*key)) {
+        assert!(listed(key), "{what}: {key:?} is gone and is in the list");
+    }
+    counted
+}
+
+/// A reader of rows takes a node's key, its value and the length of
+/// Merk's record of it from a page, and has them from the layer where
+/// the Merk's list of changed nodes has the key. A write that makes or
+/// removes a node gives other nodes a child, takes one from them or
+/// gives them another, and leaves their values: the record of each is
+/// then of another length, and the node is in the list. That holds in
+/// the transaction that wrote, through a new one after its commit,
+/// behind a savepoint and after the rollback to it, and after a second
+/// commit; each node's record is as long as RocksDB has it, and its
+/// read is charged the same.
+///
+/// The writer keeps nothing: no page is written again and no store is
+/// opened again, so the list is all a reader has of these nodes for as
+/// long as the session lives.
+#[test]
+fn a_node_whose_record_is_of_another_length_with_its_value_kept_is_in_the_list() {
+    let first: Vec<_> = (0..120).map(|n| long_put(n * 3, 0)).collect();
+    let (changes, more) = (makes_and_removals(1), makes_and_removals(2));
+
+    let on_rocks = {
+        let rocks = TempStorage::new();
+        let mut root = None;
+        macro_rules! put_in {
+            ($transaction:expr, $batch:expr) => {{
+                let staged = StorageBatch::new();
+                let context = rocks
+                    .get_transactional_storage_context(
+                        SubtreePath::empty(),
+                        Some(&staged),
+                        $transaction,
+                    )
+                    .unwrap();
+                let mut merk = open_on(context, root.clone());
+                apply(&mut merk, $batch);
+                root = merk.root_key();
+                drop(merk);
+                let applied = rocks.commit_multi_context_batch(staged, Some($transaction));
+                applied.value.expect("the storage batch is applied");
+            }};
+        }
+        macro_rules! rows_in {
+            ($transaction:expr) => {{
+                let context = rocks
+                    .get_transactional_storage_context(SubtreePath::empty(), None, $transaction)
+                    .unwrap();
+                rows(&context, &root)
+            }};
+        }
+        let transaction = rocks.start_transaction();
+        put_in!(&transaction, &first);
+        (rocks.commit_transaction(transaction).unwrap()).expect("the transaction commits");
+
+        let transaction = rocks.start_transaction();
+        let mut shown = vec![rows_in!(&transaction)];
+        put_in!(&transaction, &changes);
+        shown.push(rows_in!(&transaction));
+        (rocks.commit_transaction(transaction).unwrap()).expect("the transaction commits");
+
+        let transaction = rocks.start_transaction();
+        shown.push(rows_in!(&transaction));
+        transaction.set_savepoint();
+        let before = root.clone();
+        put_in!(&transaction, &more);
+        shown.push(rows_in!(&transaction));
+        transaction.rollback_to_savepoint().expect("a rollback");
+        root = before;
+        shown.push(rows_in!(&transaction));
+        put_in!(&transaction, &more);
+        (rocks.commit_transaction(transaction).unwrap()).expect("the transaction commits");
+
+        let transaction = rocks.start_transaction();
+        shown.push(rows_in!(&transaction));
+        shown
+    };
+
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let mut root = None;
+    let transaction = path.begin();
+    write((&transaction).into(), &mut root, &first);
+    let committed = lignin.commit(&transaction);
+    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    drop(transaction);
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        LigninUnkept::new(base, session.begin())
+    };
+    let read = |unkept: &LigninUnkept<'_>, root: &Option<Vec<u8>>| {
+        rows(&LigninNodeStore::deferred(unkept, ROOT, None), root)
+    };
+    let published = |unkept: &LigninUnkept<'_>| {
+        let committed = unkept.txn().commit();
+        assert!(matches!(committed, Ok(Committed::Published(_))));
+    };
+
+    let one = begin();
+    let pages = read(&one, &root);
+    let mut shown = vec![pages.clone()];
+    assert_eq!(by_the_list(&one, &pages, &pages, "before a write"), [0; 3]);
+    write((&one).into(), &mut root, &changes);
+    shown.push(read(&one, &root));
+    let in_its_transaction = by_the_list(&one, &pages, &shown[1], "in the transaction");
+    published(&one);
+    drop(one);
+
+    let two = begin();
+    shown.push(read(&two, &root));
+    let after_its_commit = by_the_list(&two, &pages, &shown[2], "after the commit");
+    assert_eq!(after_its_commit, in_its_transaction);
+    two.txn().set_savepoint().expect("a savepoint");
+    let before = root.clone();
+    write((&two).into(), &mut root, &more);
+    shown.push(read(&two, &root));
+    let behind_a_savepoint = by_the_list(&two, &pages, &shown[3], "behind a savepoint");
+    (two.txn().rollback_to_savepoint()).expect("a rollback");
+    root = before;
+    shown.push(read(&two, &root));
+    let rolled_back = by_the_list(&two, &pages, &shown[4], "after the rollback");
+    assert_eq!(rolled_back, in_its_transaction);
+    write((&two).into(), &mut root, &more);
+    published(&two);
+    drop(two);
+
+    let three = begin();
+    shown.push(read(&three, &root));
+    let after_both = by_the_list(&three, &pages, &shown[5], "after the second commit");
+    assert_eq!(after_both, behind_a_savepoint);
+
+    assert_eq!(shown.len(), on_rocks.len());
+    for (at, (got, wanted)) in shown.iter().zip(&on_rocks).enumerate() {
+        assert_eq!(got, wanted, "the rows {at} beside RocksDB's");
+    }
+    // The rows are of what they say: the first write makes 30 nodes and
+    // removes 24, and nodes of each kind are in the list for the length
+    // of their record alone.
+    assert_eq!(shown[0].len(), 120);
+    assert_eq!(shown[1].len(), 120 + 30 - 24);
+    assert_eq!(shown[4], shown[2], "after the rollback");
+    assert_ne!(shown[3], shown[2]);
+    println!("in the list for a length: {in_its_transaction:?}, then {behind_a_savepoint:?}");
+    for counted in [in_its_transaction, behind_a_savepoint] {
+        assert!(counted.iter().all(|kind| *kind > 0), "{counted:?}");
+    }
 }

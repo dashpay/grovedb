@@ -92,6 +92,7 @@ impl Under {
                 brought: Brought::default(),
                 hosts: Hosts::Cell,
                 changed: Default::default(),
+                other_length: false,
             };
             nodes.insert((subtree(p), key), (record, value));
         }
