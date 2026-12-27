@@ -284,6 +284,7 @@ pub fn give<L: Load>(bulk: &mut Bulk, load: &mut L, merk: &TestMerk) -> Result<B
         ];
         let link = |side: usize, child: &Option<Box<TestNode>>| {
             child.as_ref().map(|child| LinkIn {
+                key_len: child.key.len() as u8,
                 heights: child.heights(),
                 hash: hashes[side].as_ref().expect("the hash of a child"),
                 aggregate: &node.aggregates[side],
