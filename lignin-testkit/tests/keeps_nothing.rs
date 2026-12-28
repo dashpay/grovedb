@@ -2137,8 +2137,11 @@ fn kept_by_rocksdb(beneath: Beneath, rocks: &Call, here: &Call) -> bool {
 /// second child beside a child tree, with the words of today's engine:
 /// a Merk that no element hosts has its entry among the namespaces, and
 /// the pages under the writer keep none yet. The test counts those
-/// cases and holds them to their number; any other difference of the
-/// writer fails it.
+/// cases and holds them to their number. In such a case the child is
+/// not there afterwards, and the writer answers every later call as
+/// today's engine does, which refuses the same call; but for the dump
+/// of the tree, in which today's engine has a difference of its own.
+/// Any other difference of the writer fails the test.
 ///
 /// **Today's engine** differs from RocksDB in those reads too, and in
 /// three more calls, each of which this test holds to what it says:
@@ -2171,6 +2174,7 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
     // How many cases the writer refused at the second child beside a
     // child tree.
     let mut refused_beside = 0;
+    let mut dumps_beside = 0;
     for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
         if only != 0 && only != number + 1 {
             continue;
@@ -2231,6 +2235,24 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
                             && answer.contains("that its tree does not reach hosts a Merk")
                     });
                 refused_beside += usize::from(beside);
+                if beside {
+                    // The child is not there afterwards: what the writer
+                    // answers from there on is what today's engine
+                    // answers, which refuses the same call. The dump of
+                    // the tree is not held to it: there today's engine
+                    // differs by itself.
+                    let dump = |at: usize| act == Act::Dumped && wanted[at].0 == "the act";
+                    let apart = (0..got.len()).find(|at| got[*at] != of_today[*at] && !dump(*at));
+                    if let Some(at) = apart {
+                        wrong.push(format!(
+                            "{named}: after its refusal of the second child the writer answers `{}` \
+                             otherwise than today's engine:\n  today's engine: {} {}\n  the writer: \
+                             {} {}",
+                            got[at].0, of_today[at].1, of_today[at].2, got[at].1, got[at].2
+                        ));
+                    }
+                    dumps_beside += usize::from(got != of_today);
+                }
                 if !differs.is_empty() && !as_named && !beside {
                     let at = differs[0];
                     wrong.push(format!(
@@ -2311,6 +2333,12 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
         assert_eq!(
             refused_beside, 84,
             "the writer's refusals of a second child beside a child tree"
+        );
+        // Of those cases, the ones whose dump the writer answers
+        // otherwise than today's engine.
+        assert_eq!(
+            dumps_beside, 9,
+            "the dumps after the writer's refusal that are not today's engine's"
         );
         assert!(ran >= 490, "the cases: {ran}");
         for (count, what) in [
