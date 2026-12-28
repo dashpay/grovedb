@@ -659,7 +659,7 @@ impl<'p, P: Pages, M: Made> Lower<'p, P, M> {
     }
 
     /// The nearest row from `from` on, or with `back` from `from` back,
-    /// of the flat tree whose root is `root` ([`RowBeside`]).
+    /// of the flat tree whose root is `root`.
     pub fn row_beside(
         &self,
         root: Option<PageNumber>,
