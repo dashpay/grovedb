@@ -1132,6 +1132,7 @@ fn a_node_that_a_cursor_shows_is_kept_by_its_handle_as_of_the_cursor_s_open() {
         };
         let staged = Staged {
             stamp: Some(opened),
+            oldest: None,
             kept: &kept,
             made: &|_, _| false,
             tight: true,

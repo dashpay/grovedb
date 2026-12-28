@@ -374,6 +374,7 @@ impl<'s> LigninUnkept<'s> {
         }
         let staged = Staged {
             stamp: None,
+            oldest: None,
             kept: &|_, _| None,
             made: &|_, _| false,
             tight: false,
@@ -1089,11 +1090,20 @@ impl Access for LigninUnkept<'_> {
         }
     }
 
-    /// A write that is made at once is applied by key: nothing is told
-    /// of the handle that made it. A node that keeps its value takes
-    /// the value that the transaction has under its key now, which this
-    /// operation reads, and which the put is dated by.
+    /// A write that is made at once, of which no handle is told: a
+    /// value that it states is dated at nothing.
     fn apply(&self, write: &Write) -> Result<Written, Error> {
+        self.apply_read_at(write, None)
+    }
+
+    /// A write that is made at once is applied by key. A node that
+    /// keeps its value takes the value that the transaction has under
+    /// its key now, which this operation reads, and which the put is
+    /// dated by. A value that it states over a node that hosts is dated
+    /// at `opened`, the stamp that the handle which makes the write was
+    /// opened under, as the oldest stamp of the handles of a batch
+    /// dates one of a batch (`transactions.md` CF9).
+    fn apply_read_at(&self, write: &Write, opened: Option<(u64, u64)>) -> Result<Written, Error> {
         if self.read_only {
             return Err(read_only("a write"));
         }
@@ -1119,6 +1129,7 @@ impl Access for LigninUnkept<'_> {
         };
         let staged = Staged {
             stamp: None,
+            oldest: opened,
             kept: &kept,
             made: &|_, _| false,
             tight: false,
@@ -1166,6 +1177,7 @@ impl Access for LigninUnkept<'_> {
             let made = |subtree: Subtree, key: &[u8]| part.made(subtree.as_bytes(), key);
             let staged = Staged {
                 stamp: held.and_then(HeldBeside::stamp),
+                oldest: held.and_then(HeldBeside::oldest),
                 kept: &kept,
                 made: &made,
                 tight: part.tight(),

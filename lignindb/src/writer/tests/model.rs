@@ -1674,6 +1674,7 @@ impl<'s> Case<'s> {
         };
         let staged = Staged {
             stamp: Some(waiting.stamp),
+            oldest: None,
             kept: &kept,
             made: &made,
             tight: waiting.operations == 1,

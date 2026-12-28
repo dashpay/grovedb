@@ -2015,3 +2015,182 @@ fn a_host_that_is_written_after_the_root_of_its_merk_moved_names_that_root() {
     rooted_alone(&txn, &pages);
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 }
+
+/// Whether the bytes are those of a tree whose data is a Merk, for
+/// the session of [`stated_over`].
+fn is_tree(value: &[u8]) -> bool {
+    value.ends_with(b"tree")
+}
+
+/// What the other transaction of [`stated_over`] commits between the
+/// read of the batch's handles and the application of the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Nothing.
+    Nothing,
+    /// A value for the key, stated.
+    States(&'static [u8], &'static [u8]),
+    /// The node under the key again with the value it has: its hashes
+    /// alone change.
+    Keeps(&'static [u8]),
+}
+
+/// The stamps that the batch of [`stated_over`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stamps {
+    /// One for all its handles: the one from before the other commit.
+    Before,
+    /// One for all its handles, which read after the other commit.
+    After,
+    /// None for all, and the one from before the other commit as the
+    /// oldest among them.
+    OldestBefore,
+    /// None at all, as a write that no handle carries tells.
+    Untold,
+    /// One for all its handles, from before the transaction last
+    /// ended.
+    OfAnEarlierLife,
+}
+
+/// A value stated over the node under `key` of `X` by a batch whose
+/// handles read before another transaction's commit: `h`, whose cell
+/// holds a tree and whose record names the Merk under `Z` where
+/// `hosted` says so, or `g`, whose cell holds an item. Gives back how
+/// the commit of the batch's transaction ends, and how many stated
+/// values the session took to be met by the date of a host.
+fn stated_over(
+    key: &'static [u8],
+    hosted: bool,
+    beside: Beside,
+    stamps: Stamps,
+) -> (Result<Committed, WriterError>, u64) {
+    let session = Session::over(3).unwrap().with_merk_trees(is_tree);
+    let pages = pages();
+    if hosted {
+        hosted_in_the_layer(&session, &pages);
+    }
+    let slot = |key: &[u8]| Some(cell(if key == b"h" { 1 } else { 2 }));
+    let txn = session.begin();
+    let before = txn.stamp();
+    if stamps == Stamps::OfAnEarlierLife {
+        rooted_anew(&txn, &pages);
+        assert!(matches!(txn.commit(), Ok(Committed::Published(_))));
+    }
+    let other = session.begin();
+    match beside {
+        Beside::Nothing => {}
+        Beside::States(key, value) => {
+            let node = [put(key, &[5; 32], ValuePut::Value(value), slot(key))];
+            apply(&other, &pages, &[], &[merk(X, &node, &[])], &[]).expect("a stated value");
+            assert!(matches!(other.commit(), Ok(Committed::Published(_))));
+        }
+        Beside::Keeps(key) => {
+            let node = [put(key, &[5; 32], ValuePut::Keep, slot(key))];
+            apply(&other, &pages, &[], &[merk(X, &node, &[])], &[]).expect("a kept value");
+            assert!(matches!(other.commit(), Ok(Committed::Published(_))));
+        }
+    }
+    let staged = match stamps {
+        Stamps::Before | Stamps::OfAnEarlierLife => Staged {
+            tight: false,
+            ..Staged::at(before)
+        },
+        Stamps::After => Staged {
+            tight: false,
+            ..Staged::at(txn.stamp())
+        },
+        Stamps::OldestBefore => Staged {
+            oldest: Some(before),
+            ..Staged::UNTOLD
+        },
+        Stamps::Untold => Staged::UNTOLD,
+    };
+    let node = [put(key, &[6; 32], ValuePut::Value(b"stated"), slot(key))];
+    let batch = Batch {
+        merks: &[merk(X, &node, &[])],
+        ..Batch::default()
+    };
+    txn.apply(&batch, &staged, &pages)
+        .expect("the batch is taken");
+    let met = session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    (txn.commit(), met)
+}
+
+/// Whether a history of [`stated_over`] ended with its commit taken
+/// and no stated value met by the date of a host.
+fn taken(ended: &(Result<Committed, WriterError>, u64)) -> bool {
+    matches!(ended, (Ok(Committed::Published(_)), 0))
+}
+
+/// Whether a history of [`stated_over`] ended with its commit refused
+/// as a conflict, for one stated value met by the date of a host.
+fn met_once(ended: &(Result<Committed, WriterError>, u64)) -> bool {
+    *ended == (Err(WriterError::Conflict), 1)
+}
+
+/// A value that a batch states over a node of the committed state
+/// whose record names a Merk is dated at the read of the batch's
+/// handles: where a commit wrote the node since, the value is taken
+/// to be met, and the commit of its transaction is refused as a
+/// conflict (`transactions.md` CF9). With the date taken out the
+/// commit is taken. Nothing is met where no commit came since the
+/// read, where the commit wrote another key, and where the handles
+/// read after it. Handles that saw different stamps are dated at the
+/// oldest; a batch that tells no stamp at all is dated at nothing; a
+/// stamp from before the transaction last ended cannot be dated, and
+/// what stands decides.
+#[test]
+fn a_value_stated_over_a_node_that_hosts_is_dated_at_the_read_of_its_batch() {
+    let another = Beside::States(b"h", b"another tree");
+    let ended = stated_over(b"h", true, another, Stamps::Before);
+    assert!(met_once(&ended), "{ended:?}");
+    plant(Some(Fault::StatedOverAHostUndated));
+    let undated = stated_over(b"h", true, another, Stamps::Before);
+    plant(None);
+    assert!(taken(&undated), "the plant is not found: {undated:?}");
+    let left_alone = [
+        (Beside::Nothing, Stamps::Before),
+        (Beside::States(b"g", b"other"), Stamps::Before),
+        (another, Stamps::After),
+        (another, Stamps::Untold),
+    ];
+    for (beside, stamps) in left_alone {
+        let ended = stated_over(b"h", true, beside, stamps);
+        assert!(taken(&ended), "{beside:?}, {stamps:?}: {ended:?}");
+    }
+    let dated = [
+        (another, Stamps::OldestBefore),
+        // The commit left the node with its value: the record names
+        // the Merk still.
+        (Beside::Keeps(b"h"), Stamps::Before),
+        (Beside::Nothing, Stamps::OfAnEarlierLife),
+    ];
+    for (beside, stamps) in dated {
+        let ended = stated_over(b"h", true, beside, stamps);
+        assert!(met_once(&ended), "{beside:?}, {stamps:?}: {ended:?}");
+    }
+}
+
+/// Where the record under the key names no Merk, what stands there
+/// decides: the element of a tree whose data is a Merk is dated as
+/// a node that hosts one, also where the commit left the node with
+/// the value of its cell, which is read then. A value that is no such
+/// tree's is dated by nothing, whether a commit stated it or left it
+/// in its cell, and whether or not a tree stood there before.
+#[test]
+fn a_value_stated_over_a_node_is_dated_by_the_element_that_stands_there() {
+    let trees = [Beside::States(b"h", b"another tree"), Beside::Keeps(b"h")];
+    for beside in trees {
+        let ended = stated_over(b"h", false, beside, Stamps::Before);
+        assert!(met_once(&ended), "{beside:?}: {ended:?}");
+    }
+    let others = [
+        (b"h", Beside::States(b"h", b"item")),
+        (b"g", Beside::States(b"g", b"another item")),
+        (b"g", Beside::Keeps(b"g")),
+    ];
+    for (key, beside) in others {
+        let ended = stated_over(key, false, beside, Stamps::Before);
+        assert!(taken(&ended), "{beside:?}: {ended:?}");
+    }
+}

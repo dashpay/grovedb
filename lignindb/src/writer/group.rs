@@ -185,6 +185,10 @@ pub(super) struct Commit<'a> {
     /// The hosts that the transaction holds no entry of and whose
     /// record the group states all the same.
     pub(super) brought: &'a [Brought],
+    /// Whether the element of a node whose record states this value
+    /// has this place for a Merk (`Session::has_place`). A debug build
+    /// holds each record that the group states whole to it.
+    pub(super) placed: &'a dyn Fn(&Value, usize) -> bool,
 }
 
 /// Whether the transaction stated the root of a Merk that `record`
@@ -397,6 +401,15 @@ fn node(
                 return Err(not_stated("a node that hosts more than four Merks"));
             }
             for (at, merk) in merks.iter().enumerate() {
+                // The record of a node names a Merk only at a place
+                // that its element has.
+                debug_assert!(
+                    (commit.placed)(&record.value, at),
+                    "the record of the node {:?} names the Merk {:?} at the place {at}, which \
+                     its element has not",
+                    record.key.as_slice(),
+                    merk.generation
+                );
                 let tree_type = merk.tree_type.as_ref();
                 hosted[at] = LogMerk {
                     tree_type: tree_type

@@ -34,6 +34,10 @@ pub(super) enum Fault {
     RemovalOfNothingUndated,
     /// A kept value of the committed state is not dated at its read.
     KeptValueUndated,
+    /// A value that is stated over a node of the committed state which
+    /// hosts a Merk is not dated at the read of its batch. A test of
+    /// the dates plants it.
+    StatedOverAHostUndated,
     /// A link to a key that has no node is laid by its key in a
     /// transaction that no commit has met.
     NoChildLaid,

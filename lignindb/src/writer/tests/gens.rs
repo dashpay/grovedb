@@ -654,6 +654,7 @@ impl<'s> Case<'s> {
         let made = |_: Subtree, _: &[u8]| at.is_none();
         let staged = Staged {
             stamp: Some(stamp),
+            oldest: None,
             kept: &|_, _| None,
             made: &made,
             tight: true,
@@ -757,6 +758,7 @@ impl<'s> Case<'s> {
         let made = |_: Subtree, _: &[u8]| at.is_none();
         let staged = Staged {
             stamp: Some(self.txns[t].stamp()),
+            oldest: None,
             kept: &|_, _| None,
             made: &made,
             tight: true,
@@ -1022,6 +1024,7 @@ impl<'s> Case<'s> {
         };
         let staged = Staged {
             stamp: Some(self.txns[t].stamp()),
+            oldest: None,
             kept: &kept,
             made: &made,
             tight: true,

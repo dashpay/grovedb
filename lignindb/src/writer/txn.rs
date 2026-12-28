@@ -63,6 +63,12 @@ pub struct Staged<'a> {
     /// no stamp is refused, as one that names no read
     /// (`BatchError::NoRead`).
     pub stamp: Option<(u64, u64)>,
+    /// The oldest stamp among those that the handles which staged into
+    /// the batch saw when they were opened, where one of them told one.
+    /// A value that the batch states over a node which hosts a Merk is
+    /// dated at it where the handles saw different stamps
+    /// (`transactions.md` CF9).
+    pub oldest: Option<(u64, u64)>,
     /// What the handle of a staged put that keeps the value of the node
     /// under a key of a Merk held of that value.
     pub kept: &'a dyn Fn(Subtree, &[u8]) -> Option<Kept<'a>>,
@@ -115,6 +121,7 @@ impl Staged<'static> {
     /// A batch of which nothing is told: it is applied by key.
     pub const UNTOLD: Self = Self {
         stamp: None,
+        oldest: None,
         kept: &no_value,
         made: &not_made,
         tight: false,
@@ -125,6 +132,7 @@ impl Staged<'static> {
     pub const fn at(stamp: (u64, u64)) -> Self {
         Self {
             stamp: Some(stamp),
+            oldest: None,
             kept: &no_value,
             made: &not_made,
             tight: true,
@@ -2539,6 +2547,36 @@ impl Asks<WriterError> for Walked<'_> {
     }
 }
 
+/// Whether a commit from outside the transaction can have been applied
+/// since the handles that staged a batch read: one answer for the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    /// None can: the handles read the version that the application
+    /// reads, or none of them told a stamp, as where a write is made
+    /// with no handle.
+    Nothing,
+    /// One can: the oldest read of the handles was made at this
+    /// version, which is not the one that the application reads.
+    Read(u64),
+    /// A handle was opened in an earlier life of the transaction: its
+    /// read cannot be dated.
+    Undated,
+}
+
+impl Outside {
+    /// The answer for a batch that was staged as `staged` says, in a
+    /// transaction whose count was `since` when it last ended, and that
+    /// is applied at the version `now`.
+    fn of(staged: &Staged<'_>, since: u64, now: u64) -> Self {
+        match staged.stamp.or(staged.oldest) {
+            None => Self::Nothing,
+            Some((count, _)) if count < since => Self::Undated,
+            Some((_, read)) if read != now => Self::Read(read),
+            Some(_) => Self::Nothing,
+        }
+    }
+}
+
 /// What an application was told of its batch.
 #[derive(Clone, Copy)]
 struct Told<'a, 'b> {
@@ -2559,6 +2597,9 @@ struct Told<'a, 'b> {
     since: u64,
     /// The version the application reads.
     now: u64,
+    /// Whether a commit from outside can have been applied since the
+    /// handles of the batch read.
+    outside: Outside,
     /// Whether the batch entered a Merk under a subtree: one that has
     /// no node but those the batch puts.
     entered: &'b dyn Fn(Subtree) -> bool,
@@ -2580,7 +2621,10 @@ struct Laid {
     stated: Option<bool>,
     /// Whether the node keeps a value of the committed state that a
     /// commit wrote since its read, or whose read cannot be dated: the
-    /// write is taken to be met (CF2a).
+    /// write is taken to be met (CF2a). So is a value that is stated
+    /// over a node of the committed state which hosts a Merk, or holds
+    /// the element of a tree whose data is a Merk, where a commit wrote
+    /// the key since the handles of the batch read (CF9).
     taken: bool,
 }
 
@@ -2963,6 +3007,9 @@ fn same(
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootSaid {
+    /// The generation of the Merk, by which the group of a commit names
+    /// it.
+    pub generation: u64,
     /// The statement of the Merk's generation, the transaction's own
     /// before that of its view: `None` where no write stated a root,
     /// and `Some(None)` for a Merk that was left with no root.
@@ -4342,6 +4389,7 @@ impl<'s> Txn<'s> {
             None => false,
         };
         Ok(Some(RootSaid {
+            generation: under.own.get(),
             stated,
             node,
             marked: state.may_hold_unreached(&under),
@@ -5452,6 +5500,7 @@ impl<'s> Txn<'s> {
             stamp: staged.stamp,
             since,
             now: state.view.version,
+            outside: Outside::of(staged, since, state.view.version),
             entered: &entered,
             brought: &brought,
             root_of: &root_of,
@@ -6663,6 +6712,7 @@ impl<'s> Txn<'s> {
         let own = || state.newest(unit, node.key);
         let stated_by = |own: Option<Held>| matches!(own, Some(Held::Node { stated: true, .. }));
         let mut taken = false;
+        let mut stated_anew = false;
         let ((value, value_len, cell, brought), stated) = match (node.value, old.record()) {
             // The batch is applied as its handle read: the node keeps
             // the value it has, which the handle read at this version.
@@ -6736,9 +6786,42 @@ impl<'s> Txn<'s> {
             }
             (ValuePut::Value(bytes), old) => {
                 Counts::add(&counts.stated);
+                stated_anew = true;
                 (states(bytes, old), Some(true))
             }
         };
+        // A value that the batch states over a node of the committed
+        // state which hosts a Merk, or holds the element of a tree
+        // whose data is a Merk, is dated at the read of the batch's
+        // handles, as a kept value is at its own: what hangs under the
+        // node is part of what they read (`transactions.md` CF9). It is
+        // asked in this order: whether a commit from outside can have
+        // come since that read, which is one answer for the batch;
+        // whether one wrote this key; and what stands under it. A read
+        // that cannot be dated, and one that the key sets of the
+        // session do not reach back to, is taken as one that a commit
+        // wrote the key since, as for a kept value, and what stands
+        // decides.
+        if stated_anew
+            && told.outside != Outside::Nothing
+            && !planted(Fault::StatedOverAHostUndated)
+            && let Some(old) = old.record()
+            && own().is_none()
+        {
+            let written = match told.outside {
+                Outside::Read(read) => {
+                    let since = (self.session).written_since(unit, node.key, read, told.now);
+                    since != Some(false)
+                }
+                Outside::Undated => true,
+                Outside::Nothing => false,
+            };
+            let names = matches!(&old.hosts, Hosts::These(named) if !named.is_empty());
+            if written && (names || self.is_a_merk_tree(base, under.pages, node.key, old)?) {
+                Counts::add(&counts.stated_over_hosts);
+                taken = true;
+            }
+        }
         let record = Record {
             key: Key::new(node.key),
             feature: Small::new(node.feature),
@@ -6759,6 +6842,40 @@ impl<'s> Txn<'s> {
             stated,
             taken,
         })
+    }
+
+    /// Whether the element of the node that stands as `old` under `key`
+    /// is a tree whose data is a Merk, by what the session was told
+    /// of the kinds ([`Session::with_merk_trees`]). The value of the
+    /// node is read from its cell, under the prefix `pages`, where no
+    /// reader brought it and no entry states it: an element that is no
+    /// such tree is none whatever its size. A session that was told
+    /// nothing takes no element for such a tree.
+    fn is_a_merk_tree(
+        &self,
+        base: &dyn Base,
+        pages: Option<Subtree>,
+        key: &[u8],
+        old: &Record,
+    ) -> Result<bool, WriterError> {
+        let Some(trees) = self.session.merk_trees else {
+            return Ok(false);
+        };
+        match (&old.value, old.brought.get(), old.cell) {
+            (Value::Bytes(held), ..) | (Value::Cell, Some(held), _) => Ok(trees(held)),
+            (Value::Cell, None, Some(cell)) => {
+                let Some(prefix) = pages else {
+                    return Ok(false);
+                };
+                Counts::add(&self.session.counts().base_reads_at_writes);
+                let held = base.value(prefix, key, cell);
+                let held = held.map_err(WriterError::Base)?;
+                let tree = trees(&held);
+                old.brought.keep(Arc::from(held.as_slice()));
+                Ok(tree)
+            }
+            (Value::Cell, None, None) => Ok(false),
+        }
     }
 
     /// The root of the Merk that is committed under a prefix, of what
@@ -7763,6 +7880,9 @@ impl<'s> Txn<'s> {
                 rooted: &rooted,
                 marked: &marked,
                 brought: &brought,
+                placed: &|value, at| {
+                    u8::try_from(at).is_ok_and(|at| self.session.has_place(value, at))
+                },
             };
             let len = group::encode(&stated, out)?;
             let counts = self.session.counts();
