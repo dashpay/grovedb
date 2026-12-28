@@ -9,6 +9,7 @@ mod looks;
 mod model;
 mod moves;
 mod pending;
+mod refused;
 mod scopes;
 
 use std::{
