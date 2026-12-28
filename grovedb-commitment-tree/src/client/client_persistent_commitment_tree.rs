@@ -22,6 +22,7 @@
 //! ```
 
 use std::{
+    cell::RefCell,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -35,6 +36,7 @@ use rusqlite::Connection;
 use shardtree::{store::ShardStore, ShardTree};
 
 use super::{
+    root_memo::RootMemo,
     sqlite_store::{SqliteShardStore, SqliteShardStoreError},
     SHARD_HEIGHT,
 };
@@ -46,8 +48,13 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 /// [`ClientMemoryCommitmentTree`](crate::ClientMemoryCommitmentTree)
 /// but all state is persisted to a SQLite database. Drop and re-open from the
 /// same database to resume where you left off.
+///
+/// [`witness`](Self::witness) and [`anchor`](Self::anchor) remember the hashes
+/// they compute until the tree is dropped, in 100 to 230 bytes per note. Notes
+/// that a rollback or reset replaced count too.
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, { NOTE_COMMITMENT_TREE_DEPTH as u8 }, SHARD_HEIGHT>,
+    memo: RefCell<RootMemo>,
 }
 
 impl ClientPersistentCommitmentTree {
@@ -59,6 +66,7 @@ impl ClientPersistentCommitmentTree {
         let store = SqliteShardStore::new(conn)?;
         Ok(Self {
             inner: ShardTree::new(store, max_checkpoints),
+            memo: RefCell::default(),
         })
     }
 
@@ -85,6 +93,7 @@ impl ClientPersistentCommitmentTree {
         let store = SqliteShardStore::new_shared(conn)?;
         Ok(Self {
             inner: ShardTree::new(store, max_checkpoints),
+            memo: RefCell::default(),
         })
     }
 
@@ -191,6 +200,13 @@ impl ClientPersistentCommitmentTree {
         position: Position,
         checkpoint_depth: usize,
     ) -> Result<Option<MerklePath>, CommitmentTreeError> {
+        let path = self
+            .memo
+            .borrow_mut()
+            .witness(self.inner.store(), position, checkpoint_depth);
+        if let Some(path) = path {
+            return Ok(Some(path.into()));
+        }
         self.inner
             .witness_at_checkpoint_depth(position, checkpoint_depth)
             .map(|opt| opt.map(MerklePath::from))
@@ -201,6 +217,10 @@ impl ClientPersistentCommitmentTree {
     ///
     /// Returns the empty tree anchor if no leaves have been appended.
     pub fn anchor(&self) -> Result<Anchor, CommitmentTreeError> {
+        let root = self.memo.borrow_mut().root(self.inner.store());
+        if let Some(root) = root {
+            return Ok(Anchor::from(root));
+        }
         match self
             .inner
             .root_at_checkpoint_depth(None)
@@ -286,5 +306,53 @@ impl ClientPersistentCommitmentTree {
             Some(p) => p + 1,
             None => Position::from(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::test_leaf;
+
+    /// The hashes of a rolled back history must not leak into the one that
+    /// replaces it, and a repeated query must not hash again.
+    #[test]
+    fn answers_match_shardtree_after_the_history_is_replaced() {
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let mut tree =
+            ClientPersistentCommitmentTree::open_on_shared_connection(conn.clone(), 3).unwrap();
+        for history in 0..2 {
+            conn.lock().unwrap().execute_batch("BEGIN").unwrap();
+            for i in 0..40u64 {
+                // `ShardTree` merges the unmarked pairs into one node.
+                let retention = if i % 8 < 2 {
+                    Retention::Ephemeral
+                } else {
+                    Retention::Marked
+                };
+                // Both histories share their first seven notes.
+                let leaf = if i < 7 { i } else { history * 100 + i };
+                tree.append(test_leaf(leaf), retention).unwrap();
+                if i % 6 != 5 {
+                    continue;
+                }
+                tree.checkpoint(i as u32).unwrap();
+                let root = tree.inner.root_at_checkpoint_depth(None).unwrap();
+                assert_eq!(tree.anchor().unwrap(), Anchor::from(root.unwrap()));
+                for (position, depth) in [(2, 0), (i, 0), (i / 2, 1), (i, 1)] {
+                    let position = Position::from(position);
+                    let path = tree.inner.witness_at_checkpoint_depth(position, depth);
+                    assert_eq!(
+                        format!("{:?}", tree.witness(position, depth).ok()),
+                        format!("{:?}", path.ok().map(|p| p.map(MerklePath::from)))
+                    );
+                }
+                let known = tree.memo.borrow().0.len();
+                assert!(known > i as usize / 2);
+                tree.anchor().unwrap();
+                assert_eq!(tree.memo.borrow().0.len(), known);
+            }
+            conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        }
     }
 }

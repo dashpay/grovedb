@@ -781,6 +781,7 @@ grovedb-commitment-tree = { version = "4", features = ["sqlite"] }
 ```rust
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, 32, 4>,
+    memo: RefCell<RootMemo>, // node hashes computed so far
 }
 ```
 
