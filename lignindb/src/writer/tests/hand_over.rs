@@ -1130,6 +1130,94 @@ fn the_way_to_a_host_starts_at_a_root_that_a_commit_of_its_group_made() {
     ));
 }
 
+/// A commit can move the root of a Merk to another node of the pages
+/// and write nothing of that node: it removes the root, and the node
+/// under it is the root from then on. The group names the new root by
+/// its identity, no entry of the group has its key, and the pages have
+/// another root: the key is the one that the commits stated of the
+/// root, under which the pages have this node. A node that a commit of
+/// the same group states with nothing over it is held to that root.
+#[test]
+fn a_root_that_a_commit_moves_to_a_node_it_does_not_write_is_found_by_its_key() {
+    let scenario = || {
+        let store = Store::new();
+        let mut top = put(b"z", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"m", &ONE);
+        let mut middle = put(b"m", &ONE, ValuePut::Value(b"middle"), None);
+        middle.left = link(b"a", &ONE);
+        let leaf = put(b"a", &ONE, ValuePut::Value(b"a leaf"), None);
+        let nodes = [top, middle, leaf];
+        let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"z")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        // One group: the root moves to `m`, of which nothing is
+        // written, and the value of `a` changes with none of its
+        // hashes.
+        let removed: [&[u8]; 1] = [b"z"];
+        let write = merk(ROOT, &[], &removed, RootPut::Set(Some(b"m")));
+        store.commit(&[write], &[]).expect("a commit");
+        let leaf = put(b"a", &ONE, ValuePut::Value(b"a leaf, told again"), None);
+        let write = merk(ROOT, std::slice::from_ref(&leaf), &[], RootPut::Keep);
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        assert!(!store.in_pages(ROOT, b"z"));
+        assert!(store.in_pages(ROOT, b"m") && store.in_pages(ROOT, b"a"));
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let (identity, record) = Base::find(&**pages, ROOT, b"a")
+            .expect("a read of the pages")
+            .expect("the leaf");
+        let at = Handle {
+            identity,
+            place: record.cell,
+        };
+        let value = Base::value(&**pages, ROOT, b"a", at).expect("its value");
+        assert_eq!(value, b"a leaf, told again");
+        assert_eq!(store.session.made_whole()[4], 1, "the root over the leaf");
+    };
+    assert!(fails_without_its_rule(
+        Fault::RootKeyOfThePagesAlone,
+        scenario
+    ));
+}
+
+/// The guard of the pages' root takes a group in which the stated root
+/// reaches the root of the pages through a node that no commit wrote.
+/// The pages have `m` over `c` over `h`. One commit makes `z` the root
+/// over `c`, hangs `m` under `h`, and writes nothing of `c`, whose
+/// record in the pages links `h` as before. The hand-over states `c`
+/// as its page has it, on the way to `h`, which the commit stated with
+/// no stated node over it; the guard then follows the links from `z`
+/// through `c` and `h` to `m`, and nothing is left behind.
+#[test]
+fn a_root_of_the_pages_that_is_linked_through_a_node_no_commit_wrote_is_kept() {
+    let scenario = || {
+        let store = Store::new();
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let mut middle = put(b"c", &ONE, ValuePut::Value(b"middle"), None);
+        middle.right = link(b"h", &ONE);
+        let low = put(b"h", &ONE, ValuePut::Value(b"low"), None);
+        let nodes = [top, middle, low];
+        let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"m")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        let mut made = put(b"z", &TWO, ValuePut::Value(b"a root"), None);
+        made.left = link(b"c", &ONE);
+        let mut low = put(b"h", &TWO, ValuePut::Value(b"low"), None);
+        low.right = link(b"m", &TWO);
+        let old = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+        let nodes = [made, low, old];
+        let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"z")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        for key in [&b"z"[..], b"c", b"h", b"m"] {
+            assert!(store.in_pages(ROOT, key), "{key:?}");
+        }
+    };
+    assert!(fails_without_its_rule(Fault::WayNotBrought, scenario));
+}
+
 /// A Merk that a group drops leaves with every node, and the drop takes
 /// what its root reaches. Under a tree that keeps flat records a change
 /// set states a root of one node, and the node that was the root is

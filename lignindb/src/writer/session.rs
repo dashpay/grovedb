@@ -784,10 +784,16 @@ impl Session {
             touched.extend(owed.iter().copied());
             touched
         };
+        let counted = self.made_whole();
         let made = self.made_of(&view, &under, base, &outstanding, (&owed, &touched), make);
         let next = match made {
             Ok(next) => next,
             Err(why) => {
+                // What a refused hand-over made whole was given to
+                // nobody: the next one makes it again.
+                for (count, before) in self.made_whole.iter().zip(counted) {
+                    count.store(before, Ordering::Relaxed);
+                }
                 let mut kept = self.touched.lock().unwrap_or_else(PoisonError::into_inner);
                 kept.extend(touched);
                 let mut kept = self
@@ -1037,7 +1043,9 @@ impl Session {
                     }
                 }
             }
-            if !lies_under(merk, prefix) && merk.pages.is_some() {
+            // A Merk that a move brought has its nodes in the pages;
+            // one that a clear left has none there, and has rows.
+            if rewritten > 0 || (!lies_under(merk, prefix) && merk.pages.is_some()) {
                 Counts::add(merks_rewritten);
                 rows_rewritten.fetch_add(rewritten, Ordering::Relaxed);
             }
@@ -1197,7 +1205,13 @@ impl Session {
                 };
                 let entries = (&stated, &group, &brought);
                 let root = Self::root_in_view(view, under, entries, merk.generation, pages);
-                let Ok(Some(root)) = root else {
+                let root = root.map_err(|why| {
+                    format!(
+                        "the nodes that the commits stated of the Merk under {prefix:?} are not \
+                         held to its root: {why}"
+                    )
+                })?;
+                let Some(root) = root else {
                     continue;
                 };
                 let alone: Vec<(Identity, Key)> = {
@@ -1523,10 +1537,12 @@ impl Session {
     /// The root of the Merk `merk`, whose pages are under `pages`, as
     /// the view has it: what a commit of the group stated, else what an
     /// earlier one did by its key, else what the pages name. It is
-    /// given with its key. A group names a root by its identity alone:
-    /// a root that a commit made or wrote has its key in its entry
-    /// (`brought` and `group`), and one that no commit wrote is the
-    /// root that the pages have.
+    /// given with its key. A group names a root by its identity alone.
+    /// A root that a commit made or wrote has its key in its entry
+    /// (`brought` and `group`). One that no commit wrote is a node of
+    /// the pages: the node under the key that the view has of the
+    /// Merk's root, where a commit moved the root to it and wrote
+    /// nothing of it, else the root that the pages have.
     fn root_in_view(
         view: &View,
         under: &Arc<dyn Epoch>,
@@ -1577,6 +1593,19 @@ impl Session {
                 if let Some(Entry::Record(record) | Entry::Hashes(record)) = entry {
                     return Ok(Some(Root {
                         key: record.key.clone(),
+                        ..root
+                    }));
+                }
+                // The key that the commits stated of the root, where
+                // the node under it in the pages is this one.
+                if !planted(Fault::RootKeyOfThePagesAlone)
+                    && let Some(Some(key)) = view.subtrees.roots.get(&merk.get().to_be_bytes())
+                    && view.nodes.noted(merk, key).is_none()
+                    && let Some((found, _)) = Base::find(&**under, pages, key)?
+                    && found == root.identity
+                {
+                    return Ok(Some(Root {
+                        key: key.clone(),
                         ..root
                     }));
                 }
@@ -1777,8 +1806,11 @@ impl Session {
     /// does not link the root of the pages through the entries of the
     /// group, which the group neither removes nor states as a flat
     /// record (`gone` holds what [`Self::unlinked_as_rows`] stated so).
-    /// No record of the pages links their root, so what the stated
-    /// root reaches of it is reached through entries alone.
+    /// No record of the pages links their root, so the node that links
+    /// it is one that a commit wrote. A node on the way down to that
+    /// node which no commit wrote is an entry all the same when this is
+    /// asked: the hand-over stated it before, with the way to the node
+    /// under it.
     ///
     /// A change set that is tight removes the root where it does not
     /// keep it in the tree, and a Merk whose change sets are not tight
@@ -1943,13 +1975,14 @@ impl Session {
         self.refused_over_hand_overs.load(Ordering::Relaxed)
     }
 
-    /// What the hand-overs made whole of groups that their commits
-    /// stated in part: the hosts that were made to name a Merk of the
-    /// pages, the Merks whose rows were written under another prefix or
-    /// generation, how many rows that were, the nodes that were made
-    /// flat rows since no node linked them, and the nodes that were
-    /// stated as their pages have them on the way to a host that no
-    /// commit stated.
+    /// What the hand-overs that were taken made whole of groups that
+    /// their commits stated in part: the hosts that were made to name a
+    /// Merk of the pages, the Merks whose rows were written under
+    /// another prefix or generation, how many rows that were, the nodes
+    /// that were made flat rows since no node linked them, and the
+    /// nodes that were stated as their pages have them on the way to a
+    /// host that no commit stated or to a node that a commit stated
+    /// with nothing over it.
     pub fn made_whole(&self) -> [u64; 5] {
         [0, 1, 2, 3, 4].map(|at| self.made_whole[at].load(Ordering::Relaxed))
     }

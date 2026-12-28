@@ -255,9 +255,9 @@ pub(super) enum Fault {
     /// the way to it: it is refused.
     WayNotBrought,
     /// A hand-over looks for the key of a root that a commit of its
-    /// group stated in the pages alone: a root that the commits made,
-    /// or moved the Merk to, has no key there, and no way is found
-    /// through its Merk.
+    /// group stated in the root of the pages alone: a root that the
+    /// commits made, wrote, or moved the Merk to has no key there, and
+    /// no way is found through its Merk.
     RootKeyOfThePagesAlone,
     /// A commit that states a Merk anew keeps nothing of it for the
     /// hand-over: the record of its host in the pages names the Merk
