@@ -564,10 +564,9 @@ pub struct LayerProof {
 }
 ```
 
-**V0/V1 selection rule:** If every layer in the proof is a standard Merk tree,
-`prove_query` produces a `GroveDBProof::V0` (backward compatible). If any layer
-involves an MmrTree, BulkAppendTree, or DenseAppendOnlyFixedSizeTree, it produces
-`GroveDBProof::V1`.
+**V0/V1 selection rule:** The grove version selects the envelope. `GROVE_V1` and
+`GROVE_V2` produce and verify `GroveDBProof::V0`. From `GROVE_V3`, `prove_query`
+produces `GroveDBProof::V1` and the verifiers refuse a V0 envelope.
 
 ### How Non-Merk Tree Proofs Bind to the Root Hash
 

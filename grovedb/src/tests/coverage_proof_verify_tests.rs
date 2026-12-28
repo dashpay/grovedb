@@ -10,7 +10,7 @@ mod tests {
         tree::{axes_digest, combine_hash_three, value_hash, TreeFeatureType, NULL_HASH},
         CryptoHash,
     };
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v2::GROVE_V2, GroveVersion};
 
     use crate::{
         operations::proof::{
@@ -1035,7 +1035,7 @@ mod tests {
         )
         .expect("encode V0 envelope");
 
-        let err = GroveDb::verify_query_raw(&downgraded, &path_query, v)
+        let err = GroveDb::verify_query_raw(&downgraded, &path_query, &GROVE_V2)
             .expect_err("V0 must not descend into an indexed tree");
         assert!(
             matches!(

@@ -9,7 +9,7 @@ mod tests {
         TreeFeatureType::{BasicMerkNode, BigSummedMerkNode, SummedMerkNode},
     };
     use grovedb_storage::StorageBatch;
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v2::GROVE_V2, GroveVersion};
 
     use crate::{
         batch::QualifiedGroveDbOp,
@@ -1814,7 +1814,6 @@ mod tests {
 
     #[test]
     fn test_verify_query_get_parent_tree_info() {
-        let grove_version = GroveVersion::latest();
         #[rustfmt::skip]
         let proof = hex::decode("00fb013d01a2704ddea5e5d945adbb6676daf2009e895ee02e810f85542cb1f6ae6d6\
         760e204014000240201205c140e655c0265bbc2a808716de1847985135918ad51cdfd0b76664ba95ba37c0084db131b8025b950fa24fa2\
@@ -1867,7 +1866,7 @@ mod tests {
         // backwards compatibility (the KV→KVValueHash forgery check is only
         // enforced for V1 proofs).
         let result =
-            GroveDb::verify_subset_query_get_parent_tree_info(&proof, &path_query, grove_version);
+            GroveDb::verify_subset_query_get_parent_tree_info(&proof, &path_query, &GROVE_V2);
         assert!(
             result.is_ok(),
             "V0 proof with KVValueHash for items should be accepted for backwards compatibility, got: {:?}",

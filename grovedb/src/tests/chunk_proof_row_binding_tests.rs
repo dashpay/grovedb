@@ -1216,7 +1216,7 @@ mod tests {
 
     /// A V0 trunk envelope (produced under `GROVE_V1`) carries unbound tree
     /// rows. It still verifies under the version that produced it, and a
-    /// `GROVE_V4` verifier rejects it rather than return unbound metadata.
+    /// `GROVE_V4` verifier refuses the envelope.
     #[test]
     fn v0_trunk_envelope_tree_rows_are_rejected_under_v4() {
         let db = count_tree_with_subtrees(&GROVE_V1, Element::empty_count_tree());
@@ -1236,8 +1236,11 @@ mod tests {
         let msg = format!(
             "{:?}",
             GroveDb::verify_trunk_chunk_proof(&proof, &trunk_query(), GroveVersion::latest())
-                .expect_err("V0 envelope with unbound tree rows is rejected under GROVE_V4")
+                .expect_err("V0 envelope is refused under GROVE_V4")
         );
-        assert!(msg.contains("must carry its child hash"), "{msg}");
+        assert!(
+            msg.contains("V0 proof envelopes are not supported"),
+            "{msg}"
+        );
     }
 }

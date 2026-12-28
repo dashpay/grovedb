@@ -322,6 +322,7 @@ impl GroveDb {
 
         match proof {
             GroveDBProof::V0(proof_v0) => {
+                Self::reject_unserved_v0_envelope(grove_version)?;
                 // The V0 verifier is a frozen wire format whose limit
                 // accounting predates per-instance caps.
                 query.reject_per_instance_limits("the V0 verifier")?;
@@ -330,6 +331,29 @@ impl GroveDb {
             GroveDBProof::V1(proof_v1) => {
                 Self::verify_proof_v1_internal(proof_v1, query, options, grove_version)
             }
+        }
+    }
+
+    /// Refuses a V0 envelope under a grove version whose provers emit only V1
+    /// (`proof.reject_v0_envelope`).
+    fn reject_unserved_v0_envelope(grove_version: &GroveVersion) -> Result<(), Error> {
+        match grove_version
+            .grovedb_versions
+            .operations
+            .proof
+            .reject_v0_envelope
+        {
+            0 => Ok(()),
+            1 => Err(Error::NotSupported(
+                "V0 proof envelopes are not supported by this grove version".to_string(),
+            )),
+            version => Err(Error::VersionError(
+                GroveVersionError::UnknownVersionMismatch {
+                    method: "reject_unserved_v0_envelope".to_string(),
+                    known_versions: vec![0, 1],
+                    received: version,
+                },
+            )),
         }
     }
 
@@ -469,6 +493,7 @@ impl GroveDb {
 
         match proof {
             GroveDBProof::V0(proof_v0) => {
+                Self::reject_unserved_v0_envelope(grove_version)?;
                 // See `verify_proof_internal`: V0 predates per-instance
                 // caps.
                 query.reject_per_instance_limits("the V0 verifier")?;
@@ -4457,6 +4482,7 @@ impl GroveDb {
 
         match grovedb_proof {
             GroveDBProof::V0(proof_v0) => {
+                Self::reject_unserved_v0_envelope(grove_version)?;
                 Self::verify_trunk_chunk_proof_v0(&proof_v0, query, grove_version)
             }
             GroveDBProof::V1(proof_v1) => {

@@ -6,7 +6,7 @@ mod tests {
     use grovedb_merk::proofs::{
         branch::depth::calculate_max_tree_depth_from_count, encode_into, Decoder, Node, Op,
     };
-    use grovedb_version::version::GroveVersion;
+    use grovedb_version::version::{v2::GROVE_V2, GroveVersion};
     use rand::{rngs::StdRng, RngExt, SeedableRng};
 
     use crate::{
@@ -869,7 +869,7 @@ mod tests {
         let v0_proof_bytes = bincode::encode_to_vec(&v0_proof, config).expect("encode V0 proof");
 
         // V0 verification passes despite the forgery -- this is the vulnerability
-        let v0_result = GroveDb::verify_trunk_chunk_proof(&v0_proof_bytes, &query, grove_version);
+        let v0_result = GroveDb::verify_trunk_chunk_proof(&v0_proof_bytes, &query, &GROVE_V2);
         assert!(
             v0_result.is_ok(),
             "V0 should (incorrectly) accept the forged count==0 proof due to the fast-path \

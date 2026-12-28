@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **BREAKING**: from `GROVE_V3` the key-selection and trunk chunk proof
+  verifiers refuse a `GroveDBProof::V0` envelope with `NotSupported`; 7.1.0
+  accepted it. Provers emit only V1 envelopes there. `GROVE_V1` and
+  `GROVE_V2` keep emitting and verifying V0. Gated by the new
+  `operations.proof.reject_v0_envelope` slot (0 in V1 and V2, 1 from V3;
+  **BREAKING** for code building `GroveDBOperationsProofVersions` by hand).
+
 ## [7.1.0] - 2026-12-28
 
 ### Added

@@ -170,6 +170,7 @@ mod test_provable_count_fresh;
 mod tree_hashes_tests;
 mod trunk_proof_tests;
 mod unbound_reference_row_tests;
+mod v0_envelope_gate_tests;
 mod v1_cidx_descent_tests;
 mod v1_proof_tests;
 mod validated_path_query_tests;
