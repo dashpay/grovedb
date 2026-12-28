@@ -329,6 +329,14 @@ impl LigninChangeSet {
         self.removed.is_empty() && !self.nodes.is_empty() && self.nodes.iter().all(new)
     }
 
+    /// The keys of the nodes that the change set puts with a stated
+    /// value.
+    pub(super) fn stated_keys(&self) -> impl Iterator<Item = &[u8]> {
+        let stated = |node: &&NodeWrite| matches!(node.value, ValueWrite::Stated(_));
+        let nodes = self.nodes.iter().map(|(node, _)| node);
+        nodes.filter(stated).map(|node| node.key.as_slice())
+    }
+
     /// Notes which of the written nodes take the place of the element of a
     /// tree: those whose value the change set states, of the keys in
     /// `trees`, which are the nodes that the handle loaded with such an
@@ -2055,8 +2063,13 @@ impl LigninSettled {
 
     /// The nodes that the batch puts with a stated value, of those that a
     /// handle staged a put of, with a stated value, after it had loaded the
-    /// node with the element of a tree as its value: each by its subtree
-    /// and its key. What such an element hosted
+    /// node with the element of a tree as its value, or after it had read
+    /// such an element under the node's key where it staged the put
+    /// (`LigninNodeStore::note_trees_under`): each by its subtree and its
+    /// key. That read is made for a writer that began with no node, in a
+    /// subtree that is entered as that of a tree which keeps flat records
+    /// and has a node, of the keys that the handle has not loaded, in what
+    /// its transaction shows at the staging. What such an element hosted
     /// is not the new element's, unless that is the same tree written
     /// again, and the store does not know which: whoever applies the batch
     /// looks at what the node hosts and drops what the new element does
