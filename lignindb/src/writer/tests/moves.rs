@@ -25,7 +25,8 @@
 //! After every step, a rollback as a write, each prefix is held to the
 //! map: the nodes by the cursor and by a read of each key, the flat
 //! records by a read of each key, the entry of the subtree with its
-//! host and its root, and the root that the record of its host states.
+//! host and its root, and the root that is read through the record of
+//! its host.
 //! A commit is taken where the record of every host says the mark of
 //! its Merk, and waits where one does not.
 //!
@@ -1311,8 +1312,8 @@ fn what_hangs_is_stated_across_a_move(committed: bool) -> [(Option<bool>, bool);
 }
 
 /// A tree whose element names no Merk has one under it all the same,
-/// which the record of its host states at its place, with its root and
-/// its mark. A move takes the Merk to the prefix under another host,
+/// which the record of its host names at its place, with its mark. A
+/// move takes the Merk to the prefix under another host,
 /// and the put of that host's node states it there as the put of the
 /// first host did: the element says nothing of it by itself. So it is
 /// where the mark was made in the transaction of the move, and where

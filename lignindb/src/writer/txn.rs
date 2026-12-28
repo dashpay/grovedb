@@ -1422,6 +1422,110 @@ impl State {
         theirs.map_or_else(|| merk.root.clone(), Clone::clone)
     }
 
+    /// What is said of the root of the Merk `named`, which the record
+    /// of a host names and which stands under `subtree`: the statement
+    /// of its generation, the transaction's own before a commit's. The
+    /// record of a host says nothing of a root. Where no write stated
+    /// one, a Merk of the pages has the root that it was entered with,
+    /// and one that an entry entered has no node. The root is named by
+    /// its node: the transaction's newest write of the key, else what
+    /// the layer notes under it, else the node of the pages that was
+    /// kept for that key (`Own::page_roots`); a key that was left with
+    /// no node names no root, and a root of the pages that nothing
+    /// notes and nothing kept is the pages' to name.
+    fn root_said(
+        &self,
+        session: &Session,
+        subtree: Subtree,
+        named: &HostedMerk,
+    ) -> Result<HostedRoot, WriterError> {
+        let generation = named.generation;
+        let under = self.under(session, subtree)?;
+        let own = (under.as_ref()).and_then(|under| self.subtrees.roots.get(&under.own));
+        let bytes = generation.get().to_be_bytes();
+        let stated = match own {
+            Some(own) => Some(own.clone()),
+            None => self.view.subtrees.roots.get(&bytes).cloned(),
+        };
+        let kept = || {
+            let own = (under.as_ref()).and_then(|under| self.subtrees.page_roots.get(&under.own));
+            own.or_else(|| self.view.subtrees.page_roots.get(&bytes))
+        };
+        let key = match stated {
+            // No write stated a root: a Merk of the pages has the root
+            // that it was entered with.
+            None if named.tree_type.is_none() => {
+                let entered = match self.quiet() {
+                    true => session.cached(subtree).flatten(),
+                    false => self.stood(session, subtree)?.merk().cloned(),
+                };
+                let entered = entered.filter(|merk| merk.generation == generation);
+                match entered.and_then(|merk| merk.root.clone()) {
+                    Some(key) => key,
+                    None => return Ok(HostedRoot::Pages),
+                }
+            }
+            None | Some(None) => return Ok(HostedRoot::Empty),
+            Some(Some(key)) => key,
+        };
+        let noted = match self.newest(Unit::data(subtree), &key) {
+            Some(Held::Node { identity, .. }) => Some(Some(identity)),
+            Some(Held::Removed) => Some(None),
+            Some(Held::Flat | Held::Before) | None => {
+                (under.as_ref()).and_then(|under| Txn::noted_in(self, under, &key))
+            }
+        };
+        let identity = match noted {
+            Some(Some(identity)) => identity,
+            Some(None) => return Ok(HostedRoot::Empty),
+            None => {
+                let kept = kept().filter(|(kept, ..)| *kept == key);
+                return Ok(match kept {
+                    Some((_, identity, hint)) => HostedRoot::Node(Root {
+                        identity: *identity,
+                        hint: *hint,
+                        key,
+                    }),
+                    None => HostedRoot::Pages,
+                });
+            }
+        };
+        let entry = self.own.get(identity);
+        let entry = entry.or_else(|| self.view.nodes.get(identity));
+        let hint = match entry {
+            Some(Entry::Record(record) | Entry::Hashes(record)) => record.cell,
+            Some(Entry::Removed(_)) | None => None,
+        };
+        Ok(HostedRoot::Node(Root {
+            identity,
+            hint,
+            key,
+        }))
+    }
+
+    /// Whether the Merk `named`, which a record of a host names, has a
+    /// root by the statement of its generation, or is a Merk of the
+    /// pages that no write stated a root for.
+    fn had_nodes(&self, named: &HostedMerk) -> bool {
+        let bytes = named.generation.get().to_be_bytes();
+        let own = self.subtrees.roots.get(&named.generation);
+        match own.or_else(|| self.view.subtrees.roots.get(&bytes)) {
+            Some(root) => root.is_some(),
+            None => named.tree_type.is_none(),
+        }
+    }
+
+    /// Whether the node of the root of the Merk `merk` is kept as the
+    /// pages have it, or a write stated a root for the Merk: the root of
+    /// a Merk of the pages is then known without its page.
+    fn root_is_kept_or_stated(&self, merk: Generation) -> bool {
+        let bytes = merk.get().to_be_bytes();
+        self.view.subtrees.page_roots.get(&bytes).is_some()
+            || self.subtrees.page_roots.contains_key(&merk)
+            || self.subtrees.roots.contains_key(&merk)
+            || self.view.subtrees.roots.get(&bytes).is_some()
+    }
+
     /// Holds `root` as the key of the root of the Merk `merk`.
     fn set_root(&mut self, merk: Generation, root: Option<Key>) {
         let before = self.subtrees.roots.insert(merk, root);
@@ -2421,12 +2525,15 @@ struct Planned<'a> {
     flats: Vec<(Unit, Key)>,
     /// The Merks whose root the batch states as another than it was.
     roots: Vec<(Generation, Option<Key>)>,
-    /// Of those that nothing hosts, the roots that are nodes of the
-    /// pages which no write named (`Own::page_roots`).
-    page_roots: Vec<(Generation, Key, Identity)>,
+    /// The nodes of the pages that are kept as the roots of their
+    /// Merks: of those roots, the ones that no write named, and the
+    /// roots that the batch is the first to tell as the pages have
+    /// them (`Own::page_roots`).
+    page_roots: Vec<(Generation, Key, Identity, Option<NodeHandle>)>,
     /// The subtrees of those Merks, and of the Merks that the batch is
     /// the first to mark as ones that may hold a record which their
-    /// tree does not reach: the record of the host of each states it.
+    /// tree does not reach: the record of the host of each names the
+    /// Merk, with its mark.
     rooted: Vec<Subtree>,
     /// Of those, the subtrees of the Merks that the batch is the first
     /// to mark.
@@ -2938,6 +3045,27 @@ fn same(
     }
     let entered = entered.host.clone();
     differs(Differs::Host { entered, stated })
+}
+
+/// What a transaction says of the root of a Merk
+/// ([`Txn::said_of_root`]). No API: a test asks the layer through it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSaid {
+    /// The statement of the Merk's generation, the transaction's own
+    /// before that of its view: `None` where no write stated a root,
+    /// and `Some(None)` for a Merk that was left with no root.
+    pub stated: Option<Option<Vec<u8>>>,
+    /// Whether a node stands under the key that the statement names, by
+    /// what the transaction wrote and what the layer notes: `None`
+    /// where it names no key, and where neither says.
+    pub node: Option<bool>,
+    /// Whether the Merk is marked as one that may hold a record which
+    /// its tree does not reach.
+    pub marked: bool,
+    /// The mark that the record of the host says of the Merk, or `None`
+    /// where the record does not name the Merk.
+    pub named: Option<bool>,
 }
 
 impl<'s> Txn<'s> {
@@ -4196,18 +4324,21 @@ impl<'s> Txn<'s> {
         })
     }
 
-    /// What the record of the node under `host_key` in the Merk of
-    /// `host` states of the root of the Merk of `subtree`, which the
-    /// element of that node hosts. `None` where the transaction reads no
-    /// record of that node outside the pages, or the record states
-    /// nothing of the Merk that stands under the prefix: its root is
-    /// then the one the pages have, or is found by its key. What a
-    /// record states of a Merk that was entered under the prefix before
-    /// the one that stands is not taken: a host that was not written
-    /// since still names that one.
+    /// The root of the Merk of `subtree`, which the element of the node
+    /// under `host_key` in the Merk of `host` hosts, where the record
+    /// of that node names the Merk. The record names it by its
+    /// generation and says nothing of a root: the root is what the
+    /// statement of that generation says (`State::root_said`). `None`
+    /// where the transaction reads no record of that node outside the
+    /// pages, or the record names nothing of the Merk that stands under
+    /// the prefix: its root is then the one the pages have, or is found
+    /// by its key. What a record names of a Merk that was entered under
+    /// the prefix before the one that stands is not taken: a host that
+    /// was not written since still names that one.
     ///
-    /// The node is found by its key: the transaction's own newest write
-    /// of it, else the node that the layer notes under the key.
+    /// The node of the host is found by its key: the transaction's own
+    /// newest write of it, else the node that the layer notes under the
+    /// key.
     pub fn hosted_root(
         &self,
         host: Subtree,
@@ -4245,6 +4376,70 @@ impl<'s> Txn<'s> {
         held.merk.as_ref().map(|merk| merk.name)
     }
 
+    /// What the transaction says of the root of the Merk under
+    /// `subtree`: its own statement, else that of its view, each with
+    /// `None` for a Merk that was left with no node. `None` where no
+    /// write stated a root for the Merk.
+    #[cfg(test)]
+    pub(super) fn root_stated(&self, subtree: Subtree) -> Option<Option<Vec<u8>>> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let under = state.under(self.session, subtree).ok().flatten()?;
+        let bytes = |root: &Option<Key>| root.as_ref().map(|key| key.to_vec());
+        if let Some(own) = state.subtrees.roots.get(&under.own) {
+            return Some(bytes(own));
+        }
+        let committed = under.committed?.get().to_be_bytes();
+        state.view.subtrees.roots.get(&committed).map(bytes)
+    }
+
+    /// What the transaction says of the root of the Merk that stands
+    /// under `subtree` for it, which the node `host` hosts where one
+    /// does: `None` where nothing stands under the prefix. No page is
+    /// asked: of a Merk that the pages alone hold, nothing is known
+    /// here. No API: a test asks the layer through it.
+    #[doc(hidden)]
+    pub fn said_of_root(
+        &self,
+        subtree: Subtree,
+        host: Option<(Subtree, &[u8])>,
+    ) -> Result<Option<RootSaid>, WriterError> {
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let Some(under) = state.under(self.session, subtree)? else {
+            return Ok(None);
+        };
+        let bytes = |root: &Option<Key>| root.as_ref().map(|key| key.to_vec());
+        let own = state.subtrees.roots.get(&under.own).map(bytes);
+        let stated = own.or_else(|| {
+            let committed = under.committed?.get().to_be_bytes();
+            state.view.subtrees.roots.get(&committed).map(bytes)
+        });
+        let node = match &stated {
+            Some(Some(key)) => match state.newest(Unit::data(subtree), key) {
+                Some(Held::Node { .. }) => Some(true),
+                Some(Held::Removed) => Some(false),
+                Some(Held::Flat | Held::Before) | None => {
+                    Self::noted_in(&state, &under, key).map(|noted| noted.is_some())
+                }
+            },
+            Some(None) | None => None,
+        };
+        let named = match host {
+            Some((above, key)) => {
+                let named = Self::hosted_in(&state, self.session, above, key, subtree)?;
+                named.map(|named| named.unreached)
+            }
+            None => None,
+        };
+        Ok(Some(RootSaid {
+            stated,
+            node,
+            marked: state.may_hold_unreached(&under),
+            named,
+        }))
+    }
+
     /// [`Self::hosted_root`], of a transaction that is held.
     fn hosted_root_in(
         state: &State,
@@ -4253,8 +4448,10 @@ impl<'s> Txn<'s> {
         host_key: &[u8],
         subtree: Subtree,
     ) -> Result<Option<HostedRoot>, WriterError> {
-        let named = Self::hosted_in(state, session, host, host_key, subtree)?;
-        Ok(named.map(|merk| merk.root))
+        match Self::hosted_in(state, session, host, host_key, subtree)? {
+            Some(named) => state.root_said(session, subtree, &named).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// What the record of the node `host_key` of `host` states of the
@@ -5104,6 +5301,31 @@ impl<'s> Txn<'s> {
         Ok(to)
     }
 
+    /// Whether a flat record that takes the node under `key` takes the
+    /// root of the Merk under `subtree`: the key is the root as the
+    /// batch leaves it, by the change set of the batch that states one,
+    /// else by the statement before. The Merk has no root from that
+    /// write on. What it holds besides is found by its keys, and its
+    /// mark, which it has from its first node on where its host names
+    /// no root for it, says so.
+    fn uproots(
+        &self,
+        state: &State,
+        told: &Told<'_, '_>,
+        subtree: Subtree,
+        under: &Under,
+        key: &[u8],
+    ) -> Result<bool, WriterError> {
+        if planted(Fault::RecordOverTheRootSaysNothing) {
+            return Ok(false);
+        }
+        let root = match (told.root_of)(subtree) {
+            Some(stated) => stated,
+            None => self.root_under(state, subtree, under)?,
+        };
+        Ok(root.as_deref() == Some(key))
+    }
+
     /// The key of the root of the Merk that the transaction writes
     /// into under `subtree`, which it reads and writes as `under` says.
     fn root_under(
@@ -5378,9 +5600,9 @@ impl<'s> Txn<'s> {
         if owes || !state.unsaid.is_empty() {
             self.plan_owed(state, batch, base, (&told, brought_to), &mut planned)?;
         }
-        // A host that the batch puts states the root of each Merk it
-        // hosts as the whole batch leaves it, wherever the host stands
-        // in the batch: so after every change set is planned.
+        // A host that the batch puts names each Merk it hosts as the
+        // whole batch leaves it, wherever the host stands in the
+        // batch: so after every change set is planned.
         let left_asked = std::mem::take(&mut planned.left_out);
         for (at, hosted, before) in std::mem::take(&mut planned.hosts) {
             let put = (at, hosted, &before);
@@ -5390,7 +5612,7 @@ impl<'s> Txn<'s> {
                 None => Wanted::AsBefore,
             };
             let put = (at, wanted, &before);
-            let hosts = self.state_hosts(state, base, put, &left, &planned, &told)?;
+            let hosts = self.state_hosts(state, base, put, &left, &planned)?;
             if let (_, _, Entry::Record(record) | Entry::Hashes(record), _) = &mut planned.put[at] {
                 let record = Arc::make_mut(record);
                 // What a node hosts is stated by its whole record.
@@ -5402,7 +5624,7 @@ impl<'s> Txn<'s> {
         }
         for (at, hosted, before) in std::mem::take(&mut planned.owed) {
             let put = (at, Wanted::Carried(&hosted), &before);
-            let hosts = self.state_hosts(state, base, put, &[], &planned, &told)?;
+            let hosts = self.state_hosts(state, base, put, &[], &planned)?;
             let (_, _, entry, noted) = &mut planned.put[at];
             // A record that states what its element hosts is a record,
             // and is noted under its key.
@@ -5454,6 +5676,9 @@ impl<'s> Txn<'s> {
                 over_puts.push((*merk, *identity, Key::new(key), cell));
                 planned.unplaced.push((subtree, Key::new(key)));
                 over_nodes.push((unit, Key::new(key)));
+                if self.uproots(state, &told, subtree, &under, key)? {
+                    planned.roots.push((under.own, None));
+                }
                 continue;
             }
             let holds = match nodes_under.iter().find(|(known, _)| *known == subtree) {
@@ -5488,6 +5713,9 @@ impl<'s> Txn<'s> {
             (planned.removed).push((under.own, identity, Key::new(key), cell));
             planned.unplaced.push((subtree, Key::new(key)));
             over_nodes.push((unit, Key::new(key)));
+            if self.uproots(state, &told, subtree, &under, key)? {
+                planned.roots.push((under.own, None));
+            }
         }
         // The keys that each removal of a range removes of what is
         // committed: those of the view, and those of the pages.
@@ -5528,7 +5756,9 @@ impl<'s> Txn<'s> {
         for (merk, root) in planned.roots {
             state.set_root(merk, root);
         }
-        state.subtrees.page_roots.extend(planned.page_roots);
+        for (merk, key, identity, hint) in planned.page_roots {
+            (state.subtrees.page_roots).insert(merk, (key, identity, hint));
+        }
         for merk in planned.unreached {
             state.reach_no_more(merk);
         }
@@ -5847,11 +6077,12 @@ impl<'s> Txn<'s> {
     }
 
     /// Reads the node under `root`, the key that the Merk of the change
-    /// set `merk` has as its root once the batch is applied, where the
-    /// entry of that Merk will name it and the commit cannot: a Merk
-    /// that nothing hosts states its entry with the root by its node
-    /// where a transaction moves the root or is the first to mark the
-    /// Merk. The commit has the node from a write of it or from the
+    /// set `merk` has as its root once the batch is applied, where a
+    /// group will name it and the commit cannot: a Merk that nothing
+    /// hosts states its entry with the root by its node where a
+    /// transaction moves the root or is the first to mark the Merk, and
+    /// the record of a host is stated with the root of each Merk it
+    /// names. The commit has the node from a write of it or from the
     /// layer's note of its key, and reads no page: a root that is
     /// neither is read here, once, and kept (`Own::page_roots`).
     fn plan_page_root(
@@ -5860,7 +6091,7 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
         under: &Under,
         merk: &MerkWrite<'_>,
-        root: &[u8],
+        (root, moved): (&[u8], bool),
         planned: &mut Planned<'_>,
     ) -> Result<(), WriterError> {
         let subtree = merk.subtree;
@@ -5868,11 +6099,14 @@ impl<'s> Txn<'s> {
         if written || merk.removed.contains(&root) {
             return Ok(());
         }
-        if state.host_of(self.session, subtree)?.is_some() {
+        // The mark of a Merk under a host is said by the record of the
+        // host, which names no root: the node is asked for only where
+        // the root is another than it was.
+        if !moved && state.host_of(self.session, subtree)?.is_some() {
             return Ok(());
         }
-        if let Some((identity, Some(_))) = self.by_key(state, base, under, subtree, root)? {
-            (planned.page_roots).push((under.own, Key::new(root), identity));
+        if let Some((identity, Some(page))) = self.by_key(state, base, under, subtree, root)? {
+            (planned.page_roots).push((under.own, Key::new(root), identity, page.cell));
         }
         Ok(())
     }
@@ -6012,15 +6246,49 @@ impl<'s> Txn<'s> {
                 planned.rooted.push(subtree);
                 moved = true;
                 if let Some(root) = root {
-                    self.plan_page_root(state, base, &under, merk, root, planned)?;
+                    self.plan_page_root(state, base, &under, merk, (root, true), planned)?;
                 }
+            } else if let Some(root) = root
+                && under.pages.is_some()
+                && !merk.nodes.iter().any(|node| node.key == root)
+                && !state.root_is_kept_or_stated(generation)
+            {
+                // The root as it was, of a Merk of the pages, which the
+                // change set tells and does not write. A host that is
+                // stated whole names the root of its Merk by its node:
+                // where nothing notes that node, it is read here, once,
+                // and kept.
+                self.plan_page_root(state, base, &under, merk, (root, true), planned)?;
+            }
+        }
+        // A change set that removes the node under the key of the root
+        // and puts none there leaves the Merk with no root, whatever it
+        // says of the root: the statement names a root by its key, and
+        // a node that comes under that key later is not the root for
+        // having that key.
+        if !merk.removed.is_empty() && !planted(Fault::RemovalOfTheRootSaysNothing) {
+            let kept;
+            let root = match merk.root {
+                RootPut::Set(root) => root,
+                RootPut::Keep => {
+                    kept = self.root_under(state, subtree, &under)?;
+                    kept.as_deref()
+                }
+            };
+            if let Some(root) = root
+                && merk.removed.contains(&root)
+                && !merk.nodes.iter().any(|node| node.key == root)
+            {
+                planned.roots.push((generation, None));
+                planned.rooted.push(subtree);
+                moved = true;
             }
         }
         if marks
             && !moved
             && let Some(root) = self.root_under(state, subtree, &under)?
         {
-            self.plan_page_root(state, base, &under, merk, &root, planned)?;
+            self.plan_page_root(state, base, &under, merk, (&root, false), planned)?;
         }
         // A change set has its nodes in the order of their keys, each
         // once. One that has not is searched node by node.
@@ -6184,17 +6452,16 @@ impl<'s> Txn<'s> {
             }
             // What the node's record said of the Merks its element
             // hosts stays, and is stated again from the batch
-            // (`Self::state_hosts`): a root that a change set of the
-            // batch states for one of them is the root from here on,
-            // whether or not the put names the Merks. A record that
-            // said nothing of them states them where the batch names
-            // them and enters one, or where the entry is a record
-            // whatever is said of them and a change set states the root
-            // of one. A node whose hashes alone change stays an entry
-            // among the hashes: every commit of a Merk states the
-            // Merk's root, changed or not, so a host that stated them
-            // at each would be a record at each. The root of its Merk
-            // is then the one the pages have, or is found by its key.
+            // (`Self::state_hosts`). A record that said nothing of
+            // them names them where the batch names them and enters
+            // one, or where the entry is a record whatever is said of
+            // them and a change set states the root of one: the group
+            // of a commit states the root of a hosted Merk in the
+            // record of its host, and finds the Merk by what that
+            // record names. A node whose hashes alone change stays an
+            // entry among the hashes: every commit of a Merk states
+            // the Merk's root, changed or not, so a host that named
+            // them at each would be a record at each.
             let carried = match old.record().map(|old| &old.hosts) {
                 Some(Hosts::These(carried)) => {
                     record.hosts = Hosts::These(Arc::clone(carried));
@@ -6243,9 +6510,9 @@ impl<'s> Txn<'s> {
                     let mut says = carried
                         || hosted.iter().any(entered)
                         || (!hashes_alone && hosted.iter().any(rooted));
-                    // A root that an earlier write moved, with no write
-                    // of this node, is stated by the write that comes
-                    // after it.
+                    // A Merk whose root an earlier write moved, with no
+                    // write of this node, is named by the write that
+                    // comes after it.
                     if !says && !hashes_alone {
                         for subtree in hosted {
                             says |= self.root_before(state, base, *subtree)?.is_some();
@@ -6629,13 +6896,15 @@ impl<'s> Txn<'s> {
     /// mark as holding a record which its tree may not reach, is stated
     /// by the put of the node that hosts it, also where that put says
     /// nothing of what its node hosts. A handle that stages its change set as it is says
-    /// nothing, and nothing else writes the record of the host: this
-    /// writer has no directory that names the root of a Merk.
+    /// nothing, and nothing else writes the record of the host.
     ///
     /// What the batch says itself of a node stands. Where the batch
-    /// does not put the node, nothing is stated: its record is behind
-    /// until a write of the node, which a caller makes before it
-    /// commits. The Merk takes its position among those that the
+    /// does not put the node, nothing is stated of it here. The root
+    /// of the Merk is the statement of its generation whether or not
+    /// its host is written, and a commit that holds no entry of the
+    /// host brings the host into its group ([`Self::commit`]); a mark
+    /// waits for a write of the node. The Merk takes its position
+    /// among those that the
     /// record named before; a position beyond the next free one is not
     /// stated.
     fn plan_owed<'a>(
@@ -6846,14 +7115,15 @@ impl<'s> Txn<'s> {
     ///
     /// An element is written as one that hosts nothing where its Merks
     /// are to be emptied: its node names no root. The Merks stay
-    /// entered under it, so the record names each of them with no
-    /// root, and with its mark. A Merk that has a root once the batch
-    /// is applied holds nodes that its tree, by the word of its host,
-    /// does not reach: it is marked with this batch, and a later batch
-    /// that removes those nodes by their keys finds it marked. So is a
-    /// Merk under whose prefix the record named another one before,
-    /// with a root or a mark: the batch stated it anew, and what that
-    /// one held may lie there still.
+    /// entered under it, so the record names each of them, with its
+    /// mark, and each is stated as one with no root from here on. A
+    /// Merk that has a root once the batch is applied holds nodes that
+    /// its tree, by the word of its host, does not reach: it is marked
+    /// with this batch, and a later batch that removes those nodes by
+    /// their keys finds it marked. So is a Merk under whose prefix the
+    /// record named another one before, with a root or a mark: the
+    /// batch stated it anew, and what that one held may lie there
+    /// still.
     ///
     /// A Merk at a place that the element has not, as a secondary under
     /// what is written as a tree of one Merk, is named by no record: no
@@ -6928,7 +7198,7 @@ impl<'s> Txn<'s> {
             // generation whose place is this one now.
             let mut held_before = false;
             for (place, merk) in before.iter().enumerate() {
-                let held = merk.unreached || merk.root != HostedRoot::Empty;
+                let held = merk.unreached || state.had_nodes(merk);
                 if merk.generation == generation || !held || held_before {
                     continue;
                 }
@@ -6940,6 +7210,22 @@ impl<'s> Txn<'s> {
                 && !planned.unreached.contains(&generation)
             {
                 planned.unreached.push(generation);
+            }
+            // By the word of its host the Merk has no root from here
+            // on: the element names none, and the root is said by the
+            // statement of the generation alone. What the Merk holds is
+            // found by its keys, which is what the mark says.
+            let said = match (told.root_of)(subtree) {
+                Some(stated) => Some(stated),
+                None => self.root_before(state, base, subtree)?,
+            };
+            let rootless = match &said {
+                Some(root) => root.is_none(),
+                None => tree_type.is_some(),
+            };
+            if !rootless {
+                let own = self.written_under(state, base, subtree, told)?.own;
+                planned.roots.push((own, None));
             }
             left.push((subtree, generation, tree_type));
         }
@@ -7006,21 +7292,20 @@ impl<'s> Txn<'s> {
     /// What the record of a host states of the Merks that its element
     /// hosts, by position: `hosted` where the batch names them, and
     /// those that `before` named where it does not. Of each it states
-    /// what `before` said, with the root that a change set of the batch
-    /// states for it. What it said of a Merk that was entered under
-    /// the prefix before the one that stands there is said no more. A
-    /// Merk that the record did not name takes the generation and the
-    /// tree type of the Merk that stands under its prefix; its root is
-    /// not stated, unless the batch states one or entered the Merk,
-    /// which has no node then. Behind them it states the Merks that the
-    /// put leaves out and that hang under the node still (`left`,
-    /// [`Self::left_out`]), each with no root and with its mark.
+    /// what `before` said: the Merk by its generation, its tree type
+    /// and its mark, and nothing of its root, which the statement of
+    /// the generation has. What it said of a Merk that was entered
+    /// under the prefix before the one that stands there is said no
+    /// more. A Merk that the record did not name takes the generation
+    /// and the tree type of the Merk that stands under its prefix.
+    /// Behind them it states the Merks that the put leaves out and
+    /// that hang under the node still (`left`, [`Self::left_out`]),
+    /// each with its mark.
     ///
     /// `put` is the put of the host, by its place among the puts that
     /// are planned, with the Merks it is to state and what its record
     /// named `before`. A Merk that the record named and that stands no
-    /// more, at a place that nothing hangs at now, keeps the place and
-    /// is stated with no root.
+    /// more, at a place that nothing hangs at now, keeps the place.
     fn state_hosts(
         &self,
         state: &State,
@@ -7028,7 +7313,6 @@ impl<'s> Txn<'s> {
         (at, wanted, before): (usize, Wanted<'_>, &Hosts),
         left: &[(Subtree, Generation, Option<Small>)],
         planned: &Planned<'_>,
-        told: &Told<'_, '_>,
     ) -> Result<Hosts, WriterError> {
         let named: &[HostedMerk] = match before {
             Hosts::These(before) => before,
@@ -7067,14 +7351,10 @@ impl<'s> Txn<'s> {
         let mut stated = Vec::with_capacity(places);
         for place in 0..places {
             let Some(subtree) = wanted_at(place)? else {
-                stated.extend(named.get(place).map(|gone| HostedMerk {
-                    root: HostedRoot::Empty,
-                    ..gone.clone()
-                }));
+                stated.extend(named.get(place).cloned());
                 continue;
             };
             let subtree = &subtree;
-            let rooted = self.stated_root(state, base, *subtree, planned, told)?;
             let asked = OfBase(base, Asker::Write);
             self.session.of_pages(*subtree, &asked)?;
             let (generation, tree_type) = match state.hosted(self.session, *subtree)? {
@@ -7088,23 +7368,15 @@ impl<'s> Txn<'s> {
                 // the Merk stands under now.
                 Some(named) => HostedMerk {
                     subtree: *subtree.as_bytes(),
-                    root: rooted.unwrap_or_else(|| named.root.clone()),
                     unreached: named.unreached || marked(generation),
                     ..named.clone()
                 },
-                None => {
-                    let unstated = match (told.entered)(*subtree) {
-                        true => HostedRoot::Empty,
-                        false => HostedRoot::Pages,
-                    };
-                    HostedMerk {
-                        subtree: *subtree.as_bytes(),
-                        generation,
-                        tree_type,
-                        root: rooted.unwrap_or(unstated),
-                        unreached: marked(generation),
-                    }
-                }
+                None => HostedMerk {
+                    subtree: *subtree.as_bytes(),
+                    generation,
+                    tree_type,
+                    unreached: marked(generation),
+                },
             });
         }
         for (subtree, generation, tree_type) in left {
@@ -7116,7 +7388,6 @@ impl<'s> Txn<'s> {
                     Some(named) => named.tree_type.clone(),
                     None => tree_type.clone(),
                 },
-                root: HostedRoot::Empty,
                 unreached: named.is_some_and(|named| named.unreached) || marked(*generation),
             });
         }
@@ -7158,24 +7429,15 @@ impl<'s> Txn<'s> {
         Ok(theirs)
     }
 
-    /// In a debug build: holds the record of each host to the root of
-    /// the Merk that its element hosts, for every such Merk whose root
-    /// the transaction changed. The record names that root, or says
-    /// that the Merk has no node; where it states nothing of the Merk,
-    /// the root is the one that the pages have for it. And it holds the
-    /// record to the mark of each Merk that the transaction marked as
-    /// one that may hold a record which its tree does not reach.
-    ///
-    /// A Merk is opened at the root that the layer keeps for it, and
-    /// the node under that key is read by its key, so a host whose
-    /// record is behind is read past inside a transaction. A caller
-    /// writes the element before it commits. One that does not leaves a
-    /// version that a store which finds a root through its host alone
-    /// cannot open.
+    /// In a debug build: holds the record of each host to the mark of
+    /// the Merk that its element hosts, for every such Merk that the
+    /// transaction marked as one that may hold a record which its tree
+    /// does not reach. The record says nothing of the root of a Merk:
+    /// that is the statement of the Merk's generation, which no write
+    /// of a host can leave behind.
     #[cfg(debug_assertions)]
-    fn hosts_name_roots(&self, state: &State) {
-        let nothing = state.subtrees.roots.is_empty() && state.unreached.is_empty();
-        if nothing || !self.session.hosts_held {
+    fn hosts_carry_marks(&self, state: &State) {
+        if state.unreached.is_empty() || !self.session.hosts_held {
             return;
         }
         let written = state.keys.keys().filter(|unit| unit.column == Column::Data);
@@ -7207,70 +7469,7 @@ impl<'s> Txn<'s> {
                      reach, and no write of the host came after it"
                 );
             }
-            let Some(root) = state.subtrees.roots.get(&merk.generation) else {
-                continue;
-            };
-            let named = Self::hosted_root_in(state, self.session, host.subtree, &host.key, subtree);
-            let names = match named.ok().flatten() {
-                Some(HostedRoot::Node(named)) => root.as_ref() == Some(&named.key),
-                Some(HostedRoot::Empty) => root.is_none(),
-                Some(HostedRoot::Pages) | None => merk.pages.is_some() && *root == merk.root,
-            };
-            assert!(
-                names,
-                "the record of the host {host} does not name the root of the Merk under \
-                 {subtree}: a write moved that root, and no write of the host came after it"
-            );
         }
-    }
-
-    /// The root that a change set of the batch states for the Merk of
-    /// `subtree`, as the Merk has it once the batch is applied: the node
-    /// under the key it names, which the batch puts or leaves as it is.
-    /// `None` where no change set states one, and where the key it
-    /// names has no node then: nothing is said of the root.
-    fn stated_root(
-        &self,
-        state: &State,
-        base: &dyn Base,
-        subtree: Subtree,
-        planned: &Planned<'_>,
-        told: &Told<'_, '_>,
-    ) -> Result<Option<HostedRoot>, WriterError> {
-        // Where no change set of the batch states it: the root that an
-        // earlier write stated for the Merk, where one did.
-        let stated = match (told.root_of)(subtree) {
-            Some(stated) => Some(stated),
-            None => self.root_before(state, base, subtree)?,
-        };
-        let key = match stated {
-            None => return Ok(None),
-            Some(None) => return Ok(Some(HostedRoot::Empty)),
-            Some(Some(key)) => key,
-        };
-        let asked = OfBase(base, Asker::Write);
-        self.session.of_pages(subtree, &asked)?;
-        let Some(under) = state.under(self.session, subtree)? else {
-            return Ok(None);
-        };
-        let generation = under.own;
-        let of_merk = |merk: &Generation, named: &[u8]| *merk == generation && *named == *key;
-        let put = (planned.put.iter()).find(|(merk, _, entry, _)| of_merk(merk, entry.key()));
-        let found = match put {
-            Some((_, identity, entry, _)) => {
-                Some((*identity, entry.record().and_then(|record| record.cell)))
-            }
-            None if (planned.removed.iter()).any(|(merk, _, gone, _)| of_merk(merk, gone)) => None,
-            None => (self.by_key(state, base, &under, subtree, &key)?)
-                .map(|(identity, page)| (identity, page.and_then(|page| page.cell))),
-        };
-        Ok(found.map(|(identity, hint)| {
-            HostedRoot::Node(Root {
-                identity,
-                hint,
-                key,
-            })
-        }))
     }
 
     /// Commits the transaction: its writes become the newest view, as one
@@ -7340,7 +7539,7 @@ impl<'s> Txn<'s> {
         // the conflict rule, and before anything is written.
         let merged = self.settle(&state)?;
         #[cfg(debug_assertions)]
-        self.hosts_name_roots(&state);
+        self.hosts_carry_marks(&state);
         // The flat records of a subtree are committed under the
         // generation that the Merk which stands there keeps them by.
         // A subtree that the transaction stated anew is entered so from
@@ -7398,6 +7597,9 @@ impl<'s> Txn<'s> {
         // The Merks that stand under the prefixes whose nodes the
         // transaction wrote, each as the log names it.
         let mut merks: Vec<(Generation, group::Kind)> = Vec::with_capacity(under.len());
+        // Of those, the Merks under an element, in the order of their
+        // generations.
+        let mut under_hosts: Vec<(Subtree, Arc<Standing>)> = Vec::new();
         for wrote in under.iter().filter(|wrote| wrote.data) {
             let subtree = wrote.subtree;
             let stand = match state.quiet() {
@@ -7414,8 +7616,12 @@ impl<'s> Txn<'s> {
                     (None, false) => group::Kind::Unhosted(subtree),
                 };
                 merks.push((merk.generation, kind));
+                if kind == group::Kind::Hosted {
+                    under_hosts.push((subtree, merk));
+                }
             }
         }
+        under_hosts.sort_unstable_by_key(|(_, merk)| merk.generation);
         // A Merk that the transaction moved stands under another
         // prefix than its nodes were written under.
         for took in state.took.iter().filter(|took| took.moved) {
@@ -7432,6 +7638,98 @@ impl<'s> Txn<'s> {
                     };
                     merks.push((merk.generation, kind));
                 }
+            }
+        }
+        // The log has the root of a hosted Merk in the whole record of
+        // its host. Where the transaction stated the root of such a
+        // Merk and holds no entry of the node that hosts it, the group
+        // brings that node as it is committed now, with nothing of it
+        // changed: the newest record of the host, which this commit is
+        // laid over. Nothing is written of the host and its key is no
+        // write of the transaction. A host that no entry states, or
+        // whose record keeps the hosts of its cell, has its Merks from
+        // the page, which the group cannot name: the group says that
+        // it is stated in part.
+        let mut brought: Vec<group::Brought> = Vec::new();
+        let mut hosts_left_out = false;
+        if !planted(Fault::HostNotBrought) {
+            let stated = |merk: &Standing| state.subtrees.roots.contains_key(&merk.generation);
+            for (subtree, merk) in under_hosts.iter().filter(|(_, merk)| stated(merk)) {
+                let subtree = *subtree;
+                let Some(host) = &merk.host else {
+                    continue;
+                };
+                // A Merk of its own that the transaction entered beside
+                // a committed one is that one from this commit on.
+                let generation = (merged.iter())
+                    .find(|(under, from, _)| *under == subtree && *from == merk.generation)
+                    .map_or(merk.generation, |(.., to)| *to);
+                // A host under whose prefix nothing stands, one whose
+                // node the transaction removed, and one that no entry
+                // notes have no record for the group to state the Merk
+                // in.
+                let Some(above) = state.under(self.session, host.subtree)? else {
+                    hosts_left_out = true;
+                    continue;
+                };
+                let identity = match state.newest(Unit::data(host.subtree), &host.key) {
+                    Some(Held::Node { identity, .. }) => Some(identity),
+                    Some(Held::Removed) => None,
+                    Some(Held::Flat | Held::Before) | None => {
+                        Self::noted_in(&state, &above, &host.key).flatten()
+                    }
+                };
+                let Some(identity) = identity else {
+                    hosts_left_out = true;
+                    continue;
+                };
+                let names = |record: &Record| match &record.hosts {
+                    Hosts::These(hosted) => hosted.iter().any(|named| {
+                        named.generation == generation || named.generation == merk.generation
+                    }),
+                    Hosts::Cell => false,
+                };
+                // The transaction holds an entry of the host: the group
+                // states it whole where its record names the Merk. One
+                // that keeps the hosts of its cell names none.
+                match state.own.get(identity) {
+                    Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                        hosts_left_out |= !names(record);
+                        continue;
+                    }
+                    Some(Entry::Removed(_)) => {
+                        hosts_left_out = true;
+                        continue;
+                    }
+                    None => {}
+                }
+                if brought.iter().any(|known| known.identity == identity) {
+                    continue;
+                }
+                let record = match state.view.nodes.get(identity) {
+                    Some(Entry::Record(record) | Entry::Hashes(record)) if names(record) => record,
+                    _ => {
+                        hosts_left_out = true;
+                        continue;
+                    }
+                };
+                let parent = state.stood(self.session, host.subtree)?;
+                let hosted = parent.merk().is_some_and(|merk| merk.host.is_some());
+                let kind = match (hosted, self.session.base == Some(host.subtree)) {
+                    (true, _) => group::Kind::Hosted,
+                    (false, true) => group::Kind::Base,
+                    (false, false) => group::Kind::Unhosted(host.subtree),
+                };
+                brought.push(group::Brought {
+                    merk: above.committed.unwrap_or(above.own),
+                    kind,
+                    identity,
+                    record: Arc::new(Record {
+                        changed: Changed::WHOLE,
+                        ..Record::clone(record)
+                    }),
+                });
+                Counts::add(&self.session.counts().hosts_brought);
             }
         }
         // A Merk that nothing hosts is stated by an entry of its own:
@@ -7495,11 +7793,13 @@ impl<'s> Txn<'s> {
                             Some(Held::Flat | Held::Before) | None => {
                                 match state.view.nodes.noted(generation, &key) {
                                     Some(noted) => Some(noted),
-                                    None => (state.subtrees.page_roots.iter().rev())
-                                        .find(|(merk, named, _)| {
-                                            *merk == generation && *named == key
+                                    None => (state.subtrees.page_roots.get(&generation))
+                                        .or_else(|| {
+                                            let bytes = generation.get().to_be_bytes();
+                                            state.view.subtrees.page_roots.get(&bytes)
                                         })
-                                        .map(|(.., identity)| Some(*identity)),
+                                        .filter(|(named, ..)| *named == key)
+                                        .map(|(_, identity, _)| Some(*identity)),
                                 }
                             }
                         };
@@ -7547,6 +7847,9 @@ impl<'s> Txn<'s> {
             merged.map_or(merk, |(.., to)| *to)
         };
         let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
+        let mut page_roots: BTreeMap<Generation, _> = (subtrees.page_roots.into_iter())
+            .map(|(merk, kept)| (now(merk), kept))
+            .collect();
         for (merk, _) in &mut laid {
             *merk = now(*merk);
         }
@@ -7561,7 +7864,82 @@ impl<'s> Txn<'s> {
                 }
                 stands
             });
+            // A committed Merk whose nodes it took has no root from
+            // this commit on, whatever a write before the drop stated
+            // of it: a record that names the Merk still, at a place
+            // where nothing hangs now, names a Merk with no root. The
+            // drop record states the root that it was committed with.
+            for gone in took.iter().flat_map(|took| &took.dropped) {
+                roots.insert(gone.generation, None);
+            }
         }
+        // What the commit says of the root of a Merk, by its generation:
+        // whether the transaction stated it, and its node. The record
+        // of a host names the Merks it hosts and no root, and the group
+        // states each with its root. The node is asked for a record
+        // that is stated whole, and for no other.
+        let moved = |generation: Generation| roots.contains_key(&generation);
+        // The roots that this commit names by a node of the pages which
+        // nothing notes: kept from here on, so that a host which is
+        // stated whole again names the root of a Merk that its
+        // transaction did not write into.
+        let named_first: RefCell<Vec<(Generation, Key, Identity)>> = RefCell::default();
+        let rooted = |named: &HostedMerk| -> Option<Identity> {
+            let generation = named.generation;
+            let bytes = generation.get().to_be_bytes();
+            let written =
+                (under_hosts.binary_search_by_key(&generation, |(_, merk)| merk.generation)).ok();
+            let cached;
+            // The key of the root: what a write stated, the
+            // transaction's before a commit's. Where none did, a Merk
+            // that an entry entered has no node, and a Merk of the
+            // pages has the root that it was entered with: of a Merk
+            // that the transaction wrote into, else of the one that the
+            // session holds under the prefix which the record names.
+            let key = match roots.get(&generation) {
+                Some(root) => root.as_ref()?,
+                None => match before.subtrees.roots.get(&bytes) {
+                    Some(root) => root.as_ref()?,
+                    None if named.tree_type.is_some() => return None,
+                    None => {
+                        let entered = match written {
+                            Some(at) => &under_hosts[at].1,
+                            None => {
+                                let subtree = Subtree::new(named.subtree);
+                                cached = self.session.cached(subtree).flatten()?;
+                                &cached
+                            }
+                        };
+                        if entered.generation != generation || entered.pages.is_none() {
+                            return None;
+                        }
+                        entered.root.as_ref()?
+                    }
+                },
+            };
+            // Its node: what is noted under the key, which a node of
+            // the pages that keeps its value is not; else the node that
+            // was kept for the key; else the node that the transaction
+            // wrote under the key, which is kept from here on.
+            let noted =
+                (own.noted(generation, key)).or_else(|| before.nodes.noted(generation, key));
+            if let Some(noted) = noted {
+                return noted;
+            }
+            let kept = (page_roots.get(&generation))
+                .or_else(|| before.subtrees.page_roots.get(&bytes))
+                .filter(|(kept, ..)| kept == key);
+            if let Some((_, identity, _)) = kept {
+                return Some(*identity);
+            }
+            let unit = Unit::data(under_hosts[written?].0);
+            let wrote = keys.get(&unit).and_then(|wrote| wrote.get(&**key))?;
+            let Held::Node { identity, .. } = wrote.newest else {
+                return None;
+            };
+            (named_first.borrow_mut()).push((generation, key.clone(), identity));
+            Some(identity)
+        };
         // The commit is stated as its group before anything of it is
         // published: one that cannot be stated publishes nothing.
         {
@@ -7569,10 +7947,12 @@ impl<'s> Txn<'s> {
             let (out, rows_left_out) = &mut *stated;
             out.clear();
             // A move and a clear write rows of the flat tree that the
-            // group does not state.
-            *rows_left_out = took
-                .iter()
-                .any(|took| took.moved || !took.cleared.is_empty());
+            // group does not state, and neither does it state the root
+            // of a Merk under a host that names none.
+            *rows_left_out = hosts_left_out
+                || took
+                    .iter()
+                    .any(|took| took.moved || !took.cleared.is_empty());
             let dropped: Vec<&Dropped> = took.iter().flat_map(|took| &took.dropped).collect();
             let stated = group::Commit {
                 version: before.version + 1,
@@ -7586,6 +7966,9 @@ impl<'s> Txn<'s> {
                 flat_under: &flat_under,
                 unhosted: &unhosted,
                 dropped: &dropped,
+                moved: &moved,
+                rooted: &rooted,
+                brought: &brought,
             };
             let len = group::encode(&stated, out)?;
             let counts = self.session.counts();
@@ -7593,7 +7976,13 @@ impl<'s> Txn<'s> {
             if *rows_left_out {
                 Counts::add(&counts.groups_without_rows);
             }
+            if hosts_left_out {
+                Counts::add(&counts.groups_without_hosts);
+            }
             (counts.group_bytes).fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        for (merk, key, identity) in named_first.into_inner() {
+            page_roots.insert(merk, (key, identity, None));
         }
         // The record keys the transaction wrote are the key set of its
         // commit (CF1), as they are, with what it took out as a whole
@@ -7640,6 +8029,9 @@ impl<'s> Txn<'s> {
             }
             for merk in unreached {
                 (view.subtrees.unreached).insert(&merk.get().to_be_bytes(), ());
+            }
+            for (merk, kept) in page_roots {
+                (view.subtrees.page_roots).insert(&merk.get().to_be_bytes(), kept);
             }
         });
         // The view the transaction read is let go of once the new one is

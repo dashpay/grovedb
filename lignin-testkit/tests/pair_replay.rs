@@ -25,7 +25,7 @@
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 
 use grovedb::{LigninEngine, RocksDbEngine};
@@ -116,8 +116,14 @@ fn replayed(case: &Case, candidate: &Side<LigninEngine>, scratch: &std::path::Pa
 
 #[test]
 fn the_corpus_streams_answer_alike_on_rocksdb_and_on_lignindb() {
-    answer_alike(&Side::<LigninEngine>::of("LigninDB"));
+    answer_alike(&|_| Side::<LigninEngine>::of("LigninDB"));
 }
+
+/// What the writer that keeps nothing counted in one trace: the commits
+/// it stated as groups, the groups that are stated in part, those of
+/// them that are so for a host which names no Merk, and the hosts that
+/// a commit brought into its group.
+type Counted = Arc<Mutex<[u64; 4]>>;
 
 /// The same with LigninDB written through the writer that keeps nothing
 /// (`LigninEngine::open_keeping_nothing`): every answer of every step and
@@ -129,12 +135,31 @@ fn the_corpus_streams_answer_alike_on_rocksdb_and_on_lignindb() {
 #[test]
 #[ignore = "the corpus a second time: run it by name"]
 fn the_corpus_streams_answer_alike_on_rocksdb_and_on_the_writer_that_keeps_nothing() {
-    answer_alike(&lignin_testkit::diff::engines::keeping_nothing());
+    answer_alike(&|counted: Counted| {
+        let side = lignin_testkit::diff::engines::keeping_nothing();
+        side.seen_at_the_end_by(move |db| {
+            let Some(counts) = db.engine().unkept_counts() else {
+                return;
+            };
+            let read = [
+                &counts.groups,
+                &counts.groups_without_rows,
+                &counts.groups_without_hosts,
+                &counts.hosts_brought,
+            ];
+            let mut counted = counted.lock().expect("no reader panics");
+            for (sum, count) in counted.iter_mut().zip(read) {
+                *sum += count.load(Ordering::Relaxed);
+            }
+        })
+    });
 }
 
-/// Every trace of the corpus on RocksDB and on `candidate`: each has to
-/// be the same to its last step.
-fn answer_alike(candidate: &Side<LigninEngine>) {
+/// Every trace of the corpus on RocksDB and on the candidate that
+/// `candidate` makes for a trace: each has to be the same to its last
+/// step. The candidate of a trace is given where to keep what it
+/// counted in that trace.
+fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
     let scratch = tempfile::tempdir().expect("a directory");
     let cases: Vec<(u32, String, Case)> = GROVE_VERSIONS
         .iter()
@@ -161,7 +186,7 @@ fn answer_alike(candidate: &Side<LigninEngine>) {
     assert!(!cases.is_empty());
 
     let next = AtomicUsize::new(0);
-    let ended: Mutex<Vec<(usize, Ended)>> = Mutex::new(Vec::new());
+    let ended: Mutex<Vec<(usize, Ended, [u64; 4])>> = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -170,19 +195,36 @@ fn answer_alike(candidate: &Side<LigninEngine>) {
                 let Some((_, _, case)) = cases.get(at) else {
                     break;
                 };
-                let outcome = replayed(case, candidate, scratch.path());
-                ended.lock().expect("no worker panics").push((at, outcome));
+                let counted = Counted::default();
+                let candidate = candidate(Arc::clone(&counted));
+                let outcome = replayed(case, &candidate, scratch.path());
+                let counted = *counted.lock().expect("no reader panics");
+                (ended.lock().expect("no worker panics")).push((at, outcome, counted));
             });
         }
     });
     let mut ended = ended.into_inner().expect("no worker panics");
-    ended.sort_by_key(|(at, _)| *at);
+    ended.sort_by_key(|(at, ..)| *at);
     assert_eq!(ended.len(), cases.len());
 
     let (mut same, mut steps, mut proofs, mut records) = (0usize, 0u64, 0u64, 0u64);
     let mut failed = Vec::new();
-    for (at, outcome) in ended {
+    // What the writer that keeps nothing counted over the corpus, and
+    // the traces in which a group was stated in part for a host that
+    // names no Merk, and in which a commit brought a host.
+    let mut counted = [0u64; 4];
+    let (mut without_hosts, mut brought) = (Vec::new(), Vec::new());
+    for (at, outcome, of_trace) in ended {
         let (version, name, case) = &cases[at];
+        for (sum, count) in counted.iter_mut().zip(of_trace) {
+            *sum += count;
+        }
+        if of_trace[2] > 0 {
+            without_hosts.push(format!("v{version} {name}: {}", of_trace[2]));
+        }
+        if of_trace[3] > 0 {
+            brought.push(format!("v{version} {name}: {}", of_trace[3]));
+        }
         match outcome {
             Ended::Same {
                 steps: s,
@@ -204,5 +246,14 @@ fn answer_alike(candidate: &Side<LigninEngine>) {
         cases.len(),
         failed.len()
     );
+    if counted[0] > 0 {
+        println!(
+            "the writer stated {} commits as groups: {} in part, {} of them for a host that \
+             names no Merk; {} hosts were brought",
+            counted[0], counted[1], counted[2], counted[3]
+        );
+        println!("in part for a host, by trace: {without_hosts:?}");
+        println!("a host brought, by trace: {brought:?}");
+    }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

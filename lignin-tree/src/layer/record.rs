@@ -63,7 +63,7 @@ pub enum Value {
     Bytes(Arc<[u8]>),
 }
 
-/// The root of a Merk, as the record of its host names it.
+/// The root of a Merk, as the statement of its generation names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     /// The identity of the root node.
@@ -74,7 +74,9 @@ pub struct Root {
     pub key: Key,
 }
 
-/// What the record of a host says of the root of a Merk it hosts.
+/// What is said of the root of a Merk that the element of a node hosts.
+/// The record of the host does not say it: it names the Merk by its
+/// generation, and the root is stated with that generation alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedRoot {
     /// No entry states it: the root is the one that the pages under the
@@ -102,9 +104,10 @@ pub struct HostedMerk {
     /// where an entry entered it: `None` for a Merk that the pages
     /// under the layer have.
     pub tree_type: Option<Small>,
-    /// Its root.
-    pub root: HostedRoot,
     /// Whether the Merk may hold a record that its tree does not reach.
+    /// The mark says "may": it stays set where the last such record
+    /// went, and whoever makes the record of the host anew from what
+    /// the Merk holds can take it away on finding none.
     pub unreached: bool,
 }
 

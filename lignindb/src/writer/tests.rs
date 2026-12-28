@@ -51,6 +51,8 @@ struct Pages {
     /// The key of the root that the entry of `X` names, where a test
     /// states one: a Merk of the pages with a node has a root.
     root_of_x: Option<Vec<u8>>,
+    /// The same of `Z`.
+    root_of_z: Option<Vec<u8>>,
 }
 
 fn cell(slot: u16) -> NodeHandle {
@@ -71,6 +73,18 @@ impl Pages {
     /// A node of `X` in the cell `slot`, with a left child in the cell
     /// `left`, where it has one.
     fn cell(&mut self, slot: u16, key: &[u8], value: &[u8], left: Option<(u16, &[u8])>) {
+        self.cell_under(X, slot, key, value, left);
+    }
+
+    /// The same of a node of `subtree`.
+    fn cell_under(
+        &mut self,
+        subtree: Subtree,
+        slot: u16,
+        key: &[u8],
+        value: &[u8],
+        left: Option<(u16, &[u8])>,
+    ) {
         let at = cell(slot);
         let left = left.map(|(slot, key)| Link {
             child: of_cell(cell(slot).address()),
@@ -94,7 +108,7 @@ impl Pages {
             other_length: false,
         };
         self.nodes
-            .insert((X, key.to_vec()), (record, value.to_vec()));
+            .insert((subtree, key.to_vec()), (record, value.to_vec()));
     }
 
     fn read(&self) {
@@ -175,7 +189,7 @@ impl Pages {
                 key: b"h"[..].into(),
                 position: 0,
             }),
-            root_key: None,
+            root_key: self.root_of_z.clone(),
         });
         below.or_else(|| {
             (subtree == X).then(|| PagesEntry {
@@ -850,8 +864,10 @@ fn an_application_that_is_refused_adds_nothing() {
 /// whose change set of the Merk states another root than the Merk had.
 /// Until then the record says what the node's cell says, and is one
 /// among the hashes where its hashes alone change. From then on it is a
-/// record, every put of the host carries what was stated, and a batch
-/// that states another root changes that alone.
+/// record, and every put of the host carries what was stated: the Merk
+/// by its generation. The root is no part of it: a batch that states
+/// another root leaves what the record names as it is, and the root
+/// that is read through the record is the new one.
 #[test]
 fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let session = Session::over(2).unwrap();
@@ -909,9 +925,10 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
 
     // A change set of the Merk states another root than the Merk had,
     // and the hashes of the host alone change: the record of the host
-    // states the Merk with that root all the same, and is a record from
-    // here on. A store that finds a root through its host alone opens
-    // the Merk by it.
+    // names the Merk all the same, by its generation, and is a record
+    // from here on. The root is said by the statement of that
+    // generation, which is what a read through the host is answered
+    // from.
     const ALREADY: &[NodePut<'static>] = &[NodePut {
         key: b"q",
         feature: FEATURE,
@@ -929,26 +946,28 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let (true, Hosts::These(stated)) = hosts() else {
         panic!("the host states the Merk whose root moved");
     };
+    let of_z = session.generation(Z).unwrap();
     assert!(
-        matches!(&stated[..], [HostedMerk { root: HostedRoot::Node(root), .. }] if *root.key == *b"q"),
+        matches!(&stated[..], [HostedMerk { generation, .. }] if *generation == of_z),
         "{stated:?}"
     );
     let named = txn.hosted_root(X, b"h", Z).unwrap();
-    assert!(matches!(named, Some(HostedRoot::Node(_))), "{named:?}");
+    assert!(
+        matches!(&named, Some(HostedRoot::Node(root)) if *root.key == *b"q"),
+        "{named:?}"
+    );
     let below = merk(Z, &[], &[b"q"], RootPut::Set(None));
     apply(&[8; 32], BEFORE, Some(below), &[]);
     let (true, Hosts::These(stated)) = hosts() else {
         panic!("the host states the Merk that was left with no node");
     };
     assert!(
-        matches!(
-            &stated[..],
-            [HostedMerk {
-                root: HostedRoot::Empty,
-                ..
-            }]
-        ),
+        matches!(&stated[..], [HostedMerk { generation, .. }] if *generation == of_z),
         "{stated:?}"
+    );
+    assert_eq!(
+        txn.hosted_root(X, b"h", Z).unwrap(),
+        Some(HostedRoot::Empty)
     );
 
     // A change set of a subtree that is not entered is refused.
@@ -974,15 +993,12 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     };
     apply(&[3; 32], AFTER, None, &[enter]);
     // The Merk of the pages is stated with the generation the session
-    // has for it, and with the root that the writes before left it
-    // with, which stated one and took it again: it has no node. The
-    // Merk that the batch entered has a generation of its own, which
-    // the enter gave it.
+    // has for it. The Merk that the batch entered has a generation of
+    // its own, which the enter gave it.
     let of_pages = HostedMerk {
         subtree: *Z.as_bytes(),
         generation: session.generation(Z).unwrap(),
         tree_type: None,
-        root: HostedRoot::Empty,
         unreached: false,
     };
     let (true, Hosts::These(stated)) = hosts() else {
@@ -992,7 +1008,6 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         subtree: *Y.as_bytes(),
         generation: stated[1].generation,
         tree_type: Some(Small::new(&[5])),
-        root: HostedRoot::Empty,
         unreached: false,
     };
     assert_ne!(entered.generation, session.generation(Y).unwrap());
@@ -1023,22 +1038,24 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         hint: None,
         key: Key::new(b"r"),
     };
-    let rooted = HostedMerk {
-        root: HostedRoot::Node(root.clone()),
-        ..entered.clone()
-    };
-    assert_eq!(hosts(), (true, these(&rooted)));
+    // The record of the host names the Merk as it did: a root is no
+    // part of it.
+    assert_eq!(hosts(), (true, these(&entered)));
+    assert_eq!(
+        txn.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Node(root.clone()))
+    );
 
     // A put of the host that names nothing carries what was stated.
     apply(&[5; 32], None, None, &[]);
-    assert_eq!(hosts(), (true, these(&rooted)));
+    assert_eq!(hosts(), (true, these(&entered)));
     assert_eq!(
         txn.hosted_root(X, b"h", Y).unwrap(),
         Some(HostedRoot::Node(root))
     );
 
-    // And it takes a root that a change set of the batch states into
-    // what was stated: the record names its Merks itself.
+    // A root that a change set of the batch states is said by the
+    // statement at once, and the record names its Merks as before.
     const SECOND: &[NodePut<'static>] = &[NodePut {
         key: b"s",
         feature: FEATURE,
@@ -1053,20 +1070,25 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     }];
     let below = merk(Y, SECOND, &[], RootPut::Set(Some(b"s")));
     let applied = apply(&[5; 32], None, Some(below), &[]);
-    let moved = HostedMerk {
-        root: HostedRoot::Node(Root {
-            identity: of_cell(applied.nodes[1].address()).unwrap(),
-            hint: None,
-            key: Key::new(b"s"),
-        }),
-        ..rooted
+    let moved = Root {
+        identity: of_cell(applied.nodes[1].address()).unwrap(),
+        hint: None,
+        key: Key::new(b"s"),
     };
-    assert_eq!(hosts(), (true, these(&moved)));
+    assert_eq!(hosts(), (true, these(&entered)));
+    assert_eq!(
+        txn.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Node(moved))
+    );
 
     // The Merk loses its node: it has no root.
     let below = merk(Y, &[], &[b"r"], RootPut::Set(None));
     apply(&[6; 32], AFTER, Some(below), &[]);
     assert_eq!(hosts(), (true, these(&entered)));
+    assert_eq!(
+        txn.hosted_root(X, b"h", Y).unwrap(),
+        Some(HostedRoot::Empty)
+    );
 
     // What the record states is committed with it, and a transaction
     // that begins afterwards finds it by the host's key.
@@ -1689,6 +1711,48 @@ fn a_flat_record_takes_the_node_that_its_own_batch_puts() {
     assert_eq!(left(false, None), ([false; 2], None, [false; 2]));
     let planted = left(true, Some(Fault::FlatRecordLeavesNode));
     assert_eq!(planted, ([true; 2], Some(b"m".to_vec()), [true; 2]));
+}
+
+/// A flat record that takes the node under the key of its Merk's root
+/// leaves the Merk with no root: the statement of the Merk says so
+/// from that write on, for the transaction and after its commit. A
+/// flat record that takes another node says nothing of the root. With
+/// the planted fault nothing is said where the root's node is taken.
+#[test]
+fn a_flat_record_that_takes_the_node_of_the_root_leaves_its_merk_with_no_root() {
+    let stated = |key: &'static [u8], puts: bool, fault: Option<Fault>| {
+        let session = Session::over(2).unwrap();
+        let mut pages = Pages::default();
+        pages.cell(4, b"p", b"a value of the pages", None);
+        pages.root_of_x = Some(b"p".to_vec());
+        let first = session.begin();
+        let node = put(b"c", &[3; 32], ValuePut::Value(b"a node"), None);
+        apply(&first, &pages, &[node], &[]).expect("the node is put");
+        assert_eq!(first.commit(), Ok(Committed::Published(1)));
+        let txn = session.begin();
+        let records = [match puts {
+            true => RecordWrite::put(Column::Data, X, key, b"a flat record"),
+            false => RecordWrite::delete(Column::Data, X, key),
+        }];
+        let batch = Batch {
+            records: &records,
+            ..Batch::default()
+        };
+        plant(fault);
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &pages);
+        plant(None);
+        applied.expect("the record is written");
+        let own = txn.root_stated(X);
+        assert_eq!(txn.commit(), Ok(Committed::Published(2)));
+        assert_eq!(session.begin().root_stated(X), own, "after the commit");
+        own
+    };
+    for puts in [true, false] {
+        assert_eq!(stated(b"p", puts, None), Some(None), "puts {puts}");
+        assert_eq!(stated(b"c", puts, None), None, "puts {puts}");
+        let planted = stated(b"p", puts, Some(Fault::RecordOverTheRootSaysNothing));
+        assert_eq!(planted, None, "puts {puts}");
+    }
 }
 
 /// A flat record takes a node that the pages alone hold: neither the

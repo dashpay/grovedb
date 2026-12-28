@@ -55,11 +55,16 @@ const LINE_CHARS: usize = 400;
 /// How a database of one engine is opened.
 type Open<E> = dyn Fn(&Path) -> Result<GroveDb<E>, grovedb::Error> + Send + Sync;
 
+/// What is shown a database of one engine when a run with it has compared
+/// its last step.
+type Shown<E> = dyn Fn(&GroveDb<E>) + Send + Sync;
+
 /// One of the two engines of a comparison: its name in a report, and how a
 /// fresh database of it is opened.
 pub struct Side<E: StreamEngine> {
     name: String,
     open: Box<Open<E>>,
+    seen: Option<Box<Shown<E>>>,
 }
 
 impl<E: StreamEngine> Side<E> {
@@ -76,7 +81,20 @@ impl<E: StreamEngine> Side<E> {
         Side {
             name: name.to_string(),
             open: Box::new(open),
+            seen: None,
         }
+    }
+
+    /// The side, with `seen` shown its database when a run in which it is
+    /// the candidate has compared its last step, before the store is
+    /// checked and closed: a caller reads there what the engine counted.
+    #[must_use]
+    pub fn seen_at_the_end_by(
+        mut self,
+        seen: impl Fn(&GroveDb<E>) + Send + Sync + 'static,
+    ) -> Self {
+        self.seen = Some(Box::new(seen));
+        self
     }
 
     /// The name of the engine in a report.
@@ -702,6 +720,9 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         stored_check,
         interrupted,
     )?;
+    if let Some(seen) = &candidate.seen {
+        seen(&candidate_db);
+    }
     if run.divergence.is_none() {
         let step = match &run.ended_with {
             Some(ended) => ended.step,
