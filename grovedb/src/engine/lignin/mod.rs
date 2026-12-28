@@ -149,10 +149,12 @@ pub struct LigninEngine {
     /// looks ([`Self::names_taken`]).
     taken: named::Taken,
     /// The session of the writer that keeps nothing, where the engine
-    /// writes through it ([`Self::open_keeping_nothing`]), the lease
-    /// that every snapshot under its layer reads under, and what those
-    /// snapshots keep of the subtrees they open: the pages are the same
-    /// for all of them.
+    /// writes through it ([`Self::open_keeping_nothing`]). With it a
+    /// lease, and what snapshots of a store's own pages keep of the
+    /// subtrees they open: that writer is over pages of its own, which
+    /// its commits are made into, so no snapshot reads under them, and
+    /// what they count stays at zero ([`Self::unkept_lookups`],
+    /// [`Self::unkept_hosts_found`], [`Self::unkept_hosts_answered`]).
     unkept: Option<(
         lignindb::writer::Session,
         lignin_tree::node::Lease,
@@ -277,11 +279,16 @@ impl LigninEngine {
     /// As [`Self::open_with`], with every write from here on made through
     /// the writer that keeps nothing (`lignindb::writer`): **what is
     /// written is in memory alone and is gone when the engine is
-    /// dropped.** The database's pages are read and not written: a
-    /// wipe, which would write them, is refused by name, and so is a
-    /// checkpoint, which would be one of the pages alone. A flush
+    /// dropped.** The writer is over pages of its own, in memory, which
+    /// begin with none and which its commits are made into. Nothing
+    /// brings what a directory holds into them: a directory that is
+    /// not empty is refused by name. The database that is opened in
+    /// the directory is neither read nor written by that writer: a
+    /// wipe, which would write its pages, is refused by name, and so is
+    /// a checkpoint, which would be one of those pages alone. A flush
     /// syncs nothing, and the check that a close makes in a debug
-    /// build is of the pages, which are what the close leaves.
+    /// build is of the database's pages, which are what the close
+    /// leaves.
     ///
     /// **No API of this crate.** It is for the tests and the bench of
     /// that writer, and nothing else opens an engine this way: no
@@ -296,7 +303,10 @@ impl LigninEngine {
     /// (`lignindb::writer::Session::leaving_out`): what a test plants,
     /// to see that the pages' directory, which a build with debug
     /// assertions asks beside every answer of the writer, does not
-    /// agree. **No API of this crate.**
+    /// agree. The session is given no namespaces while its pages begin
+    /// with none, and asks them for no prefix: `left_out` is asked
+    /// nothing then, and this open is [`Self::open_keeping_nothing`].
+    /// **No API of this crate.**
     #[doc(hidden)]
     pub fn open_keeping_nothing_but<P: AsRef<Path>>(
         path: P,
@@ -309,8 +319,10 @@ impl LigninEngine {
     /// As [`Self::open_keeping_nothing`], with the writer that asks the
     /// pages' directory for every prefix
     /// (`lignindb::writer::Session::asking_the_directory`): for a test
-    /// that holds the open of a subtree through its host to it. **No
-    /// API of this crate.**
+    /// that holds the open of a subtree through its host to it. A
+    /// session over pages that begin with none asks them for no
+    /// prefix, whatever it is told here: this open is
+    /// [`Self::open_keeping_nothing`] then. **No API of this crate.**
     #[doc(hidden)]
     pub fn open_keeping_nothing_by_the_directory<P: AsRef<Path>>(
         path: P,
@@ -335,7 +347,8 @@ impl LigninEngine {
             enter::hosted_by(value, [0; 32]).map_or(usize::MAX, |hosted| hosted.len())
         }
         // The writer is over pages of its own, which begin with none:
-        // nothing brings the store of a directory into them.
+        // nothing brings what a directory holds into them, a store or
+        // any other file.
         let held = match options.vfs.read_dir(path.as_ref()) {
             Ok(entries) => !entries.is_empty(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -343,8 +356,8 @@ impl LigninEngine {
         };
         if held {
             return Err(failed(
-                "the directory holds a store, and the writer that keeps nothing is opened over \
-                 none",
+                "the directory is not empty, and the writer that keeps nothing is opened over \
+                 no store",
             ));
         }
         let mut engine = Self::open_with(path, options)?;
@@ -411,9 +424,10 @@ impl LigninEngine {
     /// holds, and what that writer refused over them: how many
     /// transactions because they held nodes over two hand-overs, and
     /// how many hand-overs because the node that hosts a Merk was
-    /// stated by no commit and its record in the pages did not name the
-    /// Merk as it is. No API of this crate
-    /// ([`Self::open_keeping_nothing`]).
+    /// stated by no commit, its record in the pages did not name the
+    /// Merk as it is, and no way to it was found. A hand-over that is
+    /// refused for anything else is in neither count. No API of this
+    /// crate ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
     pub fn unkept_pages(&self) -> Option<(usize, [u64; 2])> {
         let (session, ..) = self.unkept.as_ref()?;
@@ -425,10 +439,26 @@ impl LigninEngine {
     }
 
     /// The counts of the writer that keeps nothing over its pages, as
-    /// one line for the end of a run: the pages, what was refused, what
-    /// the hand-overs made whole of groups that were stated in part,
-    /// and what the session holds that grows while it runs. No API of
-    /// this crate ([`Self::open_keeping_nothing`]).
+    /// one line for the end of a run: the pages, what was refused
+    /// ([`Self::unkept_pages`]), what the hand-overs made whole of
+    /// groups that were stated in part, and what the session holds that
+    /// grows while it runs.
+    ///
+    /// Made whole: the Merks of the pages that a hand-over named in the
+    /// record of their host, one for each Merk and none for a Merk that
+    /// the same hand-over wrote first; the Merks whose rows a hand-over
+    /// wrote anew, with the rows; the nodes that no node links, stated
+    /// as flat rows; and the nodes that a hand-over stated as their
+    /// pages have them, on the way to a host or to a node that a commit
+    /// stated with nothing over it.
+    ///
+    /// Held: the prefixes of which the newest view says what stands
+    /// there, those under which nothing stands any more among them; the
+    /// names that commits left; the roots and the marks that commits
+    /// stated; the prefixes that the session named a Merk for, and its
+    /// answers of the pages; and the prefixes that the commits since
+    /// the last hand-over touched. No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
     pub fn unkept_line(&self) -> Option<String> {
         let (session, ..) = self.unkept.as_ref()?;
@@ -438,10 +468,10 @@ impl LigninEngine {
         Some(format!(
             "{pages} pages; refused: {over_hand_overs} transactions over two hand-overs, \
              {unstated_hosts} hand-overs for a host that no commit states; made whole: {hosts} \
-             hosts named, {merks} Merks and {rows} rows written anew, {unlinked} nodes made flat \
-             rows, {on_the_way} nodes stated on the way to a host; held: {} prefixes that stand, \
-             {} names left, {} roots, {} marks, {} prefixes named, {} answers, {} Merks for the \
-             next hand-over",
+             Merks of the pages named in their hosts, {merks} Merks and {rows} rows written \
+             anew, {unlinked} nodes made flat rows, {on_the_way} nodes stated on a way; held: {} \
+             prefixes with what stands there, {} names left, {} roots, {} marks, {} prefixes \
+             named, {} answers, {} prefixes touched for the next hand-over",
             holds.stands,
             holds.gone,
             holds.roots,
