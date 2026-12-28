@@ -1,16 +1,21 @@
 //! The writer that keeps nothing over the pages that are made of its
 //! commits (`lignindb::writer::MemPages`), beside today's engine: the
-//! same writes go to a grove on each, and after every one of them the
-//! two root hashes are compared, every proof byte for byte and every
-//! query, and at the end every read, before and after a last hand-over.
+//! same writes go to a grove on each. The answers of both to every
+//! write are compared, after every commit the two root hashes, every
+//! proof byte for byte and every query, and at the end the read of
+//! every key that the run wrote and that no clear or delete of a tree
+//! took, before and after a last hand-over.
 //!
-//! The writes are drawn from a seed: items of every length, trees and
-//! sum trees to depth three, a tree that keeps flat records with
-//! appends, deletes, deletes of whole trees, batches, moves, clears and
-//! transactions. Each run is made at four sizes of what the commits
-//! leave outstanding before they are handed over to the pages: one byte,
-//! which hands every commit over, 300 bytes, 4,096 bytes, and never
-//! before the end.
+//! The writes are drawn from a seed: items of 1 to 90 bytes and of 300
+//! to 4,300, trees and sum trees to depth three, a tree that keeps flat
+//! records with appends, deletes, deletes of whole trees, batches,
+//! moves, clears and transactions. Each run is made at four sizes of
+//! what the commits leave outstanding before they are handed over to
+//! the pages: one byte, which hands every commit over, 300 bytes, 4,096
+//! bytes, and never before the end. A step is drawn whatever the grove
+//! holds: where it has nothing for the step (a move of a tree that is
+//! gone, an item over a key that holds no tree), both engines answer
+//! with one error, and that is what is compared.
 //!
 //! Most seeds with their lengths end a little past a step that needs
 //! a rule of the hand-over: without that rule the run differs there.
@@ -96,22 +101,32 @@ fn at_every_size_on(number: usize, steps: u64, seed: u64) {
     }
 }
 
-/// The keys and the lengths of the records that the engine holds under
+/// The keys and the bytes of the records that the engine holds under
 /// `path`, in the order of its cursor: the nodes of the Merk there and
 /// its records that no node links.
-fn records(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, usize)> {
+fn records(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    records_around(db, path, || {})
+}
+
+/// [`records`] by a cursor that is opened and set on its first record
+/// before `meanwhile` runs, and goes through the records after it: a
+/// cursor shows the records of the view it was opened on, whatever is
+/// committed and handed over while it is held.
+fn records_around(db: &Grove, path: &[&[u8]], meanwhile: impl FnOnce()) -> Vec<(Vec<u8>, Vec<u8>)> {
     let engine = db.engine();
     let transaction = engine.start_read_transaction();
     let handle = engine.subtree(path.into(), None, &transaction).unwrap();
     let mut cursor = NodeStore::cursor(&handle);
     cursor.seek_to_first().unwrap();
+    let _ = cursor.valid().unwrap();
+    meanwhile();
+    cursor.seek_to_first().unwrap();
     let mut held = Vec::new();
     while cursor.valid().unwrap() {
         let key = cursor.key().unwrap().expect("a key").to_vec();
-        let Some(length) = cursor.value().unwrap().map(<[u8]>::len) else {
-            break;
-        };
-        held.push((key, length));
+        let value = cursor.value().unwrap();
+        let value = value.expect("the record under a key that the cursor is on");
+        held.push((key, value.to_vec()));
         cursor.next().unwrap();
     }
     held
@@ -160,6 +175,16 @@ fn written_at_the_seam(
         .map_err(|error| error.to_string())
 }
 
+/// The answer of a clear as one of a step: an error where it answered
+/// that it cleared nothing, so that the two engines are held to one
+/// answer there too.
+fn answered_true(cleared: bool) -> Result<(), String> {
+    match cleared {
+        true => Ok(()),
+        false => Err("the clear answered that it cleared nothing".to_owned()),
+    }
+}
+
 /// One run: `steps` writes from `seed` on both groves, on the grove
 /// version `number`, the commits of the writer handed over at `at`
 /// bytes. With `over` the steps also write over what is under a key,
@@ -185,6 +210,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
     let unkept = LigninEngine::open_keeping_nothing(&unkept_at, &Options::default());
     let unkept: Grove = GroveDb::from_engine(unkept.expect("the writer over no pages"));
     unkept.engine().unkept_hand_over_at(at);
+    let (pages_at_first, _) = unkept.engine().unkept_pages().expect("the writer");
     let groves = [&kept, &unkept];
     let mut random = Seeded(seed.max(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     // The trees that stand, by their paths, and the keys under each.
@@ -222,11 +248,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                     let put = db.insert(path_of.as_slice(), &key, element, None, None, version);
                     put.unwrap().map_err(|error| error.to_string())
                 });
-                assert_eq!(
-                    taken[0].is_ok(),
-                    taken[1].is_ok(),
-                    "an item at step {step}: {taken:?}"
-                );
+                assert_eq!(taken[0], taken[1], "an item at step {step}");
                 let taken = taken.map(|taken| taken.is_ok());
                 if taken[0] && !keys.contains(&(path.clone(), key.clone())) {
                     keys.push((path.clone(), key.clone()));
@@ -244,11 +266,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                     let put = db.insert(path_of.as_slice(), &key, element, None, None, version);
                     put.unwrap().map_err(|error| error.to_string())
                 });
-                assert_eq!(
-                    taken[0].is_ok(),
-                    taken[1].is_ok(),
-                    "a tree at step {step} under {path:?}: {taken:?}"
-                );
+                assert_eq!(taken[0], taken[1], "a tree at step {step} under {path:?}");
                 let taken = taken.map(|taken| taken.is_ok());
                 let mut below = path.clone();
                 below.push(key.clone());
@@ -353,6 +371,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                     put.unwrap().map_err(|error| error.to_string())
                 });
                 assert_eq!(made[0], made[1], "a tree of flat records at step {step}");
+                same("a tree of flat records", step);
                 for round in 0..1 + random.below(5) {
                     let value = vec![round as u8 ^ step as u8; 30];
                     let appended = groves.map(|db| {
@@ -366,6 +385,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                         appended.unwrap().map_err(|error| error.to_string())
                     });
                     assert_eq!(appended[0], appended[1], "an append at step {step}");
+                    same("an append", step);
                 }
                 "appends"
             }
@@ -567,7 +587,8 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                         };
                         let cleared =
                             db.clear_subtree(under_of.as_slice(), Some(options), None, version);
-                        cleared.map(|_| ()).map_err(|error| error.to_string())
+                        let cleared = cleared.map_err(|error| error.to_string());
+                        cleared.and_then(answered_true)
                     }
                     (_, 1) => {
                         let options = Some(options.clone());
@@ -668,6 +689,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                     put.unwrap().map_err(|error| error.to_string())
                 });
                 assert_eq!(made[0], made[1], "a tree of two Merks at step {step}");
+                same("a tree of two Merks", step);
                 let mut under = path_of.clone();
                 under.push(b"two");
                 for round in 0..1 + random.below(4) as u8 {
@@ -683,6 +705,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
                         put.unwrap().map_err(|error| error.to_string())
                     });
                     assert_eq!(put[0], put[1], "a child in two Merks at step {step}");
+                    same("a child in two Merks", step);
                 }
                 if made[0].is_ok() && !keys.contains(&(path.clone(), b"two".to_vec())) {
                     keys.push((path.clone(), b"two".to_vec()));
@@ -776,8 +799,21 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
         }
     };
     read("at the end");
+    // The commits were handed over by their size while the run went:
+    // every one of them at one byte, and none where no size is set.
+    let (pages, _) = unkept.engine().unkept_pages().expect("the writer");
+    match at {
+        usize::MAX => assert_eq!(pages, pages_at_first, "a hand-over before the end"),
+        1 | 300 => assert!(pages > pages_at_first, "no hand-over at {at} bytes"),
+        _ => {}
+    }
     let handed = unkept.engine().unkept_hand_over().expect("the writer");
-    handed.expect("a last hand-over");
+    let handed = handed.expect("a last hand-over");
+    match at {
+        usize::MAX => assert!(handed, "the commits of the run were handed over before"),
+        1 => assert!(!handed, "a commit was not handed over at one byte"),
+        _ => {}
+    }
     same("after the last hand-over", steps);
     read("after the last hand-over");
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
@@ -786,8 +822,11 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
         [0, 0],
         "refused over two hand-overs, and for a host"
     );
-    // The record of every host names what its element has, in the
-    // layer and in the pages.
+    // Where the writer says the root of the Merk under an element, it
+    // is the root that the element names, and it names no Merk under
+    // an element that is no tree: for every element that a walk of the
+    // grove from its root comes to, but for a tree that keeps flat
+    // records and what is under it.
     super::stale_looks::hosts_name_what_their_elements_have(&unkept, version, &[]);
     if more {
         let line = unkept.engine().unkept_line().unwrap_or_default();
@@ -1017,8 +1056,20 @@ fn way_back(number: usize, at: usize, bulk: bool, back: Back) {
             }
         });
     }
+    // Each child after the first leaves the one before as a record
+    // that no node links, which the hand-over states as a flat record.
+    // A cursor of the writer's grove that was opened before shows what
+    // it showed before: the records of its own view.
     for name in [&b"m"[..], b"b", b"x"] {
-        both("a keyed child", &child(under, &[name], b"a keyed child"));
+        let path = [parent, tree];
+        let before = records(&unkept, &path);
+        let held = records_around(&unkept, &path, || {
+            both("a keyed child", &child(under, &[name], b"a keyed child"));
+        });
+        assert_eq!(
+            held, before,
+            "{said}: a cursor that was opened before the child {name:?}"
+        );
     }
     alike("after the children", under);
     let delete = DeleteOptions {
@@ -1047,7 +1098,8 @@ fn way_back(number: usize, at: usize, bulk: bool, back: Back) {
             both("the tree cleared", &|db| {
                 let path = [parent, tree];
                 let cleared = db.clear_subtree(&path, Some(options.clone()), None, version);
-                cleared.map(|_| ()).map_err(|error| error.to_string())
+                let cleared = cleared.map_err(|error| error.to_string());
+                cleared.and_then(answered_true)
             });
         }
         Back::Dropped => {
