@@ -27,8 +27,9 @@
 //! records by a read of each key, the entry of the subtree with its
 //! host and its root, and the root that is read through the record of
 //! its host.
-//! A commit is taken where the record of every host says the mark of
-//! its Merk, and waits where one does not.
+//! A Merk that a batch which was not tight wrote into is marked
+//! wherever a move takes it, and a commit is taken whatever the
+//! batches before it marked.
 //!
 //! What a history reaches is left to its seed. The test counts, over
 //! all its histories, what a tree met while it stood where a move of
@@ -172,14 +173,12 @@ impl Names {
 
 /// What a Merk holds: the keys of its nodes, and those of its flat
 /// records. And whether a batch that was not tight was applied to it,
-/// so that it may hold a record which its tree does not reach, and
-/// whether no put of its host has said so since.
+/// so that it may hold a record which its tree does not reach.
 #[derive(Debug, Clone, Default)]
 struct Held {
     nodes: BTreeSet<Vec<u8>>,
     aux: BTreeSet<Vec<u8>>,
     marked: bool,
-    unsaid: bool,
 }
 
 impl Held {
@@ -208,21 +207,10 @@ struct Tree {
 }
 
 impl Tree {
-    /// The transaction puts the element of the tree, and with `inner`
-    /// the node `s` that hosts the tree under it: the record of each
-    /// says the mark of the Merk it hosts.
-    fn put_above(&mut self, inner: bool) {
+    /// The transaction puts the element of the tree: the node that
+    /// hosts it is the transaction's own from here on.
+    fn put_above(&mut self) {
         self.host_is_own = true;
-        self.own.unsaid = false;
-        if let Some(under) = self.under.as_mut().filter(|_| inner) {
-            under.unsaid = false;
-        }
-    }
-
-    /// Whether the mark of one of its Merks waits for a put of the
-    /// host.
-    fn waits(&self) -> bool {
-        self.own.unsaid || self.under.as_ref().is_some_and(|under| under.unsaid)
     }
 
     /// The transaction writes under the prefix of the tree, or of the
@@ -516,6 +504,13 @@ fn held_under(
             wanted.root()
         ));
     }
+    // The mark goes where its Merk goes. It says "may": the
+    // transaction may hold one where the map has none.
+    let said = txn.said_of_root(subtree, Some((host, host_key)));
+    let said = said.map_err(|error| format!("the mark: {error}"))?;
+    if wanted.marked && !said.is_some_and(|said| said.marked) {
+        return Err("the map has the Merk marked, and the transaction has not".to_owned());
+    }
     Ok(())
 }
 
@@ -629,7 +624,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                 let mut under = Held::default();
                 under.nodes.insert(node.to_vec());
                 tree.under = Some(under);
-                tree.put_above(true);
+                tree.put_above();
                 tree.written_under(reached);
                 let enter = [SubtreeWrite::Enter {
                     subtree: inner(host),
@@ -649,7 +644,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
             3..=6 if has => {
                 let tree = map.get_mut(&host).expect("the tree");
                 let into_inner = into_inner && tree.under.is_some();
-                tree.put_above(into_inner);
+                tree.put_above();
                 tree.written_under(reached);
                 reach(reached, std::mem::take(&mut back), After::WriteAfterBack);
                 let (subtree, merk) = match (into_inner, tree.under.as_mut()) {
@@ -702,7 +697,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
             // the tree under it.
             8 if has => {
                 let tree = map.get_mut(&host).expect("the tree");
-                tree.put_above(into_inner && tree.under.is_some());
+                tree.put_above();
                 let again = |key| put(key, &[7; 32], ValuePut::Value(b"tree"), None);
                 match (into_inner, &tree.under) {
                     (true, Some(_)) => {
@@ -745,7 +740,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                     },
                 }];
                 moves.push(tree.moving(0));
-                tree.put_above(false);
+                tree.put_above();
                 map.insert(other, tree);
                 let changes = [elements(&names, &[other], &[host])];
                 apply(via!(), &pages, &moved, &changes, &[]).map(|()| "a tree moved")
@@ -783,8 +778,8 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                 ];
                 moves.push(one.moving(SWAP));
                 moves.push(two.moving(SWAP));
-                one.put_above(false);
-                two.put_above(false);
+                one.put_above();
+                two.put_above();
                 map.insert(other, one);
                 map.insert(host, two);
                 let changes = [elements(&names, &[host, other], &[])];
@@ -815,7 +810,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                     },
                 ];
                 moves.push(tree.moving(ONTO));
-                tree.put_above(false);
+                tree.put_above();
                 map.insert(other, tree);
                 let changes = [elements(&names, &[other], &[host])];
                 apply(via!(), &pages, &writes, &changes, &[]).map(|()| "a tree moved onto a tree")
@@ -829,41 +824,28 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                 let changes = [elements(&names, &[], &[host])];
                 apply(via!(), &pages, &drops, &changes, &[]).map(|()| "a tree dropped")
             }
-            // A commit, and the next transaction. Where the mark of a
-            // Merk waits for a put of its host, the commit waits too,
-            // and the transaction is as it was.
-            14 if unmarked => {
-                let waits = map.values().any(Tree::waits);
-                match (txn.commit(), waits) {
-                    (Err(WriterError::NotYet(_)), true) => Ok("a commit that waits"),
-                    (Ok(_), false) => {
-                        txn = session.begin();
-                        saved.clear();
-                        moves.clear();
-                        back = 0;
-                        for tree in map.values_mut() {
-                            reach(reached, tree.moved, After::Commit);
-                            tree.moved_before = std::mem::take(&mut tree.moved);
-                            tree.host_is_own = false;
-                            tree.written = false;
-                        }
-                        Ok("a commit")
+            // A commit, and the next transaction. It is taken whatever
+            // the batches before it marked.
+            14 if unmarked => match txn.commit() {
+                Ok(_) => {
+                    txn = session.begin();
+                    saved.clear();
+                    moves.clear();
+                    back = 0;
+                    for tree in map.values_mut() {
+                        reach(reached, tree.moved, After::Commit);
+                        tree.moved_before = std::mem::take(&mut tree.moved);
+                        tree.host_is_own = false;
+                        tree.written = false;
                     }
-                    (Ok(_), true) => {
-                        return Err(format!(
-                            "case {seed}, step {step}: a commit is taken while the mark of a \
-                             Merk waits for a put of its host; after: {}",
-                            history.join("; ")
-                        ))
-                    }
-                    (Err(error), _) => Err(error),
+                    Ok("a commit")
                 }
-            }
+                Err(error) => Err(error),
+            },
             // A node is written again by a batch that is not tight and
             // puts no element above: its Merk may hold a record that
-            // its tree does not reach from then on, and where no batch
-            // had left it so before, the record of its host does not
-            // say so until a write puts the host.
+            // its tree does not reach from then on, wherever a move
+            // takes it.
             16 if has => {
                 let tree = map.get_mut(&host).expect("the tree");
                 let (subtree, merk) = match (into_inner, tree.under.as_mut()) {
@@ -873,7 +855,6 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                 if !merk.nodes.contains(node) {
                     continue;
                 }
-                merk.unsaid |= !merk.marked;
                 merk.marked = true;
                 tree.written = true;
                 let changes = [Change {
@@ -1056,10 +1037,9 @@ fn every_merk_is_as_the_map_has_it_where_trees_are_moved() {
 }
 
 /// The rules of what a move carries whose absence many histories
-/// find. The two others have a history of their own each:
-/// [`Fault::MoveKeepsWhatStoodThere`] and
-/// [`Fault::MoveLeavesUnsaidMarks`] are found by few, and by which
-/// ones is left to the seeds.
+/// find. The other, [`Fault::MoveKeepsWhatStoodThere`], has a history
+/// of its own: it is found by few, and by which ones is left to the
+/// seeds.
 const FOUND_BY_MANY: [Fault; 3] = [
     Fault::MoveLeavesOwnWrites,
     Fault::MoveLeavesFlatRecords,
@@ -1083,23 +1063,23 @@ fn a_move_that_leaves_something_behind_differs_from_the_map() {
     }
 }
 
-/// The history of a mark that the record of no host says, under a tree
-/// that is moved: whether the commit waits before the move, whether it
-/// waits after the move, and whether it is taken once the host is put
-/// under the new prefix.
+/// The mark of a Merk goes with a tree that is moved, since it is the
+/// word of the Merk's generation, and the commit states it with the
+/// record of the host that the Merk has then.
 ///
 /// A tree is made under the first host key, and a tree under its node
 /// `s`. A batch that is not tight writes a node of the tree below
 /// again and puts no element above, so the tree below may hold a
-/// record that its tree does not reach, and the record of `s` does
-/// not say so. The tree above is moved to the second host key, which
-/// writes no node of it. Then `s` is put under the new prefix.
-fn a_mark_waits_across_a_move() -> [bool; 3] {
+/// record that its tree does not reach. The tree above is moved to the
+/// second host key, which writes no node of it, and the transaction is
+/// committed: the group names the tree below with its mark, and a
+/// later transaction reads the mark under the new prefix.
+#[test]
+fn a_mark_goes_with_its_merk_across_a_move_and_its_commit_states_it() {
     let names = Names::new();
     let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
-    let waits = || matches!(txn.commit(), Err(WriterError::NotYet(_)));
     let mut tree = Tree::default();
     tree.own.nodes.insert(b"n0".to_vec());
     let made = [SubtreeWrite::Enter {
@@ -1133,7 +1113,11 @@ fn a_mark_waits_across_a_move() -> [bool; 3] {
         root: RootPut::Keep,
     }];
     apply_as(&txn, &pages, &[], &loose, &[], false).expect("a write that is not tight");
-    let before_the_move = waits();
+    let marked = |txn: &Txn<'_>, at: usize| {
+        let said = txn.said_of_root(inner(at), Some((outer(at), INNER)));
+        said.unwrap().is_some_and(|said| said.marked)
+    };
+    assert!(marked(&txn, 0));
     let pairs = [(inner(0), inner(1))];
     let moved = [SubtreeWrite::Move {
         from: outer(0),
@@ -1144,38 +1128,14 @@ fn a_mark_waits_across_a_move() -> [bool; 3] {
     }];
     let changes = [elements(&names, &[1], &[0])];
     apply(&txn, &pages, &moved, &changes, &[]).expect("a move");
-    let after_the_move = waits();
-    let again = [
-        elements(&names, &[1], &[]),
-        Change {
-            subtree: outer(1),
-            nodes: vec![put(INNER, &[7; 32], ValuePut::Value(b"tree"), None)],
-            removed: Vec::new(),
-            root: RootPut::Keep,
-        },
-    ];
-    apply(&txn, &pages, &[], &again, &[]).expect("a put of the host");
-    [before_the_move, after_the_move, txn.commit().is_ok()]
-}
-
-/// The mark of a Merk that the record of no host says goes with a tree
-/// that is moved: the commit waits for a put of the host under the new
-/// prefix as it waited under the old one, and is taken after that put.
-/// With the mark left under the old prefix the commit does not wait
-/// after the move: it is taken, or in a debug build it ends at its
-/// check of the hosts, which finds the record of `s` without the mark.
-#[test]
-fn a_mark_that_no_record_says_waits_for_its_host_under_the_new_prefix() {
-    assert_eq!(a_mark_waits_across_a_move(), [true, true, true]);
-    plant(Some(Fault::MoveLeavesUnsaidMarks));
-    let left = catch_unwind(a_mark_waits_across_a_move);
-    plant(None);
-    let found = match &left {
-        Ok(waited) => matches!(waited, [true, false, _]),
-        Err(ended) => (ended.downcast_ref::<String>())
-            .is_some_and(|said| said.contains("does not carry the mark of the Merk")),
-    };
-    assert!(found, "the plant is not found: {left:?}");
+    assert!(marked(&txn, 1), "the mark is under the new prefix");
+    let committed = txn.commit();
+    assert!(committed.is_ok(), "{committed:?}");
+    let stated = session.group_named().expect("a group of the log");
+    let marks = stated.hosted.iter().filter(|(.., mark)| *mark).count();
+    assert_eq!(marks, 1, "{stated:?}");
+    let later = session.begin();
+    assert!(marked(&later, 1));
 }
 
 /// Whether the cursor comes to a node of a committed tree under the
@@ -1242,10 +1202,11 @@ fn a_tree_that_comes_to_a_prefix_is_not_answered_for_by_what_stood_there() {
     );
 }
 
-/// What the record of the host says of the Merk under a tree whose
-/// element names no Merk, before and after the tree is moved to
-/// another key: whether it carries the mark of that Merk, and whether
-/// it names a root for it. Then whether the commit is taken.
+/// What is said of the Merk under a tree whose element names no
+/// Merk, where the record of its host names that Merk, before and
+/// after the tree is moved to another key: the mark of its generation,
+/// and whether a root is stated for it. Then whether the commit is
+/// taken.
 ///
 /// The tree is made under the first host key by a put that names no
 /// Merk, with a node under it that a write which is not tight puts, so
@@ -1312,14 +1273,13 @@ fn what_hangs_is_stated_across_a_move(committed: bool) -> [(Option<bool>, bool);
 }
 
 /// A tree whose element names no Merk has one under it all the same,
-/// which the record of its host names at its place, with its mark. A
-/// move takes the Merk to the prefix under another host,
-/// and the put of that host's node states it there as the put of the
-/// first host did: the element says nothing of it by itself. So it is
-/// where the mark was made in the transaction of the move, and where
-/// it was committed before. With the planted fault the record of the
-/// new host names nothing of the Merk; where the transaction of the
-/// move made the mark, a debug build ends at its check of the hosts.
+/// which the record of its host names at its place; the mark is its
+/// generation's. A move takes the Merk to the prefix under another
+/// host, and the put of that host's node names it there as the put of
+/// the first host did: the element says nothing of it by itself. So it
+/// is where the mark was made in the transaction of the move, and
+/// where it was committed before. With the planted fault the record of
+/// the new host names nothing of the Merk, in both.
 #[test]
 fn a_move_states_the_merk_under_an_element_that_names_none() {
     for committed in [false, true] {
@@ -1328,13 +1288,8 @@ fn a_move_states_the_merk_under_an_element_that_names_none() {
         plant(Some(Fault::MoveSaysNothingOfWhatHangs));
         let left = catch_unwind(|| what_hangs_is_stated_across_a_move(committed));
         plant(None);
-        let found = match &left {
-            Ok(said) => *said == [(Some(true), true), (None, false)],
-            Err(ended) => (ended.downcast_ref::<String>())
-                .is_some_and(|said| said.contains("does not carry the mark of the Merk")),
-        };
         assert!(
-            found,
+            matches!(left, Ok([(Some(true), true), (None, false)])),
             "committed {committed}: the plant is not found: {left:?}"
         );
     }

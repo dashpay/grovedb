@@ -171,22 +171,27 @@ pub(super) struct Commit<'a> {
     pub(super) unhosted: &'a [Unhosted],
     /// The committed Merks whose nodes the transaction took.
     pub(super) dropped: &'a [&'a Dropped],
-    /// Whether the transaction stated the root of a Merk, by the
-    /// Merk's generation.
+    /// Whether the transaction stated the root of a Merk or is the
+    /// first to mark it, by the Merk's generation.
     pub(super) moved: &'a dyn Fn(Generation) -> bool,
     /// The node of the root of a Merk as the commit leaves it, for a
     /// Merk as the record of its host names it. The record names the
     /// Merks it hosts and no root.
     pub(super) rooted: &'a dyn Fn(&HostedMerk) -> Option<Identity>,
+    /// Whether a Merk may hold a record that its tree does not reach,
+    /// by the Merk's generation, as the commit leaves it. The record
+    /// of a host names the Merks it hosts and no mark.
+    pub(super) marked: &'a dyn Fn(Generation) -> bool,
     /// The hosts that the transaction holds no entry of and whose
     /// record the group states all the same.
     pub(super) brought: &'a [Brought],
 }
 
 /// Whether the transaction stated the root of a Merk that `record`
-/// names as hosted. The log has the root of such a Merk in the whole
-/// record of its host and nowhere else, so that record is stated whole
-/// then, whatever else changed of it.
+/// names as hosted, or is the first to mark one. The log has the root
+/// and the mark of such a Merk in the whole record of its host and
+/// nowhere else, so that record is stated whole then, whatever else
+/// changed of it.
 fn roots_moved(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
     match &record.hosts {
         Hosts::Cell => false,
@@ -399,7 +404,7 @@ fn node(
                         .unwrap_or(0),
                     generation: merk.generation,
                     root: (commit.rooted)(merk).map(|root| (root, None)),
-                    unlinked: merk.unreached,
+                    unlinked: (commit.marked)(merk.generation),
                 };
             }
             let merks = LogMerks::new(&hosted[..merks.len()]);

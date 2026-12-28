@@ -4,10 +4,12 @@
 //! An element is written as one that hosts nothing where the Merks
 //! under its key are to be emptied: its node names no root. The Merks
 //! stay entered under it. The record of the node names each of them at
-//! its place all the same, with its mark, where the element as it is
-//! written has that place, and each is stated as a Merk with no root.
+//! its place all the same, where the element as it is written has that
+//! place, and each is stated as a Merk with no root.
 //! In these tests the node `h` of `X` hosts the Merk under `Z`, which
 //! the pages have with no node.
+
+use std::sync::atomic::Ordering;
 
 use lignin_tree::{hash::Stale, layer::HostedRoot};
 
@@ -16,7 +18,7 @@ use crate::{
     txn::{Batch, Hosted, MerkWrite, NodePut, RootPut, Subtree, SubtreeWrite, ValuePut},
     writer::{
         fault::{plant, Fault},
-        Committed, Session, Staged, Txn, WriterError,
+        Committed, Session, Staged, Txn,
     },
 };
 
@@ -104,8 +106,8 @@ fn apply_with(
 }
 
 /// The root of `Z` as it is read through the record of `h`, and the
-/// mark that the record says of it, or `None` where the record does not
-/// name the Merk.
+/// mark of the Merk, or `None` where the record does not name the
+/// Merk.
 fn named(txn: &Txn<'_>) -> Option<(HostedRoot, bool)> {
     named_of(txn, Z)
 }
@@ -125,8 +127,9 @@ fn pages() -> Pages {
 
 /// The batch that writes the element as one that hosts nothing also
 /// removes the last node of the Merk, which a batch before marked: the
-/// record names the Merk with its mark, the Merk has no root, and the
-/// commit is taken. With the rule taken out the record names nothing.
+/// record names the Merk, which keeps its mark and has no root, and
+/// the commit is taken. With the rule taken out the record names
+/// nothing.
 #[test]
 fn a_marked_merk_that_its_host_leaves_out_while_it_is_emptied_is_named_with_no_root() {
     let through = |fault: Option<Fault>| {
@@ -170,10 +173,9 @@ fn a_marked_merk_that_its_host_leaves_out_while_it_is_emptied_is_named_with_no_r
 /// The put of the element names the Merk, which has no root from then
 /// on, and marks it:
 /// its node is one that its tree, by the word of its host, does not
-/// reach. The later batch finds it marked and leaves nothing unsaid,
-/// and the commit is taken. With the rule taken out the later batch is
-/// the first to mark the Merk and puts no host, and the commit is
-/// refused until one does.
+/// reach. The later batch finds it marked, and the commit is taken
+/// with its group whole. With the rule taken out the record of the
+/// host names no Merk, and the commit says that its group is in part.
 #[test]
 fn a_merk_that_is_emptied_after_the_batch_that_writes_its_empty_element_is_marked_by_that_put() {
     let through = |fault: Option<Fault>| {
@@ -200,9 +202,16 @@ fn a_merk_that_is_emptied_after_the_batch_that_writes_its_empty_element_is_marke
         apply(&txn, &pages, Some(empty), None, true);
         plant(None);
         apply(&txn, &pages, None, Some(EMPTIES), false);
-        (filled, left, back, txn.commit())
+        let committed = txn.commit();
+        (
+            filled,
+            left,
+            back,
+            committed,
+            session.group_leaves_rows_out(),
+        )
     };
-    let (filled, left, back, committed) = through(None);
+    let (filled, left, back, committed, in_part) = through(None);
     assert!(
         matches!(filled, Some((HostedRoot::Node(_), false))),
         "{filled:?}"
@@ -213,21 +222,24 @@ fn a_merk_that_is_emptied_after_the_batch_that_writes_its_empty_element_is_marke
         matches!(committed, Ok(Committed::Published(_))),
         "{committed:?}"
     );
-    let (_, left, _, committed) = through(Some(Fault::LeftOutUnnamed));
+    assert!(!in_part);
+    let (_, left, _, committed, in_part) = through(Some(Fault::LeftOutUnnamed));
     assert_eq!(left, None);
     assert!(
-        matches!(committed, Err(WriterError::NotYet(_))),
+        matches!(committed, Ok(Committed::Published(_))),
         "{committed:?}"
     );
+    assert!(in_part, "the group has no word of the Merk");
 }
 
-/// The check of the hosts at a commit and the rule of the unsaid mark
-/// pass over a Merk only where the element of its host has not the
-/// place. Here the element has it: the session is told the places, and
-/// the node `h` is a tree. A batch that is the first to mark the Merk
-/// puts no host, so the mark is unsaid and the commit is refused until
-/// a put of the host says it. With the condition taken out both pass
-/// over the Merk, and the commit is taken with the mark in no record.
+/// A commit passes over a Merk that it is the first to mark only where
+/// the element of its host has not the place. Here the element has it:
+/// the session is told the places, and the node `h` is a tree, which a
+/// commit before left naming the Merk. A batch that is not tight
+/// writes the node of the Merk again and puts no host: the commit
+/// brings the host and states it whole, with the mark. With the
+/// condition taken out the commit passes over the Merk, and its group
+/// has no word of the mark.
 #[test]
 fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
     let through = |fault: Option<Fault>| {
@@ -241,32 +253,37 @@ fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
             Some(FILLS),
             true,
         );
+        let committed = txn.commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        let txn = session.begin();
+        // The first batch to mark the Merk, with no put of its host.
+        apply(&txn, &pages, None, Some(FILLS), false);
+        let before = session.view();
         plant(fault);
-        apply(&txn, &pages, None, Some(EMPTIES), false);
-        let unsaid = txn.commit();
-        // The put of the host that says the mark.
-        let said = unsaid.is_err().then(|| {
-            apply(&txn, &pages, Some((&[4; 32], None, &[Z])), None, true);
-            (named(&txn), txn.commit())
-        });
+        let committed = txn.commit();
         plant(None);
-        (unsaid, said)
+        let after = session.view();
+        let held = super::group::holds(&session, &before, &after, &|_| None);
+        let brought = session.counts().hosts_brought.load(Ordering::Relaxed);
+        (committed, brought, held.map(|_| ()))
     };
-    let (unsaid, said) = through(None);
-    assert!(matches!(unsaid, Err(WriterError::NotYet(_))), "{unsaid:?}");
-    let Some((named, committed)) = said else {
-        panic!("the commit was refused");
-    };
-    assert_eq!(named, Some((HostedRoot::Empty, true)));
+    let (committed, brought, held) = through(None);
     assert!(
         matches!(committed, Ok(Committed::Published(_))),
         "{committed:?}"
     );
-    let (unsaid, _) = through(Some(Fault::PlaceUnasked));
+    assert_eq!((brought, held), (1, Ok(())));
+    let (committed, brought, held) = through(Some(Fault::PlaceUnasked));
     assert!(
-        matches!(unsaid, Ok(Committed::Published(_))),
-        "with the condition taken out the commit is taken: {unsaid:?}"
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
     );
+    assert_eq!(brought, 0);
+    let fault = held.expect_err("a group with no word of the mark");
+    assert!(fault.contains("the published view has"), "{fault}");
 }
 
 /// A batch can state a Merk anew at another place than the record of
@@ -274,8 +291,9 @@ fn a_mark_under_an_element_that_has_the_place_is_not_passed_over() {
 /// drops `Z`, which had the first, states `Y` anew at the first, and
 /// writes the element as one that hosts nothing. The record names `Y`
 /// at the place it hangs at now, the first, and `Y` has no root; it
-/// still has its node, so the put marks it, and the batch that removes
-/// the node by its key afterwards leaves nothing unsaid.
+/// still has its node, so the put marks its generation, and the batch
+/// that removes the node by its key afterwards is not the first to
+/// mark it: the commit is taken.
 #[test]
 fn a_merk_that_a_batch_states_anew_at_another_place_is_named_at_that_place() {
     let (session, pages) = (Session::over(2).unwrap(), pages());
@@ -315,9 +333,9 @@ fn a_merk_that_a_batch_states_anew_at_another_place_is_named_at_that_place() {
 /// A Merk that a batch makes again under a prefix whose Merk the record
 /// named with a node is another Merk, with no node of its own. What the
 /// one before held may lie under the prefix still, so the put that
-/// writes the element as one that hosts nothing names the new Merk with
-/// its mark, and a later batch that removes by key is not the first to
-/// mark it.
+/// writes the element as one that hosts nothing names the new Merk and
+/// marks its generation, and a later batch that removes by key is not
+/// the first to mark it.
 #[test]
 fn a_merk_that_is_made_again_where_another_held_nodes_is_named_with_its_mark() {
     let (session, pages) = (Session::over(2).unwrap(), pages());

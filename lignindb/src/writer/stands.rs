@@ -237,7 +237,12 @@ pub(super) struct Subtrees {
     /// The Merks, by their generations, that may hold a record which
     /// their tree does not reach: a commit applied a batch to one by
     /// key, or a batch that was not tight. A node that a handle made
-    /// in such a Merk is looked for by its key.
+    /// in such a Merk is looked for by its key. The record of a host
+    /// says nothing of it: the mark of a Merk is its generation here,
+    /// and the group of a commit states it with the Merk. The mark
+    /// says "may": it stays set where the last such record went, and
+    /// whoever makes the record of the host anew from what the Merk
+    /// holds can take it away on finding none.
     pub(super) unreached: Ordered<()>,
     /// The node of the pages that is the root of a Merk, by the Merk's
     /// generation, as a commit kept it: its key, the node and where its
