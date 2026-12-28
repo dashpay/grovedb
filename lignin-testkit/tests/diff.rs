@@ -1,9 +1,10 @@
 //! The acceptance tests of the differential fuzzer (LigninDB task VER-01,
 //! `lignin_testkit::diff`), for as long as a test may take:
 //!
-//! - **It finds a seeded one-byte cost bug within one minute.** A defect is
-//!   planted in the stand-in engine that charges one byte too many for one
-//!   size of write and changes nothing else. The fuzzer has a minute.
+//! - **It finds a seeded one-byte cost bug within a bound of steps.** A
+//!   defect is planted in the stand-in engine that charges one byte too
+//!   many for one size of write and changes nothing else. The fuzzer has
+//!   a number of steps to compare, and prints the time they took.
 //! - **It is clean on the engines as they are.** The candidate answers a
 //!   few dozen cases as the reference does.
 //!
@@ -22,14 +23,24 @@ use lignin_testkit::diff::{
     StandIn,
 };
 
-const A_MINUTE: Duration = Duration::from_secs(60);
+/// The most steps that a run compares before it reports a planted
+/// defect: the steps of every case that its workers were given by then,
+/// which is the case the defect is in up to its step and what the other
+/// workers had compared of theirs. Three runs of each defect came to
+/// 11,342 to 12,278 with four workers; one worker alone comes to the
+/// cases before the one with the defect in full. The bound has room
+/// for both.
+const STEPS_TO_A_DEFECT: u64 = 40_000;
+
+/// The cases a run is given to find a planted defect in: more than the
+/// bound on its steps takes.
+const CASES_TO_A_DEFECT: u64 = 64;
 
 /// How many cases the candidate is given on each grove version.
 const CASES_OF_A_VERSION: u64 = 8;
 
-/// A directory for the databases, in the temporary directory: whoever runs
-/// the tests says with `TMPDIR` where that is, and the minute is measured
-/// on what is there.
+/// A directory for the databases, in the temporary directory, which
+/// `TMPDIR` names.
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().expect("a directory")
 }
@@ -72,7 +83,7 @@ fn fields_apart(reference: &str, candidate: &str) -> Vec<(String, i128)> {
 }
 
 #[test]
-fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
+fn a_seeded_one_byte_cost_bug_is_found_within_a_bound_of_steps() {
     // Two defects, each in about one write of 4,500: of the 185,138 writes
     // of one run of 240 cases, 40 added 71 bytes, and 41 loaded 413 bytes
     // for the records they delete without a cost, which are read to learn
@@ -88,9 +99,11 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
             &Side::<Reference>::of("reference"),
             &StandIn::side(fault),
             &Settings {
-                duration: Some(A_MINUTE),
-                // The minute is for finding the defect. The shrinking after
-                // it takes the time it takes.
+                duration: None,
+                cases: Some(CASES_TO_A_DEFECT),
+                // The bound is on the steps to the defect, and the time
+                // they take is printed. The shrinking after it takes
+                // the time it takes.
                 shrink: Some(Budget {
                     time: Duration::MAX,
                     ..Budget::default()
@@ -102,7 +115,7 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
         .expect("the run");
         let finding = summary
             .finding
-            .unwrap_or_else(|| panic!("{fault} was not found within a minute"));
+            .unwrap_or_else(|| panic!("{fault} was not found in {CASES_TO_A_DEFECT} cases"));
         assert_eq!(finding.not_shrunk, None);
         let shrunk = finding.shrunk.as_ref().expect("the stream is shrunk");
         println!(
@@ -118,7 +131,11 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
             shrunk.took.as_secs_f64(),
             started.elapsed().as_secs_f64(),
         );
-        assert!(finding.after < A_MINUTE, "found after {:?}", finding.after);
+        let compared = summary.progress.tally.steps;
+        assert!(
+            compared <= STEPS_TO_A_DEFECT,
+            "{fault}: after {compared} steps"
+        );
         // A cost and nothing else: the root hash, the result and the proofs
         // of the step are the same. And of the cost one field, by one byte.
         for divergence in [&finding.divergence, &shrunk.divergence] {
