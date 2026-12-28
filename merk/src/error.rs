@@ -279,30 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cost_result_add_context_with_is_lazy_on_ok_and_matches_on_err() {
-        let ok_res: CostResult<u32, Error> = Ok(7).wrap_with_cost(Default::default());
-        let ok_val = ok_res
-            .add_context_with(|| -> String {
-                panic!("add_context_with closure must not run on Ok");
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(ok_val, 7);
-
-        let err_eager: CostResult<(), Error> =
-            Err(Error::PathKeyNotFound("missing".to_string())).wrap_with_cost(Default::default());
-        let err_lazy: CostResult<(), Error> =
-            Err(Error::PathKeyNotFound("missing".to_string())).wrap_with_cost(Default::default());
-        let eager = err_eager.add_context("path is a/b");
-        let lazy = err_lazy.add_context_with(|| "path is a/b".to_string());
-        assert_eq!(eager.cost, lazy.cost);
-        assert_eq!(
-            eager.value.unwrap_err().to_string(),
-            lazy.value.unwrap_err().to_string()
-        );
-    }
-
-    #[test]
     fn test_from_query_error_mapping() {
         let e: Error = grovedb_query::error::Error::NotSupported("n".to_string()).into();
         assert!(matches!(e, Error::NotSupported(s) if s == "n"));

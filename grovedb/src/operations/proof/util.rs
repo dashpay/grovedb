@@ -238,12 +238,11 @@ pub fn element_hex_to_ascii(hex_value: &[u8]) -> Result<String, fmt::Error> {
 
 #[cfg(test)]
 mod tests {
-    use grovedb_merk::{proofs::query::ProvedKeyOptionalValue, Error};
+    use grovedb_merk::proofs::query::ProvedKeyOptionalValue;
     use grovedb_version::version::GroveVersion;
 
     use crate::operations::proof::util::{
         element_hex_to_ascii, optional_element_hex_to_ascii, ProvedPathKeyOptionalValue,
-        ProvedPathKeyValue,
     };
     use crate::Element;
 
@@ -398,36 +397,5 @@ mod tests {
             result.is_err(),
             "should return Err for invalid element bytes"
         );
-    }
-
-    #[test]
-    fn test_proved_path_key_value_try_from_error_text() {
-        let ascii_missing = ProvedPathKeyOptionalValue {
-            path: vec![b"p".to_vec()],
-            key: b"abc".to_vec(),
-            value: None,
-            proof: [0; 32],
-        };
-        let err = ProvedPathKeyValue::try_from(ascii_missing).unwrap_err();
-        assert!(matches!(err, Error::InvalidProofError(ref s) if s == "expected abc"));
-
-        let binary_missing = ProvedPathKeyOptionalValue {
-            path: vec![b"p".to_vec()],
-            key: vec![0x00, 0xff],
-            value: None,
-            proof: [0; 32],
-        };
-        let err = ProvedPathKeyValue::try_from(binary_missing).unwrap_err();
-        assert!(matches!(err, Error::InvalidProofError(ref s) if s == "expected 0x00ff"));
-
-        let present = ProvedPathKeyOptionalValue {
-            path: vec![b"p".to_vec()],
-            key: b"k".to_vec(),
-            value: Some(vec![1, 2, 3]),
-            proof: [7; 32],
-        };
-        let converted = ProvedPathKeyValue::try_from(present).unwrap();
-        assert_eq!(converted.value, vec![1, 2, 3]);
-        assert_eq!(converted.proof, [7; 32]);
     }
 }

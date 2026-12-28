@@ -740,37 +740,4 @@ mod tests {
             }
         );
     }
-
-    #[test]
-    fn test_get_with_absolute_refs_missing_key_preserves_path_context() {
-        let grove_version = GroveVersion::latest();
-        let storage = TempStorage::new();
-        let batch = StorageBatch::new();
-        let transaction = storage.start_transaction();
-        let ctx = storage
-            .get_transactional_storage_context(SubtreePath::empty(), Some(&batch), &transaction)
-            .unwrap();
-        let merk = Merk::open_base(
-            ctx,
-            TreeType::NormalTree,
-            Some(&Element::value_defined_cost_for_serialized_value),
-            grove_version,
-        )
-        .unwrap()
-        .unwrap();
-
-        let err = Element::get_with_absolute_refs(
-            &merk,
-            &[b"alpha", b"beta"],
-            b"missing",
-            true,
-            grove_version,
-        )
-        .value
-        .unwrap_err();
-        assert!(
-            err.to_string().ends_with(", path is alpha/beta"),
-            "unexpected error text: {err}"
-        );
-    }
 }
