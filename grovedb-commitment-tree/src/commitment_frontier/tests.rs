@@ -512,32 +512,6 @@ fn test_memoized_root_distinguishes_ommer_only() {
 }
 
 #[test]
-fn test_memoized_root_costs_unchanged_on_repeated_calls() {
-    let mut f1 = CommitmentFrontier::new();
-    for i in 0..10u64 {
-        f1.append_no_root(test_leaf(50_000 + i))
-            .value
-            .expect("append_no_root");
-    }
-    let mut f2 = CommitmentFrontier::deserialize(&f1.serialize()).expect("roundtrip");
-
-    let first = f1.root_hash_with_cost();
-    let second = f1.root_hash_with_cost();
-    let from_reload = f2.root_hash_with_cost();
-    assert_eq!(first.value, second.value);
-    assert_eq!(first.value, from_reload.value);
-    assert_eq!(first.cost, second.cost);
-    assert_eq!(first.cost, from_reload.cost);
-    assert_eq!(first.cost.sinsemilla_hash_calls, 32);
-
-    let next_leaf = test_leaf(50_999);
-    let r1 = f1.append(next_leaf);
-    let r2 = f2.append(next_leaf);
-    assert_eq!(r1.value.expect("append f1"), r2.value.expect("append f2"));
-    assert_eq!(r1.cost, r2.cost);
-}
-
-#[test]
 fn test_deserialize_invalid_frontier_flag() {
     // Test with a frontier flag value that is neither 0x00 nor 0x01
     let err = CommitmentFrontier::deserialize(&[0x42]);

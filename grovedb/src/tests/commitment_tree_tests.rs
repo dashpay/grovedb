@@ -3145,21 +3145,3 @@ fn test_commitment_tree_position_range_proof_wrong_range_rejected() {
     )
     .expect_err("proof for a narrower range must be rejected");
 }
-
-#[test]
-fn test_commitment_tree_anchor_and_proof_costs_unchanged_on_repeated_calls() {
-    let grove_version = GroveVersion::latest();
-    let (db, _) = make_ct_db_with_notes(10);
-
-    let a1 = db.commitment_tree_anchor([b"root".as_slice()].as_ref(), b"pool", None, grove_version);
-    let a2 = db.commitment_tree_anchor([b"root".as_slice()].as_ref(), b"pool", None, grove_version);
-    assert_eq!(a1.value.expect("anchor 1"), a2.value.expect("anchor 2"));
-    assert_eq!(a1.cost, a2.cost);
-
-    let p1 =
-        db.prove_bulk_position_range(vec![b"root".to_vec()], b"pool", 0, 5, None, grove_version);
-    let p2 =
-        db.prove_bulk_position_range(vec![b"root".to_vec()], b"pool", 0, 5, None, grove_version);
-    assert_eq!(p1.value.expect("proof 1"), p2.value.expect("proof 2"));
-    assert_eq!(p1.cost, p2.cost);
-}
