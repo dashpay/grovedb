@@ -605,6 +605,7 @@ pub fn provable(read: &Read) -> Option<Provable<'_>> {
         | Read::ItemValues { .. }
         | Read::SumValues { .. }
         | Read::Many { .. }
+        | Read::DumpSubtree { .. }
         | Read::Prove(_) => None,
     }
 }

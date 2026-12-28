@@ -26,6 +26,7 @@ use std::{
 
 use grovedb::GroveDb;
 
+use super::flat_scene::{self, Touch, Watch};
 use super::{
     case::Case,
     close::{self, Closes},
@@ -35,7 +36,8 @@ use super::{
     },
     state::{
         a_pending_drop_frees_behind, a_reached_record_is_behind, first_difference, nodes_held,
-        pending_drop_paths, records_behind_are, stored, Listing, Place, Record,
+        pending_drop_paths, records_behind_are, stored, stored_by_both_cursors, Listing, Place,
+        Record,
     },
 };
 use crate::{
@@ -45,7 +47,7 @@ use crate::{
         trace::{one_line, shortened},
         Error,
     },
-    workload::{Op, Read, StreamEngine, TransactionOp},
+    workload::{Op, Read, StreamEngine, TransactionOp, Write},
 };
 
 /// The longest line of a report. A proof of a hundred documents is a
@@ -64,6 +66,8 @@ type Shown<E> = dyn Fn(&GroveDb<E>) + Send + Sync;
 pub struct Side<E: StreamEngine> {
     name: String,
     open: Box<Open<E>>,
+    keeps_nothing: bool,
+    both_cursors: bool,
     seen: Option<Box<Shown<E>>>,
 }
 
@@ -81,8 +85,33 @@ impl<E: StreamEngine> Side<E> {
         Side {
             name: name.to_string(),
             open: Box::new(open),
+            keeps_nothing: false,
+            both_cursors: false,
             seen: None,
         }
+    }
+
+    /// This side, as LigninDB written through the writer that keeps
+    /// nothing. The open differences that are those of LigninDB as it
+    /// writes today are none of such a candidate
+    /// ([`Family::MovedFlatHost`], [`Family::DumpedBesideNodes`],
+    /// [`Family::LoadedBesideNodes`]): an answer of one ends the run.
+    /// Its stored records are listed by both cursors
+    /// ([`Side::listed_by_both_cursors`]).
+    pub fn keeping_nothing(mut self) -> Self {
+        self.keeps_nothing = true;
+        self.listed_by_both_cursors()
+    }
+
+    /// This side, with the data of a tree that keeps flat records and
+    /// holds a node listed by both cursors
+    /// ([`stored_by_both_cursors`]): what the cursor of flat records
+    /// of this engine shows of such a tree is compared with what the
+    /// reference's shows.
+    #[must_use]
+    pub fn listed_by_both_cursors(mut self) -> Self {
+        self.both_cursors = true;
+        self
     }
 
     /// The side, with `seen` shown its database when a run in which it is
@@ -316,6 +345,10 @@ pub struct Tally {
     /// What was met of the open differences that are named
     /// ([`super::families`]).
     pub families: Counts,
+    /// How often the acts on a tree that keeps flat records met each
+    /// state of its keyed children and of its set-up
+    /// ([`super::flat_scene`]).
+    pub flat: flat_scene::Counts,
     /// What the checks of the candidate's store at the ends of the cases
     /// came to ([`super::close`]).
     pub closes: Closes,
@@ -347,6 +380,7 @@ impl Tally {
         self.cut_short += other.cut_short;
         self.left_out += other.left_out;
         self.families.add(&other.families);
+        self.flat.add(&other.flat);
         self.closes.add(&other.closes);
         self.clean += other.clean;
         self.ended += other.ended;
@@ -367,6 +401,8 @@ pub struct Run {
     /// Why the case ended before its last operation without a divergence:
     /// both engines panicked, or neither could be observed.
     pub cut_short: Option<String>,
+    /// The step such a case ended at.
+    pub cut_short_at: Option<usize>,
     /// Whether the caller interrupted the run before the last operation.
     pub interrupted: bool,
     /// The named open difference at an answer of which the case ended
@@ -389,6 +425,10 @@ pub struct Run {
     /// its subtree that the reference alone gave rows to, each of which
     /// was passed over ([`Family::PastTheLastKey`]).
     pub passed_past_the_last_key: Vec<Divergence>,
+    /// The answers to a dump of a tree that keeps flat records and has
+    /// a keyed child, each of which was passed over
+    /// ([`Family::DumpedBesideNodes`]).
+    pub passed_dumps: Vec<Divergence>,
     /// What the reference's own check (`verify_grovedb`) answered in a
     /// case that ended at a write which the reference alone took
     /// ([`Family::TakenBelowPlainDelete`]): asked in the reference's
@@ -611,14 +651,14 @@ fn walk<'db, E: StreamEngine>(
     runner: &Runner<'db, E>,
     case: &Case,
     before: &BTreeSet<Place>,
+    by_both_cursors: bool,
 ) -> Seen<Listing> {
     let listed = catching(|| {
-        stored(
-            db,
-            runner.transactions().block(),
-            case.grove_version,
-            before,
-        )
+        let (block, version) = (runner.transactions().block(), case.grove_version);
+        match by_both_cursors {
+            true => stored_by_both_cursors(db, block, version, before),
+            false => stored(db, block, version, before),
+        }
     });
     match listed {
         Ok(Ok(listing)) => Seen::Answered(listing),
@@ -719,6 +759,8 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         &candidate_db,
         stored_check,
         interrupted,
+        candidate.keeps_nothing,
+        candidate.both_cursors,
     )?;
     if let Some(seen) = &candidate.seen {
         seen(&candidate_db);
@@ -766,6 +808,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     candidate_db: &'db GroveDb<B>,
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
+    keeps_nothing: bool,
+    by_both_cursors: bool,
 ) -> Result<Run, Error> {
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
@@ -777,15 +821,19 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     let mut places: BTreeSet<Place> = BTreeSet::new();
     // The places of the named open differences that the case has made.
     let mut known = Known::default();
+    // The trees of the scene of trees that keep flat records.
+    let mut watch = Watch::default();
     let failed_steps = std::cell::RefCell::new(Vec::new());
     let passed_costs = std::cell::RefCell::new(Vec::new());
     let passed_refusals = std::cell::RefCell::new(Vec::new());
     let passed_past_the_last_key = std::cell::RefCell::new(Vec::new());
-    let ended = |tally, divergence, cut_short, interrupted| {
+    let passed_dumps = std::cell::RefCell::new(Vec::new());
+    let ended = |tally, divergence, cut_short: Option<(usize, String)>, interrupted| {
         Ok(Run {
             tally,
             divergence,
-            cut_short,
+            cut_short_at: cut_short.as_ref().map(|(step, _)| *step),
+            cut_short: cut_short.map(|(step, why)| format!("at step {step}, {why}")),
             interrupted,
             ended_at: None,
             ended_with: None,
@@ -793,6 +841,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             passed_costs: passed_costs.take(),
             passed_refusals: passed_refusals.take(),
             passed_past_the_last_key: passed_past_the_last_key.take(),
+            passed_dumps: passed_dumps.take(),
             reference_check: None,
         })
     };
@@ -808,7 +857,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     };
     let cut_short = |mut tally: Tally, step: usize, why: String| {
         tally.cut_short = 1;
-        ended(tally, None, Some(format!("at step {step}, {why}")), false)
+        ended(tally, None, Some((step, why)), false)
     };
     // Walks what both engines store at `step` and compares it, but for
     // the records of a named open difference: what ends the run there,
@@ -821,8 +870,25 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                   candidate_runner: &Runner<'db, B>|
      -> Option<Result<Run, Error>> {
         let before = std::mem::take(places);
-        let was = walk(reference_db, reference_runner, case, &before);
-        let is = walk(candidate_db, candidate_runner, case, &before);
+        // A candidate that writes through the writer that keeps nothing
+        // has to show every record of a tree that keeps flat records
+        // through the cursor of flat records, as the reference does: the
+        // data of such a tree that holds a node is listed by both
+        // cursors. So it is for a candidate that is told so.
+        let was = walk(
+            reference_db,
+            reference_runner,
+            case,
+            &before,
+            by_both_cursors,
+        );
+        let is = walk(
+            candidate_db,
+            candidate_runner,
+            case,
+            &before,
+            by_both_cursors,
+        );
         let listed = |listing: Listing| vec![format!("{} records", listing.records.len())];
         let (was, is) = match both(was, is, listed) {
             Both::Answered(was, is) => (was, is),
@@ -924,6 +990,56 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             )
         })
         .unwrap_or_default();
+        // A tree that keeps flat records and has a keyed child, which
+        // the operation moves, dumps, or dumps and loads: read of the
+        // reference's block before the operation.
+        let touch = catching(|| {
+            let block = reference_runner.transactions().block();
+            flat_scene::touched(reference_db, block, op, case.grove_version)
+        })
+        .unwrap_or_default();
+        // An append into a tree that keeps flat records and has none by
+        // its element, under whose prefix the reference holds a record
+        // and the candidate none: read of both blocks before the
+        // operation.
+        let over_kept_records = catching(|| {
+            let reference = (reference_db, reference_runner.transactions().block());
+            let candidate = (candidate_db, candidate_runner.transactions().block());
+            flat_scene::appends_over_kept_records(reference, candidate, op, case.grove_version)
+        })
+        .unwrap_or(false);
+        // The tree that keeps flat records which the operation clears
+        // while a child tree of it holds an element on the reference.
+        let clears_above = catching(|| {
+            let block = reference_runner.transactions().block();
+            flat_scene::clears_above_a_subtree(reference_db, block, op, case.grove_version)
+        })
+        .unwrap_or_default();
+        // Before a batch that moves such a tree, and before a child put
+        // beside a child tree that holds an element, which the
+        // candidate may refuse ([`Family::MovedFlatHost`],
+        // [`Family::ChildBesideAChildTree`]), the records that both
+        // engines store are compared: what differs there ends the run.
+        let mut alike_before = false;
+        let may_be_refused = matches!(touch, Some(Touch::Moved | Touch::PutBeside));
+        if may_be_refused && !keeps_nothing && !matches!(stored_check, Stored::Never) {
+            let (reference, candidate) = (&reference_runner, &candidate_runner);
+            let before = walked(
+                &mut tally,
+                &mut known,
+                &mut places,
+                step,
+                reference,
+                candidate,
+            );
+            if let Some(ended) = before {
+                return ended;
+            }
+            alike_before = true;
+        }
+        // The act that the operation is on a tree of the scene of trees
+        // that keep flat records, with what it meets there.
+        let met = watch.met(op);
         let was = observe(&mut reference_runner, op);
         // A put of an indexed tree over an indexed tree that the reference
         // took is counted, whatever the candidate did.
@@ -941,9 +1057,83 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 return diverged(tally, step, vec![part], was, is, None);
             }
         };
+        // An act that the reference took is counted, whatever the
+        // candidate answered.
+        if let Some((act, children, standing)) = met
+            && !was.step.failed()
+        {
+            tally.flat.count(act, children, standing);
+        }
         let parts = differences(&was.step, &is.step);
+        // A dump of a tree that keeps flat records and has a keyed child
+        // which is loaded into a tree beside it, where the candidate
+        // writes as LigninDB does today, and both took the load or one
+        // of them refused it at its dump
+        // ([`flat_scene::loaded_beside_the_nodes`]): the tree
+        // is dumped again on each engine, which changes nothing. Where
+        // the two dumps differ as the dumps of such a tree do
+        // ([`flat_scene::dumped_without_the_nodes`]), the engines store
+        // other records from here on: the case ends here, counted.
+        if let (Some(Touch::Loaded(tree)), Op::Write(Write::LoadSubtree { path, key, .. })) =
+            (&touch, op)
+            && !keeps_nothing
+            && flat_scene::loaded_beside_the_nodes(
+                (&was.step, was.remarks.as_slice()),
+                (&is.step, is.remarks.as_slice()),
+                roots.1,
+            )
+        {
+            let dump = Op::Read(Read::DumpSubtree {
+                path: path.clone(),
+                key: key.clone(),
+            });
+            let was_dumped = catching(|| reference_runner.step(&dump));
+            let is_dumped = catching(|| candidate_runner.step(&dump));
+            let lacks_the_nodes = match (was_dumped, is_dumped) {
+                (Ok(Ok(was)), Ok(Ok(is))) => flat_scene::dumped_without_the_nodes(
+                    (&was.step.outcome, was.remarks.as_slice()),
+                    (&is.step.outcome, is.remarks.as_slice()),
+                    tree,
+                ),
+                _ => false,
+            };
+            if lacks_the_nodes {
+                let family = Family::LoadedBesideNodes;
+                known.ended_at(family, case.seed);
+                tally.families = known.counts();
+                let parts = match parts.is_empty() {
+                    true => vec![Part::Stored],
+                    false => parts,
+                };
+                let ended_with = Divergence {
+                    step,
+                    parts,
+                    reference: lines(&was),
+                    candidate: lines(&is),
+                    family: Some(family),
+                };
+                return Ok(Run {
+                    tally,
+                    divergence: None,
+                    cut_short: None,
+                    cut_short_at: None,
+                    interrupted: false,
+                    ended_at: Some(family),
+                    ended_with: Some(ended_with),
+                    failed_steps: failed_steps.take(),
+                    passed_costs: passed_costs.take(),
+                    passed_refusals: passed_refusals.take(),
+                    passed_past_the_last_key: passed_past_the_last_key.take(),
+                    passed_dumps: passed_dumps.take(),
+                    reference_check: None,
+                });
+            }
+        }
         // Whether an answer that differs is passed over at this step.
         let mut passed_over = false;
+        // Whether the stored records are compared after this step,
+        // whatever the count of writes is.
+        let mut walk_now = false;
         if !parts.is_empty() {
             // An answer that differs at an operation which names a place
             // of a named open difference, or in which the candidate
@@ -1008,11 +1198,21 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 let said = &is.remarks;
                 Known::family_of_taken_write(op, &no_element, reference, candidate, said)
             };
+            // The reference refused an append over records that a
+            // batch's plain delete left under a tree made again, which
+            // the candidate took.
+            let appended_over = || {
+                let named = known.family_named(op, taken) == Some(Family::BelowPlainDelete);
+                let refused =
+                    flat_scene::refused_over_kept_records(&was.step, &is.step, &was.remarks);
+                (over_kept_records && named && refused).then_some(Family::AppendedOverKeptRecords)
+            };
             let family = refusal
                 .or_else(root_key)
                 .or_else(cost)
                 .or_else(refused_write)
                 .or_else(taken_write)
+                .or_else(appended_over)
                 .or_else(|| known.family_of_answer(op, taken, &parts))
                 .or_else(through_a_proof);
             // A read from right to left past the last key of its subtree,
@@ -1028,6 +1228,53 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 past_the_last_key(
                     &known, &back, &parts, answers, reference, candidate, version,
                 )
+            });
+            // A move or a dump of a tree that keeps flat records and
+            // has a keyed child, where the candidate writes as LigninDB
+            // does today. The move: the stored records were compared
+            // before the batch and each engine had the same root hash;
+            // the reference took it and the candidate refused it in its
+            // words. The dump: the candidate refused it in its words, or
+            // dumped the reference's records less the nodes, and the
+            // blocks of the two engines have one root hash.
+            let family = family.or_else(|| match &touch {
+                Some(Touch::Moved) if !keeps_nothing => {
+                    let alike = alike_before && roots.0.is_some() && roots.0 == roots.1;
+                    let refused =
+                        flat_scene::refused_the_move(&was.step, &is.step, &is.remarks, roots.1);
+                    (alike && refused).then_some(Family::MovedFlatHost)
+                }
+                Some(Touch::PutBeside) if !keeps_nothing => {
+                    let alike = alike_before && roots.0.is_some() && roots.0 == roots.1;
+                    let refused =
+                        flat_scene::refused_the_child(&was.step, &is.step, &is.remarks, roots.1);
+                    (alike && refused).then_some(Family::ChildBesideAChildTree)
+                }
+                Some(Touch::Dumped(tree)) if !keeps_nothing => {
+                    let of_the_dump =
+                        |part: &Part| matches!(part, Part::Result | Part::Error | Part::Cost);
+                    let lacks_the_nodes = flat_scene::dumped_without_the_nodes(
+                        (&was.step.outcome, was.remarks.as_slice()),
+                        (&is.step.outcome, is.remarks.as_slice()),
+                        tree,
+                    );
+                    let one_root = || {
+                        let version = case.grove_version;
+                        let root = |root: grovedb_costs::CostResult<[u8; 32], grovedb::Error>| {
+                            root.unwrap().ok()
+                        };
+                        let was = reference_runner.transactions().block();
+                        let is = candidate_runner.transactions().block();
+                        let was = root(reference_db.root_hash(Some(was), version));
+                        let is = root(candidate_db.root_hash(Some(is), version));
+                        was.is_some() && was == is
+                    };
+                    let shown = lacks_the_nodes
+                        && parts.iter().all(of_the_dump)
+                        && catching(one_root).unwrap_or(false);
+                    shown.then_some(Family::DumpedBesideNodes)
+                }
+                _ => None,
             });
             let Some(family) = family else {
                 let named = known.family_named(op, taken);
@@ -1061,6 +1308,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     tally,
                     divergence: None,
                     cut_short: None,
+                    cut_short_at: None,
                     interrupted: false,
                     ended_at: Some(family),
                     ended_with: Some(ended_with),
@@ -1068,6 +1316,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     passed_costs: passed_costs.take(),
                     passed_refusals: passed_refusals.take(),
                     passed_past_the_last_key: passed_past_the_last_key.take(),
+                    passed_dumps: passed_dumps.take(),
                     reference_check,
                 });
             }
@@ -1088,6 +1337,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 Family::RefusedBelowPlainDelete => passed_refusals.borrow_mut().push(passed()),
                 Family::PastTheLastKey => {
                     passed_past_the_last_key.borrow_mut().push(passed());
+                }
+                // After a dump that was passed over the stored records
+                // are compared as after a write that is due.
+                Family::DumpedBesideNodes => {
+                    passed_dumps.borrow_mut().push(passed());
+                    walk_now = true;
                 }
                 _ => {}
             }
@@ -1127,6 +1382,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 tally,
                 divergence: None,
                 cut_short: None,
+                cut_short_at: None,
                 interrupted: false,
                 ended_at: Some(family),
                 ended_with: Some(ended_with),
@@ -1134,6 +1390,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 passed_costs: passed_costs.take(),
                 passed_refusals: passed_refusals.take(),
                 passed_past_the_last_key: passed_past_the_last_key.take(),
+                passed_dumps: passed_dumps.take(),
                 reference_check: None,
             });
         }
@@ -1154,16 +1411,29 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             (&is.step.outcome, &is.remarks),
         );
         known.forgets(op, answer, root_changed);
+        watch.saw(op, answer);
         if !was.step.failed() {
             known.wrote(op, root_changed);
             // The trees a plain delete of the batch removed of which the
-            // reference still holds a record, as its block sees it now.
+            // reference still holds a record, as its block sees it now,
+            // and those a delete of a tree removed at or below which it
+            // still holds one of the records it held there before.
             let left = catching(|| {
                 let block = reference_runner.transactions().block();
-                Known::left_a_record(reference_db, block, plain_deletes)
+                let below = &below_plain_deletes;
+                let mut left = Known::left_a_record(reference_db, block, plain_deletes.clone());
+                let more =
+                    Known::left_a_record_below(reference_db, block, op, plain_deletes, below);
+                let more: Vec<_> = more
+                    .into_iter()
+                    .filter(|tree| !left.contains(tree))
+                    .collect();
+                left.extend(more);
+                left
             });
             known.took(op, over, left.unwrap_or_default(), root_delete);
             known.left_records(below_plain_deletes);
+            known.cleared(clears_above);
         }
         // The trees whose flat drop has a pending record now, as the
         // reference's block sees it: the places of the family of a
@@ -1200,8 +1470,10 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         writes += u64::from(write);
         let due = match stored_check {
             Stored::Never => false,
-            Stored::AtTheEnd => last,
-            Stored::Every(every) => last || (write && writes.is_multiple_of(every.max(1))),
+            Stored::AtTheEnd => last || walk_now,
+            Stored::Every(every) => {
+                last || walk_now || (write && writes.is_multiple_of(every.max(1)))
+            }
         };
         if !due {
             continue;
@@ -2020,6 +2292,7 @@ mod tests {
             cut_short: 6,
             left_out: 10,
             families: Counts::default(),
+            flat: flat_scene::Counts::default(),
             closes: Closes::default(),
             clean: 7,
             ended: 8,
@@ -2038,6 +2311,7 @@ mod tests {
                 cut_short: 12,
                 left_out: 20,
                 families: Counts::default(),
+                flat: flat_scene::Counts::default(),
                 closes: Closes::default(),
                 clean: 14,
                 ended: 16,

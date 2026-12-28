@@ -122,7 +122,8 @@ const SUBTREE_DUMP: Status = Status::LeftOut(
     "the dump and the load of one subtree behind the `unsafe-dump-load` feature (GROVE-09), \
      which carry the records of a subtree between two databases and write no element; \
      `grovedb::engine::lignin::tests::hatch` runs them on both engines and from each to the \
-     other",
+     other, and the differential fuzzer dumps a tree that keeps flat records and loads the \
+     dump in a scene of its own (`diff::flat_scene`)",
 );
 
 const STOP_POINTS: Status = Status::LeftOut(

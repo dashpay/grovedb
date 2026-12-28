@@ -229,10 +229,11 @@ fn loaded<E: StreamEngine>(name: &str, loaded: &[Op], version: &'static GroveVer
 }
 
 /// LigninDB's engine on the writer that keeps nothing, over the pages
-/// that today's transactions left of `loaded`.
+/// that today's transactions left of `loaded`. The runner is told the
+/// writer ([`Side::keeping_nothing`]).
 fn over_pages(loaded: &[Op], version: &'static GroveVersion) -> Side<LigninEngine> {
     let loaded = loaded.to_vec();
-    Side::opened_by("LigninDB keeping nothing, over pages", move |dir| {
+    let side = Side::opened_by("LigninDB keeping nothing, over pages", move |dir| {
         {
             let db = GroveDb::<LigninEngine>::open_with_engine(dir)?;
             load(&db, &loaded, version);
@@ -240,7 +241,8 @@ fn over_pages(loaded: &[Op], version: &'static GroveVersion) -> Side<LigninEngin
         let engine = LigninEngine::open_keeping_nothing(dir, &Options::default());
         let engine = engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
         Ok(GroveDb::from_engine(engine))
-    })
+    });
+    side.keeping_nothing()
 }
 
 /// How often the writer answered in each way what its pages hold of a
@@ -346,7 +348,7 @@ fn over_pages_but(
     left_out: fn(&PagesEntry) -> bool,
 ) -> Side<LigninEngine> {
     let loaded = loaded.to_vec();
-    Side::opened_by(
+    let side = Side::opened_by(
         "LigninDB keeping nothing, a namespace left out",
         move |dir| {
             {
@@ -358,7 +360,8 @@ fn over_pages_but(
                 engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
             Ok(GroveDb::from_engine(engine))
         },
-    )
+    );
+    side.keeping_nothing()
 }
 
 /// The namespaces that the writer is given over the pages of `setup`.
@@ -385,7 +388,7 @@ fn over_pages_by_the_directory(
     version: &'static GroveVersion,
 ) -> Side<LigninEngine> {
     let loaded = loaded.to_vec();
-    Side::opened_by("LigninDB keeping nothing, by the directory", move |dir| {
+    let side = Side::opened_by("LigninDB keeping nothing, by the directory", move |dir| {
         {
             let db = GroveDb::<LigninEngine>::open_with_engine(dir)?;
             load(&db, &loaded, version);
@@ -393,7 +396,8 @@ fn over_pages_by_the_directory(
         let engine = LigninEngine::open_keeping_nothing_by_the_directory(dir, &Options::default());
         let engine = engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
         Ok(GroveDb::from_engine(engine))
-    })
+    });
+    side.keeping_nothing()
 }
 
 /// What is wrong with a run of the writer over pages.
@@ -454,6 +458,10 @@ struct Listed {
     /// Whether the difference is of today's engine alone: the writer
     /// answers as RocksDB there, and is held to it.
     writer_as_rocksdb: bool,
+    /// Whether the difference is in what the cursor of flat records
+    /// shows: the run of today's engine is then listed by both cursors,
+    /// as the writer's is ([`Side::listed_by_both_cursors`]).
+    by_both_cursors: bool,
 }
 
 impl Listed {
@@ -534,14 +542,12 @@ fn held(
     let case = Case::of(SEED, version, ops).keeping_the_put_contract(false);
     let (today, writer) = on_a_large_stack(|| {
         let reference = loaded::<Reference>("RocksDB", setup, version);
-        let today = run(
-            &case,
-            &reference,
-            &loaded::<Candidate>("LigninDB", setup, version),
-            scratch.path(),
-            stored,
-            &|| false,
-        );
+        let today = loaded::<Candidate>("LigninDB", setup, version);
+        let today = match listed {
+            Some(listed) if listed.by_both_cursors => today.listed_by_both_cursors(),
+            _ => today,
+        };
+        let today = run(&case, &reference, &today, scratch.path(), stored, &|| false);
         let writer = run(
             &case,
             &reference,
@@ -1004,15 +1010,20 @@ fn flat_trees() -> Vec<(&'static str, Element, AppendEntry)> {
 /// replaced by an item over the pages, and a tree is made at its path
 /// again.
 ///
-/// With a keyed child the pages themselves are not RocksDB's records:
-/// the flat cursor of RocksDB is the cursor of every record under the
-/// prefix and shows the node of the child among the flat records,
-/// which today's engine keeps in a Merk. That is on the list of
-/// today's engine (`engine.md`, "a Merk under the prefix of a tree
-/// that keeps its data flat"). The writer keeps one record under a
-/// key of the data keyspace, and its cursor of the records shows the
-/// node of the pages as the record that Merk makes of it: it is held
-/// to RocksDB in those cases.
+/// With a keyed child the flat cursor of RocksDB, which is the cursor
+/// of every record under the prefix, shows the node of the child among
+/// the flat records, and the flat cursor of today's engine, which
+/// keeps the node in a Merk, does not (`engine.md`, "a Merk under the
+/// prefix of a tree that keeps its data flat"). The runner lists the
+/// data of such a tree through the cursor of nodes, where today's
+/// engine and RocksDB show the same records, so the case names no
+/// difference. The writer keeps one record under a key of the data
+/// keyspace, and its cursor of the records shows the node of the pages
+/// as the record that Merk makes of it: its run lists such a tree by
+/// both cursors, and it is held to RocksDB in both. One case on each
+/// grove version keeps the name of the difference: there the run of
+/// today's engine is listed by both cursors too, and differs from
+/// RocksDB by the node that the flat cursor of RocksDB shows.
 #[test]
 fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb() {
     let mut wrong = Vec::new();
@@ -1098,15 +1109,20 @@ fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_
                         ),
                     }
                     kinds.add(&asked);
-                    let listed = with_child.then(|| Listed {
+                    // The one case that names what the cursors of flat
+                    // records show of a tree with a keyed child.
+                    let by_the_flat_cursor =
+                        kind == "mmr" && children == Children::WithTheTree && how == How::Dropped;
+                    let listed = by_the_flat_cursor.then(|| Listed {
                         name: "a Merk under the prefix of a tree that keeps its data flat",
                         parts: "stored records",
                         line: format!(
-                            "RocksDB: flat /{} key {}",
+                            "RocksDB: shown by the flat cursor /{} key {}",
                             hex::encode(&tree),
                             hex::encode(b"child")
                         ),
                         writer_as_rocksdb: true,
+                        by_both_cursors: true,
                     });
                     match held_as_listed(&named, &setup, ops, version, listed.as_ref()) {
                         Ok(run) => {
@@ -1211,6 +1227,7 @@ fn a_child_made_under_the_key_of_a_record_of_its_tree_takes_the_record_over_page
                     parts: "cost, error",
                     line: "deserialize node at pos 0".to_owned(),
                     writer_as_rocksdb: true,
+                    by_both_cursors: false,
                 };
                 match held_to_today(&named, &setup, ops, version, Stored::Never, &listed) {
                     Ok(run) => {
@@ -1482,6 +1499,7 @@ fn an_indexed_tree_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb
                                tree that held elements"
                             .to_owned(),
                         writer_as_rocksdb: false,
+                        by_both_cursors: false,
                     });
                     match held_as_listed(&named, &setup, ops, version, over.as_ref()) {
                         Ok(run) => {
@@ -1550,6 +1568,7 @@ fn a_subtree_under_what_is_no_tree_in_the_pages_is_dropped_replaced_and_made_aga
                             hex::encode(b"a record")
                         ),
                         writer_as_rocksdb: false,
+                        by_both_cursors: false,
                     },
                     false => Listed {
                         name: "a subtree that is entered under no element takes no write by \
@@ -1557,6 +1576,7 @@ fn a_subtree_under_what_is_no_tree_in_the_pages_is_dropped_replaced_and_made_aga
                         parts: "cost, error, root hash",
                         line: "LigninDB: failed NotSupported".to_owned(),
                         writer_as_rocksdb: false,
+                        by_both_cursors: false,
                     },
                 };
                 match held_as_listed(&named, &setup, ops, version, Some(&listed)) {
@@ -1711,6 +1731,7 @@ fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() 
                     hex::encode(b"a")
                 ),
                 writer_as_rocksdb: false,
+                by_both_cursors: false,
             };
             // The difference shows where a tree stands at the path
             // while the record is pending.

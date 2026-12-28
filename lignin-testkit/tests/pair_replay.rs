@@ -177,6 +177,7 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
                 arrangement: Arrangement::Sequential,
                 mutations: Vec::new(),
                 scene: None,
+                flat_scene: None,
                 scopes: 0,
                 keeps_the_put_contract: false,
             };

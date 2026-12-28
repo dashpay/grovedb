@@ -48,6 +48,25 @@
 //! under the other kind of data. Any other record there is still listed:
 //! it was left behind.
 //!
+//! # A tree of flat records with a keyed child
+//!
+//! An element can be put under a key in a tree that keeps flat records,
+//! and its node is then under the prefix of the tree, with the tree's
+//! own records. The cursor of flat records does not show such a node on
+//! every engine. So where the subtree of such a tree holds a node, its
+//! data is listed through the cursor of nodes, which on every engine
+//! shows a flat record as it is stored and a node in Merk's encoding
+//! ([`flat_subtree`]). A node is listed as a node and any other record
+//! as a flat record, and a tree among the nodes is walked as one in a
+//! Merk is. A record is taken for a node where it reads as a node of a
+//! Merk with an element.
+//!
+//! An engine whose cursor of flat records has to show every record under
+//! the prefix, as the one cursor of RocksDB does, is held to that as
+//! well: a walk that is told so ([`stored_by_both_cursors`]) lists the
+//! data of such a subtree a second time, as the cursor of flat records
+//! shows it ([`Keyspace::FlatShown`]).
+//!
 //! # What the walk does not reach
 //!
 //! A subtree that was dropped flat is left out of that for as long as the
@@ -135,6 +154,9 @@ pub enum Keyspace {
     /// it staged and has not committed among them: the record as it was
     /// put, under the prefix of the subtree.
     DropRecord,
+    /// The data of a tree that keeps flat records and holds a node, as
+    /// the cursor of flat records shows it.
+    FlatShown,
 }
 
 impl Keyspace {
@@ -147,6 +169,7 @@ impl Keyspace {
             Keyspace::Meta => "meta",
             Keyspace::PendingDrop => "pending-drop",
             Keyspace::DropRecord => "drop-record",
+            Keyspace::FlatShown => "shown by the flat cursor",
         }
     }
 }
@@ -246,6 +269,32 @@ pub fn stored<'db, E: StreamEngine>(
     grove_version: &GroveVersion,
     before: &BTreeSet<Place>,
 ) -> Result<Listing, String> {
+    stored_as(db, transaction, grove_version, before, false)
+}
+
+/// Every record `db` stores, as [`stored`] lists it, with the data of
+/// each tree that keeps flat records and holds a node listed by both
+/// cursors: by the cursor of nodes, and as the cursor of flat records
+/// shows it ([`Keyspace::FlatShown`]). For two engines whose cursors
+/// of flat records both have to show every record under the prefix.
+pub fn stored_by_both_cursors<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    grove_version: &GroveVersion,
+    before: &BTreeSet<Place>,
+) -> Result<Listing, String> {
+    stored_as(db, transaction, grove_version, before, true)
+}
+
+/// The walk of [`stored`], with `both` that of
+/// [`stored_by_both_cursors`].
+fn stored_as<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    grove_version: &GroveVersion,
+    before: &BTreeSet<Place>,
+    both: bool,
+) -> Result<Listing, String> {
     let engine = db.engine();
     let mut records = Vec::new();
     let mut places = BTreeSet::new();
@@ -276,47 +325,51 @@ pub fn stored<'db, E: StreamEngine>(
         }
         let from = records.len();
         subtree(&handle, &place, false, &mut records)?;
-        let nodes: Vec<(Vec<u8>, Vec<u8>)> = records[from..]
-            .iter()
-            .filter(|record| record.keyspace == Keyspace::Nodes)
-            .map(|record| (record.key.clone(), record.value.clone()))
-            .collect();
         drop(handle);
-        // In reverse, so that the subtrees are walked in the order of their
-        // keys.
-        for (key, node) in nodes.into_iter().rev() {
-            // A node that does not decode is listed and holds no subtree
-            // the walk could name.
-            let Ok(element) = Element::raw_decode(&node, grove_version) else {
-                continue;
-            };
-            if !element.is_any_tree() {
-                continue;
-            }
-            let mut below = place.path.clone();
-            below.push(key);
-            if element.uses_non_merk_data_storage() {
-                let flat = Place {
-                    path: below,
-                    secondary: None,
-                    data: Keyspace::Flat,
+        // The trees among the nodes of the Merk, and among the nodes
+        // under each tree of flat records that the walk comes to from
+        // there, which is listed here, before the Merks below.
+        let mut above = vec![(place.path.clone(), from..records.len())];
+        while let Some((path, listed)) = above.pop() {
+            // In reverse, so that the subtrees are walked in the order
+            // of their keys.
+            for (key, node) in nodes_of(&records[listed]).into_iter().rev() {
+                // A node that does not decode is listed and holds no
+                // subtree the walk could name.
+                let Ok(element) = Element::raw_decode(&node, grove_version) else {
+                    continue;
                 };
-                list(engine, transaction, &flat, false, &mut records)?;
-                places.insert(flat);
-                continue;
-            }
-            if element.is_indexed_tree() {
-                for axis in AXES {
-                    let secondary = Place {
-                        path: below.clone(),
-                        secondary: Some(axis.tag()),
-                        data: Keyspace::Nodes,
-                    };
-                    list(engine, transaction, &secondary, false, &mut records)?;
-                    places.insert(secondary);
+                if !element.is_any_tree() {
+                    continue;
                 }
+                let mut below = path.clone();
+                below.push(key);
+                if element.uses_non_merk_data_storage() {
+                    let flat = Place {
+                        path: below.clone(),
+                        secondary: None,
+                        data: Keyspace::Flat,
+                    };
+                    let from = records.len();
+                    let by = (grove_version, both);
+                    flat_subtree(engine, transaction, &flat, false, by, &mut records)?;
+                    places.insert(flat);
+                    above.push((below, from..records.len()));
+                    continue;
+                }
+                if element.is_indexed_tree() {
+                    for axis in AXES {
+                        let secondary = Place {
+                            path: below.clone(),
+                            secondary: Some(axis.tag()),
+                            data: Keyspace::Nodes,
+                        };
+                        list(engine, transaction, &secondary, false, &mut records)?;
+                        places.insert(secondary);
+                    }
+                }
+                merks.push(below);
             }
-            merks.push(below);
         }
         places.insert(place);
     }
@@ -363,6 +416,15 @@ pub fn stored<'db, E: StreamEngine>(
     for gone in before.difference(&places) {
         if doomed.contains(&prefix(gone)) {
             dropped.insert(gone.clone());
+        } else if gone.data == Keyspace::Flat {
+            flat_subtree(
+                engine,
+                transaction,
+                gone,
+                true,
+                (grove_version, both),
+                &mut records,
+            )?;
         } else {
             list(engine, transaction, gone, true, &mut records)?;
         }
@@ -492,6 +554,72 @@ pub fn a_node_is_under<'db, E: StreamEngine>(
     list(db.engine(), transaction, &place, true, &mut records)?;
     let mut nodes = (records.iter()).filter(|record| record.keyspace == Keyspace::Nodes);
     Ok(nodes.any(|record| record.key == key))
+}
+
+/// The keys under which the subtree at `path` holds a record that
+/// reads as a node of a Merk with an element, as `transaction` sees
+/// `db`, whether or not an element leads to it. An engine that keeps
+/// the nodes of a Merk and the flat records of a tree in one keyspace
+/// shows both through the cursor of nodes: a flat record that does not
+/// decode as a node is none.
+pub fn node_keys_under<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    grove_version: &GroveVersion,
+) -> Result<BTreeSet<Vec<u8>>, String> {
+    let place = Place {
+        path: path.to_vec(),
+        secondary: None,
+        data: Keyspace::Nodes,
+    };
+    let mut records = Vec::new();
+    list(db.engine(), transaction, &place, true, &mut records)?;
+    let a_node = |record: &Record| {
+        record.keyspace == Keyspace::Nodes
+            && Element::raw_decode(&record.value, grove_version).is_ok()
+    };
+    let nodes = records.into_iter().filter(a_node);
+    Ok(nodes.map(|record| record.key).collect())
+}
+
+/// Whether the subtree at `path` holds a record that is no node of a
+/// Merk with an element, as `transaction` sees `db`, whether or not an
+/// element leads to it: a flat record, an aux record or a meta record
+/// under its prefix. What [`node_keys_under`] takes for a node is none,
+/// through the cursor of nodes and, where that one can be walked,
+/// through the cursor of flat records.
+pub fn a_record_that_is_no_node_is_under<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    grove_version: &GroveVersion,
+) -> Result<bool, String> {
+    let listed = |data: Keyspace| {
+        let place = Place {
+            path: path.to_vec(),
+            secondary: None,
+            data,
+        };
+        let mut records = Vec::new();
+        list(db.engine(), transaction, &place, true, &mut records).map(|()| records)
+    };
+    let a_node = |record: &Record| {
+        record.keyspace == Keyspace::Nodes
+            && Element::raw_decode(&record.value, grove_version).is_ok()
+    };
+    let by_nodes = listed(Keyspace::Nodes)?;
+    let by_flat = listed(Keyspace::Flat).unwrap_or_default();
+    let nodes: BTreeSet<&[u8]> = (by_nodes.iter())
+        .filter(|record| a_node(record))
+        .map(|record| record.key.as_slice())
+        .collect();
+    let apart = |record: &Record| match record.keyspace {
+        Keyspace::Nodes => !a_node(record),
+        Keyspace::Flat => !nodes.contains(record.key.as_slice()),
+        _ => true,
+    };
+    Ok(by_nodes.iter().chain(&by_flat).any(apart))
 }
 
 /// Whether a record that a walk from the root tree reaches lies behind
@@ -798,6 +926,84 @@ fn list<'db, E: Engine>(
     subtree(&handle, place, left_behind, records)
 }
 
+/// The nodes among `records`, each by its key and its bytes.
+fn nodes_of(records: &[Record]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let nodes = (records.iter()).filter(|record| record.keyspace == Keyspace::Nodes);
+    nodes
+        .map(|record| (record.key.clone(), record.value.clone()))
+        .collect()
+}
+
+/// Lists the keyspaces of the subtree of a tree that keeps flat records
+/// at `place`. Its data is listed through the cursor of flat records,
+/// unless the subtree holds a node of a Merk, which a keyed child of the
+/// tree puts under its prefix: then through the cursor of nodes, a node
+/// as [`Keyspace::Nodes`] and any other record as [`Keyspace::Flat`]
+/// (the module documentation, "A tree of flat records with a keyed
+/// child"). A record is a node where it reads as a node of a Merk with
+/// an element. Where the cursor of nodes cannot be walked, the subtree
+/// is listed through the cursor of flat records. With `both`, the data
+/// of a subtree that holds a node is listed a second time, as the
+/// cursor of flat records shows it ([`Keyspace::FlatShown`]).
+fn flat_subtree<'db, E: Engine>(
+    engine: &'db E,
+    transaction: &E::Transaction<'db>,
+    place: &Place,
+    left_behind: bool,
+    (grove_version, both): (&GroveVersion, bool),
+    records: &mut Vec<Record>,
+) -> Result<(), String> {
+    let path = SubtreePath::from(place.path.as_slice());
+    let handle = engine.subtree(path, None, transaction).unwrap();
+    flat_data(&handle, place, left_behind, (grove_version, both), records)
+}
+
+/// Lists the keyspaces of the subtree behind `handle` as
+/// [`flat_subtree`] does.
+fn flat_data<'db, S: SubtreeHandle<'db>>(
+    handle: &S,
+    place: &Place,
+    left_behind: bool,
+    (grove_version, both): (&GroveVersion, bool),
+    records: &mut Vec<Record>,
+) -> Result<(), String> {
+    let mut data: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let shown = walk(NodeStore::cursor(handle), |key, value| {
+        data.push((key.to_vec(), value.to_vec()));
+    });
+    let a_node = |value: &[u8]| Element::raw_decode(value, grove_version).is_ok();
+    if shown.is_err() || !data.iter().any(|(_, value)| a_node(value)) {
+        return subtree(handle, place, left_behind, records);
+    }
+    for (key, value) in data {
+        let keyspace = match a_node(&value) {
+            true => Keyspace::Nodes,
+            false => Keyspace::Flat,
+        };
+        records.push(Record {
+            path: place.path.clone(),
+            secondary: place.secondary,
+            keyspace,
+            key,
+            value,
+            left_behind,
+        });
+    }
+    if both {
+        walk(FlatStore::cursor(handle), |key, value| {
+            records.push(Record {
+                path: place.path.clone(),
+                secondary: place.secondary,
+                keyspace: Keyspace::FlatShown,
+                key: key.to_vec(),
+                value: value.to_vec(),
+                left_behind,
+            });
+        })?;
+    }
+    aux_and_meta(handle, place, left_behind, records)
+}
+
 /// Lists the three keyspaces of one subtree: its data, as nodes or as flat
 /// records, its aux records and its meta records.
 fn subtree<'db, S: SubtreeHandle<'db>>(
@@ -824,6 +1030,26 @@ fn subtree<'db, S: SubtreeHandle<'db>>(
             list(Keyspace::Nodes, key, value)
         })?,
     }
+    aux_and_meta(handle, place, left_behind, records)
+}
+
+/// Lists the aux records and the meta records of one subtree.
+fn aux_and_meta<'db, S: SubtreeHandle<'db>>(
+    handle: &S,
+    place: &Place,
+    left_behind: bool,
+    records: &mut Vec<Record>,
+) -> Result<(), String> {
+    let mut list = |keyspace, key: &[u8], value: &[u8]| {
+        records.push(Record {
+            path: place.path.clone(),
+            secondary: place.secondary,
+            keyspace,
+            key: key.to_vec(),
+            value: value.to_vec(),
+            left_behind,
+        });
+    };
     walk(FlatStore::cursor(&handle.aux()), |key, value| {
         list(Keyspace::Aux, key, value)
     })?;

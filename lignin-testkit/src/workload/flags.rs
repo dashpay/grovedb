@@ -544,6 +544,7 @@ impl Places {
             | Write::DeleteAux { .. }
             | Write::ReconcileIndexed { .. }
             | Write::CommitmentInsert { .. }
+            | Write::LoadSubtree { .. }
             // A converted tree keeps its flags, and so does what it holds.
             | Write::ConvertToBigSumTree { .. } => {}
         }

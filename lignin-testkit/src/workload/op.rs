@@ -347,6 +347,22 @@ pub enum Write {
         /// tree, and the commit of the block fails.
         own_transaction: bool,
     },
+    /// `GroveDb::load_subtree`, `GroveDb::subtree_root_as` and
+    /// `GroveDb::replace_subtree_root`, the three calls of an apply, in
+    /// the transaction of the block: the subtree under `key` is dumped
+    /// through that transaction as a [`Read::DumpSubtree`] dumps it, the
+    /// dump is loaded into the subtree under `to`, which has to hold
+    /// nothing, and the element under `to` is replaced by the dumped
+    /// one with the root that the loaded records give. Behind the
+    /// `unsafe-dump-load` feature of GroveDB, on an engine of the seam.
+    LoadSubtree {
+        /// The subtree that holds both trees.
+        path: Path,
+        /// The key of the tree that is dumped.
+        key: Vec<u8>,
+        /// The key of the tree that takes the dump.
+        to: Vec<u8>,
+    },
 }
 
 /// The types of indexed tree, each written through methods of its own.
@@ -657,6 +673,16 @@ pub enum Read {
     /// A proof GroveDB builds from committed state through an entry point
     /// other than `GroveDb::prove_query`. The read returns the proof bytes.
     Prove(Prove),
+    /// `GroveDb::dump_subtree`: the records of the subtree under a key,
+    /// as the stream of a dump. The read returns the bytes of the
+    /// stream. Behind the `unsafe-dump-load` feature of GroveDB, on an
+    /// engine of the seam.
+    DumpSubtree {
+        /// The subtree that holds the tree.
+        path: Path,
+        /// The key of the tree.
+        key: Vec<u8>,
+    },
 }
 
 /// The `get` method a [`Read::Fetch`] reads through.
@@ -1122,7 +1148,8 @@ impl Write {
             | Write::ReconcileIndexed { .. }
             | Write::CommitmentInsert { .. }
             | Write::SectionalDelete { .. }
-            | Write::SectionalDeleteUpTree { .. } => false,
+            | Write::SectionalDeleteUpTree { .. }
+            | Write::LoadSubtree { .. } => false,
         }
     }
 
@@ -1246,6 +1273,12 @@ impl Write {
                 put_path(out, path);
                 put_bytes(out, key);
                 out.push(u8::from(*own_transaction));
+            }
+            Write::LoadSubtree { path, key, to } => {
+                out.push(19);
+                put_path(out, path);
+                put_bytes(out, key);
+                put_bytes(out, to);
             }
         }
     }
@@ -1528,6 +1561,11 @@ impl Read {
             Read::Prove(prove) => {
                 out.push(16);
                 prove.encode(out);
+            }
+            Read::DumpSubtree { path, key } => {
+                out.push(17);
+                put_path(out, path);
+                put_bytes(out, key);
             }
         }
     }

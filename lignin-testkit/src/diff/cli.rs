@@ -7,7 +7,8 @@ use super::{
     case::{Case, Shape},
     engines::{keeping_nothing, Candidate, Fault, Reference, StandIn},
     families::Family,
-    fuzz::{fuzz, Finding, Progress, Settings},
+    flat_scene,
+    fuzz::{fuzz, CutShort, Finding, Progress, Settings},
     pair::{quoted, run, Side, Stored, Tally},
     scenes::Scene,
     shrink::{shrink, Shrunk},
@@ -64,6 +65,13 @@ options:
   --no-undo-scopes    no case has undo scopes put around its writes: the
                       cases as their seeds gave them before there were
                       undo scopes
+  --flat-records      the case takes the scene of trees that keep flat
+                      records and have keyed children, whatever its seed
+                      draws. fuzz gives that scene to the cases whose seed
+                      draws it, one in four, and names this switch with
+                      each such case that it lists; seeded and case take
+                      it with this switch alone
+  --no-flat-records   fuzz: no case takes that scene
   --stored-every N    compare the records the engines store after every N
                       operations that are not reads, and after the last
                       (default: 32; 0 for after the last only)
@@ -83,7 +91,8 @@ options:
 A case is a function of its seed and of --grove-version, --max-ops,
 --keep-the-drop-contract, --no-put-contract, --no-scenes,
 --no-plain-delete-scene and --no-undo-scopes, so `case` takes the seven as
-the run had them. A case
+the run had them. A case of fuzz that took the scene of trees that keep flat
+records is the case of its seed with --flat-records. A case
 keeps the contract of a put unless --no-put-contract is given: an operation
 that would break it, as the reference's grove stands before it, is left out
 on both engines and counted. fuzz and case exit with 1 when the
@@ -129,6 +138,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut settings = Settings::default();
     let mut fault = None;
     let mut keeps_nothing = false;
+    let mut flat_records = None;
     let mut grove_version = None;
     let mut shrink_time = None;
     while let Some(option) = arguments.next() {
@@ -157,6 +167,8 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
             "--no-scenes" => settings.shape.scenes = 0,
             "--no-undo-scopes" => settings.shape.scoped = 0,
+            "--flat-records" => flat_records = Some(true),
+            "--no-flat-records" => flat_records = Some(false),
             "--no-plain-delete-scene" => {
                 let kinds = &mut settings.shape.scene_kinds;
                 kinds.retain(|scene| *scene != Scene::PlainDelete);
@@ -177,6 +189,15 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     if let (Some(budget), Some(time)) = (settings.shrink.as_mut(), shrink_time) {
         budget.time = time;
     }
+    // fuzz gives the scene of trees that keep flat records to the cases
+    // that draw it. A case by itself is the case of its seed as it was
+    // before there was the scene, unless the scene is asked for.
+    settings.shape.flat_scenes = match (flat_records, command) {
+        (Some(true), _) => settings.shape.flat_scenes_out_of,
+        (Some(false), _) => 0,
+        (None, Command::Fuzz) => 1,
+        (None, Command::Seeded | Command::Case) => 0,
+    };
     if let Some(number) = grove_version {
         let number =
             u32::try_from(number).map_err(|_| format!("`{number}` is no grove version"))?;
@@ -327,14 +348,48 @@ fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candid
     if let Some(why) = &finding.not_shrunk {
         let _ = writeln!(out, "the stream was not shrunk: {why}");
     }
+    write_again(out, &finding.case);
+}
+
+/// How to run `case` again.
+fn write_again(out: &mut dyn Write, case: &Case) {
     let _ = writeln!(
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
          --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
          --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
          --keeps-nothing of this run)",
-        finding.case.seed
+        case.seed
     );
+    if case.flat_scene.is_some() {
+        let _ = writeln!(
+            out,
+            "the case took the scene of trees that keep flat records: with --flat-records"
+        );
+    }
+}
+
+/// The most characters of an operation that a case cut short is written
+/// with.
+const OPERATION_CHARS: usize = 400;
+
+/// A case that was cut short, written as a stop is: its number in the
+/// run, how it was put together, the operation it ended at, and how to
+/// run it again.
+fn write_cut_short(out: &mut dyn Write, cut: &CutShort) {
+    let _ = writeln!(
+        out,
+        "CUT SHORT in case {} of the run, {}:",
+        cut.index, cut.why
+    );
+    for line in cut.case.recipe() {
+        let _ = writeln!(out, "  {line}");
+    }
+    if let Some(op) = cut.step.and_then(|step| cut.case.ops.get(step)) {
+        let text: String = format!("{op:?}").chars().take(OPERATION_CHARS).collect();
+        let _ = writeln!(out, "  operation: {text}");
+    }
+    write_again(out, &cut.case);
 }
 
 /// Fuzzes the two engines and says what came of it. Returns whether the
@@ -375,6 +430,9 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     for line in summary.progress.tally.families.lines() {
         let _ = writeln!(out, "  {line}");
     }
+    for line in summary.progress.tally.flat.lines() {
+        let _ = writeln!(out, "  {line}");
+    }
     if let Some(line) = summary.progress.tally.closes.line() {
         let _ = writeln!(out, "  {line}");
     }
@@ -385,7 +443,13 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         });
         let check = check.unwrap_or_default();
         let name = family.name();
-        let _ = writeln!(out, "  {name}: seed {seed:#x}, step {step}{check}");
+        let shape = &settings.shape;
+        let flat = flat_scene::draw(*seed, shape.flat_scenes, shape.flat_scenes_out_of);
+        let with = match flat {
+            Some(_) => " with --flat-records",
+            None => "",
+        };
+        let _ = writeln!(out, "  {name}: seed {seed:#x}{with}, step {step}{check}");
     }
     let tally = &summary.progress.tally;
     let _ = writeln!(
@@ -405,6 +469,9 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     let _ = writeln!(out, "  {}", progress_line(&summary.progress));
     if let Some(why) = &summary.first_cut_short {
         let _ = writeln!(out, "  the first case cut short: {why}");
+    }
+    for cut in &summary.cut_short {
+        write_cut_short(out, cut);
     }
     let _ = writeln!(
         out,
@@ -486,6 +553,9 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     for line in tally.families.lines() {
         let _ = writeln!(out, "  {line}");
     }
+    for line in tally.flat.lines() {
+        let _ = writeln!(out, "  {line}");
+    }
     if let Some(line) = tally.closes.line() {
         let _ = writeln!(out, "  {line}");
     }
@@ -516,6 +586,7 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             "read",
             &ran.passed_past_the_last_key,
         ),
+        (Family::DumpedBesideNodes, "dump", &ran.passed_dumps),
     ];
     for (family, what, steps) in passed_over {
         for passed in steps {
@@ -542,7 +613,8 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     let passed = passed_reads
         || !ran.passed_costs.is_empty()
         || !ran.passed_refusals.is_empty()
-        || !ran.passed_past_the_last_key.is_empty();
+        || !ran.passed_past_the_last_key.is_empty()
+        || !ran.passed_dumps.is_empty();
     let Some(divergence) = ran.divergence else {
         let _ = match ran.ended_at {
             None if passed => writeln!(

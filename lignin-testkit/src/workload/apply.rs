@@ -122,7 +122,9 @@ use super::pinned::Savepoints as _;
 // The one engine there is where `GroveDb` is not generic over its engine.
 #[cfg(not(grovedb_engine_seam))]
 use super::pinned::Upstream as E;
-use super::pinned::{undo_scope, Db, DefaultEngine, StreamEngine, Tx, TxArg, UndoStep};
+use super::pinned::{
+    dumped, loaded, undo_scope, Db, DefaultEngine, StreamEngine, Tx, TxArg, UndoStep,
+};
 
 // The RocksDB engine's transactions say what they are themselves.
 #[cfg(grovedb_engine_seam)]
@@ -950,6 +952,11 @@ fn apply_read<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine>(
         Read::Prove(prove) => {
             apply_prove(db, prove, transaction, grove_version).map_ok(Outcome::Proof)
         }
+        // A dump reports no cost.
+        Read::DumpSubtree { path, key } => {
+            let stream = dumped(db, path, key, transaction, grove_version);
+            free(stream.map(|stream| Outcome::Value(Some(stream))))
+        }
     }
 }
 
@@ -1521,6 +1528,16 @@ fn apply_write<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine>(
                 grove_version,
             )
             .map_ok(Outcome::Deleted),
+        // The dump and the load report no cost; the replacement of the
+        // element reports its own.
+        Write::LoadSubtree { path, key, to } => {
+            match dumped(db, path, key, transaction, grove_version) {
+                Ok(stream) => {
+                    loaded(db, path, to, &stream, transaction, grove_version).map_ok(written)
+                }
+                Err(error) => free(Err(error)),
+            }
+        }
     }
 }
 
