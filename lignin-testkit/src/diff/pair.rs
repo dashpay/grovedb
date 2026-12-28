@@ -31,7 +31,7 @@ use super::flat_scene::{self, Touch, Watch};
 use super::{
     case::Case,
     close::{self, Closes},
-    families::{breaks_the_put_contract, Answer, Counts, Family, Known, Without},
+    families::{breaks_the_put_contract, Answer, ClearedOfRecords, Counts, Family, Known, Without},
     state::{
         first_difference, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
         take_away, Listing, NodeKey, Place, Record,
@@ -368,6 +368,10 @@ pub struct Tally {
     /// state of its keyed children and of its set-up
     /// ([`super::flat_scene`]).
     pub flat: flat_scene::Counts,
+    /// How often an operation that the candidate took put a tree that
+    /// keeps flat records over a tree of another type
+    /// ([`flat_scene::OverAnotherType`]).
+    pub flat_over: flat_scene::OverAnotherType,
     /// What the checks of the candidate's store at the ends of the cases
     /// came to ([`super::close`]).
     pub closes: Closes,
@@ -415,6 +419,7 @@ impl Tally {
         self.left_out += other.left_out;
         self.families.add(&other.families);
         self.flat.add(&other.flat);
+        self.flat_over.add(&other.flat_over);
         self.closes.add(&other.closes);
         self.clean += other.clean;
         self.ended += other.ended;
@@ -1500,6 +1505,9 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     let mut known = Known::default();
     // The trees of the scene of trees that keep flat records.
     let mut watch = Watch::default();
+    // The trees that a clear emptied of their records, for the count of
+    // trees that keep flat records put over a tree of another type.
+    let mut cleared = ClearedOfRecords::default();
     let failed_steps = std::cell::RefCell::new(Vec::new());
     let passed_costs = std::cell::RefCell::new(Vec::new());
     let passed_refusals = std::cell::RefCell::new(Vec::new());
@@ -1687,6 +1695,23 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             flat_scene::touched(reference_db, block, op, case.grove_version)
         })
         .unwrap_or_default();
+        // A tree that keeps flat records which the operation puts over
+        // a tree of another type: read of the candidate's block before
+        // the operation, since it is the candidate's engine that has to
+        // look at such a write.
+        let flat_over = catching(|| {
+            let block = candidate_runner.transactions().block();
+            let version = case.grove_version;
+            Known::flat_over_another_type(candidate_db, block, op, &cleared, version)
+        })
+        .unwrap_or_default();
+        // Whether the candidate's block reads a record under the tree
+        // that the operation clears, before it.
+        let held_before_a_clear = catching(|| {
+            let block = candidate_runner.transactions().block();
+            ClearedOfRecords::held_before(candidate_db, block, op)
+        })
+        .unwrap_or(false);
         // An append into a tree that keeps flat records and has none by
         // its element, under whose prefix the reference holds a record
         // and the candidate none: read of both blocks before the
@@ -1762,6 +1787,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         {
             tally.flat.count(act, children, standing);
         }
+        // A tree that keeps flat records put over a tree of another
+        // type is counted where the candidate took the operation.
+        if !is.step.failed() {
+            tally.flat_over.add(&flat_over);
+        }
+        cleared.saw(op, !is.step.failed(), held_before_a_clear);
         let parts = differences(&was.step, &is.step);
         // A dump of a tree that keeps flat records and has a keyed child
         // which is loaded into a tree beside it, where the candidate
@@ -3039,6 +3070,7 @@ mod tests {
             left_out: 10,
             families: Counts::default(),
             flat: flat_scene::Counts::default(),
+            flat_over: flat_scene::OverAnotherType::default(),
             closes: Closes::default(),
             clean: 7,
             ended: 8,
@@ -3062,6 +3094,7 @@ mod tests {
                 left_out: 20,
                 families: Counts::default(),
                 flat: flat_scene::Counts::default(),
+                flat_over: flat_scene::OverAnotherType::default(),
                 closes: Closes::default(),
                 clean: 14,
                 ended: 16,

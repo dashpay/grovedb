@@ -868,6 +868,37 @@ pub(crate) fn append_tree_kinds(
     trees
 }
 
+/// The trees of [`append_tree_kinds`] whose type has a parameter: each
+/// as it is there, as an empty tree of its kind with another parameter,
+/// and with its kind.
+pub(crate) fn append_tree_kinds_with_another_parameter(
+    private_document_store: bool,
+) -> Vec<(Element, Element, AppendKind)> {
+    let another = |kind: AppendKind| match kind {
+        AppendKind::Mmr => None,
+        AppendKind::Bulk => Some(
+            Element::empty_bulk_append_tree(BULK_CHUNK_POWER + 1)
+                .expect("the chunk power is in range"),
+        ),
+        AppendKind::Dense => Some(Element::empty_dense_tree(DENSE_HEIGHT + 1)),
+        AppendKind::Commitment => Some(
+            Element::empty_commitment_tree(BULK_CHUNK_POWER + 1)
+                .expect("the chunk power is in range"),
+        ),
+        AppendKind::PrivateDocument => Some(
+            Element::empty_private_document_store(
+                PRIVATE_DOCUMENT_ENTRY_SIZE,
+                PRIVATE_DOCUMENT_CHUNK_POWER + 1,
+            )
+            .expect("the store configuration is in range"),
+        ),
+    };
+    append_tree_kinds(private_document_store)
+        .into_iter()
+        .filter_map(|(_, element, kind)| Some((element, another(kind)?, kind)))
+        .collect()
+}
+
 /// An entry for an append-only tree of `kind`, drawn from `rng`.
 pub(crate) fn append_entry(kind: AppendKind, rng: &mut Rng) -> AppendEntry {
     match kind {
@@ -879,6 +910,14 @@ pub(crate) fn append_entry(kind: AppendKind, rng: &mut Rng) -> AppendEntry {
         }
         AppendKind::Commitment => commitment_entry(rng),
     }
+}
+
+/// Whether GroveDB takes an append-only tree of `kind` only at a key
+/// that holds no element: such a tree is made once, and a batch that
+/// puts one over an element that is there is refused, whatever the
+/// element is.
+pub(crate) fn is_made_once(kind: AppendKind) -> bool {
+    kind == AppendKind::PrivateDocument
 }
 
 /// Whether an append-only tree of `kind` takes an entry by a batch
