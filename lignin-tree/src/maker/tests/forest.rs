@@ -8,7 +8,7 @@ use lignin_format::{
         rows::Row,
         spine::{Lengths, Link, Value, ValueKind, SHORT_FEATURE},
         value::ValuePage,
-        Columns, Generation, Identity, MerkLen, PageKind, PageNumber, SpinePage,
+        Columns, Generation, Identity, MerkLen, PageKind, PageNumber, Slot, SpinePage,
     },
     CommitVersion,
 };
@@ -640,12 +640,17 @@ impl Bench {
     /// Gives the root Merk a node that hosts a Merk, in the forest and
     /// in the model, and gives the key of the host.
     fn host_base(&mut self) -> Vec<u8> {
+        self.host_base_at(b"host");
+        b"host".to_vec()
+    }
+
+    /// Gives the root Merk a node under `host` that hosts a Merk, in
+    /// the forest and in the model.
+    fn host_base_at(&mut self, host: &[u8]) {
         let (base, kind) = (self.forest.base(), ValueKind([0, 0]));
-        let host = b"host".to_vec();
-        let node = self.forest.put(base, &host, &[1; 20], kind, true);
-        (self.model.entry(Vec::new()).or_default()).insert(host.clone(), vec![1; 20]);
-        self.hosts.insert(host.clone(), self.forest.host(node, 3));
-        host
+        let node = self.forest.put(base, host, &[1; 20], kind, true);
+        (self.model.entry(Vec::new()).or_default()).insert(host.to_vec(), vec![1; 20]);
+        (self.hosts).insert(host.to_vec(), self.forest.host(node, 3));
     }
 
     /// Puts `value` under `key` in the Merk that the node under `host`
@@ -707,6 +712,352 @@ fn a_group_that_makes_a_long_layer_looks_at_a_record_a_few_times_for_each_halvin
         let made = bench.write_back(None);
         assert!(made.report().looked <= 1024, "{:?}", made.report());
         bench.holds(&made, "a node more");
+    }
+}
+
+/// What a write-back names: the commit it covers, the counter, the
+/// images with their places, the nodes that moved, the pages that are
+/// given up, the top pages, the root of the flat tree and the roots.
+/// Two write-backs over the same pages that name the same leave the
+/// same store.
+pub(super) fn pages_named(made: &Made) -> impl PartialEq + std::fmt::Debug {
+    let back = made.back();
+    let images: Vec<_> = (back.images())
+        .map(|((page, place), image)| (page, place, image[..].to_vec()))
+        .collect();
+    let moved: Vec<_> = (back.moved_nodes().iter())
+        .map(|moved| (moved.identity, moved.place))
+        .collect();
+    (
+        (back.covers(), back.counter()),
+        images,
+        moved,
+        back.given_up().to_vec(),
+        back.top_pages().to_vec(),
+        back.flat_root(),
+        made.roots().to_vec(),
+    )
+}
+
+#[test]
+fn a_pass_stands_still_before_a_page_that_one_group_filled_and_the_layout_is_the_one_with_no_pass()
+{
+    // One group brings thousands of nodes into one Merk, and a pass of
+    // the relayout would begin with it. Every record of them lies in
+    // one page, the one that the layout is about to cut, and so does
+    // the root that the pass begins with: the pass takes nothing out of
+    // that page and does not begin. So the layout is the one that is
+    // made with no pass beside it, page for page and look for look. The
+    // layout after it meets pages like any others: the pass begins and
+    // takes every record.
+    for hosted in [true, false] {
+        let count = 4_096u32;
+        let mut benches = [Bench::new(7, (1, 1)), Bench::new(7, (1, 1))];
+        for bench in &mut benches {
+            let host = hosted.then(|| {
+                let host = bench.host_base();
+                let made = bench.write_back(None);
+                bench.holds(&made, "the host");
+                host
+            });
+            for at in 0..count {
+                let key = layer_key(at, count, true);
+                match &host {
+                    Some(host) => bench.put_hosted(host, &key, &[7; 20]),
+                    None => bench.put_base(&key, &[7; 20], None),
+                }
+            }
+        }
+        let [with, without] = &mut benches;
+        let mut pass = Pass::new();
+        let alone = without.write_back(None);
+        let made = with.write_back(Some((&mut pass, 200)));
+        let report = made.report();
+        let what = format!("hosted: {hosted}, {report:?}");
+        assert_eq!(
+            (report.relay_stood, report.relaid, report.relay_moved),
+            (1, 0, 0),
+            "{what}"
+        );
+        assert_eq!(
+            (pass.begun(), pass.pages(), pass.held(), pass.waiting()),
+            (0, 0, 0, 0),
+            "{what}"
+        );
+        assert!(pages_named(&made) == pages_named(&alone), "{what}");
+        let mut counted = alone.report();
+        counted.relay_stood = 1;
+        assert_eq!(report, counted);
+        // By the count of the work: what the layout of a long layer
+        // looks at with no pass.
+        let halvings = u64::from(report.new.ilog2()) + 1;
+        assert!(report.looked <= 4 * u64::from(count) * halvings, "{what}");
+        with.holds(&made, "a long layer and a pass");
+        let made = with.write_back(Some((&mut pass, 100_000)));
+        let ways = with.holds(&made, "the pass after a long layer");
+        let report = made.report();
+        assert_eq!(
+            (report.relay_stood, report.relay_moved),
+            (0, ways.len() as u64),
+            "{report:?}"
+        );
+        assert_eq!((pass.begun(), pass.waiting()), (1, 0));
+        assert!(ways.iter().all(|way| pass.holds(way.page)));
+    }
+}
+
+#[test]
+fn a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after()
+{
+    // A root Merk of some pages with a host far from its root, written
+    // back. Then one group brings a long layer into the Merk that the
+    // host hosts: its records lie in the page of the host. A pass that
+    // begins with this layout takes records of the root Merk from the
+    // top, until the next that waits lies in that page: there it ends
+    // the page that it fills and makes no more.
+    let (base, count) = (600u32, 4_000u32);
+    let mut bench = Bench::new(7, (1, 1));
+    for at in 0..base {
+        bench.put_base(&layer_key(at, base, true), &[7; 20], None);
+    }
+    let host = bench.host_base();
+    let made = bench.write_back(None);
+    bench.holds(&made, "the root Merk");
+    for at in 0..count {
+        bench.put_hosted(&host, &layer_key(at, count, true), &[7; 20]);
+    }
+    let mut pass = Pass::new();
+    let made = bench.write_back(Some((&mut pass, 100)));
+    let report = made.report();
+    let mut summed = report;
+    assert_eq!(report.relay_stood, 1, "{report:?}");
+    assert!((1..100).contains(&report.relaid), "{report:?}");
+    // No record of the long layer went with the pass: what it took is
+    // of the root Merk.
+    assert!(
+        (1..=u64::from(base) + 1).contains(&report.relay_moved),
+        "{report:?}"
+    );
+    assert_eq!((pass.begun(), pass.pages()), (1, report.relaid));
+    assert!(pass.waiting() > 0);
+    let halvings = u64::from(report.new.ilog2()) + 1;
+    let all = u64::from(base + count) + 1;
+    assert!(report.looked <= 4 * all * halvings, "{report:?}");
+    let ways = bench.holds(&made, "a pass that stood still");
+    // The pages that the pass holds are there, each once, and no page
+    // waits twice.
+    let there = |pass: &Pass, ways: &[Way]| {
+        let held: BTreeSet<_> = (ways.iter())
+            .filter(|way| pass.holds(way.page))
+            .map(|way| way.page)
+            .collect();
+        assert_eq!(held.len(), pass.held());
+        let queued = pass.queued();
+        let once: BTreeSet<_> = queued.iter().copied().collect();
+        assert_eq!(once.len(), queued.len(), "{queued:?}");
+    };
+    there(&pass, &ways);
+    // Two groups more, each with a node beside the host that hosts a
+    // Merk with a long layer: the pass comes to the page of that node
+    // and stands still again, the same pass.
+    for beside in [&b"hosu"[..], b"hosv"] {
+        bench.host_base_at(beside);
+        for at in 0..count {
+            bench.put_hosted(beside, &layer_key(at, count, true), &[7; 20]);
+        }
+        let made = bench.write_back(Some((&mut pass, 100)));
+        let report = made.report();
+        summed.add(&report);
+        assert_eq!((report.relay_stood, pass.begun()), (1, 1), "{report:?}");
+        let ways = bench.holds(&made, "a pass that stood still again");
+        there(&pass, &ways);
+    }
+    assert_eq!(summed.relay_stood, 3);
+    // The layout after it holds no such page: the same pass goes on and
+    // makes the pages that it is given, and then comes to its end. The
+    // pass after it, which begins in the layout where that one ends,
+    // takes every record.
+    let made = bench.write_back(Some((&mut pass, 5)));
+    let report = made.report();
+    assert_eq!(
+        (report.relay_stood, report.relaid, pass.begun()),
+        (0, 5, 1),
+        "{report:?}"
+    );
+    let ways = bench.holds(&made, "the pass goes on");
+    there(&pass, &ways);
+    let made = bench.write_back(Some((&mut pass, 100_000)));
+    let ways = bench.holds(&made, "the pass at its end");
+    assert_eq!(made.report().relay_stood, 0);
+    assert_eq!((pass.begun(), pass.waiting()), (2, 0));
+    assert!(ways.iter().all(|way| pass.holds(way.page)));
+    assert_eq!(pass.held() as u64, bench.store.count_of(PageKind::Spine));
+}
+
+#[test]
+fn a_pass_that_stood_still_through_several_layouts_takes_every_record_after_them_as_one_that_never_stood(
+) {
+    // The root Merk's root hosts a Merk. Each of three groups brings a
+    // long layer into the page of that root: the first into the Merk it
+    // hosts, the others each with a node that the root names and the
+    // Merk which that node hosts. One forest is laid out with a pass,
+    // which stands still in all three layouts and holds nothing after
+    // any of them; its twin is laid out with no pass. Then a pass takes
+    // both: the same pages and the same pass.
+    let count = 2_500u32;
+    let hosts = [&b"m"[..], b"t", b"c"];
+    let mut benches = [Bench::new(7, (1, 1)), Bench::new(7, (1, 1))];
+    for bench in &mut benches {
+        bench.host_base_at(hosts[0]);
+        let made = bench.write_back(None);
+        bench.holds(&made, "the root");
+    }
+    let [with, without] = &mut benches;
+    let (mut pass, mut twin) = (Pass::new(), Pass::new());
+    for (round, host) in hosts.into_iter().enumerate() {
+        for bench in [&mut *with, &mut *without] {
+            if round > 0 {
+                bench.host_base_at(host);
+            }
+            for at in 0..count {
+                bench.put_hosted(host, &layer_key(at, count, true), &[7; 20]);
+            }
+        }
+        let alone = without.write_back(None);
+        let made = with.write_back(Some((&mut pass, 50)));
+        let report = made.report();
+        assert_eq!(
+            (report.relay_stood, report.relaid, report.relay_moved),
+            (1, 0, 0),
+            "round {round}: {report:?}"
+        );
+        assert!(pages_named(&made) == pages_named(&alone), "round {round}");
+        assert_eq!(pass, Pass::new(), "round {round}");
+        with.holds(&made, "a pass that stands still again");
+    }
+    let alone = without.write_back(Some((&mut twin, 100_000)));
+    let made = with.write_back(Some((&mut pass, 100_000)));
+    assert_eq!(made.report().relay_stood, 0);
+    assert!(pages_named(&made) == pages_named(&alone));
+    assert_eq!(made.report(), alone.report());
+    assert_eq!(pass, twin);
+    let ways = with.holds(&made, "the pass after them");
+    assert_eq!(made.report().relay_moved, ways.len() as u64);
+    assert!(ways.iter().all(|way| pass.holds(way.page)));
+    assert_eq!((pass.begun(), pass.waiting()), (1, 0));
+    assert_eq!(pass.held() as u64, with.store.count_of(PageKind::Spine));
+}
+
+#[test]
+fn a_pass_that_stands_still_makes_no_page_more_though_records_wait_under_the_page_before() {
+    // A root Merk of 600 nodes, one of them a host, that one whole pass
+    // relaid; the pass after it has made its first page. Then one group
+    // brings a long layer into the Merk of the host. The page of the
+    // host hangs from a record that the pass takes into the page it
+    // fills next, and with the child of that record the pass stands
+    // still: it ends that page and makes no other in this layout, though
+    // it was given a hundred and records wait under its first page. The
+    // twin, which gets no long layer, makes pages of them.
+    let (base, count) = (600u32, 2_500u32);
+    let host = layer_key(350, base, true);
+    let mut benches = [Bench::new(7, (1, 1)), Bench::new(7, (1, 1))];
+    let mut passes = [Pass::new(), Pass::new()];
+    for (bench, pass) in benches.iter_mut().zip(&mut passes) {
+        for at in 0..base {
+            let key = layer_key(at, base, true);
+            match key == host {
+                true => bench.host_base_at(&key),
+                false => bench.put_base(&key, &[7; 20], None),
+            }
+        }
+        bench.write_back(None);
+        bench.write_back(Some((&mut *pass, 100_000)));
+        let made = bench.write_back(Some((&mut *pass, 1)));
+        bench.holds(&made, "a pass, and the first page of the next");
+        assert_eq!((pass.begun(), pass.waiting()), (2, 1));
+    }
+    let [with, without] = &mut benches;
+    let [pass, twin] = &mut passes;
+    // The nodes of the root Merk by the pages of their records: the
+    // one page of the pass, and the nodes whose records lie in the
+    // page of the host, which the group fills.
+    let root_merk = with.forest.base();
+    let keys: Vec<Vec<u8>> = (0..base)
+        .map(|at| layer_key(at, base, true).to_vec())
+        .collect();
+    let page_of = |bench: &Bench, key: &[u8]| {
+        let node = bench.forest.find(root_merk, key).expect("a node");
+        bench.forest.place(node).expect("a place").page()
+    };
+    let below = |bench: &Bench, key: &[u8]| -> Vec<Vec<u8>> {
+        let node = bench.forest.find(root_merk, key).expect("a node");
+        (bench.forest.children(node).into_iter().flatten())
+            .map(|child| bench.forest.key(child).to_vec())
+            .collect()
+    };
+    let first = pass.queued();
+    assert_eq!(first.len(), 1);
+    let filled = page_of(with, &host);
+    let crowded: BTreeSet<Vec<u8>> = (keys.iter())
+        .filter(|key| page_of(with, key) == filled)
+        .cloned()
+        .collect();
+    for at in 0..count {
+        with.put_hosted(&host, &layer_key(at, count, true), &[7; 20]);
+    }
+    let alone = without.write_back(Some((&mut *twin, 100)));
+    let made = with.write_back(Some((&mut *pass, 100)));
+    let (free, report) = (alone.report(), made.report());
+    assert_eq!(free.relay_stood, 0);
+    assert!(free.relaid > 2, "{free:?}");
+    assert_eq!((report.relay_stood, report.relaid), (1, 1), "{report:?}");
+    // The first page and the page that it ended both wait, in that
+    // order.
+    let queued = pass.queued();
+    assert_eq!((pass.begun(), queued.len()), (2, 2));
+    assert_eq!(queued[0], first[0]);
+    with.holds(&made, "a pass that ended the page it filled");
+    // What this test rests on, said of the pages: a record of the
+    // page that was ended names one that lay in the page which the
+    // group filled, and that one is in no page of the pass. And a
+    // record of the first page still names one that waits and lay
+    // in another page: the pass had a record to take when it ended
+    // its page, and made no page for it.
+    let waits_under = |page, crowd: bool| {
+        (keys.iter())
+            .filter(|key| page_of(with, key) == page)
+            .flat_map(|key| below(with, key))
+            .any(|child| !pass.holds(page_of(with, &child)) && crowded.contains(&child) == crowd)
+    };
+    assert!(waits_under(queued[1], true));
+    assert!(waits_under(queued[0], false));
+}
+
+#[test]
+fn a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more(
+) {
+    // The page of the host holds its record and those of the nodes that
+    // come into the Merk it hosts in one group; the pass begins with
+    // the host, which is the root of the root Merk.
+    for over in [0u32, 1] {
+        let mut bench = Bench::new(7, (1, 1));
+        let host = bench.host_base();
+        let made = bench.write_back(None);
+        bench.holds(&made, "the host");
+        let count = 8 * Slot::PER_PAGE as u32 - 1 + over;
+        for at in 0..count {
+            bench.put_hosted(&host, &layer_key(at, count, true), &[7; 20]);
+        }
+        let mut pass = Pass::new();
+        let made = bench.write_back(Some((&mut pass, 3)));
+        let report = made.report();
+        let stood = u64::from(over);
+        assert_eq!(
+            (report.relay_stood, report.relaid, pass.begun()),
+            (stood, 3 * (1 - stood), 1 - stood),
+            "{count} nodes, {report:?}"
+        );
+        bench.holds(&made, "a page at the bound");
     }
 }
 

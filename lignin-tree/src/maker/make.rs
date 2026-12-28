@@ -621,6 +621,10 @@ pub struct MakeReport {
     /// The pages that lost records to the relayout and went whole into
     /// another such page.
     pub relay_joined: u64,
+    /// The layouts in which the relayout stood still: the record that
+    /// it would have taken next lay in a page that holds more records
+    /// than a pass takes one out of.
+    pub relay_stood: u64,
 }
 
 impl MakeReport {
@@ -663,6 +667,7 @@ impl MakeReport {
             relay_read,
             relay_parents,
             relay_joined,
+            relay_stood,
         } = *other;
         self.value_read += value_read;
         self.value_made += value_made;
@@ -700,6 +705,7 @@ impl MakeReport {
         self.relay_read += relay_read;
         self.relay_parents += relay_parents;
         self.relay_joined += relay_joined;
+        self.relay_stood += relay_stood;
     }
 }
 
