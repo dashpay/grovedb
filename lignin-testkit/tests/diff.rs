@@ -5939,3 +5939,41 @@ fn a_link_of_the_reference_that_cannot_be_followed_ends_the_case_by_name() {
         assert!(run.passed_refusals.is_empty(), "grove version {number}");
     }
 }
+
+/// A divergence at a step stands where LigninDB's store is left
+/// unsound: the close of a debug build checks the store and panics on
+/// what it finds, and the run still returns what it found at the step.
+///
+/// LigninDB loses a tree that was made again where a plain delete
+/// removed one (`losing`), the block that holds the loss is committed,
+/// and the next write into the tree ends the run by the root hash.
+#[test]
+fn a_divergence_at_a_step_stands_where_the_candidates_store_is_left_unsound() {
+    use lignin_testkit::{
+        diff::Case,
+        workload::{Op, Write},
+    };
+
+    let keys: &[&[u8]] = &[b"k"];
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let (mut ops, tree) = written_where_a_plain_delete_removed(false, keys);
+        let lost_at = ops.len();
+        ops.push(Op::Commit);
+        ops.push(Op::Write(Write::Insert {
+            path: tree.clone(),
+            key: b"n".to_vec(),
+            element: grovedb::Element::new_item(vec![7]),
+        }));
+        let case = Case::of(43, grove_version, ops);
+        let reference = Side::<Reference>::of("RocksDB");
+        let run = ran_between(&case, &reference, &losing(&tree, keys, lost_at));
+        let found = run.divergence.as_ref().expect("a divergence");
+        assert_eq!(found.step, lost_at + 1, "grove version {number}");
+        assert!(
+            found.parts.contains(&Part::RootHash),
+            "grove version {number}: {:?}",
+            found.parts
+        );
+    }
+}

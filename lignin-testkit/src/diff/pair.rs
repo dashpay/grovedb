@@ -1187,9 +1187,9 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         }
     }
     // The close of a debug build checks the candidate's store again, and
-    // panics on what the check above has found: the divergence stands.
-    let found_at_the_close = |divergence: &Divergence| divergence.parts == [Part::Check];
-    if run.divergence.as_ref().is_some_and(found_at_the_close) {
+    // panics on what it finds. A divergence stands: the one of the check
+    // above, and one of a step that left the store unsound.
+    if run.divergence.is_some() {
         let _ = catching(move || drop(candidate_db));
     }
     Ok(run)
