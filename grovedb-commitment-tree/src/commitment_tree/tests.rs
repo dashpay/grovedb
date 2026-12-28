@@ -892,15 +892,23 @@ mod storage_tests {
                     .value
                     .expect("open should succeed");
             let payload = vec![0; ciphertext_payload_size::<DashMemo>()];
-            let result = ct.append_raw_deferred_anchor(
-                test_leaf(0),
-                test_rho(0),
-                test_cv_net(0),
-                &payload,
-                grove_version,
-            );
-            result.value.expect("append should succeed");
-            assert!(result.cost.sinsemilla_hash_calls >= 32);
+            // The third note also merges the first two.
+            for (i, root_and_merges) in [(0, 32), (1, 32), (2, 33)] {
+                let result = ct.append_raw_deferred_anchor(
+                    test_leaf(i.into()),
+                    test_rho(i),
+                    test_cv_net(i),
+                    &payload,
+                    grove_version,
+                );
+                result.value.expect("append should succeed");
+                let expected = if cost::frontier_cost_model(grove_version).unwrap() {
+                    crate::MODEL_FRONTIER_APPEND_SINSEMILLA_HASHES
+                } else {
+                    root_and_merges
+                };
+                assert_eq!(result.cost.sinsemilla_hash_calls, expected);
+            }
         }
     }
 
