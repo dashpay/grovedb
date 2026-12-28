@@ -5,8 +5,10 @@
 //! Nothing here is durable. The store is the maker's own
 //! (`lignin_tree::maker::mem`), which takes a write-back as the page
 //! store does and checks it in the same way; an epoch of it is a copy
-//! of its table, so a hand-over costs by the size of the store. It is
-//! for tests and for measuring what the writer and the maker do.
+//! of its table, and a write-back is made in a copy that takes the
+//! store's place once it is carried out, so a hand-over costs by the
+//! size of the store. It is for tests and for measuring what the writer
+//! and the maker do.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,6 +18,7 @@ use lignin_tree::{
 };
 
 use super::{
+    fault::{planted, Fault},
     lower::Made,
     over::{Epoch, Hosts, Over, TreeTypes},
     Session, WriterError,
@@ -30,6 +33,10 @@ pub struct MemPages<M> {
     hosts: Mutex<Arc<Hosts>>,
     no_tree_type: Option<u8>,
     types: Option<Arc<dyn TreeTypes>>,
+    /// Whether the next write-back fails once its pages are written,
+    /// before the store takes it.
+    #[cfg(test)]
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl<M> std::fmt::Debug for MemPages<M> {
@@ -47,7 +54,16 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
             hosts: Mutex::default(),
             no_tree_type: None,
             types: None,
+            #[cfg(test)]
+            refused: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Has the next write-back fail once the maker has written its
+    /// pages, before the store takes it.
+    #[cfg(test)]
+    pub(super) fn refuse_the_next_write_back(&self) {
+        (self.refused).store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The store, told what the caller of its session knows of the tree
@@ -115,16 +131,34 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
     /// Makes the commits of `session` since its last hand-over into
     /// pages of this store ([`Session::hand_over`]), and says whether
     /// there was one to make. A hand-over that is refused changes
-    /// nothing: the store takes a write-back whole or not at all.
+    /// nothing of the store: the maker is given numbers and places as
+    /// it writes its pages, so the write-back is made in a copy of the
+    /// store, and the copy takes the store's place once the write-back
+    /// is carried out.
     pub fn hand_over(&self, session: &Session) -> Result<bool, WriterError> {
         session.hand_over(&mut |given: &Given<'_>| {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            let layout = lay_out(&*store, store.flat_root(), given);
-            let written = layout.and_then(|layout| layout.write(&mut *store));
-            let made = written.and_then(|written| written.name_top(&*store));
-            let made = made.map_err(|error| error.to_string())?;
-            let carried = store.carry_out(made.back());
-            carried.map_err(|error| error.to_string())?;
+            let in_place = planted(Fault::WriteBackIntoTheStore);
+            let mut next = MemStore::clone(&store);
+            {
+                let into: &mut MemStore = match in_place {
+                    true => &mut store,
+                    false => &mut next,
+                };
+                let layout = lay_out(&*into, into.flat_root(), given);
+                let written = layout.and_then(|layout| layout.write(&mut *into));
+                let made = written.and_then(|written| written.name_top(&*into));
+                let made = made.map_err(|error| error.to_string())?;
+                #[cfg(test)]
+                if (self.refused).swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err("the write-back is refused for a test".to_owned());
+                }
+                let carried = into.carry_out(made.back());
+                carried.map_err(|error| error.to_string())?;
+            }
+            if !in_place {
+                *store = next;
+            }
             Ok(self.of(&store, true))
         })
     }

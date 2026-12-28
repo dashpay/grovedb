@@ -1006,6 +1006,52 @@ fn a_clear_whose_commit_states_no_host_is_handed_over_with_the_way_to_the_host()
     assert!(fails_without_its_rule(Fault::WayNotBrought, scenario));
 }
 
+/// A hand-over that fails after the maker has written its pages leaves
+/// the store as it was, and the session with the commits to hand over:
+/// the next hand-over makes the pages that this one would have made,
+/// with the numbers and at the places it would have given them. The
+/// maker is given numbers and places while it writes, so the write-back
+/// is made in a copy of the store.
+#[test]
+fn a_hand_over_that_fails_in_its_write_back_leaves_the_store_as_it_was() {
+    let scenario = || {
+        let made = |refused: bool| {
+            let store = Store::with_a_hosted_merk();
+            let pages_before = store.pages.len();
+            let hash = [7; 32];
+            let node = put(b"e", &hash, ValuePut::Value(&hash), None);
+            let write = merk(
+                ELSEWHERE,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"e")),
+            );
+            store.commit(&[write], &[]).expect("a commit");
+            if refused {
+                store.pages.refuse_the_next_write_back();
+                let handed = store.pages.hand_over(&store.session);
+                assert!(
+                    matches!(handed, Err(WriterError::HandOver(_))),
+                    "{handed:?}"
+                );
+                assert_eq!(store.pages.len(), pages_before);
+                assert!(!store.in_pages(ELSEWHERE, b"e"));
+            }
+            store.hand_over();
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let found = Base::find(&**pages, ELSEWHERE, b"e").expect("a read of the pages");
+            let (_, record) = found.expect("the node that the commit made");
+            (record.cell, store.pages.len())
+        };
+        assert_eq!(made(true), made(false));
+    };
+    assert!(fails_without_its_rule(
+        Fault::WriteBackIntoTheStore,
+        scenario
+    ));
+}
+
 /// The way to a host that no commit states starts at the root of its
 /// Merk as the view has it. A group names a root by its identity alone,
 /// and a commit of the same group may have made that root: a node `z`

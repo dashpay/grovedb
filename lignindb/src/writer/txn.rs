@@ -6512,6 +6512,14 @@ impl<'s> Txn<'s> {
         // such a node as a flat record, and what a Merk holds so is
         // found by its keys: over pages the Merk is marked with this
         // batch.
+        //
+        // The mark is set by this change set alone, so it is set more
+        // often than a record is left: a node that a later batch of the
+        // transaction links, or that a change set of another handle in
+        // the same batch links, marks its Merk too. A mark that no
+        // record needs costs the looks of a marked Merk, and loses
+        // nothing: the hand-over states as flat records only the nodes
+        // that the root does not reach when it runs.
         if told.tight && state.view.under.pages().is_some() && !planted(Fault::MadeUnlinkedUnmarked)
         {
             let linked = |key: &[u8]| {
