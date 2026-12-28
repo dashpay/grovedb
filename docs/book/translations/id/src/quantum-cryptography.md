@@ -460,102 +460,70 @@ sebelum mencobanya. Itulah gunanya tag.
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-Pengirim menggunakan setiap `n` sekali lalu beralih ke berikutnya. Kedua pihak
-bekerja dengan satu ukuran jendela `W`, sebuah konstanta protokol:
+`rho` bersifat publik. Ia adalah nullifier dari note yang dibelanjakan oleh
+action yang sama (`Rho::from_nf_old` di Orchard), dan setiap catatan tersimpan
+membawanya dalam bentuk terbuka: `cmx || rho || cv_net || payload`. Ia bukan
+bagian dari plaintext note, sehingga pengirim mengetahuinya saat membangun
+action, dan penerima membacanya sebelum mendekripsi apa pun. Sebuah `rho` tidak
+berulang, karena Dash Platform mencatat nullifier setiap action, termasuk dummy
+spend dari bundle yang hanya berisi output, sejak versi protokol 14, dan
+nullifier yang sudah tercatat tidak dapat diungkapkan lagi.
 
-- Pengirim tidak pernah menggunakan `n` yang berjarak `W` atau lebih melewati
-  `n` tertinggi dari note tersimpan miliknya sendiri. Sebuah note tersimpan
-  adalah milik pengirim ketika `out_ciphertext`-nya terbuka dengan outgoing
-  viewing key pengirim; tag yang cocok tidak cukup, karena siapa pun dapat
-  menyalin tag.
-- Penerima menyimpan, untuk setiap kunci pihak lawan transaksi, tag hingga `W`
-  melewati `n` tertinggi yang berhasil didekripsi, dalam sebuah tabel lookup.
-
-Penerima mendekripsi setiap note yang dihitung pengirim, dan mungkin lebih,
-karena orang lain yang memegang alamat tersebut juga dapat membayar ke alamat
-itu dan pengirim tidak menghitung note tersebut. Karena itu `n` tertinggi yang
-telah didekripsi penerima tidak pernah di bawah milik pengirim, sehingga setiap
-tag yang dapat digunakan pengirim yang jujur ada di tabel penerima, asalkan
-penerima membaca note tersimpan secara berurutan (lihat aturan di bawah).
+Pengirim tidak menyimpan penghitung. Ia menghitung tag dari alamat yang
+dibayarnya dan note yang dibuatnya, dan tidak dari hal lain apa pun. Penerima
+menghitung, untuk setiap note tersimpan, satu hash per kunci pihak lawan
+transaksi lalu membandingkannya:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
+
+Setiap note diperiksa secara tersendiri, sehingga dompet tidak menyimpan tabel
+tag yang diharapkan dan dapat membaca note tersimpan dalam urutan apa pun.
 
 Aturan yang menjadi sandaran desain ini:
 
 - **Setiap note membawa tag.** Note tanpa tag akan menonjol. Pembayaran ke
   alamat yang dipublikasikan, kembalian, dan note dummy membawa byte acak.
-- **Pengirim menggunakan sebuah tag sekali.** Dua note dengan tag yang sama
-  tampak berhubungan. Ini adalah kewajiban pengirim yang tidak ditegakkan oleh
-  apa pun, dan penghitung tidak selalu dapat memenuhinya; kasusnya tercantum di
-  bawah.
-- **Kecocokan yang tidak berhasil didekripsi tidak mengubah apa pun.** Siapa
-  pun dapat menyalin tag yang pernah dilihatnya ke note miliknya sendiri,
-  sehingga hanya note yang berhasil didekripsi yang menggeser jendela. Tabel
-  menyimpan tag yang sudah digunakan, sehingga note yang mengulang salah satunya
-  tetap ditemukan.
-- **Note di luar jendela terlewat.** Itulah mengapa batas pengirim dan tabel
-  penerima menggunakan `W` yang sama.
-- **Penerima membaca note tersimpan sesuai urutan penyimpanannya.** Batas
-  pengirim hanya menghitung note yang sudah tersimpan, sehingga note yang
-  memungkinkan `n` yang lebih tinggi selalu tersimpan sebelum note yang
-  menggunakannya. Dompet yang memindai dengan urutan lain, misalnya yang
-  terbaru lebih dulu, harus mencoba lagi note yang belum dapat dibukanya setiap
-  kali sebuah jendela bergeser.
-- **Dompet mencocokkan tag secara lokal.** Dompet yang meminta server untuk
-  note dengan tag tertentu memberi tahu server itu note mana yang miliknya.
+- **Tag tidak dapat berulang.** Dua note tidak pernah berbagi `rho`, sehingga
+  dua note untuk satu kunci pihak lawan transaksi tidak pernah berbagi tag. Ini
+  tidak menuntut apa pun dari pengirim: pengirim yang dipulihkan dari seed-nya,
+  atau yang membayar dari dua perangkat, menghitung tag-nya seperti sebelumnya
+  dan tidak dapat memilih satu tag dua kali.
+- **Tag yang disalin tidak cocok dengan apa pun.** Penerima membandingkan tag
+  sebuah note dengan hash dari `rho` milik note itu sendiri. Tag yang disalin ke
+  note lain berada di sebelah `rho` yang berbeda, karena sebuah `rho` adalah
+  nullifier yang tercatat dan tidak dapat digunakan lagi, sehingga tag itu tidak
+  cocok. Hanya orang yang memegang alamat tersebut yang dapat membuat note yang
+  tag-nya cocok.
+- **Dompet mencocokkan tag secara lokal.** Server yang diberi sebuah `k_tag`
+  dapat mengenali setiap note yang dikirim ke alamat itu, sehingga dompet yang
+  menyerahkan pencocokan kepada server memberi tahu server itu note mana yang
+  miliknya.
 - **Alamat pihak lawan transaksi diberikan ke satu pihak.** Siapa pun yang
-  memegangnya dapat menghitung tag-nya dan dengan demikian mengenali setiap
-  pembayaran yang dilakukan ke alamat itu.
+  memegangnya dapat menghitung `k_tag`-nya dan, karena setiap `rho` bersifat
+  publik, mengenali setiap pembayaran yang dilakukan ke alamat itu.
 - **Alamat pihak lawan transaksi dikirim melalui saluran pasca-kuantum.** Siapa
   pun yang membacanya dalam perjalanan juga mengetahui tag-nya.
 - **Tag dan `ct_pq` dicakup oleh signature hash bundle**, seperti ciphertext
-  saat ini, sehingga keduanya tidak dapat diubah dalam perjalanan.
-
-Pengirim yang dipulihkan dari seed-nya tidak memiliki catatan `n` yang telah
-digunakannya. Ia menghitung `tag_0, tag_1, ...` untuk alamat tersebut dan
-mencari masing-masing di antara note tersimpan, hanya menghitung note yang
-merupakan miliknya sendiri. Pencarian berakhir setelah `W` penghitung
-berturut-turut tanpa note seperti itu: batas pengirim berarti tidak ada celah antara dua
-note tersimpannya yang bisa sepanjang itu. Pengirim lalu melanjutkan dengan
-margin tetap melewati `n` tertinggi yang ditemukannya. Margin ini diperlukan
-karena transaksi yang dikirim sebelum pemulihan mungkin masih tertunda, dan
-tag-nya belum terlihat. Margin paling besar `W - 2`, yang menjaga pengirim tetap
-di dalam batasnya.
-
-Penghitung tidak dapat mencegah setiap pengulangan. `n` yang sama dipilih dua
-kali ketika:
-
-- dua perangkat milik satu pengirim membayar pihak lawan transaksi yang sama
-  saat pembayaran dari salah satunya masih tertunda, atau belum terlihat oleh
-  yang lain;
-- pengirim yang dipulihkan memiliki lebih banyak transaksi tertunda daripada
-  yang diizinkan margin;
-- pengirim dipulihkan untuk kedua kalinya, atau di perangkat kedua, saat
-  pembayaran yang dilakukan sejak pemulihan pertama masih tertunda. Pencarian
-  menemukan `n` tertinggi yang sama dan margin tetap menghasilkan pilihan yang
-  sama, sehingga satu pembayaran tertunda sudah cukup.
-
-Tag yang berulang tidak menghilangkan pembayaran: penerima menemukan kedua note.
-Bagi pengamat, hal itu mengisyaratkan bahwa kedua note berhubungan, pengirim
-yang sama dan pihak lawan transaksi yang sama, tanpa menunjukkan siapa mereka.
-Itu bukan bukti, karena siapa pun dapat menyalin tag yang pernah dilihatnya ke
-note miliknya sendiri. Tag yang terikat pada note, yang dijelaskan di bagian
-alternatif, tidak dapat berulang.
+  saat ini, sehingga keduanya tidak dapat diubah dalam perjalanan. `rho` juga
+  tidak dapat diubah: ia adalah nullifier action tersebut, sebuah input publik
+  dari bukti.
 
 Tag adalah field 16 byte dari catatan tersimpan yang ditunjukkan di Dampak
 Ukuran.
@@ -564,7 +532,7 @@ Ukuran.
 
 | Siapa | Apa yang diketahuinya |
 |-----|----------------|
-| Pengamat chain | Tidak ada dari satu note: tag tampak acak, dan ciphertext tidak mengidentifikasi kuncinya (bergantung pada bukti anonimitas di atas). Dua note dengan tag yang sama mengisyaratkan bahwa keduanya berhubungan |
+| Pengamat chain | Tidak ada dari satu note: tag tampak acak, dan ciphertext tidak mengidentifikasi kuncinya (bergantung pada bukti anonimitas di atas). Tidak ada dua note yang berbagi tag, sehingga tag tidak menghubungkan note mana pun satu sama lain |
 | Pihak lawan transaksi | Note mana yang dikirim ke alamat yang diberikan kepadanya: pembayarannya sendiri |
 | Orang lain yang memperoleh alamat pihak lawan transaksi | Note mana yang dikirim ke alamat itu, dan kapan. Bukan isinya |
 | Dua pihak lawan transaksi yang membandingkan alamat mereka | Tidak ada, secara klasik. Penyerang kuantum menghubungkannya melalui `ivk`, seperti saat ini |
@@ -580,15 +548,20 @@ setiap desain. Angka ini adalah aritmetika atas perkiraan, bukan pengukuran.
 |--------|---------------------|---------------|
 | Saat ini | 1 ECDH | ~10 dtk |
 | Satu kunci per akun | 1 ECDH + 1 Decaps | ~14 dtk |
-| Kunci per pihak lawan transaksi dengan tag | 1 lookup + 1 ECDH + 1 Decaps | ~14 dtk |
+| Kunci per pihak lawan transaksi, tag terikat pada `rho` (diusulkan) | 1 BLAKE2b per pihak lawan transaksi + 1 ECDH + 1 Decaps | ~17 dtk pada 50 pihak, ~64 dtk pada 1.000 |
+| Kunci per pihak lawan transaksi, tag dari penghitung (alternatif) | 1 lookup + 1 ECDH + 1 Decaps | ~14 dtk |
 | Kunci per pihak lawan transaksi tanpa tag, 50 pihak | 1 ECDH + 50 Decaps | ~3,5 mnt |
 | Akun per pihak lawan transaksi tanpa tag, 50 pihak | 50 ECDH + 50 Decaps | ~12 mnt |
 
-Dengan tag, jumlah pihak lawan transaksi tidak memengaruhi biaya. Baris itu
-menghitung satu dekapsulasi per note. Note yang menyalin tag yang diketahui
-tanpa berhasil didekripsi menambah satu lagi, sekitar 40 us, karena dompet
-kemudian juga mencoba kunci akun; ECDH tidak diulang. Siapa pun yang melakukan
-ini membayar untuk sebuah note setiap kali.
+Tag yang terikat pada `rho` memerlukan satu BLAKE2b per kunci pihak lawan
+transaksi untuk setiap note tersimpan, dengan ~0,5 us per BLAKE2b yang
+diasumsikan bagian berikutnya: ~25 us per note untuk 50 pihak lawan transaksi
+dan ~500 us untuk 1.000, dibandingkan ~141 us untuk trial decryption.
+Baris-baris dengan tag menghitung satu dekapsulasi per note. Note yang tag-nya
+cocok tetapi tidak berhasil didekripsi menambah satu lagi, sekitar 40 us, karena
+dompet kemudian juga mencoba kunci akun; ECDH tidak diulang. Hanya orang yang
+memegang alamat tersebut yang dapat membuat note seperti itu, dan ia membayar
+untuk sebuah note setiap kali.
 
 #### Alternatif yang dipertimbangkan
 
@@ -601,21 +574,23 @@ ini membayar untuk sebuah note setiap kali.
   kuantum. Ini melipatgandakan materi kunci, memerlukan tag atau satu trial
   decryption per akun, dan pembayaran yang memakai note yang diterima dari dua
   pihak lawan transaksi memerlukan dua spending key dalam satu bundle.
-- **Tag yang terikat pada note, bukan pada penghitung.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, dengan `rho`
-  milik note itu sendiri, yang disimpan di sebelahnya. Sebuah `rho` adalah
-  nullifier yang diungkapkan oleh action note tersebut, sehingga tidak berulang
-  selama pool mencatat nullifier setiap action, termasuk dummy spend dari
-  bundle yang hanya berisi output (Dash Platform melakukannya sejak versi
-  protokol 14). Pengirim kemudian tidak menyimpan penghitung, sebuah tag tidak
-  dapat muncul dua kali, dan tag yang disalin ke note lain tidak cocok dengan
-  apa pun. Harganya adalah penerima tidak lagi dapat mencari tag di tabel:
-  untuk setiap note tersimpan ia menghitung satu hash per kunci pihak lawan
-  transaksi. Dengan ~0,5 us per BLAKE2b yang diasumsikan bagian berikutnya, itu
-  ~25 us per note untuk 50 pihak lawan transaksi dan ~500 us untuk 1.000,
-  dibandingkan ~141 us untuk trial decryption. Penghitung membuat pemindaian
-  tidak bergantung pada jumlah pihak lawan transaksi; tag yang terikat pada
-  note membuat pengirim tanpa state dan mencegah pengulangan.
+- **Tag dari penghitung pengirim, bukan terikat pada note.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` untuk
+  `n = 0, 1, 2, ...`, setiap `n` digunakan sekali. Penerima menyimpan tag-tag
+  berikutnya dari setiap kunci pihak lawan transaksi dalam tabel lookup,
+  sehingga pemindaian memerlukan satu lookup per note berapa pun jumlah pihak
+  lawan transaksi. Harganya adalah state di sisi pengirim, dan pengulangan.
+  Pengirim harus mengingat `n`-nya; pengirim dan penerima harus menyepakati
+  seberapa jauh ke depan penerima melihat; pengirim yang dipulihkan dari
+  seed-nya harus mencari note miliknya sendiri di antara note tersimpan untuk
+  menemukan di mana ia berhenti; dan penerima harus membaca note sesuai urutan
+  penyimpanannya. Bahkan dengan semua itu, penghitung tidak dapat mencegah
+  setiap pengulangan: dua perangkat milik satu pengirim, atau pengirim yang
+  dipulihkan dengan pembayaran yang masih tertunda, dapat memilih `n` yang sama,
+  dan dua note dengan tag yang sama tampak berhubungan. Tag yang disalin ke note
+  lain juga cocok dengan tabel. Tag yang terikat pada `rho` membuat pengirim
+  tanpa state dan mencegah pengulangan, dengan harga satu hash per kunci pihak
+  lawan transaksi untuk setiap note tersimpan.
 - **Beberapa kunci enkapsulasi untuk satu kunci dekapsulasi.** Ini akan menjadi
   diversifikasi yang sebenarnya. ML-KEM sebagaimana distandarisasi tidak
   menawarkannya, dan kami tidak menemukan konstruksi yang dipublikasikan,
@@ -639,10 +614,7 @@ dipublikasikan.
 #### Pertanyaan terbuka
 
 - Anonimitas ciphertext ML-KEM di bawah FIPS 203, seperti disebutkan di atas.
-- Apakah tag mengikuti penghitung atau terikat pada note. Dengan penghitung:
-  bagaimana pengirim dengan beberapa perangkat menghindari menggunakan satu `n`
-  dua kali.
-- Ukuran tag, ukuran jendela `W`, dan margin setelah pemulihan.
+- Ukuran tag.
 - Apa yang diberikan kepada perangkat watch-only: `kem_root` dan context-nya,
   atau hanya seed dari beberapa kunci.
 - Domain separator.

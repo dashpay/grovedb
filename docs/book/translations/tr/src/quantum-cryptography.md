@@ -316,51 +316,40 @@ Bağımsız anahtarların bir bedeli vardır: hiçbir tek kapsülden çıkarma a
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-Gönderen her `n`'yi bir kez kullanır ve ilerler. Her iki taraf da protokolün bir sabiti olan tek bir pencere boyutu `W` ile çalışır:
+`rho` herkese açıktır. Aynı eylemin harcadığı notun nullifier'ıdır (Orchard'da `Rho::from_nf_old`) ve depolanan her kayıt onu açık metin olarak taşır: `cmx || rho || cv_net || payload`. Not düz metninin bir parçası değildir; bu yüzden gönderen eylemi oluştururken onu bilir ve alıcı herhangi bir şeyin şifresini çözmeden önce onu okur. Bir `rho` tekrarlanmaz, çünkü Dash Platform protokol sürümü 14'ten itibaren, yalnızca çıktı içeren paketlerin kukla harcamaları dahil her eylemin nullifier'ını kaydeder ve kaydedilmiş bir nullifier yeniden açığa çıkarılamaz.
 
-- Gönderen, depolanmış kendi notlarının en yüksek `n`'sinin `W` veya daha fazla ilerisindeki bir `n`'yi asla kullanmaz. Depolanmış bir not, `out_ciphertext`'i göndericinin giden görüntüleme anahtarı altında açıldığında göndericinindir; eşleşen bir etiket yeterli değildir, çünkü herkes bir etiketi kopyalayabilir.
-- Alıcı, her karşı taraf anahtarı için, şifresi çözülen en yüksek `n`'nin `W` ilerisine kadar olan etiketleri bir arama tablosunda tutar.
-
-Alıcı, göndericinin saydığı her notun şifresini çözer, belki daha fazlasını da, çünkü adrese sahip başka biri de ona ödeme yapabilir ve gönderen bunları saymaz. Bu yüzden alıcının şifresini çözdüğü en yüksek `n` asla göndericininkinin altında değildir; dolayısıyla dürüst bir göndericinin kullanabileceği her etiket alıcının tablosundadır, yeter ki alıcı depolanmış notları sırayla okusun (aşağıdaki kurallara bakın).
+Gönderen sayaç tutmaz. Etiketi ödeme yaptığı adresten ve oluşturduğu nottan hesaplar, başka hiçbir şeyden değil. Alıcı, depolanan her not için karşı taraf anahtarı başına bir hash hesaplar ve karşılaştırır:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
 
+Her not kendi başına kontrol edilir; bu yüzden cüzdan beklenen etiketlerden oluşan bir tablo tutmaz ve depolanmış notları herhangi bir sırayla okuyabilir.
+
 Tasarımın dayandığı kurallar:
 
 - **Her not bir etiket taşır.** Etiketsiz bir not göze çarpardı. Yayımlanmış bir adrese yapılan ödeme, para üstü ve kukla notlar rastgele baytlar taşır.
-- **Gönderen bir etiketi bir kez kullanır.** Aynı etikete sahip iki not ilişkili görünür. Bu, göndericiye düşen ve hiçbir şeyin zorlamadığı bir yükümlülüktür ve bir sayaç bunu her zaman sağlayamaz; durumlar aşağıda listelenmiştir.
-- **Şifresi çözülmeyen bir eşleşme hiçbir şeyi değiştirmez.** Herkes gördüğü bir etiketi kendi notuna kopyalayabilir, bu yüzden pencereyi yalnızca şifresi çözülen bir not ilerletir. Tablo kullanılmış etiketleri tutar, bu yüzden birini tekrarlayan bir not yine de bulunur.
-- **Pencerenin ötesindeki bir not kaçırılır.** Göndericinin sınırı ile alıcının tablosunun aynı `W`'yi kullanmasının nedeni budur.
-- **Alıcı depolanmış notları depolandıkları sırayla okur.** Göndericinin sınırı yalnızca zaten depolanmış notları sayar, bu yüzden daha yüksek bir `n`'ye izin veren not, onu kullanan nottan her zaman önce depolanır. Başka bir sırayla, örneğin en yeni nottan başlayarak tarayan bir cüzdan, açamadığı notları bir pencere her ilerlediğinde yeniden denemelidir.
-- **Cüzdanlar etiketleri yerel olarak eşleştirir.** Belirli etiketlere sahip notları bir sunucudan isteyen bir cüzdan, o sunucuya hangi notların kendisine ait olduğunu söyler.
-- **Bir karşı taraf adresi tek bir karşı tarafa gider.** Ona sahip olan herkes etiketlerini hesaplayabilir ve böylece ona yapılan her ödemeyi tanıyabilir.
+- **Bir etiket tekrarlanamaz.** İki not asla aynı `rho`'yu paylaşmaz, bu yüzden tek bir karşı taraf anahtarı için iki not asla aynı etiketi paylaşmaz. Bu, göndericiden hiçbir şey istemez: tohumundan geri yüklenen ya da iki cihazdan ödeme yapan bir gönderen etiketlerini önceden olduğu gibi hesaplar ve bir etiketi iki kez seçemez.
+- **Kopyalanan bir etiket hiçbir şeyle eşleşmez.** Alıcı bir notun etiketini o notun kendi `rho`'sunun bir hash'iyle karşılaştırır. Başka bir nota kopyalanan bir etiket farklı bir `rho`'nun yanında durur, çünkü bir `rho` kaydedilmiş bir nullifier'dır ve yeniden kullanılamaz; bu yüzden eşleşmez. Etiketi eşleşen bir notu yalnızca adrese sahip olan biri oluşturabilir.
+- **Cüzdanlar etiketleri yerel olarak eşleştirir.** Kendisine bir `k_tag` verilen bir sunucu o adrese gönderilen her notu tanıyabilir; bu yüzden eşleştirmeyi bir sunucuya bırakan bir cüzdan, o sunucuya hangi notların kendisine ait olduğunu söyler.
+- **Bir karşı taraf adresi tek bir karşı tarafa gider.** Ona sahip olan herkes `k_tag`'ini hesaplayabilir ve her `rho` herkese açık olduğundan ona yapılan her ödemeyi tanıyabilir.
 - **Bir karşı taraf adresi kuantum sonrası bir kanal üzerinden iletilir.** Onu iletim sırasında okuyan biri etiketlerini de öğrenir.
-- **Etiket ve `ct_pq`, paketin imza hash'i kapsamındadır**, bugün şifre metinlerinin olduğu gibi; bu yüzden hiçbiri iletim sırasında değiştirilemez.
-
-Tohumundan geri yüklenen bir göndericinin kullandığı `n` değerlerine dair kaydı yoktur. Adres için `tag_0, tag_1, ...` değerlerini hesaplar ve her birini depolanan notlar arasında arar, bir notu yalnızca kendisine ait olduğunda sayar. Arama, art arda `W` sayaç boyunca hiçbiri bulunmadığında sona erer: göndericinin sınırı, depolanmış iki notu arasındaki hiçbir boşluğun bu kadar uzun olamayacağı anlamına gelir. Gönderen daha sonra bulduğu en yüksek `n`'nin sabit bir pay ötesinden devam eder. Pay gereklidir, çünkü geri yüklemeden önce gönderilen bir işlem hâlâ beklemede olabilir ve etiketi henüz görünür değildir. Pay en fazla `W - 2`'dir; bu da göndericiyi sınırı içinde tutar.
-
-Bir sayaç her tekrarı önleyemez. Aynı `n` şu durumlarda iki kez seçilir:
-
-- bir göndericinin iki cihazı, birinin ödemesi hâlâ beklemedeyken veya diğeri tarafından henüz görülmemişken aynı karşı tarafa ödeme yaptığında;
-- geri yüklenen bir göndericinin payın izin verdiğinden daha fazla bekleyen işlemi olduğunda;
-- bir gönderen ikinci kez veya ikinci bir cihazda, ilk geri yüklemeden bu yana yapılmış bir ödeme hâlâ beklemedeyken geri yüklendiğinde. Arama aynı en yüksek `n`'yi bulur ve sabit pay aynı seçime götürür, bu yüzden tek bir bekleyen ödeme yeterlidir.
-
-Tekrarlanan bir etiket bir ödemeyi kaybettirmez: alıcı her iki notu da bulur. Bir gözlemciye, kim olduklarını göstermeden, iki notun ilişkili olduğunu, yani aynı gönderen ve aynı karşı taraf olduğunu düşündürür. Bu kanıt değildir, çünkü herkes gördüğü bir etiketi kendi notuna kopyalayabilir. Alternatifler altında anlatılan nota bağlı bir etiket tekrarlanamaz.
+- **Etiket ve `ct_pq`, paketin imza hash'i kapsamındadır**, bugün şifre metinlerinin olduğu gibi; bu yüzden hiçbiri iletim sırasında değiştirilemez. `rho` da değiştirilemez: eylemin nullifier'ıdır, yani ispatın herkese açık bir girdisidir.
 
 Etiket, Boyut Etkisi altında gösterilen depolanmış kaydın 16 baytlık alanıdır.
 
@@ -368,7 +357,7 @@ Etiket, Boyut Etkisi altında gösterilen depolanmış kaydın 16 baytlık alan�
 
 | Kim | Ne öğrenir |
 |-----|----------------|
-| Zincir gözlemcisi | Tek bir nottan hiçbir şey: bir etiket rastgele görünür ve şifre metni anahtarını belli etmez (yukarıdaki anonimlik kanıtına bağlı olarak). Aynı etikete sahip iki not ilişkili olduklarını düşündürür |
+| Zincir gözlemcisi | Tek bir nottan hiçbir şey: bir etiket rastgele görünür ve şifre metni anahtarını belli etmez (yukarıdaki anonimlik kanıtına bağlı olarak). Hiçbir iki not aynı etiketi paylaşmaz, bu yüzden etiketler hiçbir notu birbiriyle ilişkilendirmez |
 | Bir karşı taraf | Kendisine verilen adrese hangi notların gönderildiği: kendi ödemeleri |
 | Bir karşı taraf adresini ele geçiren başka biri | O adrese hangi notların gönderildiği ve ne zaman. İçerikleri değil |
 | Adreslerini karşılaştıran iki karşı taraf | Klasik olarak hiçbir şey. Bir kuantum saldırgan onları bugün olduğu gibi `ivk` üzerinden bağlar |
@@ -383,19 +372,19 @@ Bu rakamlar, sonraki bölümün adım başına tahminlerini her tasarıma uygula
 |--------|---------------------|---------------|
 | Bugün | 1 ECDH | ~10 s |
 | Hesap başına tek anahtar | 1 ECDH + 1 Decaps | ~14 s |
-| Etiketlerle karşı taraf başına anahtar | 1 arama + 1 ECDH + 1 Decaps | ~14 s |
+| Karşı taraf başına anahtar, `rho`'ya bağlı etiket (önerilen) | Karşı taraf başına 1 BLAKE2b + 1 ECDH + 1 Decaps | 50 karşı taraf ile ~17 s, 1,000 ile ~64 s |
+| Karşı taraf başına anahtar, sayaçtan türetilen etiket (alternatif) | 1 arama + 1 ECDH + 1 Decaps | ~14 s |
 | Etiketsiz karşı taraf başına anahtar, 50 karşı taraf | 1 ECDH + 50 Decaps | ~3.5 min |
 | Etiketsiz karşı taraf başına hesap, 50 karşı taraf | 50 ECDH + 50 Decaps | ~12 min |
 
-Etiketlerle karşı taraf sayısı maliyete girmez. Satır not başına bir kapsülden çıkarma sayar. Bilinen bir etiketi kopyalayan ve şifresi çözülmeyen bir not bir tane daha, yaklaşık 40 us, maliyet getirir, çünkü cüzdan bu durumda hesabın anahtarını da dener; ECDH tekrarlanmaz. Bunu yapan her seferinde bir not için ödeme yapar.
+`rho`'ya bağlı etiket, depolanan her not için karşı taraf anahtarı başına bir BLAKE2b maliyeti getirir; sonraki bölümün varsaydığı BLAKE2b başına ~0.5 us ile bu, 50 karşı taraf için not başına ~25 us ve 1,000 için ~500 us eder; deneme şifre çözme için ise ~141 us. Etiketli satırlar not başına bir kapsülden çıkarma sayar. Etiketi eşleşen ama şifresi çözülmeyen bir not bir tane daha, yaklaşık 40 us, maliyet getirir, çünkü cüzdan bu durumda hesabın anahtarını da dener; ECDH tekrarlanmaz. Böyle bir notu yalnızca adrese sahip olan biri oluşturabilir ve bunu yapan her seferinde bir not için ödeme yapar.
 
 #### Değerlendirilen alternatifler
 
 - **Hesap başına tek anahtar.** En basit tasarım ve bu bölümün ilk önerdiği. İki adrese sahip olanlar onları bağlayabilir. Bu, bir hesabın her adresinin zaten tek bir sahibe ait olduğunun bilindiği durumlarda kabul edilebilir.
 - **Karşı taraf başına bir hesap.** Hiçbir şey paylaşılmaz, `ivk` bile, bu yüzden adresler bir kuantum saldırgana karşı da bağlanamaz kalır. Anahtar malzemesini katlar, etiketler veya hesap başına bir deneme şifre çözme gerektirir ve iki karşı taraftan alınan notları kullanan bir ödeme tek bir pakette iki harcama anahtarı gerektirir.
-- **Sayaca değil nota bağlı bir etiket.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`; burada notun yanında depolanan, notun kendi `rho`'su kullanılır. Bir `rho`, notun eyleminin açığa çıkardığı nullifier'dır, bu yüzden havuz, yalnızca çıktı içeren paketlerin kukla harcamaları dahil her eylemin nullifier'ını kaydettiği sürece tekrarlanmaz (Dash Platform bunu protokol sürümü 14'ten itibaren yapar). Gönderen bu durumda sayaç tutmaz, bir etiket iki kez oluşamaz ve başka bir nota kopyalanan bir etiket hiçbir şeyle eşleşmez. Bedeli, alıcının artık bir etiketi tabloda arayamamasıdır:
-  depolanan her not için karşı taraf anahtarı başına bir hash hesaplar. Sonraki bölümün varsaydığı BLAKE2b başına ~0.5 us ile bu, 50 karşı taraf için not başına ~25 us ve 1,000 için ~500 us eder; deneme şifre çözme için ise ~141 us. Sayaç, taramayı karşı taraf sayısından bağımsız tutar; nota bağlı etiket göndericiyi durumsuz tutar ve tekrarları önler.
+- **Nota bağlı olmayan, gönderen sayacından türetilen bir etiket.**
+  `n = 0, 1, 2, ...` için `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]`; her `n` bir kez kullanılır. Alıcı her karşı taraf anahtarının sonraki etiketlerini bir arama tablosunda tutar, bu yüzden tarama, karşı taraf sayısı ne olursa olsun not başına bir arama maliyeti getirir. Bedeli, gönderen tarafında durum ve tekrarlardır. Gönderen `n`'sini hatırlamak zorundadır; gönderen ve alıcı, alıcının ne kadar ileriye baktığı konusunda anlaşmak zorundadır; tohumundan geri yüklenen bir gönderen, nerede kaldığını bulmak için depolanan notlar arasında kendi notlarını aramak zorundadır; ve alıcı notları depolandıkları sırayla okumak zorundadır. O zaman bile bir sayaç her tekrarı önleyemez: bir göndericinin iki cihazı ya da ödemeleri hâlâ beklemede olan geri yüklenmiş bir gönderen aynı `n`'yi seçebilir ve aynı etikete sahip iki not ilişkili görünür. Başka bir nota kopyalanan bir etiket de tabloyla eşleşir. `rho`'ya bağlı etiket, depolanan her not için karşı taraf anahtarı başına bir hash bedeliyle göndericiyi durumsuz tutar ve tekrarları önler.
 - **Tek bir kapsülden çıkarma anahtarı için birden fazla kapsülleme anahtarı.** Bu gerçek çeşitlendirme olurdu. Standartlaştırıldığı haliyle ML-KEM bunu sunmaz ve yayımlanmış bir yapı bulamadık, bu yüzden tasarım böyle bir yapıya dayanmaz.
 
 Zcash'in Tachyon tasarımı aynı yönü izler: bir adres, bir ödeme anahtarı ile her gönderen için yeni üretilen bir ML-KEM kapsülleme anahtarından oluşur ve notlar etiketlerle bulunur (bkz. [Tachyon yazısı](https://github.com/tachyon-zcash/tachyon/pull/129)).
@@ -407,8 +396,7 @@ Bir DashPay kişi isteği, isteğin benzersiz anahtarından türetilmiş ve yaln
 #### Açık sorular
 
 - Yukarıda belirtildiği gibi, FIPS 203 altında ML-KEM şifre metinlerinin anonimliği.
-- Etiketin bir sayacı mı izlediği yoksa nota mı bağlı olduğu. Sayaçla: birden fazla cihazı olan bir göndericinin aynı `n`'yi iki kez kullanmaktan nasıl kaçındığı.
-- Etiket boyutu, pencere boyutu `W` ve geri yüklemeden sonraki pay.
+- Etiket boyutu.
 - Yalnızca izleme yapan bir cihaza ne verildiği: `kem_root` ve bağlamlar mı, yoksa yalnızca bazı anahtarların tohumları mı.
 - Alan ayırıcıları.
 

@@ -453,95 +453,67 @@ nota prima di provarla. È a questo che serve il tag.
 ```text
 Indirizzo di controparte (mittente e destinatario possiedono entrambi ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: il rho proprio della nota
 
 Indirizzo pubblicato, resto e note fittizie:
   tag   = 16 byte casuali
 ```
 
-Il mittente usa ogni `n` una volta e va avanti. Entrambe le parti lavorano con una
-stessa dimensione di finestra `W`, una costante del protocollo:
+`rho` è pubblico. È il nullifier della nota spesa dalla stessa azione
+(`Rho::from_nf_old` in Orchard), e ogni record archiviato lo porta in chiaro:
+`cmx || rho || cv_net || payload`. Non fa parte del testo in chiaro della nota,
+quindi il mittente lo conosce quando costruisce l'azione, e il destinatario lo legge
+prima di decifrare qualsiasi cosa. Un `rho` non si ripete, perché Dash Platform
+registra il nullifier di ogni azione, comprese le spese fittizie dei bundle con soli
+output, dalla versione di protocollo 14, e un nullifier registrato non può essere
+rivelato di nuovo.
 
-- Il mittente non usa mai un `n` che si trovi `W` o più oltre l'`n` più alto delle
-  proprie note archiviate. Una nota archiviata è del mittente quando il suo
-  `out_ciphertext` si apre con la chiave di visualizzazione in uscita del mittente;
-  un tag corrispondente non basta, perché chiunque può copiare un tag.
-- Il destinatario conserva, per ogni chiave di controparte, i tag fino a `W` oltre
-  l'`n` più alto che è stato decifrato, in una tabella di ricerca.
-
-Il destinatario decifra ogni nota che il mittente conta, e forse di più, poiché
-chiunque altro possieda l'indirizzo può anch'egli pagare quell'indirizzo e il
-mittente non conta quelle note. L'`n` più alto che il destinatario ha decifrato non è
-quindi mai inferiore a quello del mittente, perciò ogni tag che un mittente onesto
-può usare si trova nella tabella del destinatario, purché il destinatario legga le
-note archiviate nell'ordine in cui sono state archiviate (vedi le regole più avanti).
+Il mittente non tiene alcun contatore. Calcola il tag dall'indirizzo che paga e
+dalla nota che crea, e da nient'altro. Il destinatario calcola, per ogni nota
+archiviata, un hash per ogni chiave di controparte e confronta:
 
 ```text
 Per ogni nota archiviata:
   ss_ecdh = [ivk] * epk                   // una volta; non dipende dalla chiave ML-KEM
-  1. Cercare il tag. In caso di corrispondenza la tabella indica la chiave di controparte:
+  1. Per ogni chiave di controparte, confrontare il tag della nota con
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     In caso di corrispondenza:
        ss_pq = ML-KEM-768.Decaps(dk_pq di quella controparte, ct_pq)
-       decifrare; in caso di successo estendere la finestra di quella controparte.
+       decifrare.
   2. Senza corrispondenza, o se la decifratura non è riuscita, provare la chiave dell'account:
        ss_pq = ML-KEM-768.Decaps(dk_pq dell'account, ct_pq)
        decifrare.
 ```
 
+Ogni nota viene verificata a sé, quindi il portafoglio non tiene alcuna tabella di
+tag attesi e può leggere le note archiviate in qualsiasi ordine.
+
 Regole da cui dipende il design:
 
 - **Ogni nota porta un tag.** Una nota senza tag si noterebbe. Un pagamento a un
   indirizzo pubblicato, il resto e le note fittizie portano byte casuali.
-- **Un mittente usa un tag una sola volta.** Due note con lo stesso tag sembrano
-  collegate. È un obbligo del mittente che nulla fa rispettare, e un contatore non
-  sempre riesce a rispettarlo; i casi sono elencati più avanti.
-- **Una corrispondenza che non si decifra non cambia nulla.** Chiunque può copiare
-  un tag che ha visto su una propria nota, quindi solo una nota che si decifra sposta
-  la finestra. La tabella conserva i tag già usati, così una nota che ne ripete uno
-  viene comunque trovata.
-- **Una nota oltre la finestra viene persa.** Per questo il limite del mittente e la
-  tabella del destinatario usano lo stesso `W`.
-- **Il destinatario legge le note archiviate nell'ordine in cui sono state
-  archiviate.** Il limite del mittente conta solo le note già archiviate, quindi la
-  nota che consente un `n` più alto è sempre archiviata prima della nota che lo usa.
-  Un portafoglio che scorre le note in un altro ordine, per esempio dalle più recenti,
-  deve riprovare le note che non è riuscito ad aprire ogni volta che una finestra si
-  sposta.
-- **I portafogli confrontano i tag localmente.** Un portafoglio che chiede a un
-  server le note con determinati tag rivela a quel server quali note sono sue.
+- **Un tag non può ripetersi.** Due note non condividono mai un `rho`, quindi due
+  note per una stessa chiave di controparte non condividono mai un tag. Questo non
+  chiede nulla al mittente: un mittente ripristinato dal proprio seed, o che paga da
+  due dispositivi, calcola i propri tag come prima e non può sceglierne uno due
+  volte.
+- **Un tag copiato non corrisponde a nulla.** Il destinatario confronta il tag di
+  una nota con un hash del `rho` proprio di quella nota. Un tag copiato su un'altra
+  nota si trova accanto a un `rho` diverso, perché un `rho` è un nullifier
+  registrato e non può essere usato di nuovo, quindi non corrisponde. Solo chi
+  possiede l'indirizzo può creare una nota il cui tag corrisponda.
+- **I portafogli confrontano i tag localmente.** Un server a cui viene dato un
+  `k_tag` può riconoscere ogni nota inviata a quell'indirizzo, quindi un portafoglio
+  che affida il confronto a un server rivela a quel server quali note sono sue.
 - **Un indirizzo di controparte va a una sola controparte.** Chi lo possiede può
-  calcolarne i tag e quindi riconoscere ogni pagamento fatto a esso.
+  calcolarne il `k_tag` e, poiché ogni `rho` è pubblico, riconoscere ogni pagamento
+  fatto a esso.
 - **Un indirizzo di controparte viaggia su un canale post-quantistico.** Chi lo
   legge in transito ne apprende anche i tag.
 - **Il tag e `ct_pq` sono coperti dall'hash di firma del bundle**, come lo sono oggi
-  i testi cifrati, quindi nessuno dei due può essere modificato in transito.
-
-Un mittente ripristinato dal proprio seed non ha traccia degli `n` che ha usato.
-Calcola `tag_0, tag_1, ...` per l'indirizzo e cerca ciascuno tra le note archiviate,
-contando una nota solo quando è propria. La ricerca termina dopo `W` contatori di
-fila senza una nota propria: il limite del mittente implica che nessun intervallo
-tra due delle sue note archiviate possa essere così lungo. Il mittente poi prosegue
-con un margine fisso oltre l'`n` più alto trovato. Il margine è necessario perché
-una transazione inviata prima del ripristino può essere ancora in sospeso, e il suo
-tag non è ancora visibile. Il margine è al massimo `W - 2`, il che mantiene il
-mittente entro il proprio limite.
-
-Un contatore non può escludere ogni ripetizione. Lo stesso `n` viene scelto due
-volte quando:
-
-- due dispositivi di uno stesso mittente pagano la stessa controparte mentre il
-  pagamento di uno è ancora in sospeso, o non ancora visto dall'altro;
-- un mittente ripristinato aveva più transazioni in sospeso di quante il margine ne
-  consenta;
-- un mittente viene ripristinato una seconda volta, o su un secondo dispositivo,
-  mentre un pagamento fatto dopo il primo ripristino è ancora in sospeso. La ricerca
-  trova lo stesso `n` più alto e il margine fisso porta alla stessa scelta, quindi
-  basta un solo pagamento in sospeso.
-
-Un tag ripetuto non fa perdere un pagamento: il destinatario trova entrambe le note.
-A un osservatore suggerisce che le due note sono collegate, stesso mittente e stessa
-controparte, senza mostrare chi siano. Non è una prova, perché chiunque può copiare
-un tag che ha visto su una propria nota. Un tag legato alla nota, descritto tra le
-alternative, non può ripetersi.
+  i testi cifrati, quindi nessuno dei due può essere modificato in transito. Nemmeno
+  `rho` può essere modificato: è il nullifier dell'azione, un input pubblico della
+  prova.
 
 Il tag è il campo di 16 byte del record archiviato mostrato in Impatto sulla
 Dimensione.
@@ -550,7 +522,7 @@ Dimensione.
 
 | Chi | Cosa apprende |
 |-----|---------------|
-| Osservatore della catena | Nulla da una singola nota: un tag sembra casuale, e il testo cifrato non identifica la sua chiave (fatta salva la dimostrazione di anonimato citata sopra). Due note con lo stesso tag suggeriscono di essere collegate |
+| Osservatore della catena | Nulla da una singola nota: un tag sembra casuale, e il testo cifrato non identifica la sua chiave (fatta salva la dimostrazione di anonimato citata sopra). Due note non condividono mai un tag, quindi i tag non collegano alcuna nota a un'altra |
 | Una controparte | Quali note sono state inviate all'indirizzo che ha ricevuto: i propri pagamenti |
 | Qualcun altro che ottiene un indirizzo di controparte | Quali note sono state inviate a quell'indirizzo, e quando. Non il loro contenuto |
 | Due controparti che confrontano i propri indirizzi | Nulla, classicamente. Un avversario quantistico li collega tramite `ivk`, come fa oggi |
@@ -566,15 +538,19 @@ Sono calcoli su stime, non misurazioni.
 |--------|----------------------------|--------------|
 | Oggi | 1 ECDH | ~10 s |
 | Una chiave per account | 1 ECDH + 1 Decaps | ~14 s |
-| Chiave per controparte con tag | 1 ricerca + 1 ECDH + 1 Decaps | ~14 s |
+| Chiave per controparte, tag legato a `rho` (proposta) | 1 BLAKE2b per controparte + 1 ECDH + 1 Decaps | ~17 s per 50 controparti, ~64 s per 1,000 |
+| Chiave per controparte, tag da un contatore (alternativa) | 1 ricerca + 1 ECDH + 1 Decaps | ~14 s |
 | Chiave per controparte senza tag, 50 controparti | 1 ECDH + 50 Decaps | ~3.5 min |
 | Account per controparte senza tag, 50 controparti | 50 ECDH + 50 Decaps | ~12 min |
 
-Con i tag il numero di controparti non entra nel costo. La riga conta un
-decapsulamento per nota. Una nota che copia un tag noto senza decifrarsi costa un
-decapsulamento in più, circa 40 us, perché il portafoglio prova allora anche la
-chiave dell'account; l'ECDH non viene ripetuto. Chi fa questo paga una nota ogni
-volta.
+Il tag legato a `rho` costa un BLAKE2b per ogni chiave di controparte per ogni nota
+archiviata, con i ~0.5 us per BLAKE2b che assume la sezione successiva: ~25 us per
+nota per 50 controparti e ~500 us per 1,000, contro ~141 us per la decifratura di
+prova. Le righe con tag contano un decapsulamento per nota. Una nota il cui tag
+corrisponde ma che non si decifra costa un decapsulamento in più, circa 40 us,
+perché il portafoglio prova allora anche la chiave dell'account; l'ECDH non viene
+ripetuto. Solo chi possiede l'indirizzo può creare una nota del genere, e paga una
+nota ogni volta.
 
 #### Alternative considerate
 
@@ -587,20 +563,22 @@ volta.
   Moltiplica il materiale di chiavi, richiede tag o una decifratura di prova per
   account, e un pagamento che attinge a note ricevute da due controparti richiede due
   chiavi di spesa in un solo bundle.
-- **Un tag legato alla nota, non a un contatore.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, con il `rho` della
-  nota stessa, che è archiviato accanto a essa. Un `rho` è il nullifier rivelato
-  dall'azione della nota, quindi non si ripete finché il pool registra il nullifier di
-  ogni azione, comprese le spese fittizie dei bundle con soli output (Dash Platform
-  lo fa dalla versione di protocollo 14). Il mittente allora non tiene alcun
-  contatore, un tag non può comparire due volte, e un tag copiato su un'altra nota non
-  corrisponde a nulla. Il prezzo è che il destinatario non può più cercare un tag in
-  una tabella:
-  per ogni nota archiviata calcola un hash per ogni chiave di controparte. Con i
-  ~0.5 us per BLAKE2b che assume la sezione successiva, sono ~25 us per nota per 50
-  controparti e ~500 us per 1,000, contro ~141 us per la decifratura di prova. Il
-  contatore mantiene la scansione indipendente dal numero di controparti; il tag
-  legato alla nota mantiene il mittente senza stato ed esclude le ripetizioni.
+- **Un tag da un contatore del mittente, non legato alla nota.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` per
+  `n = 0, 1, 2, ...`, ogni `n` usato una volta. Il destinatario conserva i prossimi
+  tag di ogni chiave di controparte in una tabella di ricerca, quindi la scansione
+  costa una ricerca per nota qualunque sia il numero di controparti. Il prezzo è uno
+  stato dal lato del mittente, e le ripetizioni. Il mittente deve ricordare il
+  proprio `n`; mittente e destinatario devono accordarsi su quanto avanti guarda il
+  destinatario; un mittente ripristinato dal proprio seed deve cercare le proprie
+  note tra quelle archiviate per trovare dove si era fermato; e il destinatario deve
+  leggere le note nell'ordine in cui sono state archiviate. Anche così un contatore
+  non può escludere ogni ripetizione: due dispositivi di uno stesso mittente, o un
+  mittente ripristinato con pagamenti ancora in sospeso, possono scegliere lo stesso
+  `n`, e due note con lo stesso tag sembrano collegate. Anche un tag copiato su
+  un'altra nota corrisponde alla tabella. Il tag legato a `rho` mantiene il mittente
+  senza stato ed esclude le ripetizioni, al prezzo di un hash per ogni chiave di
+  controparte per ogni nota archiviata.
 - **Più chiavi di incapsulamento per una chiave di decapsulamento.** Questa sarebbe
   una vera diversificazione. ML-KEM così come è standardizzato non la offre, e non
   abbiamo trovato alcuna costruzione pubblicata, quindi il design non si basa su di
@@ -623,10 +601,7 @@ L'indirizzo schermato di un profilo pubblico è un indirizzo pubblicato.
 #### Questioni aperte
 
 - L'anonimato dei testi cifrati ML-KEM sotto FIPS 203, come notato sopra.
-- Se il tag segue un contatore o è legato alla nota. Con un contatore: come un
-  mittente con più dispositivi evita di usare due volte lo stesso `n`.
-- La dimensione del tag, la dimensione della finestra `W` e il margine dopo un
-  ripristino.
+- La dimensione del tag.
 - Cosa riceve un dispositivo di sola osservazione: `kem_root` e i context, o solo i
   seed di alcune chiavi.
 - I separatori di dominio.

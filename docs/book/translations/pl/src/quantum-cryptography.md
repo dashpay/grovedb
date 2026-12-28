@@ -452,94 +452,66 @@ został utworzony, zanim spróbuje. Do tego służy tag.
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-Nadawca używa każdego `n` raz i idzie dalej. Obie strony pracują z jednym
-rozmiarem okna `W`, stałą protokołu:
+`rho` jest publiczne. To nullifier note wydanego przez tę samą akcję
+(`Rho::from_nf_old` w Orchard), a każdy przechowywany rekord niesie je jawnie:
+`cmx || rho || cv_net || payload`. Nie jest częścią plaintextu note, więc
+nadawca zna je, gdy buduje akcję, a odbiorca odczytuje je, zanim cokolwiek
+odszyfruje. `rho` się nie powtarza, ponieważ Dash Platform zapisuje nullifier
+każdej akcji, w tym dummy spends bundle'i zawierających tylko wyjścia, od
+wersji protokołu 14, a zapisanego nullifiera nie można ujawnić ponownie.
 
-- Nadawca nigdy nie używa `n`, które jest o `W` lub więcej powyżej najwyższego
-  `n` jego własnych przechowywanych notes. Przechowywany note jest własnym
-  note nadawcy, gdy jego `out_ciphertext` otwiera się pod outgoing viewing key
-  nadawcy; pasujący tag nie wystarcza, ponieważ każdy może skopiować tag.
-- Odbiorca przechowuje, dla każdego klucza kontrahenta, tagi do `W` powyżej
-  najwyższego `n`, które zostało odszyfrowane, w tablicy wyszukiwania.
-
-Odbiorca odszyfrowuje każdy note, który liczy nadawca, a być może więcej,
-ponieważ każdy inny, kto posiada adres, też może na niego zapłacić, a nadawca
-tych notes nie liczy. Najwyższe `n`, które odbiorca odszyfrował, nigdy więc nie
-jest niższe niż u nadawcy, zatem każdy tag, którego może użyć uczciwy nadawca,
-jest w tablicy odbiorcy, pod warunkiem że odbiorca czyta przechowywane notes
-po kolei (zob. reguły poniżej).
+Nadawca nie przechowuje licznika. Oblicza tag z adresu, na który płaci, i z
+note, który tworzy, i z niczego więcej. Odbiorca oblicza, dla każdego
+przechowywanego note, jeden hash na klucz kontrahenta i porównuje:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
+
+Każdy note jest sprawdzany osobno, więc portfel nie przechowuje tablicy
+oczekiwanych tagów i może czytać przechowywane notes w dowolnej kolejności.
 
 Zasady, od których zależy projekt:
 
 - **Każdy note niesie tag.** Note bez tagu wyróżniałby się. Płatność na adres
   opublikowany, reszta i dummy notes niosą losowe bajty.
-- **Nadawca używa tagu raz.** Dwa notes z tym samym tagiem wyglądają na
-  powiązane. To obowiązek nadawcy, którego nic nie wymusza, a licznik nie
-  zawsze jest w stanie go dotrzymać; przypadki wymieniono poniżej.
-- **Trafienie, które się nie odszyfrowuje, niczego nie zmienia.** Każdy może
-  skopiować widziany tag na własny note, więc tylko note, który się
-  odszyfrowuje, przesuwa okno. Tablica zachowuje już użyte tagi, więc note,
-  który powtarza jeden z nich, nadal zostaje znaleziony.
-- **Note poza oknem zostaje pominięty.** Dlatego ograniczenie nadawcy i
-  tablica odbiorcy używają tego samego `W`.
-- **Odbiorca czyta przechowywane notes w kolejności, w jakiej zostały
-  zapisane.** Ograniczenie nadawcy liczy tylko notes już przechowywane, więc
-  note, który pozwala na wyższe `n`, jest zawsze zapisany przed note, który go
-  używa. Portfel, który skanuje w innej kolejności, na przykład od
-  najnowszych, musi ponownie próbować notes, których nie mógł otworzyć, za
-  każdym razem, gdy okno się przesuwa.
-- **Portfele dopasowują tagi lokalnie.** Portfel, który prosi serwer o notes z
-  danymi tagami, mówi temu serwerowi, które notes są jego.
+- **Tag nie może się powtórzyć.** Dwa notes nigdy nie mają wspólnego `rho`,
+  więc dwa notes dla jednego klucza kontrahenta nigdy nie mają wspólnego tagu.
+  Nie wymaga to niczego od nadawcy: nadawca odtworzony z seeda albo płacący z
+  dwóch urządzeń oblicza swoje tagi tak jak wcześniej i nie może wybrać
+  żadnego z nich dwa razy.
+- **Skopiowany tag do niczego nie pasuje.** Odbiorca porównuje tag note z
+  hashem własnego `rho` tego note. Tag skopiowany na inny note leży obok innego
+  `rho`, ponieważ `rho` to zapisany nullifier, którego nie można użyć ponownie,
+  więc nie pasuje. Tylko ktoś, kto posiada adres, może utworzyć note, którego
+  tag pasuje.
+- **Portfele dopasowują tagi lokalnie.** Serwer, który otrzyma `k_tag`, może
+  rozpoznać każdy note wysłany na ten adres, więc portfel, który przekazuje
+  dopasowywanie serwerowi, mówi temu serwerowi, które notes są jego.
 - **Adres kontrahenta trafia do jednego kontrahenta.** Kto go posiada, może
-  obliczyć jego tagi i w ten sposób rozpoznać każdą płatność na niego.
+  obliczyć jego `k_tag` i, ponieważ każde `rho` jest publiczne, rozpoznać każdą
+  płatność na niego.
 - **Adres kontrahenta jest przesyłany kanałem postkwantowym.** Ktoś, kto
   odczyta go w trakcie przesyłania, również pozna jego tagi.
 - **Tag i `ct_pq` są objęte signature hash bundle'a**, tak jak dziś
   szyfrogramy, więc żadnego z nich nie można zmienić w trakcie przesyłania.
-
-Nadawca odtworzony z seeda nie ma zapisu użytych `n`. Oblicza
-`tag_0, tag_1, ...` dla adresu i szuka każdego z nich wśród przechowywanych
-notes, licząc note tylko wtedy, gdy jest jego własny. Wyszukiwanie kończy się
-po `W` kolejnych licznikach bez takiego note: ograniczenie nadawcy oznacza, że
-żadna przerwa między dwoma jego przechowywanymi notes nie może być tak długa.
-Nadawca kontynuuje następnie o stały margines powyżej najwyższego znalezionego
-`n`. Margines jest potrzebny, ponieważ transakcja wysłana przed odtworzeniem
-może nadal oczekiwać, a jej tag nie jest jeszcze widoczny. Margines wynosi co
-najwyżej `W - 2`, co utrzymuje nadawcę w granicach jego ograniczenia.
-
-Licznik nie może wykluczyć każdego powtórzenia. To samo `n` zostaje wybrane
-dwukrotnie, gdy:
-
-- dwa urządzenia jednego nadawcy płacą temu samemu kontrahentowi, gdy płatność
-  jednego z nich nadal oczekuje lub nie została jeszcze zauważona przez drugie;
-- odtworzony nadawca miał więcej oczekujących transakcji, niż pozwala margines;
-- nadawca zostaje odtworzony po raz drugi lub na drugim urządzeniu, gdy
-  płatność wykonana od pierwszego odtworzenia nadal oczekuje. Wyszukiwanie
-  znajduje to samo najwyższe `n`, a stały margines prowadzi do tego samego
-  wyboru, więc wystarczy jedna oczekująca płatność.
-
-Powtórzony tag nie powoduje utraty płatności: odbiorca znajduje oba notes.
-Obserwatorowi sugeruje, że te dwa notes są powiązane, ten sam nadawca i ten sam
-kontrahent, bez ujawniania, kim są. Nie jest to dowód, ponieważ każdy może
-skopiować widziany tag na własny note. Tag powiązany z note, opisany wśród
-alternatyw, nie może się powtórzyć.
+  `rho` również nie można zmienić: to nullifier akcji, publiczne wejście
+  dowodu.
 
 Tag to 16-bajtowe pole przechowywanego rekordu pokazanego w sekcji Wpływ na
 rozmiar.
@@ -548,7 +520,7 @@ rozmiar.
 
 | Kto | Czego się dowiaduje |
 |-----|---------------------|
-| Obserwator łańcucha | Niczego z pojedynczego note: tag wygląda losowo, a szyfrogram nie identyfikuje swojego klucza (z zastrzeżeniem powyższego dowodu anonimowości). Dwa notes z tym samym tagiem sugerują, że są powiązane |
+| Obserwator łańcucha | Niczego z pojedynczego note: tag wygląda losowo, a szyfrogram nie identyfikuje swojego klucza (z zastrzeżeniem powyższego dowodu anonimowości). Żadne dwa notes nie mają wspólnego tagu, więc tagi nie wiążą ze sobą żadnych notes |
 | Kontrahent | Które notes zostały wysłane na adres, który otrzymał: jego własne płatności |
 | Ktoś inny, kto zdobędzie adres kontrahenta | Które notes zostały wysłane na ten adres i kiedy. Nie ich zawartość |
 | Dwóch kontrahentów porównujących swoje adresy | Niczego, klasycznie. Przeciwnik kwantowy wiąże je przez `ivk`, tak jak dziś |
@@ -564,14 +536,19 @@ każdego projektu. To arytmetyka na szacunkach, nie pomiary.
 |---------|-----------------------------|---------------|
 | Dziś | 1 ECDH | ~10 s |
 | Jeden klucz na konto | 1 ECDH + 1 Decaps | ~14 s |
-| Klucz na kontrahenta z tagami | 1 wyszukanie + 1 ECDH + 1 Decaps | ~14 s |
+| Klucz na kontrahenta, tag powiązany z `rho` (proponowany) | 1 BLAKE2b na kontrahenta + 1 ECDH + 1 Decaps | ~17 s przy 50 kontrahentach, ~64 s przy 1 000 |
+| Klucz na kontrahenta, tag z licznika (alternatywa) | 1 wyszukanie + 1 ECDH + 1 Decaps | ~14 s |
 | Klucz na kontrahenta bez tagów, 50 kontrahentów | 1 ECDH + 50 Decaps | ~3,5 min |
 | Konto na kontrahenta bez tagów, 50 kontrahentów | 50 ECDH + 50 Decaps | ~12 min |
 
-Przy tagach liczba kontrahentów nie wpływa na koszt. Wiersz liczy jedną
-dekapsulację na note. Note, który kopiuje znany tag bez odszyfrowania, kosztuje
-jedną więcej, około 40 us, ponieważ portfel próbuje wtedy również klucza konta;
-ECDH nie jest powtarzane. Kto to robi, płaci za note za każdym razem.
+Tag powiązany z `rho` kosztuje jeden BLAKE2b na klucz kontrahenta dla każdego
+przechowywanego note, przy ~0,5 us na BLAKE2b, które zakłada następna sekcja:
+~25 us na note dla 50 kontrahentów i ~500 us dla 1 000, wobec ~141 us na trial
+decryption. Wiersze z tagami liczą jedną dekapsulację na note. Note, którego
+tag pasuje, ale który się nie odszyfrowuje, kosztuje jedną więcej, około
+40 us, ponieważ portfel próbuje wtedy również klucza konta; ECDH nie jest
+powtarzane. Taki note może utworzyć tylko ktoś, kto posiada adres, i płaci on
+za note za każdym razem.
 
 #### Rozważane alternatywy
 
@@ -584,21 +561,22 @@ ECDH nie jest powtarzane. Kto to robi, płaci za note za każdym razem.
   Mnoży to materiał kluczowy, wymaga tagów albo jednego trial decryption na
   konto, a płatność korzystająca z notes otrzymanych od dwóch kontrahentów
   wymaga dwóch spending keys w jednym bundle'u.
-- **Tag powiązany z note, a nie z licznikiem.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, z `rho`
-  samego note, które jest przechowywane obok niego. `rho` to nullifier
-  ujawniony przez akcję note, więc nie powtarza się, dopóki pula zapisuje
-  nullifier każdej akcji, w tym dummy spends bundle'i zawierających tylko
-  wyjścia (Dash Platform robi to od wersji protokołu 14). Nadawca nie
-  przechowuje wtedy licznika, tag nie może wystąpić dwukrotnie, a tag
-  skopiowany na inny note niczego nie dopasowuje. Ceną jest to, że odbiorca nie
-  może już wyszukać tagu w tablicy:
-  dla każdego przechowywanego note oblicza jeden hash na klucz kontrahenta. Przy
-  ~0,5 us na BLAKE2b, które zakłada następna sekcja, daje to ~25 us na note
-  dla 50 kontrahentów i ~500 us dla 1 000, wobec ~141 us na trial
-  decryption. Licznik utrzymuje skanowanie niezależnym od liczby
-  kontrahentów; tag powiązany z note pozwala nadawcy nie przechowywać stanu i
-  wyklucza powtórzenia.
+- **Tag z licznika nadawcy, a nie powiązany z note.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` dla
+  `n = 0, 1, 2, ...`, przy czym każde `n` jest używane raz. Odbiorca
+  przechowuje kolejne tagi każdego klucza kontrahenta w tablicy wyszukiwania,
+  więc skanowanie kosztuje jedno wyszukanie na note niezależnie od liczby
+  kontrahentów. Ceną jest stan po stronie nadawcy oraz powtórzenia. Nadawca
+  musi pamiętać swoje `n`; nadawca i odbiorca muszą uzgodnić, jak daleko
+  naprzód patrzy odbiorca; nadawca odtworzony z seeda musi przeszukać
+  przechowywane notes w poszukiwaniu własnych, aby ustalić, gdzie skończył; a
+  odbiorca musi czytać notes w kolejności, w jakiej zostały zapisane. Nawet
+  wtedy licznik nie może wykluczyć każdego powtórzenia: dwa urządzenia jednego
+  nadawcy albo odtworzony nadawca z wciąż oczekującymi płatnościami mogą wybrać
+  to samo `n`, a dwa notes z tym samym tagiem wyglądają na powiązane. Tag
+  skopiowany na inny note również pasuje do tablicy. Tag powiązany z `rho`
+  pozwala nadawcy nie przechowywać stanu i wyklucza powtórzenia, za cenę
+  jednego hasha na klucz kontrahenta dla każdego przechowywanego note.
 - **Kilka kluczy enkapsulacji dla jednego klucza dekapsulacji.** To byłaby
   prawdziwa dywersyfikacja. ML-KEM w standardowej postaci tego nie oferuje, a
   nie znaleźliśmy żadnej opublikowanej konstrukcji, więc projekt na niej nie
@@ -621,9 +599,7 @@ adres profilu publicznego jest adresem opublikowanym.
 #### Otwarte pytania
 
 - Anonimowość szyfrogramów ML-KEM w FIPS 203, jak wspomniano wyżej.
-- Czy tag wynika z licznika, czy jest powiązany z note. Przy liczniku: jak
-  nadawca z kilkoma urządzeniami unika dwukrotnego użycia jednego `n`.
-- Rozmiar tagu, rozmiar okna `W` i margines po odtworzeniu.
+- Rozmiar tagu.
 - Co otrzymuje urządzenie watch-only: `kem_root` i konteksty, czy tylko seedy
   niektórych kluczy.
 - Separatory domen.

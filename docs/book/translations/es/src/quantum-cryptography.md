@@ -454,98 +454,70 @@ creó una nota antes de intentarlo. Para eso sirve la etiqueta.
 ```text
 Dirección de contraparte (remitente y destinatario poseen ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: el propio rho de la nota
 
 Dirección publicada, cambio y notas ficticias:
   tag   = 16 bytes aleatorios
 ```
 
-El remitente usa cada `n` una vez y avanza. Ambos lados trabajan con un mismo
-tamaño de ventana `W`, una constante del protocolo:
+`rho` es público. Es el anulador de la nota gastada por la misma acción
+(`Rho::from_nf_old` en Orchard), y cada registro almacenado lo lleva en claro:
+`cmx || rho || cv_net || payload`. No forma parte del texto plano de la nota, así
+que el remitente lo conoce cuando construye la acción, y el destinatario lo lee
+antes de descifrar nada. Un `rho` no se repite, porque Dash Platform registra el
+anulador de cada acción, incluidos los gastos ficticios de los bundles que solo
+tienen salidas, desde la versión de protocolo 14, y un anulador registrado no puede
+revelarse de nuevo.
 
-- El remitente nunca usa un `n` que esté `W` o más por encima del `n` más alto de
-  sus propias notas almacenadas. Una nota almacenada es propia del remitente cuando
-  su `out_ciphertext` se abre con la clave de visualización saliente del remitente;
-  una etiqueta coincidente no basta, porque cualquiera puede copiar una etiqueta.
-- El destinatario guarda, para cada clave de contraparte, las etiquetas hasta `W`
-  por encima del `n` más alto que se descifró, en una tabla de búsqueda.
-
-El destinatario descifra cada nota que el remitente cuenta, y posiblemente más, ya
-que cualquier otra persona que tenga la dirección también puede pagar a ella y el
-remitente no cuenta esas notas. Por tanto, el `n` más alto que el destinatario ha
-descifrado nunca está por debajo del del remitente, así que cada etiqueta que un
-remitente honesto puede usar está en la tabla del destinatario, siempre que el
-destinatario lea las notas almacenadas en el orden en que se almacenaron (véanse las
-reglas más abajo).
+El remitente no mantiene ningún contador. Calcula la etiqueta a partir de la
+dirección a la que paga y de la nota que crea, y de nada más. El destinatario
+calcula, para cada nota almacenada, un hash por cada clave de contraparte y
+compara:
 
 ```text
 Para cada nota almacenada:
   ss_ecdh = [ivk] * epk                   // una vez; no depende de la clave ML-KEM
-  1. Buscar la etiqueta. Si hay coincidencia, la tabla indica la clave de contraparte:
+  1. Para cada clave de contraparte, comparar la etiqueta de la nota con
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     Si hay coincidencia:
        ss_pq = ML-KEM-768.Decaps(dk_pq de esa contraparte, ct_pq)
-       descifrar; si tiene éxito, extender la ventana de esa contraparte.
+       descifrar.
   2. Sin coincidencia, o si eso no descifró, probar la clave de la cuenta:
        ss_pq = ML-KEM-768.Decaps(dk_pq de la cuenta, ct_pq)
        descifrar.
 ```
+
+Cada nota se comprueba por sí sola, así que la billetera no mantiene ninguna tabla
+de etiquetas esperadas y puede leer las notas almacenadas en cualquier orden.
 
 Reglas de las que depende el diseño:
 
 - **Cada nota lleva una etiqueta.** Una nota sin ella llamaría la atención. Un pago
   a una dirección publicada, el cambio y las notas ficticias llevan bytes
   aleatorios.
-- **Un remitente usa una etiqueta una sola vez.** Dos notas con la misma etiqueta
-  parecen relacionadas. Es una obligación del remitente que nada hace cumplir, y un
-  contador no siempre puede cumplirla; los casos se enumeran más abajo.
-- **Una coincidencia que no descifra no cambia nada.** Cualquiera puede copiar una
-  etiqueta que haya visto en una nota propia, así que solo una nota que se descifra
-  mueve la ventana. La tabla conserva las etiquetas ya usadas, de modo que una nota
-  que repite una todavía se encuentra.
-- **Una nota más allá de la ventana se pierde.** Por eso el límite del remitente y
-  la tabla del destinatario usan el mismo `W`.
-- **El destinatario lee las notas almacenadas en el orden en que se almacenaron.**
-  El límite del remitente solo cuenta notas ya almacenadas, así que la nota que
-  permite un `n` más alto siempre se almacena antes que la nota que lo usa. Una
-  billetera que recorre las notas en otro orden, por ejemplo las más nuevas primero,
-  debe volver a probar las notas que no pudo abrir cada vez que una ventana se
-  mueve.
-- **Las billeteras comparan etiquetas localmente.** Una billetera que pide a un
-  servidor las notas con ciertas etiquetas le dice a ese servidor qué notas son
+- **Una etiqueta no puede repetirse.** Dos notas nunca comparten un `rho`, así que
+  dos notas para una misma clave de contraparte nunca comparten una etiqueta. Esto
+  no exige nada al remitente: un remitente restaurado desde su semilla, o que paga
+  desde dos dispositivos, calcula sus etiquetas como antes y no puede elegir una dos
+  veces.
+- **Una etiqueta copiada no coincide con nada.** El destinatario compara la
+  etiqueta de una nota con un hash del propio `rho` de esa nota. Una etiqueta
+  copiada en otra nota queda junto a un `rho` distinto, porque un `rho` es un
+  anulador registrado y no puede volver a usarse, así que no coincide. Solo quien
+  posee la dirección puede crear una nota cuya etiqueta coincida.
+- **Las billeteras comparan etiquetas localmente.** Un servidor al que se le da un
+  `k_tag` puede reconocer cada nota enviada a esa dirección, así que una billetera
+  que delega la comparación en un servidor le dice a ese servidor qué notas son
   suyas.
 - **Una dirección de contraparte va a una sola contraparte.** Quien la posea puede
-  calcular sus etiquetas y así reconocer cada pago hecho a ella.
+  calcular su `k_tag` y, como cada `rho` es público, reconocer cada pago hecho a
+  ella.
 - **Una dirección de contraparte viaja por un canal post-cuántico.** Quien la lea en
   tránsito también conoce sus etiquetas.
 - **La etiqueta y `ct_pq` están cubiertos por el hash de firma del bundle**, como lo
   están hoy los textos cifrados, así que ninguno puede modificarse en tránsito.
-
-Un remitente restaurado desde su semilla no tiene registro de los `n` que usó.
-Calcula `tag_0, tag_1, ...` para la dirección y busca cada una entre las notas
-almacenadas, contando una nota solo cuando es propia. La búsqueda termina tras `W`
-contadores seguidos sin una: el límite del remitente implica que ningún hueco entre
-dos de sus notas almacenadas puede ser tan largo. Después el remitente continúa con
-un margen fijo por encima del `n` más alto que encontró. El margen es necesario
-porque una transacción enviada antes de la restauración puede seguir pendiente, y su
-etiqueta aún no es visible. El margen es como máximo `W - 2`, lo que mantiene al
-remitente dentro de su límite.
-
-Un contador no puede descartar toda repetición. Se elige el mismo `n` dos veces
-cuando:
-
-- dos dispositivos de un mismo remitente pagan a la misma contraparte mientras el
-  pago de uno sigue pendiente, o el otro aún no lo ha visto;
-- un remitente restaurado tenía más transacciones pendientes de las que permite el
-  margen;
-- un remitente se restaura por segunda vez, o en un segundo dispositivo, mientras un
-  pago hecho desde la primera restauración sigue pendiente. La búsqueda encuentra el
-  mismo `n` más alto y el margen fijo lleva a la misma elección, así que basta un
-  pago pendiente.
-
-Una etiqueta repetida no hace perder un pago: el destinatario encuentra ambas notas.
-A un observador le sugiere que las dos notas están relacionadas, mismo remitente y
-misma contraparte, sin mostrar quiénes son. No es una prueba, porque cualquiera
-puede copiar una etiqueta que haya visto en una nota propia. Una etiqueta ligada a
-la nota, descrita en las alternativas, no puede repetirse.
+  Tampoco puede modificarse `rho`: es el anulador de la acción, una entrada pública
+  de la prueba.
 
 La etiqueta es el campo de 16 bytes del registro almacenado que se muestra en
 Impacto en Tamaño.
@@ -554,7 +526,7 @@ Impacto en Tamaño.
 
 | Quién | Qué sabe |
 |-------|----------|
-| Observador de la cadena | Nada a partir de una sola nota: una etiqueta parece aleatoria, y el texto cifrado no identifica su clave (sujeto a la demostración de anonimato mencionada arriba). Dos notas con la misma etiqueta sugieren que están relacionadas |
+| Observador de la cadena | Nada a partir de una sola nota: una etiqueta parece aleatoria, y el texto cifrado no identifica su clave (sujeto a la demostración de anonimato mencionada arriba). Dos notas nunca comparten una etiqueta, así que las etiquetas no relacionan ninguna nota con otra |
 | Una contraparte | Qué notas se enviaron a la dirección que recibió: sus propios pagos |
 | Otra persona que obtiene una dirección de contraparte | Qué notas se enviaron a esa dirección, y cuándo. No su contenido |
 | Dos contrapartes que comparan sus direcciones | Nada, clásicamente. Un adversario cuántico las vincula mediante `ivk`, como hace hoy |
@@ -570,15 +542,19 @@ siguiente. Son aritmética sobre estimaciones, no mediciones.
 |--------|-----------------------------|---------------|
 | Hoy | 1 ECDH | ~10 s |
 | Una clave por cuenta | 1 ECDH + 1 Decaps | ~14 s |
-| Clave por contraparte con etiquetas | 1 búsqueda + 1 ECDH + 1 Decaps | ~14 s |
+| Clave por contraparte, etiqueta ligada a `rho` (propuesta) | 1 BLAKE2b por contraparte + 1 ECDH + 1 Decaps | ~17 s para 50 contrapartes, ~64 s para 1,000 |
+| Clave por contraparte, etiqueta de un contador (alternativa) | 1 búsqueda + 1 ECDH + 1 Decaps | ~14 s |
 | Clave por contraparte sin etiquetas, 50 contrapartes | 1 ECDH + 50 Decaps | ~3.5 min |
 | Cuenta por contraparte sin etiquetas, 50 contrapartes | 50 ECDH + 50 Decaps | ~12 min |
 
-Con etiquetas, el número de contrapartes no entra en el costo. La fila cuenta una
-desencapsulación por nota. Una nota que copia una etiqueta conocida sin poder
-descifrarse cuesta una más, unos 40 us, porque la billetera entonces prueba también
-la clave de la cuenta; el ECDH no se repite. Quien hace esto paga por una nota cada
-vez.
+La etiqueta ligada a `rho` cuesta un BLAKE2b por cada clave de contraparte para
+cada nota almacenada, con los ~0.5 us por BLAKE2b que supone la sección siguiente:
+~25 us por nota para 50 contrapartes y ~500 us para 1,000, frente a ~141 us del
+descifrado por prueba. Las filas con etiquetas cuentan una desencapsulación por
+nota. Una nota cuya etiqueta coincide pero que no se descifra cuesta una más, unos
+40 us, porque la billetera entonces prueba también la clave de la cuenta; el ECDH
+no se repite. Solo quien posee la dirección puede crear una nota así, y paga por
+una nota cada vez.
 
 #### Alternativas consideradas
 
@@ -591,21 +567,22 @@ vez.
   cuántico. Multiplica el material de claves, necesita etiquetas o un descifrado por
   prueba por cuenta, y un pago que use notas recibidas de dos contrapartes necesita
   dos claves de gasto en un bundle.
-- **Una etiqueta ligada a la nota, no a un contador.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, con el `rho` de la
-  propia nota, que se almacena junto a ella. Un `rho` es el anulador revelado por la
-  acción de la nota, así que no se repite mientras el pool registre el anulador de
-  cada acción, incluidos los gastos ficticios de los bundles que solo tienen salidas
-  (Dash Platform lo hace desde la versión de protocolo 14). Entonces el remitente no
-  mantiene ningún contador, una etiqueta no puede aparecer dos veces, y una etiqueta
-  copiada en otra nota no coincide con nada. El precio es que el destinatario ya no
-  puede buscar una etiqueta en una tabla:
-  para cada nota almacenada calcula un hash por cada clave de contraparte. Con los
-  ~0.5 us por BLAKE2b que supone la sección siguiente, eso son ~25 us por nota para
-  50 contrapartes y ~500 us para 1,000, frente a ~141 us del descifrado por prueba.
-  El contador mantiene el escaneo independiente del número de contrapartes; la
-  etiqueta ligada a la nota mantiene al remitente sin estado y descarta las
-  repeticiones.
+- **Una etiqueta de un contador del remitente, no ligada a la nota.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` para
+  `n = 0, 1, 2, ...`, cada `n` usado una vez. El destinatario guarda las siguientes
+  etiquetas de cada clave de contraparte en una tabla de búsqueda, así que escanear
+  cuesta una búsqueda por nota sea cual sea el número de contrapartes. El precio es
+  estado del lado del remitente, y repeticiones. El remitente tiene que recordar su
+  `n`; remitente y destinatario tienen que acordar hasta dónde mira hacia adelante
+  el destinatario; un remitente restaurado desde su semilla tiene que buscar las
+  suyas entre las notas almacenadas para encontrar dónde se detuvo; y el
+  destinatario tiene que leer las notas en el orden en que se almacenaron. Aun así,
+  un contador no puede descartar toda repetición: dos dispositivos de un mismo
+  remitente, o un remitente restaurado con pagos aún pendientes, pueden elegir el
+  mismo `n`, y dos notas con la misma etiqueta parecen relacionadas. Una etiqueta
+  copiada en otra nota también coincide con la tabla. La etiqueta ligada a `rho`
+  mantiene al remitente sin estado y descarta las repeticiones, al precio de un hash
+  por cada clave de contraparte para cada nota almacenada.
 - **Varias claves de encapsulación para una clave de desencapsulación.** Esto sería
   una verdadera diversificación. ML-KEM tal como está estandarizado no la ofrece, y
   no encontramos ninguna construcción publicada, así que el diseño no depende de
@@ -628,10 +605,7 @@ dirección blindada de un perfil público es una dirección publicada.
 #### Preguntas abiertas
 
 - El anonimato de los textos cifrados ML-KEM bajo FIPS 203, como se señaló arriba.
-- Si la etiqueta sigue un contador o está ligada a la nota. Con un contador: cómo
-  evita un remitente con varios dispositivos usar un mismo `n` dos veces.
-- El tamaño de la etiqueta, el tamaño de ventana `W` y el margen tras una
-  restauración.
+- El tamaño de la etiqueta.
 - Qué recibe un dispositivo de solo lectura: `kem_root` y los contextos, o solo las
   semillas de algunas claves.
 - Los separadores de dominio.

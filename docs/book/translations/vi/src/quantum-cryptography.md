@@ -311,51 +311,40 @@ Các khóa độc lập có một cái giá: không có khóa giải đóng gói
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-Người gửi dùng mỗi `n` một lần rồi chuyển sang giá trị tiếp theo. Cả hai bên làm việc với cùng một kích thước cửa sổ `W`, một hằng số của giao thức:
+`rho` là công khai. Nó là nullifier của ghi chú được chi tiêu bởi chính action đó (`Rho::from_nf_old` trong Orchard), và mọi bản ghi đã lưu đều mang nó ở dạng rõ: `cmx || rho || cv_net || payload`. Nó không thuộc bản rõ ghi chú, nên người gửi biết nó khi xây dựng action, và người nhận đọc nó trước khi giải mã bất cứ thứ gì. Một `rho` không lặp lại, vì Dash Platform ghi lại nullifier của mọi action, kể cả các chi tiêu giả của các bundle chỉ có đầu ra, từ phiên bản giao thức 14, và một nullifier đã được ghi lại không thể được tiết lộ lần nữa.
 
-- Người gửi không bao giờ dùng một `n` vượt quá `n` cao nhất trong các ghi chú đã lưu của chính nó từ `W` trở lên. Một ghi chú đã lưu là của chính người gửi khi `out_ciphertext` của nó mở được dưới khóa xem đi của người gửi; một thẻ khớp là không đủ, vì bất kỳ ai cũng có thể sao chép một thẻ.
-- Người nhận giữ, cho mỗi khóa đối tác, các thẻ đến `W` vượt quá `n` cao nhất đã giải mã được, trong một bảng tra cứu.
-
-Người nhận giải mã mọi ghi chú mà người gửi đếm, và có thể nhiều hơn, vì bất kỳ ai khác nắm giữ địa chỉ cũng có thể thanh toán đến nó và người gửi không đếm những ghi chú đó. Do đó `n` cao nhất mà người nhận đã giải mã không bao giờ thấp hơn của người gửi, nên mọi thẻ mà một người gửi trung thực có thể dùng đều có trong bảng của người nhận, miễn là người nhận đọc các ghi chú đã lưu theo thứ tự (xem các quy tắc bên dưới).
+Người gửi không giữ bộ đếm. Nó tính thẻ từ địa chỉ mà nó thanh toán và ghi chú mà nó tạo, và không từ gì khác. Người nhận tính, cho mỗi ghi chú đã lưu, một hash cho mỗi khóa đối tác và so sánh:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
 
+Mỗi ghi chú được kiểm tra riêng, nên ví không giữ bảng các thẻ dự kiến và có thể đọc các ghi chú đã lưu theo bất kỳ thứ tự nào.
+
 Các quy tắc mà thiết kế phụ thuộc vào:
 
 - **Mọi ghi chú đều mang thẻ.** Một ghi chú không có thẻ sẽ nổi bật. Khoản thanh toán đến một địa chỉ công bố, tiền thối và ghi chú giả mang các byte ngẫu nhiên.
-- **Người gửi dùng một thẻ một lần.** Hai ghi chú có cùng thẻ trông có liên quan. Đây là nghĩa vụ của người gửi mà không gì cưỡng chế, và một bộ đếm không phải lúc nào cũng giữ được nó; các trường hợp được liệt kê bên dưới.
-- **Một lần khớp mà không giải mã được không thay đổi gì.** Bất kỳ ai cũng có thể sao chép một thẻ đã thấy lên một ghi chú của chính mình, nên chỉ một ghi chú giải mã được mới dịch chuyển cửa sổ. Bảng giữ lại các thẻ đã dùng, nên một ghi chú lặp lại một thẻ vẫn được tìm thấy.
-- **Một ghi chú vượt ngoài cửa sổ sẽ bị bỏ sót.** Đó là lý do giới hạn của người gửi và bảng của người nhận dùng cùng `W`.
-- **Người nhận đọc các ghi chú đã lưu theo thứ tự chúng được lưu.** Giới hạn của người gửi chỉ đếm các ghi chú đã được lưu, nên ghi chú cho phép một `n` cao hơn luôn được lưu trước ghi chú dùng `n` đó. Một ví quét theo thứ tự khác, chẳng hạn mới nhất trước, phải thử lại các ghi chú nó chưa mở được mỗi khi một cửa sổ dịch chuyển.
-- **Ví so khớp thẻ cục bộ.** Một ví hỏi máy chủ về các ghi chú có những thẻ cho trước sẽ cho máy chủ đó biết những ghi chú nào là của nó.
-- **Một địa chỉ đối tác chỉ đưa cho một đối tác.** Bất kỳ ai nắm giữ nó đều có thể tính các thẻ của nó và do đó nhận ra mọi khoản thanh toán đến nó.
+- **Một thẻ không thể lặp lại.** Hai ghi chú không bao giờ có chung một `rho`, nên hai ghi chú cho một khóa đối tác không bao giờ có chung một thẻ. Điều này không đòi hỏi gì ở người gửi: một người gửi được khôi phục từ hạt giống, hoặc thanh toán từ hai thiết bị, tính các thẻ của nó như trước và không thể chọn một thẻ hai lần.
+- **Một thẻ bị sao chép không khớp với gì.** Người nhận so sánh thẻ của một ghi chú với một hash của chính `rho` của ghi chú đó. Một thẻ bị sao chép lên ghi chú khác nằm cạnh một `rho` khác, vì một `rho` là một nullifier đã được ghi lại và không thể được dùng lại, nên nó không khớp. Chỉ người nắm giữ địa chỉ mới có thể tạo một ghi chú có thẻ khớp.
+- **Ví so khớp thẻ cục bộ.** Một máy chủ được giao một `k_tag` có thể nhận ra mọi ghi chú được gửi đến địa chỉ đó, nên một ví giao việc so khớp cho máy chủ sẽ cho máy chủ đó biết những ghi chú nào là của nó.
+- **Một địa chỉ đối tác chỉ đưa cho một đối tác.** Bất kỳ ai nắm giữ nó đều có thể tính `k_tag` của nó và, vì mọi `rho` đều công khai, nhận ra mọi khoản thanh toán đến nó.
 - **Một địa chỉ đối tác được truyền qua một kênh hậu lượng tử.** Ai đọc được nó trên đường truyền cũng biết các thẻ của nó.
-- **Thẻ và `ct_pq` được bao phủ bởi hash chữ ký của bundle**, như các bản mã hiện nay, nên không cái nào có thể bị thay đổi trên đường truyền.
-
-Một người gửi được khôi phục từ hạt giống không có bản ghi nào về các `n` nó đã dùng. Nó tính `tag_0, tag_1, ...` cho địa chỉ và tìm từng thẻ trong các ghi chú đã lưu, chỉ đếm một ghi chú khi đó là ghi chú của chính nó. Việc tìm kiếm kết thúc sau `W` bộ đếm liên tiếp không có ghi chú nào như vậy: giới hạn của người gửi có nghĩa là không khoảng trống nào giữa hai ghi chú đã lưu của nó có thể dài như vậy. Sau đó người gửi tiếp tục từ một biên cố định vượt quá `n` cao nhất mà nó tìm thấy. Biên này cần thiết vì một giao dịch gửi trước khi khôi phục có thể vẫn đang chờ, và thẻ của nó chưa hiển thị. Biên tối đa là `W - 2`, giữ người gửi trong giới hạn của nó.
-
-Một bộ đếm không thể loại trừ mọi sự lặp lại. Cùng một `n` được chọn hai lần khi:
-
-- hai thiết bị của một người gửi thanh toán cho cùng một đối tác trong khi khoản thanh toán của một thiết bị vẫn đang chờ, hoặc chưa được thiết bị kia thấy;
-- một người gửi được khôi phục có nhiều giao dịch đang chờ hơn mức biên cho phép;
-- một người gửi được khôi phục lần thứ hai, hoặc trên thiết bị thứ hai, trong khi một khoản thanh toán thực hiện từ lần khôi phục đầu tiên vẫn đang chờ. Việc tìm kiếm tìm thấy cùng `n` cao nhất và biên cố định dẫn đến cùng lựa chọn, nên chỉ một khoản thanh toán đang chờ là đủ.
-
-Một thẻ lặp lại không làm mất khoản thanh toán: người nhận tìm thấy cả hai ghi chú. Với người quan sát, nó gợi ý rằng hai ghi chú có liên quan, cùng người gửi và cùng đối tác, mà không cho thấy họ là ai. Đó không phải là bằng chứng, vì bất kỳ ai cũng có thể sao chép một thẻ đã thấy lên một ghi chú của chính mình. Một thẻ gắn với ghi chú, được mô tả trong phần các phương án thay thế, không thể lặp lại.
+- **Thẻ và `ct_pq` được bao phủ bởi hash chữ ký của bundle**, như các bản mã hiện nay, nên không cái nào có thể bị thay đổi trên đường truyền. `rho` cũng không thể bị thay đổi: nó là nullifier của action, một đầu vào công khai của chứng minh.
 
 Thẻ là trường 16 byte của bản ghi đã lưu được trình bày trong phần Tác động kích thước.
 
@@ -363,7 +352,7 @@ Thẻ là trường 16 byte của bản ghi đã lưu được trình bày trong
 
 | Ai | Biết được gì |
 |-----|----------------|
-| Người quan sát chuỗi | Không gì từ một ghi chú đơn lẻ: một thẻ trông ngẫu nhiên, và bản mã không nhận dạng được khóa của nó (tùy thuộc vào chứng minh tính ẩn danh ở trên). Hai ghi chú có cùng thẻ gợi ý rằng chúng có liên quan |
+| Người quan sát chuỗi | Không gì từ một ghi chú đơn lẻ: một thẻ trông ngẫu nhiên, và bản mã không nhận dạng được khóa của nó (tùy thuộc vào chứng minh tính ẩn danh ở trên). Không có hai ghi chú nào có chung một thẻ, nên các thẻ không liên hệ ghi chú nào với nhau |
 | Một đối tác | Những ghi chú nào được gửi đến địa chỉ mà nó được đưa: các khoản thanh toán của chính nó |
 | Một người khác có được một địa chỉ đối tác | Những ghi chú nào được gửi đến địa chỉ đó, và khi nào. Không phải nội dung của chúng |
 | Hai đối tác so sánh địa chỉ của họ | Không gì, về mặt cổ điển. Kẻ tấn công lượng tử liên kết chúng thông qua `ivk`, như hiện nay |
@@ -378,17 +367,18 @@ Các số liệu này áp dụng các ước tính theo từng bước của ph�
 |--------|---------------------|---------------|
 | Hiện nay | 1 ECDH | ~10 giây |
 | Một khóa cho mỗi tài khoản | 1 ECDH + 1 Decaps | ~14 giây |
-| Khóa cho mỗi đối tác, có thẻ | 1 lần tra cứu + 1 ECDH + 1 Decaps | ~14 giây |
+| Khóa cho mỗi đối tác, thẻ gắn với `rho` (đề xuất) | 1 BLAKE2b cho mỗi đối tác + 1 ECDH + 1 Decaps | ~17 giây với 50 đối tác, ~64 giây với 1,000 |
+| Khóa cho mỗi đối tác, thẻ từ bộ đếm (phương án thay thế) | 1 lần tra cứu + 1 ECDH + 1 Decaps | ~14 giây |
 | Khóa cho mỗi đối tác, không có thẻ, 50 đối tác | 1 ECDH + 50 Decaps | ~3.5 phút |
 | Tài khoản cho mỗi đối tác, không có thẻ, 50 đối tác | 50 ECDH + 50 Decaps | ~12 phút |
 
-Với thẻ, số lượng đối tác không ảnh hưởng đến chi phí. Hàng này tính một lần giải đóng gói cho mỗi ghi chú. Một ghi chú sao chép một thẻ đã biết mà không giải mã được tốn thêm một lần, khoảng 40 us, vì khi đó ví thử thêm khóa của tài khoản; ECDH không được lặp lại. Ai làm điều này phải trả phí cho một ghi chú mỗi lần.
+Thẻ gắn với `rho` tốn một BLAKE2b cho mỗi khóa đối tác với mỗi ghi chú đã lưu, ở mức ~0.5 us cho mỗi BLAKE2b mà phần tiếp theo giả định: ~25 us mỗi ghi chú cho 50 đối tác và ~500 us cho 1,000, so với ~141 us cho giải mã thử. Các hàng có thẻ tính một lần giải đóng gói cho mỗi ghi chú. Một ghi chú có thẻ khớp nhưng không giải mã được tốn thêm một lần, khoảng 40 us, vì khi đó ví thử thêm khóa của tài khoản; ECDH không được lặp lại. Chỉ người nắm giữ địa chỉ mới tạo được một ghi chú như vậy, và họ phải trả phí cho một ghi chú mỗi lần.
 
 #### Các phương án đã cân nhắc
 
 - **Một khóa cho mỗi tài khoản.** Thiết kế đơn giản nhất, và là điều chương này đề xuất ban đầu. Người nắm giữ hai địa chỉ có thể liên kết chúng. Điều đó chấp nhận được khi mọi địa chỉ của một tài khoản vốn đã được biết là thuộc về một chủ sở hữu.
 - **Một tài khoản cho mỗi đối tác.** Không có gì được chia sẻ, kể cả `ivk`, nên các địa chỉ cũng không thể liên kết trước kẻ tấn công lượng tử. Nó nhân bội lượng vật liệu khóa, cần thẻ hoặc một lần giải mã thử cho mỗi tài khoản, và một khoản thanh toán dùng các ghi chú nhận từ hai đối tác cần hai khóa chi tiêu trong một bundle.
-- **Một thẻ gắn với ghi chú, không phải với bộ đếm.** `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, với `rho` của chính ghi chú, được lưu bên cạnh nó. Một `rho` là nullifier được tiết lộ bởi action của ghi chú, nên nó không lặp lại chừng nào hồ còn ghi lại nullifier của mọi action, kể cả các chi tiêu giả của các bundle chỉ có đầu ra (Dash Platform làm vậy từ phiên bản giao thức 14). Khi đó người gửi không giữ bộ đếm, một thẻ không thể xuất hiện hai lần, và một thẻ bị sao chép lên ghi chú khác không khớp với gì. Cái giá là người nhận không còn tra cứu được thẻ: với mỗi ghi chú đã lưu, nó tính một hash cho mỗi khóa đối tác. Với ~0.5 us cho mỗi BLAKE2b mà phần tiếp theo giả định, đó là ~25 us mỗi ghi chú cho 50 đối tác và ~500 us cho 1,000 đối tác, so với ~141 us cho giải mã thử. Bộ đếm giữ cho việc quét không phụ thuộc vào số lượng đối tác; thẻ gắn với ghi chú giữ cho người gửi không cần trạng thái và loại trừ sự lặp lại.
+- **Một thẻ từ bộ đếm của người gửi, không gắn với ghi chú.** `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` với `n = 0, 1, 2, ...`, mỗi `n` dùng một lần. Người nhận giữ các thẻ tiếp theo của mỗi khóa đối tác trong một bảng tra cứu, nên việc quét tốn một lần tra cứu cho mỗi ghi chú bất kể số lượng đối tác. Cái giá là trạng thái ở phía người gửi, và sự lặp lại. Người gửi phải nhớ `n` của nó; người gửi và người nhận phải thống nhất người nhận nhìn trước bao xa; một người gửi được khôi phục từ hạt giống phải tìm trong các ghi chú đã lưu những ghi chú của chính nó để biết nó đã dừng ở đâu; và người nhận phải đọc các ghi chú theo thứ tự chúng được lưu. Ngay cả khi đó một bộ đếm cũng không thể loại trừ mọi sự lặp lại: hai thiết bị của một người gửi, hoặc một người gửi được khôi phục có các khoản thanh toán vẫn đang chờ, có thể chọn cùng một `n`, và hai ghi chú có cùng thẻ trông có liên quan. Một thẻ bị sao chép lên ghi chú khác cũng khớp với bảng. Thẻ gắn với `rho` giữ cho người gửi không cần trạng thái và loại trừ sự lặp lại, với cái giá là một hash cho mỗi khóa đối tác với mỗi ghi chú đã lưu.
 - **Nhiều khóa đóng gói cho một khóa giải đóng gói.** Đây sẽ là đa dạng hóa thực sự. ML-KEM như đã chuẩn hóa không cung cấp điều này, và chúng tôi không tìm thấy cấu trúc nào đã được công bố, nên thiết kế không dựa vào nó.
 
 Thiết kế Tachyon của Zcash đi theo cùng hướng: một địa chỉ là một khóa thanh toán cộng một khóa đóng gói ML-KEM, được tạo mới cho mỗi người gửi, và ghi chú được phát hiện bằng thẻ (xem [bài viết về Tachyon](https://github.com/tachyon-zcash/tachyon/pull/129)).
@@ -400,8 +390,7 @@ Một yêu cầu liên hệ DashPay vốn đã mang một địa chỉ được 
 #### Câu hỏi mở
 
 - Tính ẩn danh của bản mã ML-KEM theo FIPS 203, như đã nêu ở trên.
-- Thẻ đi theo bộ đếm hay gắn với ghi chú. Với bộ đếm: làm thế nào một người gửi có nhiều thiết bị tránh dùng một `n` hai lần.
-- Kích thước thẻ, kích thước cửa sổ `W` và biên sau khi khôi phục.
+- Kích thước thẻ.
 - Một thiết bị chỉ theo dõi được giao gì: `kem_root` và các context, hay chỉ hạt giống của một số khóa.
 - Các bộ phân tách miền.
 

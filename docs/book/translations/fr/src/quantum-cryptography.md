@@ -456,100 +456,69 @@ créée avant d'essayer. C'est à cela que sert le tag.
 ```text
 Adresse de contrepartie (l'expéditeur et le destinataire détiennent tous deux ek_pq) :
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho : le propre rho de la note
 
 Adresse publiée, monnaie rendue et notes factices :
   tag   = 16 bytes aléatoires
 ```
 
-L'expéditeur utilise chaque `n` une fois puis passe au suivant. Les deux côtés
-travaillent avec une même taille de fenêtre `W`, une constante du protocole :
+`rho` est public. C'est le nullifieur de la note dépensée par la même action
+(`Rho::from_nf_old` dans Orchard), et chaque enregistrement stocké le porte en
+clair : `cmx || rho || cv_net || payload`. Il ne fait pas partie du texte clair de
+la note, donc l'expéditeur le connaît lorsqu'il construit l'action, et le
+destinataire le lit avant de déchiffrer quoi que ce soit. Un `rho` ne se répète pas,
+car Dash Platform enregistre le nullifieur de chaque action, y compris les dépenses
+factices des bundles ne contenant que des sorties, à partir de la version de
+protocole 14, et un nullifieur enregistré ne peut pas être révélé à nouveau.
 
-- L'expéditeur n'utilise jamais un `n` situé à `W` ou plus au-delà du plus grand `n`
-  de ses propres notes stockées. Une note stockée est celle de l'expéditeur lorsque
-  son `out_ciphertext` s'ouvre sous la clé de visualisation sortante de l'expéditeur ;
-  un tag correspondant ne suffit pas, car n'importe qui peut copier un tag.
-- Le destinataire conserve, pour chaque clé de contrepartie, les tags jusqu'à `W`
-  au-delà du plus grand `n` déchiffré, dans une table de correspondance.
-
-Le destinataire déchiffre chaque note que l'expéditeur compte, et peut-être davantage,
-puisque toute autre personne détenant l'adresse peut aussi la payer et que
-l'expéditeur ne compte pas ces notes. Le plus grand `n` que le destinataire a
-déchiffré n'est donc jamais inférieur à celui de l'expéditeur, si bien que chaque tag
-qu'un expéditeur honnête peut utiliser se trouve dans la table du destinataire, à
-condition que le destinataire lise les notes stockées dans l'ordre où elles ont été
-stockées (voir les règles ci-dessous).
+L'expéditeur ne tient aucun compteur. Il calcule le tag à partir de l'adresse qu'il
+paie et de la note qu'il crée, et de rien d'autre. Le destinataire calcule, pour
+chaque note stockée, un hachage par clé de contrepartie et compare :
 
 ```text
 Pour chaque note stockée :
   ss_ecdh = [ivk] * epk                   // une fois ; ne dépend pas de la clé ML-KEM
-  1. Chercher le tag. En cas de correspondance, la table désigne la clé de contrepartie :
+  1. Pour chaque clé de contrepartie, comparer le tag de la note avec
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     En cas de correspondance :
        ss_pq = ML-KEM-768.Decaps(dk_pq de cette contrepartie, ct_pq)
-       déchiffrer ; en cas de succès, étendre la fenêtre de cette contrepartie.
+       déchiffrer.
   2. Sans correspondance, ou si cela n'a pas déchiffré, essayer la clé du compte :
        ss_pq = ML-KEM-768.Decaps(dk_pq du compte, ct_pq)
        déchiffrer.
 ```
+
+Chaque note est vérifiée séparément, donc le portefeuille ne tient aucune table de
+tags attendus et peut lire les notes stockées dans n'importe quel ordre.
 
 Règles dont dépend la conception :
 
 - **Chaque note porte un tag.** Une note sans tag se remarquerait. Un paiement vers
   une adresse publiée, la monnaie rendue et les notes factices portent des bytes
   aléatoires.
-- **Un expéditeur utilise un tag une seule fois.** Deux notes avec le même tag
-  semblent liées. C'est une obligation de l'expéditeur que rien n'impose, et un
-  compteur ne peut pas toujours la respecter ; les cas sont listés ci-dessous.
-- **Une correspondance qui ne déchiffre pas ne change rien.** N'importe qui peut
-  copier un tag qu'il a vu sur une note à lui, donc seule une note qui déchiffre fait
-  avancer la fenêtre. La table conserve les tags déjà utilisés, donc une note qui en
-  répète un est quand même trouvée.
-- **Une note au-delà de la fenêtre est manquée.** C'est pourquoi la borne de
-  l'expéditeur et la table du destinataire utilisent le même `W`.
-- **Le destinataire lit les notes stockées dans l'ordre où elles ont été
-  stockées.** La borne de l'expéditeur ne compte que les notes déjà stockées, donc
-  la note qui permet un `n` plus grand est toujours stockée avant la note qui
-  l'utilise. Un portefeuille qui parcourt les notes dans un autre ordre, les plus
-  récentes d'abord par exemple, doit réessayer les notes qu'il n'a pas pu ouvrir
-  chaque fois qu'une fenêtre avance.
-- **Les portefeuilles comparent les tags localement.** Un portefeuille qui demande à
-  un serveur les notes portant des tags donnés indique à ce serveur quelles notes
-  sont les siennes.
+- **Un tag ne peut pas se répéter.** Deux notes ne partagent jamais un `rho`, donc
+  deux notes pour une même clé de contrepartie ne partagent jamais un tag. Cela
+  n'exige rien de l'expéditeur : un expéditeur restauré à partir de sa graine, ou
+  qui paie depuis deux appareils, calcule ses tags comme avant et ne peut pas en
+  choisir un deux fois.
+- **Un tag copié ne correspond à rien.** Le destinataire compare le tag d'une note
+  avec un hachage du propre `rho` de cette note. Un tag copié sur une autre note se
+  trouve à côté d'un `rho` différent, car un `rho` est un nullifieur enregistré et
+  ne peut pas être réutilisé, donc il ne correspond pas. Seul quelqu'un qui détient
+  l'adresse peut créer une note dont le tag correspond.
+- **Les portefeuilles comparent les tags localement.** Un serveur à qui l'on donne
+  un `k_tag` peut reconnaître chaque note envoyée à cette adresse, donc un
+  portefeuille qui confie la comparaison à un serveur indique à ce serveur quelles
+  notes sont les siennes.
 - **Une adresse de contrepartie est remise à une seule contrepartie.** Quiconque la
-  détient peut calculer ses tags et ainsi reconnaître chaque paiement qui lui est
-  fait.
+  détient peut calculer son `k_tag` et, puisque chaque `rho` est public, reconnaître
+  chaque paiement qui lui est fait.
 - **Une adresse de contrepartie transite par un canal post-quantique.** Quelqu'un qui
   la lit en transit apprend aussi ses tags.
 - **Le tag et `ct_pq` sont couverts par le hachage de signature du bundle**, comme le
   sont aujourd'hui les textes chiffrés, donc aucun des deux ne peut être modifié en
-  transit.
-
-Un expéditeur restauré à partir de sa graine n'a aucune trace des `n` qu'il a
-utilisés. Il calcule `tag_0, tag_1, ...` pour l'adresse et cherche chacun parmi les
-notes stockées, en ne comptant une note que lorsqu'elle est la sienne. La recherche
-s'arrête après `W` compteurs consécutifs sans aucune : la borne de l'expéditeur
-garantit qu'aucun écart entre deux de ses notes stockées ne peut être aussi long.
-L'expéditeur continue ensuite avec une marge fixe au-delà du plus grand `n` trouvé.
-La marge est nécessaire car une transaction envoyée avant la restauration peut être
-encore en attente, et son tag n'est pas encore visible. La marge est d'au plus
-`W - 2`, ce qui maintient l'expéditeur dans sa borne.
-
-Un compteur ne peut pas exclure toute répétition. Le même `n` est choisi deux fois
-lorsque :
-
-- deux appareils d'un même expéditeur paient la même contrepartie alors que le
-  paiement de l'un est encore en attente, ou pas encore vu par l'autre ;
-- un expéditeur restauré avait plus de transactions en attente que la marge ne le
-  permet ;
-- un expéditeur est restauré une seconde fois, ou sur un second appareil, alors qu'un
-  paiement effectué depuis la première restauration est encore en attente. La
-  recherche trouve le même plus grand `n` et la marge fixe mène au même choix, donc
-  un seul paiement en attente suffit.
-
-Un tag répété ne fait pas perdre de paiement : le destinataire trouve les deux notes.
-Pour un observateur, il suggère que les deux notes sont liées, même expéditeur et
-même contrepartie, sans montrer qui ils sont. Ce n'est pas une preuve, car n'importe
-qui peut copier un tag qu'il a vu sur une note à lui. Un tag lié à la note, décrit
-dans les alternatives, ne peut pas se répéter.
+  transit. `rho` ne peut pas non plus être modifié : c'est le nullifieur de
+  l'action, une entrée publique de la preuve.
 
 Le tag est le champ de 16 bytes de l'enregistrement stocké présenté dans Impact sur
 la Taille.
@@ -558,7 +527,7 @@ la Taille.
 
 | Qui | Ce qu'il apprend |
 |-----|------------------|
-| Observateur de la blockchain | Rien à partir d'une seule note : un tag semble aléatoire, et le texte chiffré n'identifie pas sa clé (sous réserve de la preuve d'anonymat ci-dessus). Deux notes avec le même tag suggèrent qu'elles sont liées |
+| Observateur de la blockchain | Rien à partir d'une seule note : un tag semble aléatoire, et le texte chiffré n'identifie pas sa clé (sous réserve de la preuve d'anonymat ci-dessus). Deux notes ne partagent jamais un tag, donc les tags ne relient aucune note à une autre |
 | Une contrepartie | Quelles notes ont été envoyées à l'adresse qui lui a été donnée : ses propres paiements |
 | Quelqu'un d'autre qui obtient une adresse de contrepartie | Quelles notes ont été envoyées à cette adresse, et quand. Pas leur contenu |
 | Deux contreparties comparant leurs adresses | Rien, classiquement. Un adversaire quantique les associe via `ivk`, comme aujourd'hui |
@@ -574,15 +543,19 @@ conception. Il s'agit d'arithmétique sur des estimations, pas de mesures.
 |------------|--------------------------|---------------|
 | Aujourd'hui | 1 ECDH | ~10 s |
 | Une clé par compte | 1 ECDH + 1 Decaps | ~14 s |
-| Clé par contrepartie avec tags | 1 recherche + 1 ECDH + 1 Decaps | ~14 s |
+| Clé par contrepartie, tag lié à `rho` (proposée) | 1 BLAKE2b par contrepartie + 1 ECDH + 1 Decaps | ~17 s pour 50 contreparties, ~64 s pour 1,000 |
+| Clé par contrepartie, tag issu d'un compteur (alternative) | 1 recherche + 1 ECDH + 1 Decaps | ~14 s |
 | Clé par contrepartie sans tags, 50 contreparties | 1 ECDH + 50 Decaps | ~3.5 min |
 | Compte par contrepartie sans tags, 50 contreparties | 50 ECDH + 50 Decaps | ~12 min |
 
-Avec les tags, le nombre de contreparties n'entre pas dans le coût. La ligne compte
-une désencapsulation par note. Une note qui copie un tag connu sans déchiffrer coûte
-une désencapsulation de plus, environ 40 us, car le portefeuille essaie alors aussi
-la clé du compte ; l'ECDH n'est pas répété. Quiconque fait cela paie une note à
-chaque fois.
+Le tag lié à `rho` coûte un BLAKE2b par clé de contrepartie pour chaque note
+stockée, à ~0.5 us par BLAKE2b, comme le suppose la section suivante : ~25 us par
+note pour 50 contreparties et ~500 us pour 1,000, contre ~141 us pour le
+déchiffrement par essai. Les lignes avec tags comptent une désencapsulation par
+note. Une note dont le tag correspond mais qui ne déchiffre pas coûte une
+désencapsulation de plus, environ 40 us, car le portefeuille essaie alors aussi la
+clé du compte ; l'ECDH n'est pas répété. Seul quelqu'un qui détient l'adresse peut
+créer une telle note, et il paie une note à chaque fois.
 
 #### Alternatives Envisagées
 
@@ -595,21 +568,23 @@ chaque fois.
   multiplie le matériel de clés, nécessite des tags ou un déchiffrement par essai par
   compte, et un paiement qui puise dans des notes reçues de deux contreparties
   nécessite deux clés de dépense dans un même bundle.
-- **Un tag lié à la note, et non à un compteur.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, avec le `rho` de la
-  note elle-même, qui est stocké à côté d'elle. Un `rho` est le nullifieur révélé par
-  l'action de la note, donc il ne se répète pas tant que le pool enregistre le
-  nullifieur de chaque action, y compris les dépenses factices des bundles ne
-  contenant que des sorties (Dash Platform le fait à partir de la version de
-  protocole 14). L'expéditeur ne tient alors aucun compteur, un tag ne peut pas
-  apparaître deux fois, et un tag copié sur une autre note ne correspond à rien. Le
-  prix est que le destinataire ne peut plus chercher un tag dans une table :
-  pour chaque note stockée, il calcule un hachage par clé de contrepartie. À
-  ~0.5 us par BLAKE2b, comme le suppose la section suivante, cela fait ~25 us par
-  note pour 50 contreparties et ~500 us pour 1,000, contre ~141 us pour le
-  déchiffrement par essai. Le compteur rend l'analyse indépendante du nombre de
-  contreparties ; le tag lié à la note rend l'expéditeur sans état et exclut les
-  répétitions.
+- **Un tag issu d'un compteur de l'expéditeur, et non lié à la note.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` pour
+  `n = 0, 1, 2, ...`, chaque `n` étant utilisé une fois. Le destinataire conserve
+  les prochains tags de chaque clé de contrepartie dans une table de
+  correspondance, donc l'analyse coûte une recherche par note quel que soit le
+  nombre de contreparties. Le prix est un état du côté de l'expéditeur, et des
+  répétitions. L'expéditeur doit se souvenir de son `n` ; l'expéditeur et le
+  destinataire doivent convenir de la distance jusqu'à laquelle le destinataire
+  regarde en avant ; un expéditeur restauré à partir de sa graine doit chercher ses
+  propres notes parmi les notes stockées pour retrouver où il s'était arrêté ; et le
+  destinataire doit lire les notes dans l'ordre où elles ont été stockées. Même
+  alors, un compteur ne peut pas exclure toute répétition : deux appareils d'un même
+  expéditeur, ou un expéditeur restauré avec des paiements encore en attente,
+  peuvent choisir le même `n`, et deux notes avec le même tag semblent liées. Un tag
+  copié sur une autre note correspond aussi à la table. Le tag lié à `rho` rend
+  l'expéditeur sans état et exclut les répétitions, au prix d'un hachage par clé de
+  contrepartie pour chaque note stockée.
 - **Plusieurs clés d'encapsulation pour une clé de désencapsulation.** Ce serait une
   vraie diversification. ML-KEM tel que standardisé ne l'offre pas, et nous n'avons
   trouvé aucune construction publiée, donc la conception ne s'appuie sur aucune.
@@ -631,9 +606,7 @@ est une adresse publiée.
 #### Questions Ouvertes
 
 - L'anonymat des textes chiffrés ML-KEM sous FIPS 203, comme indiqué plus haut.
-- Si le tag suit un compteur ou est lié à la note. Avec un compteur : comment un
-  expéditeur disposant de plusieurs appareils évite d'utiliser deux fois un même `n`.
-- La taille du tag, la taille de fenêtre `W` et la marge après une restauration.
+- La taille du tag.
 - Ce qui est remis à un appareil en lecture seule : `kem_root` et les contextes, ou
   seulement les graines de certaines clés.
 - Les séparateurs de domaine.
