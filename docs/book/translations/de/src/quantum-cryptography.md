@@ -462,99 +462,68 @@ erstellt wurde, bevor sie es versucht. Dafuer ist das Tag da.
 ```text
 Gegenpartei-Adresse (Sender und Empfaenger besitzen beide ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: das eigene rho der Note
 
 Veroeffentlichte Adresse, Wechselgeld und Dummy-Notes:
   tag   = 16 zufaellige Bytes
 ```
 
-Der Sender verwendet jedes `n` einmal und geht weiter. Beide Seiten arbeiten mit
-derselben Fenstergroesse `W`, einer Konstante des Protokolls:
+`rho` ist oeffentlich. Es ist der Nullifier der Note, die von derselben Action
+ausgegeben wird (`Rho::from_nf_old` in Orchard), und jeder gespeicherte Datensatz
+traegt es im Klartext: `cmx || rho || cv_net || payload`. Es ist nicht Teil des
+Note-Klartexts, daher kennt der Sender es, wenn er die Action erstellt, und der
+Empfaenger liest es, bevor er irgendetwas entschluesselt. Ein `rho` wiederholt sich
+nicht, weil Dash Platform ab Protokollversion 14 den Nullifier jeder Action
+aufzeichnet, die Dummy-Ausgaben von Bundles nur mit Outputs eingeschlossen, und ein
+aufgezeichneter Nullifier nicht erneut offengelegt werden kann.
 
-- Der Sender verwendet nie ein `n`, das `W` oder mehr ueber dem hoechsten `n` seiner
-  eigenen gespeicherten Notes liegt. Eine gespeicherte Note ist die eigene des
-  Senders, wenn sich ihr `out_ciphertext` unter dem ausgehenden
-  Betrachtungsschluessel des Senders oeffnet; ein passendes Tag genuegt nicht, weil
-  jeder ein Tag kopieren kann.
-- Der Empfaenger haelt fuer jeden Gegenpartei-Schluessel die Tags bis `W` ueber dem
-  hoechsten `n`, das entschluesselt wurde, in einer Nachschlagetabelle.
-
-Der Empfaenger entschluesselt jede Note, die der Sender zaehlt, und moeglicherweise
-mehr, denn jeder andere, der die Adresse besitzt, kann ebenfalls an sie zahlen, und
-diese Notes zaehlt der Sender nicht. Das hoechste `n`, das der Empfaenger
-entschluesselt hat, liegt daher nie unter dem des Senders, also steht jedes Tag, das
-ein ehrlicher Sender verwenden kann, in der Tabelle des Empfaengers, sofern der
-Empfaenger gespeicherte Notes in der Reihenfolge liest, in der sie gespeichert wurden
-(siehe die Regeln unten).
+Der Sender fuehrt keinen Zaehler. Er berechnet das Tag aus der Adresse, an die er
+zahlt, und der Note, die er erstellt, und aus nichts anderem. Der Empfaenger
+berechnet fuer jede gespeicherte Note einen Hash pro Gegenpartei-Schluessel und
+vergleicht:
 
 ```text
 Fuer jede gespeicherte Note:
   ss_ecdh = [ivk] * epk                   // einmal; haengt nicht vom ML-KEM-Schluessel ab
-  1. Das Tag nachschlagen. Bei einem Treffer nennt die Tabelle den Gegenpartei-Schluessel:
+  1. Fuer jeden Gegenpartei-Schluessel das Tag der Note vergleichen mit
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     Bei Uebereinstimmung:
        ss_pq = ML-KEM-768.Decaps(dk_pq dieser Gegenpartei, ct_pq)
-       entschluesseln; bei Erfolg das Fenster dieser Gegenpartei erweitern.
-  2. Ohne Treffer, oder wenn das nicht entschluesselt hat, den Schluessel des Kontos versuchen:
+       entschluesseln.
+  2. Ohne Uebereinstimmung, oder wenn das nicht entschluesselt hat, den Schluessel des Kontos versuchen:
        ss_pq = ML-KEM-768.Decaps(dk_pq des Kontos, ct_pq)
        entschluesseln.
 ```
+
+Jede Note wird fuer sich geprueft, daher fuehrt die Wallet keine Tabelle erwarteter
+Tags und kann gespeicherte Notes in beliebiger Reihenfolge lesen.
 
 Regeln, auf denen das Design beruht:
 
 - **Jede Note traegt ein Tag.** Eine Note ohne Tag wuerde auffallen. Eine Zahlung an
   eine veroeffentlichte Adresse, Wechselgeld und Dummy-Notes tragen zufaellige Bytes.
-- **Ein Sender verwendet ein Tag einmal.** Zwei Notes mit demselben Tag wirken
-  zusammengehoerig. Dies ist eine Pflicht des Senders, die nichts erzwingt, und ein
-  Zaehler kann sie nicht immer einhalten; die Faelle sind unten aufgefuehrt.
-- **Ein Treffer, der nicht entschluesselt, aendert nichts.** Jeder kann ein Tag, das
-  er gesehen hat, auf eine eigene Note kopieren, daher verschiebt nur eine Note, die
-  entschluesselt, das Fenster. Die Tabelle behaelt die bereits verwendeten Tags,
-  sodass eine Note, die eines wiederholt, trotzdem gefunden wird.
-- **Eine Note jenseits des Fensters wird verpasst.** Deshalb verwenden die Grenze des
-  Senders und die Tabelle des Empfaengers dasselbe `W`.
-- **Der Empfaenger liest gespeicherte Notes in der Reihenfolge, in der sie
-  gespeichert wurden.** Die Grenze des Senders zaehlt nur bereits gespeicherte
-  Notes, daher wird die Note, die ein hoeheres `n` erlaubt, immer vor der Note
-  gespeichert, die es verwendet. Eine Wallet, die in anderer Reihenfolge scannt, zum
-  Beispiel die neuesten zuerst, muss die Notes, die sie nicht oeffnen konnte, jedes
-  Mal erneut versuchen, wenn sich ein Fenster verschiebt.
-- **Wallets gleichen Tags lokal ab.** Eine Wallet, die einen Server nach den Notes mit
-  bestimmten Tags fragt, verraet diesem Server, welche Notes ihre eigenen sind.
+- **Ein Tag kann sich nicht wiederholen.** Zwei Notes teilen nie ein `rho`, daher
+  teilen zwei Notes fuer einen Gegenpartei-Schluessel nie ein Tag. Das verlangt
+  nichts vom Sender: Ein aus seinem Seed wiederhergestellter Sender, oder einer, der
+  von zwei Geraeten aus zahlt, berechnet seine Tags wie zuvor und kann keines zweimal
+  waehlen.
+- **Ein kopiertes Tag passt zu nichts.** Der Empfaenger vergleicht das Tag einer Note
+  mit einem Hash des eigenen `rho` dieser Note. Ein auf eine andere Note kopiertes Tag
+  steht neben einem anderen `rho`, weil ein `rho` ein aufgezeichneter Nullifier ist
+  und nicht erneut verwendet werden kann, also passt es nicht. Nur wer die Adresse
+  besitzt, kann eine Note erstellen, deren Tag passt.
+- **Wallets gleichen Tags lokal ab.** Ein Server, dem ein `k_tag` gegeben wird, kann
+  jede an diese Adresse gesendete Note erkennen, daher verraet eine Wallet, die das
+  Abgleichen einem Server ueberlaesst, diesem Server, welche Notes ihre eigenen sind.
 - **Eine Gegenpartei-Adresse geht an eine einzige Gegenpartei.** Wer sie besitzt, kann
-  ihre Tags berechnen und so jede an sie geleistete Zahlung erkennen.
+  ihren `k_tag` berechnen und, da jedes `rho` oeffentlich ist, jede an sie geleistete
+  Zahlung erkennen.
 - **Eine Gegenpartei-Adresse wird ueber einen Post-Quanten-Kanal uebertragen.** Wer
   sie bei der Uebertragung liest, erfaehrt ebenfalls ihre Tags.
 - **Das Tag und `ct_pq` sind durch den Signatur-Hash des Bundles abgedeckt**, wie
   heute die Chiffretexte, sodass keines von beiden bei der Uebertragung veraendert
-  werden kann.
-
-Ein aus seinem Seed wiederhergestellter Sender hat keine Aufzeichnung der `n`, die er
-verwendet hat. Er berechnet `tag_0, tag_1, ...` fuer die Adresse und sucht jedes unter
-den gespeicherten Notes, wobei er eine Note nur zaehlt, wenn sie seine eigene ist. Die
-Suche endet nach `W` aufeinanderfolgenden Zaehlerwerten ohne eine solche: Die Grenze
-des Senders bedeutet, dass keine Luecke zwischen zwei seiner gespeicherten Notes so
-lang sein kann. Der Sender setzt dann eine feste Marge hinter dem hoechsten gefundenen
-`n` fort. Die Marge ist noetig, weil eine vor der Wiederherstellung gesendete
-Transaktion noch ausstehen kann und ihr Tag noch nicht sichtbar ist. Die Marge
-betraegt hoechstens `W - 2`, was den Sender innerhalb seiner Grenze haelt.
-
-Ein Zaehler kann nicht jede Wiederholung ausschliessen. Dasselbe `n` wird zweimal
-gewaehlt, wenn:
-
-- zwei Geraete eines Senders dieselbe Gegenpartei bezahlen, waehrend die Zahlung des
-  einen noch aussteht oder vom anderen noch nicht gesehen wurde;
-- ein wiederhergestellter Sender mehr ausstehende Transaktionen hatte, als die Marge
-  erlaubt;
-- ein Sender ein zweites Mal oder auf einem zweiten Geraet wiederhergestellt wird,
-  waehrend eine seit der ersten Wiederherstellung geleistete Zahlung noch aussteht.
-  Die Suche findet dasselbe hoechste `n`, und die feste Marge fuehrt zur selben Wahl,
-  sodass eine einzige ausstehende Zahlung genuegt.
-
-Ein wiederholtes Tag fuehrt nicht zum Verlust einer Zahlung: Der Empfaenger findet
-beide Notes. Einem Beobachter legt es nahe, dass die beiden Notes zusammengehoeren,
-gleicher Sender und gleiche Gegenpartei, ohne zu zeigen, wer sie sind. Es ist kein
-Beweis, weil jeder ein Tag, das er gesehen hat, auf eine eigene Note kopieren kann.
-Ein an die Note gebundenes Tag, beschrieben unter den Alternativen, kann sich nicht
-wiederholen.
+  werden kann. Auch `rho` kann nicht veraendert werden: Es ist der Nullifier der
+  Action, eine oeffentliche Eingabe des Beweises.
 
 Das Tag ist das 16-Byte-Feld des gespeicherten Datensatzes, der unter
 Groessenauswirkung gezeigt wird.
@@ -563,7 +532,7 @@ Groessenauswirkung gezeigt wird.
 
 | Wer | Was er erfaehrt |
 |-----|-----------------|
-| Blockchain-Beobachter | Nichts aus einer einzelnen Note: Ein Tag sieht zufaellig aus, und der Chiffretext identifiziert seinen Schluessel nicht (vorbehaltlich des obigen Anonymitaetsbeweises). Zwei Notes mit demselben Tag legen nahe, dass sie zusammengehoeren |
+| Blockchain-Beobachter | Nichts aus einer einzelnen Note: Ein Tag sieht zufaellig aus, und der Chiffretext identifiziert seinen Schluessel nicht (vorbehaltlich des obigen Anonymitaetsbeweises). Keine zwei Notes teilen ein Tag, daher setzen Tags keine Notes zueinander in Beziehung |
 | Eine Gegenpartei | Welche Notes an die ihr gegebene Adresse gesendet wurden: ihre eigenen Zahlungen |
 | Jemand anderes, der eine Gegenpartei-Adresse erlangt | Welche Notes an diese Adresse gesendet wurden, und wann. Nicht ihren Inhalt |
 | Zwei Gegenparteien, die ihre Adressen vergleichen | Klassisch nichts. Ein Quantenangreifer verknuepft sie ueber `ivk`, wie schon heute |
@@ -579,15 +548,19 @@ Design an. Sie sind Rechnungen mit Schaetzungen, keine Messungen.
 |--------|-------------------------------|---------------|
 | Heute | 1 ECDH | ~10 s |
 | Ein Schluessel pro Konto | 1 ECDH + 1 Decaps | ~14 s |
-| Schluessel pro Gegenpartei mit Tags | 1 Nachschlagen + 1 ECDH + 1 Decaps | ~14 s |
+| Schluessel pro Gegenpartei, Tag an `rho` gebunden (vorgeschlagen) | 1 BLAKE2b pro Gegenpartei + 1 ECDH + 1 Decaps | ~17 s bei 50 Gegenparteien, ~64 s bei 1,000 |
+| Schluessel pro Gegenpartei, Tag aus einem Zaehler (Alternative) | 1 Nachschlagen + 1 ECDH + 1 Decaps | ~14 s |
 | Schluessel pro Gegenpartei ohne Tags, 50 Gegenparteien | 1 ECDH + 50 Decaps | ~3.5 min |
 | Konto pro Gegenpartei ohne Tags, 50 Gegenparteien | 50 ECDH + 50 Decaps | ~12 min |
 
-Mit Tags geht die Anzahl der Gegenparteien nicht in die Kosten ein. Die Zeile zaehlt
-eine Dekapselung pro Note. Eine Note, die ein bekanntes Tag kopiert, ohne zu
-entschluesseln, kostet eine weitere, etwa 40 us, weil die Wallet dann auch den
-Schluessel des Kontos versucht; das ECDH wird nicht wiederholt. Wer dies tut, bezahlt
-jedes Mal fuer eine Note.
+Das an `rho` gebundene Tag kostet einen BLAKE2b pro Gegenpartei-Schluessel fuer jede
+gespeicherte Note, bei den ~0.5 us pro BLAKE2b, die der naechste Abschnitt annimmt:
+~25 us pro Note bei 50 Gegenparteien und ~500 us bei 1,000, gegenueber ~141 us fuer
+die Probeentschluesselung. Die Zeilen mit Tags zaehlen eine Dekapselung pro Note.
+Eine Note, deren Tag passt, die aber nicht entschluesselt, kostet eine weitere, etwa
+40 us, weil die Wallet dann auch den Schluessel des Kontos versucht; das ECDH wird
+nicht wiederholt. Nur wer die Adresse besitzt, kann eine solche Note erstellen, und
+er bezahlt jedes Mal fuer eine Note.
 
 #### Erwogene Alternativen
 
@@ -600,21 +573,23 @@ jedes Mal fuer eine Note.
   vervielfacht das Schluesselmaterial, benoetigt Tags oder eine Probeentschluesselung
   pro Konto, und eine Zahlung, die auf Notes von zwei Gegenparteien zurueckgreift,
   benoetigt zwei Ausgabenschluessel in einem Bundle.
-- **Ein an die Note gebundenes Tag statt eines Zaehlers.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, mit dem `rho` der
-  Note selbst, das neben ihr gespeichert ist. Ein `rho` ist der Nullifier, den die
-  Action der Note offenlegt, daher wiederholt es sich nicht, solange der Pool den
-  Nullifier jeder Action aufzeichnet, einschliesslich der Dummy-Ausgaben von Bundles
-  nur mit Outputs (Dash Platform tut dies ab Protokollversion 14). Der Sender fuehrt
-  dann keinen Zaehler, ein Tag kann nicht zweimal vorkommen, und ein auf eine andere
-  Note kopiertes Tag passt zu nichts. Der Preis ist, dass der Empfaenger ein Tag
-  nicht mehr nachschlagen kann:
-  Fuer jede gespeicherte Note berechnet er einen Hash pro Gegenpartei-Schluessel. Bei
-  den ~0.5 us pro BLAKE2b, die der naechste Abschnitt annimmt, sind das ~25 us pro
-  Note bei 50 Gegenparteien und ~500 us bei 1,000, gegenueber ~141 us fuer die
-  Probeentschluesselung. Der Zaehler haelt das Scannen unabhaengig von der Anzahl der
-  Gegenparteien; das an die Note gebundene Tag haelt den Sender zustandslos und
-  schliesst Wiederholungen aus.
+- **Ein Tag aus einem Zaehler des Senders, nicht an die Note gebunden.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` fuer
+  `n = 0, 1, 2, ...`, wobei jedes `n` einmal verwendet wird. Der Empfaenger haelt die
+  naechsten Tags jedes Gegenpartei-Schluessels in einer Nachschlagetabelle, sodass das
+  Scannen ein Nachschlagen pro Note kostet, unabhaengig von der Anzahl der
+  Gegenparteien. Der Preis ist Zustand auf der Seite des Senders, und Wiederholungen.
+  Der Sender muss sich sein `n` merken; Sender und Empfaenger muessen sich darauf
+  einigen, wie weit der Empfaenger vorausschaut; ein aus seinem Seed
+  wiederhergestellter Sender muss die gespeicherten Notes nach seinen eigenen
+  durchsuchen, um herauszufinden, wo er aufgehoert hat; und der Empfaenger muss Notes
+  in der Reihenfolge lesen, in der sie gespeichert wurden. Selbst dann kann ein
+  Zaehler nicht jede Wiederholung ausschliessen: Zwei Geraete eines Senders, oder ein
+  wiederhergestellter Sender mit noch ausstehenden Zahlungen, koennen dasselbe `n`
+  waehlen, und zwei Notes mit demselben Tag wirken zusammengehoerig. Ein auf eine
+  andere Note kopiertes Tag passt ausserdem zur Tabelle. Das an `rho` gebundene Tag
+  haelt den Sender zustandslos und schliesst Wiederholungen aus, zum Preis eines
+  Hashs pro Gegenpartei-Schluessel fuer jede gespeicherte Note.
 - **Mehrere Kapselungsschluessel fuer einen Dekapselungsschluessel.** Das waere echte
   Diversifizierung. ML-KEM bietet sie in der standardisierten Form nicht, und wir
   haben keine veroeffentlichte Konstruktion gefunden, daher stuetzt sich das Design
@@ -638,9 +613,7 @@ oeffentlichen Profils ist eine veroeffentlichte Adresse.
 #### Offene Fragen
 
 - Die Anonymitaet von ML-KEM-Chiffretexten unter FIPS 203, wie oben erwaehnt.
-- Ob das Tag einem Zaehler folgt oder an die Note gebunden ist. Mit einem Zaehler:
-  wie ein Sender mit mehreren Geraeten vermeidet, ein `n` zweimal zu verwenden.
-- Die Tag-Groesse, die Fenstergroesse `W` und die Marge nach einer Wiederherstellung.
+- Die Tag-Groesse.
 - Was ein reines Beobachtungsgeraet erhaelt: `kem_root` und die Kontexte, oder nur die
   Seeds einiger Schluessel.
 - Die Domain-Separatoren.

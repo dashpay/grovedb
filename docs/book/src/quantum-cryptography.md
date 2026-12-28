@@ -439,90 +439,65 @@ what the tag is for.
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-The sender uses each `n` once and moves on. Both sides work to one window
-size `W`, a constant of the protocol:
+`rho` is public. It is the nullifier of the note spent by the same action
+(`Rho::from_nf_old` in Orchard), and every stored record carries it in the
+clear: `cmx || rho || cv_net || payload`. It is not part of the note plaintext,
+so the sender knows it when it builds the action, and the recipient reads it
+before it decrypts anything. A `rho` does not repeat, because Dash Platform
+records the nullifier of every action, the dummy spends of outputs-only bundles
+included, from protocol version 14, and a recorded nullifier cannot be revealed
+again.
 
-- The sender never uses an `n` that is `W` or more past the highest `n` of its
-  own stored notes. A stored note is the sender's own when its `out_ciphertext`
-  opens under the sender's outgoing viewing key; a matching tag is not enough,
-  because anyone can copy a tag.
-- The recipient keeps, for each counterparty key, the tags up to `W` past the
-  highest `n` that decrypted, in a lookup table.
-
-The recipient decrypts every note the sender counts, and possibly more, since
-anyone else holding the address can pay it too and the sender does not count
-those. The highest `n` the recipient has decrypted is therefore never below the
-sender's, so every tag an honest sender can use is in the recipient's table,
-provided the recipient reads stored notes in order (see the rules below).
+The sender keeps no counter. It computes the tag from the address it pays and
+the note it creates, and from nothing else. The recipient computes, for each
+stored note, one hash per counterparty key and compares:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
+
+Each note is checked on its own, so the wallet keeps no table of expected tags
+and can read stored notes in any order.
 
 Rules the design depends on:
 
 - **Every note carries a tag.** A note without one would stand out. A payment
   to a published address, change and dummy notes carry random bytes.
-- **A sender uses a tag once.** Two notes with the same tag look related. This
-  is an obligation on the sender that nothing enforces, and a counter cannot
-  always keep it; the cases are listed below.
-- **A hit that does not decrypt changes nothing.** Anyone can copy a tag it
-  has seen onto a note of its own, so only a note that decrypts moves the
-  window. The table keeps the tags already used, so a note that repeats one is
-  still found.
-- **A note beyond the window is missed.** That is why the sender's bound and
-  the recipient's table use the same `W`.
-- **The recipient reads stored notes in the order they were stored.** The
-  sender's bound counts only notes already stored, so the note that allows a
-  higher `n` is always stored before the note that uses it. A wallet that scans
-  in another order, newest first for example, must try again the notes it could
-  not open each time a window moves.
-- **Wallets match tags locally.** A wallet that asks a server for the notes
-  with given tags tells that server which notes are its own.
+- **A tag cannot repeat.** Two notes never share a `rho`, so two notes for one
+  counterparty key never share a tag. This asks nothing of the sender: a sender
+  restored from its seed, or paying from two devices, computes its tags as
+  before and cannot choose one twice.
+- **A copied tag matches nothing.** The recipient compares a note's tag with a
+  hash of that note's own `rho`. A tag copied onto another note sits next to a
+  different `rho`, because a `rho` is a recorded nullifier and cannot be used
+  again, so it does not match. Only someone who holds the address can make a
+  note whose tag matches.
+- **Wallets match tags locally.** A server given a `k_tag` can recognise every
+  note sent to that address, so a wallet that hands the matching to a server
+  tells that server which notes are its own.
 - **A counterparty address goes to one counterparty.** Whoever holds it can
-  compute its tags and so recognise every payment made to it.
+  compute its `k_tag` and, since every `rho` is public, recognise every payment
+  made to it.
 - **A counterparty address travels over a post-quantum channel.** Someone who
   reads it in transit learns its tags too.
 - **The tag and `ct_pq` are covered by the bundle's signature hash**, as the
-  ciphertexts are today, so neither can be changed in transit.
-
-A sender restored from its seed has no record of the `n` it used. It computes
-`tag_0, tag_1, ...` for the address and looks for each among the stored notes,
-counting a note only when it is its own. The search ends after `W` counters in
-a row without one: the sender's bound means no gap between two of its stored
-notes can be that long. The sender then continues a fixed margin past the
-highest `n` it found. The margin is needed because a transaction sent before
-the restore may still be pending, and its tag is not visible yet. The margin is
-at most `W - 2`, which keeps the sender inside its bound.
-
-A counter cannot rule out every repeat. The same `n` is chosen twice when:
-
-- two devices of one sender pay the same counterparty while the payment of one
-  is still pending, or not yet seen by the other;
-- a restored sender had more transactions pending than the margin allows;
-- a sender is restored a second time, or on a second device, while a payment
-  made since the first restore is still pending. The search finds the same
-  highest `n` and the fixed margin leads to the same choice, so one pending
-  payment is enough.
-
-A repeated tag does not lose a payment: the recipient finds both notes. To an
-observer it suggests that the two notes are related, same sender and same
-counterparty, without showing who they are. It is not proof, because anyone can
-copy a tag it has seen onto a note of its own. A tag bound to the note,
-described under the alternatives, cannot repeat.
+  ciphertexts are today, so neither can be changed in transit. `rho` cannot be
+  changed either: it is the action's nullifier, a public input of the proof.
 
 The tag is the 16-byte field of the stored record shown under Size Impact.
 
@@ -530,7 +505,7 @@ The tag is the 16-byte field of the stored record shown under Size Impact.
 
 | Who | What it learns |
 |-----|----------------|
-| Chain observer | Nothing from a single note: a tag looks random, and the ciphertext does not identify its key (subject to the anonymity proof above). Two notes with the same tag suggest that they are related |
+| Chain observer | Nothing from a single note: a tag looks random, and the ciphertext does not identify its key (subject to the anonymity proof above). No two notes share a tag, so tags relate no notes to each other |
 | A counterparty | Which notes were sent to the address it was given: its own payments |
 | Someone else who obtains a counterparty address | Which notes were sent to that address, and when. Not their contents |
 | Two counterparties comparing their addresses | Nothing, classically. A quantum adversary links them through `ivk`, as it does today |
@@ -546,14 +521,19 @@ They are arithmetic on estimates, not measurements.
 |--------|---------------------|---------------|
 | Today | 1 ECDH | ~10 s |
 | One key per account | 1 ECDH + 1 Decaps | ~14 s |
-| Key per counterparty with tags | 1 lookup + 1 ECDH + 1 Decaps | ~14 s |
+| Key per counterparty, tag bound to `rho` (proposed) | 1 BLAKE2b per counterparty + 1 ECDH + 1 Decaps | ~17 s at 50 counterparties, ~64 s at 1,000 |
+| Key per counterparty, tag from a counter (alternative) | 1 lookup + 1 ECDH + 1 Decaps | ~14 s |
 | Key per counterparty without tags, 50 counterparties | 1 ECDH + 50 Decaps | ~3.5 min |
 | Account per counterparty without tags, 50 counterparties | 50 ECDH + 50 Decaps | ~12 min |
 
-With tags the number of counterparties does not enter the cost. The row counts
-one decapsulation per note. A note that copies a known tag without decrypting
-costs one more, about 40 us, because the wallet then tries the account's key as
-well; the ECDH is not repeated. Whoever does this pays for a note each time.
+The tag bound to `rho` costs one BLAKE2b per counterparty key for every stored
+note, at the ~0.5 us per BLAKE2b that the next section assumes: ~25 us per note
+for 50 counterparties and ~500 us for 1,000, against ~141 us for the trial
+decryption. The rows with tags count one decapsulation per note. A note whose
+tag matches but does not decrypt costs one more, about 40 us, because the
+wallet then tries the account's key as well; the ECDH is not repeated. Only
+someone who holds the address can make such a note, and it pays for a note
+each time.
 
 #### Alternatives considered
 
@@ -565,21 +545,21 @@ well; the ECDH is not repeated. Whoever does this pays for a note each time.
   key material, needs tags or one trial decryption per account, and a payment
   that draws on notes received from two counterparties needs two spending keys
   in one bundle.
-- **A tag bound to the note, not to a counter.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, with the `rho`
-  of the note itself, which is stored next to it. A `rho` is the nullifier
-  revealed by the note's action, so it does not repeat as long as the pool
-  records the nullifier of every action, including the dummy spends of
-  outputs-only bundles (Dash Platform does from protocol version 14). The
-  sender then keeps no counter, a tag cannot occur twice, and a tag copied onto
-  another note matches nothing. The price is that the recipient can no longer
-  look a tag up:
-  for every stored note it computes one hash per counterparty key. At the
-  ~0.5 us per BLAKE2b that the next section assumes, that is ~25 us per note
-  for 50 counterparties and ~500 us for 1,000, against ~141 us for the trial
-  decryption. The counter keeps scanning independent of the number of
-  counterparties; the note-bound tag keeps the sender stateless and rules out
-  repeats.
+- **A tag from a sender counter, not bound to the note.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` for
+  `n = 0, 1, 2, ...`, each `n` used once. The recipient keeps the next tags of
+  each counterparty key in a lookup table, so scanning costs one lookup per
+  note whatever the number of counterparties. The price is state on the
+  sender's side, and repeats. The sender has to remember its `n`; sender and
+  recipient have to agree on how far ahead the recipient looks; a sender
+  restored from its seed has to search the stored notes for its own to find
+  where it stopped; and the recipient has to read notes in the order they were
+  stored. Even then a counter cannot rule out every repeat: two devices of one
+  sender, or a restored sender with payments still pending, can choose the same
+  `n`, and two notes with the same tag look related. A tag copied onto another
+  note also matches the table. The tag bound to `rho` keeps the sender
+  stateless and rules out repeats, at the price of one hash per counterparty
+  key for every stored note.
 - **Several encapsulation keys for one decapsulation key.** This would be true
   diversification. ML-KEM as standardized does not offer it, and we found no
   published construction, so the design does not rely on one.
@@ -601,9 +581,7 @@ public profile is a published address.
 #### Open questions
 
 - The anonymity of ML-KEM ciphertexts under FIPS 203, as noted above.
-- Whether the tag follows a counter or is bound to the note. With a counter:
-  how a sender with several devices avoids using one `n` twice.
-- The tag size, the window size `W` and the margin after a restore.
+- The tag size.
 - What a watch-only device is given: `kem_root` and the contexts, or only the
   seeds of some keys.
 - The domain separators.

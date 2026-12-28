@@ -464,99 +464,69 @@ feita antes de tentar. É para isso que serve a tag.
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-O remetente usa cada `n` uma vez e avança. Ambos os lados trabalham com um
-mesmo tamanho de janela `W`, uma constante do protocolo:
+O `rho` é público. É o anulador da nota gasta pela mesma ação
+(`Rho::from_nf_old` no Orchard), e cada registro armazenado transporta-o em
+claro: `cmx || rho || cv_net || payload`. Não faz parte do texto plano da nota,
+por isso o remetente conhece-o quando constrói a ação, e o destinatário lê-o
+antes de decriptar o que quer que seja. Um `rho` não se repete, porque a Dash
+Platform regista o anulador de cada ação, incluindo os gastos fictícios de
+bundles só com saídas, a partir da versão de protocolo 14, e um anulador
+registado não pode voltar a ser revelado.
 
-- O remetente nunca usa um `n` que esteja `W` ou mais acima do `n` mais alto das
-  suas próprias notas armazenadas. Uma nota armazenada é do próprio remetente
-  quando o seu `out_ciphertext` se abre sob a chave de visualização de saída do
-  remetente; uma tag correspondente não basta, porque qualquer pessoa pode
-  copiar uma tag.
-- O destinatário mantém, para cada chave de contraparte, as tags até `W` acima
-  do `n` mais alto que foi decriptado, numa tabela de pesquisa.
-
-O destinatário decripta todas as notas que o remetente conta, e possivelmente
-mais, já que qualquer outra pessoa que detenha o endereço também lhe pode pagar
-e o remetente não conta essas. O `n` mais alto que o destinatário decriptou
-nunca está, portanto, abaixo do do remetente, por isso cada tag que um
-remetente honesto pode usar está na tabela do destinatário, desde que o
-destinatário leia as notas armazenadas por ordem (ver as regras abaixo).
+O remetente não mantém nenhum contador. Calcula a tag a partir do endereço a
+que paga e da nota que cria, e de nada mais. O destinatário calcula, para cada
+nota armazenada, um hash por chave de contraparte e compara:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
+
+Cada nota é verificada por si só, por isso a carteira não mantém nenhuma tabela
+de tags esperadas e pode ler as notas armazenadas por qualquer ordem.
 
 Regras de que o design depende:
 
 - **Cada nota transporta uma tag.** Uma nota sem tag destacar-se-ia. Um
   pagamento a um endereço publicado, o troco e as notas fictícias transportam
   bytes aleatórios.
-- **Um remetente usa uma tag uma vez.** Duas notas com a mesma tag parecem
-  relacionadas. Esta é uma obrigação do remetente que nada impõe, e um contador
-  nem sempre a consegue cumprir; os casos estão listados abaixo.
-- **Uma correspondência que não decripta não muda nada.** Qualquer pessoa pode
-  copiar uma tag que tenha visto para uma nota sua, por isso só uma nota que
-  decripta move a janela. A tabela mantém as tags já usadas, portanto uma nota
-  que repita uma delas continua a ser encontrada.
-- **Uma nota para lá da janela é perdida.** É por isso que o limite do
-  remetente e a tabela do destinatário usam o mesmo `W`.
-- **O destinatário lê as notas armazenadas pela ordem em que foram
-  armazenadas.** O limite do remetente conta apenas notas já armazenadas, por
-  isso a nota que permite um `n` mais alto é sempre armazenada antes da nota
-  que o usa. Uma carteira que percorra as notas noutra ordem, por exemplo das
-  mais recentes para as mais antigas, tem de voltar a tentar as notas que não
-  conseguiu abrir sempre que uma janela se move.
-- **As carteiras comparam as tags localmente.** Uma carteira que pede a um
-  servidor as notas com determinadas tags diz a esse servidor quais notas são
-  suas.
+- **Uma tag não se pode repetir.** Duas notas nunca compartilham um `rho`, por
+  isso duas notas para uma mesma chave de contraparte nunca compartilham uma
+  tag. Isto não exige nada do remetente: um remetente restaurado a partir da
+  sua semente, ou que paga a partir de dois dispositivos, calcula as suas tags
+  como antes e não pode escolher a mesma duas vezes.
+- **Uma tag copiada não corresponde a nada.** O destinatário compara a tag de
+  uma nota com um hash do `rho` dessa mesma nota. Uma tag copiada para outra
+  nota fica ao lado de um `rho` diferente, porque um `rho` é um anulador
+  registado e não pode ser usado de novo, por isso não corresponde. Só quem
+  detém o endereço pode fazer uma nota cuja tag corresponda.
+- **As carteiras comparam as tags localmente.** Um servidor a quem seja dado um
+  `k_tag` consegue reconhecer todas as notas enviadas para esse endereço, por
+  isso uma carteira que entrega a comparação a um servidor diz a esse servidor
+  quais notas são suas.
 - **Um endereço de contraparte vai para uma única contraparte.** Quem o detém
-  pode calcular as suas tags e assim reconhecer todos os pagamentos feitos para
-  ele.
+  pode calcular o seu `k_tag` e, como cada `rho` é público, reconhecer todos os
+  pagamentos feitos para ele.
 - **Um endereço de contraparte viaja por um canal pós-quântico.** Quem o ler em
   trânsito também fica a conhecer as suas tags.
 - **A tag e `ct_pq` são cobertos pelo hash de assinatura do bundle**, tal como
   os textos cifrados hoje, portanto nenhum deles pode ser alterado em trânsito.
-
-Um remetente restaurado a partir da sua semente não tem registro dos `n` que
-usou. Calcula `tag_0, tag_1, ...` para o endereço e procura cada uma entre as
-notas armazenadas, contando uma nota apenas quando é sua. A pesquisa termina
-após `W` contadores seguidos sem nenhuma: o limite do remetente significa que
-nenhuma lacuna entre duas das suas notas armazenadas pode ser tão longa. O
-remetente continua então com uma margem fixa acima do `n` mais alto que
-encontrou. A margem é necessária porque uma transação enviada antes do restauro
-pode ainda estar pendente, e a sua tag ainda não é visível. A margem é no máximo
-`W - 2`, o que mantém o remetente dentro do seu limite.
-
-Um contador não consegue excluir todas as repetições. O mesmo `n` é escolhido
-duas vezes quando:
-
-- dois dispositivos de um mesmo remetente pagam à mesma contraparte enquanto o
-  pagamento de um ainda está pendente, ou ainda não foi visto pelo outro;
-- um remetente restaurado tinha mais transações pendentes do que a margem
-  permite;
-- um remetente é restaurado uma segunda vez, ou num segundo dispositivo,
-  enquanto um pagamento feito desde o primeiro restauro ainda está pendente. A
-  pesquisa encontra o mesmo `n` mais alto e a margem fixa leva à mesma escolha,
-  portanto basta um pagamento pendente.
-
-Uma tag repetida não faz perder um pagamento: o destinatário encontra ambas as
-notas. Para um observador, sugere que as duas notas estão relacionadas, mesmo
-remetente e mesma contraparte, sem mostrar quem são. Não é prova, porque
-qualquer pessoa pode copiar uma tag que tenha visto para uma nota sua. Uma tag
-vinculada à nota, descrita nas alternativas, não se pode repetir.
+  O `rho` também não pode ser alterado: é o anulador da ação, uma entrada
+  pública da prova.
 
 A tag é o campo de 16 bytes do registro armazenado mostrado em Impacto no
 Tamanho.
@@ -565,7 +535,7 @@ Tamanho.
 
 | Quem | O que fica a saber |
 |------|--------------------|
-| Observador da blockchain | Nada a partir de uma única nota: uma tag parece aleatória, e o texto cifrado não identifica a sua chave (sujeito à prova de anonimato acima). Duas notas com a mesma tag sugerem que estão relacionadas |
+| Observador da blockchain | Nada a partir de uma única nota: uma tag parece aleatória, e o texto cifrado não identifica a sua chave (sujeito à prova de anonimato acima). Duas notas nunca compartilham uma tag, por isso as tags não relacionam nenhuma nota com outra |
 | Uma contraparte | Quais notas foram enviadas para o endereço que lhe foi dado: os seus próprios pagamentos |
 | Outra pessoa que obtenha um endereço de contraparte | Quais notas foram enviadas para esse endereço, e quando. Não o seu conteúdo |
 | Duas contrapartes que comparam os seus endereços | Nada, classicamente. Um adversário quântico liga-os através de `ivk`, como faz hoje |
@@ -581,14 +551,19 @@ São aritmética sobre estimativas, não medições.
 |--------|------------------------------|---------------|
 | Hoje | 1 ECDH | ~10 s |
 | Uma chave por conta | 1 ECDH + 1 Decaps | ~14 s |
-| Chave por contraparte com tags | 1 pesquisa + 1 ECDH + 1 Decaps | ~14 s |
+| Chave por contraparte, tag vinculada a `rho` (proposta) | 1 BLAKE2b por contraparte + 1 ECDH + 1 Decaps | ~17 s com 50 contrapartes, ~64 s com 1.000 |
+| Chave por contraparte, tag a partir de um contador (alternativa) | 1 pesquisa + 1 ECDH + 1 Decaps | ~14 s |
 | Chave por contraparte sem tags, 50 contrapartes | 1 ECDH + 50 Decaps | ~3,5 min |
 | Conta por contraparte sem tags, 50 contrapartes | 50 ECDH + 50 Decaps | ~12 min |
 
-Com tags, o número de contrapartes não entra no custo. A linha conta uma
-desencapsulação por nota. Uma nota que copia uma tag conhecida sem decriptar
-custa mais uma, cerca de 40 us, porque a carteira tenta então também a chave da
-conta; o ECDH não é repetido. Quem faz isto paga por uma nota de cada vez.
+A tag vinculada a `rho` custa um BLAKE2b por chave de contraparte para cada
+nota armazenada, aos ~0,5 us por BLAKE2b que a secção seguinte assume: ~25 us
+por nota para 50 contrapartes e ~500 us para 1.000, contra ~141 us da
+decriptação por tentativa. As linhas com tags contam uma desencapsulação por
+nota. Uma nota cuja tag corresponde mas que não decripta custa mais uma, cerca
+de 40 us, porque a carteira tenta então também a chave da conta; o ECDH não é
+repetido. Só quem detém o endereço pode fazer uma nota assim, e paga por uma
+nota de cada vez.
 
 #### Alternativas consideradas
 
@@ -600,21 +575,24 @@ conta; o ECDH não é repetido. Quem faz isto paga por uma nota de cada vez.
   quântico. Multiplica o material de chaves, precisa de tags ou de uma
   decriptação por tentativa por conta, e um pagamento que use notas recebidas de
   duas contrapartes precisa de duas chaves de gasto num só bundle.
-- **Uma tag vinculada à nota, não a um contador.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, com o `rho`
-  da própria nota, que é armazenado ao lado dela. Um `rho` é o anulador revelado
-  pela ação da nota, portanto não se repete desde que o pool registe o anulador
-  de cada ação, incluindo os gastos fictícios de bundles só com saídas (a Dash
-  Platform fá-lo a partir da versão de protocolo 14). O remetente deixa então de
-  manter um contador, uma tag não pode ocorrer duas vezes, e uma tag copiada
-  para outra nota não corresponde a nada. O preço é que o destinatário já não
-  pode procurar uma tag numa tabela:
-  para cada nota armazenada calcula um hash por chave de contraparte. Aos
-  ~0,5 us por BLAKE2b que a secção seguinte assume, isso dá ~25 us por nota
-  para 50 contrapartes e ~500 us para 1.000, contra ~141 us da decriptação por
-  tentativa. O contador mantém a varredura independente do número de
-  contrapartes; a tag vinculada à nota mantém o remetente sem estado e exclui
-  repetições.
+- **Uma tag a partir de um contador do remetente, não vinculada à nota.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` para
+  `n = 0, 1, 2, ...`, cada `n` usado uma vez. O destinatário mantém as
+  próximas tags de cada chave de contraparte numa tabela de pesquisa, por isso
+  a varredura custa uma pesquisa por nota, seja qual for o número de
+  contrapartes. O preço é estado do lado do remetente, e repetições. O
+  remetente tem de se lembrar do seu `n`; remetente e destinatário têm de
+  concordar sobre até onde o destinatário procura à frente; um remetente
+  restaurado a partir da sua semente tem de procurar as suas próprias notas
+  entre as notas armazenadas para encontrar onde parou; e o destinatário tem
+  de ler as notas pela ordem em que foram armazenadas. Mesmo assim, um
+  contador não consegue excluir todas as repetições: dois dispositivos de um
+  mesmo remetente, ou um remetente restaurado com pagamentos ainda pendentes,
+  podem escolher o mesmo `n`, e duas notas com a mesma tag parecem
+  relacionadas. Uma tag copiada para outra nota também tem correspondência na
+  tabela. A tag vinculada a `rho` mantém o remetente sem estado e exclui
+  repetições, ao preço de um hash por chave de contraparte para cada nota
+  armazenada.
 - **Várias chaves de encapsulamento para uma chave de desencapsulação.** Isto
   seria uma verdadeira diversificação. O ML-KEM, tal como padronizado, não o
   oferece, e não encontrámos nenhuma construção publicada, por isso o design não
@@ -637,9 +615,7 @@ blindado de um perfil público é um endereço publicado.
 #### Questões em aberto
 
 - O anonimato dos textos cifrados ML-KEM sob o FIPS 203, como referido acima.
-- Se a tag segue um contador ou é vinculada à nota. Com um contador: como um
-  remetente com vários dispositivos evita usar o mesmo `n` duas vezes.
-- O tamanho da tag, o tamanho da janela `W` e a margem após um restauro.
+- O tamanho da tag.
 - O que é dado a um dispositivo apenas de observação: `kem_root` e os contextos,
   ou apenas as sementes de algumas chaves.
 - Os separadores de domínio.

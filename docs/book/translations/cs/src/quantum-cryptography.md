@@ -441,92 +441,64 @@ ho zkusi. K tomu slouzi tag.
 ```text
 Counterparty address (sender and recipient both hold ek_pq):
   k_tag = BLAKE2b-256("DashPlatform_TagKey", ek_pq)
-  tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]     n = 0, 1, 2, ...
+  tag   = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]     rho: the note's own rho
 
 Published address, change, and dummy notes:
   tag   = 16 random bytes
 ```
 
-Odesilatel pouzije kazde `n` jednou a pokracuje dal. Obe strany pracuji s
-jednou velikosti okna `W`, ktera je konstantou protokolu:
+`rho` je verejne. Je to nullifier note utraceneho toutez akci
+(`Rho::from_nf_old` v Orchard) a kazdy ulozeny zaznam ho nese v otevrene
+podobe: `cmx || rho || cv_net || payload`. Neni soucasti plaintextu note, takze
+ho odesilatel zna, kdyz akci sestavuje, a prijemce ho precte driv, nez cokoli
+desifruje. `rho` se neopakuje, protoze Dash Platform od verze protokolu 14
+zaznamenava nullifier kazde akce, vcetne dummy utraceni v bundlech pouze s
+vystupy, a zaznamenany nullifier nelze odhalit znovu.
 
-- Odesilatel nikdy nepouzije `n`, ktere je o `W` nebo vice za nejvyssim `n`
-  jeho vlastnich ulozenych notes. Ulozeny note je odesilateluv vlastni, kdyz
-  se jeho `out_ciphertext` otevre pod outgoing viewing key odesilatele; shodny
-  tag nestaci, protoze tag muze zkopirovat kdokoli.
-- Prijemce si pro kazdy klic protistrany udrzuje ve vyhledavaci tabulce tagy
-  az do `W` za nejvyssim `n`, ktere se desifrovalo.
-
-Prijemce desifruje kazdy note, ktery odesilatel pocita, a mozna i vic, protoze
-na adresu muze platit i kdokoli jiny, kdo ji drzi, a takove notes odesilatel
-nepocita. Nejvyssi `n`, ktere prijemce desifroval, proto nikdy neni pod
-odesilatelovym, takze kazdy tag, ktery muze poctivy odesilatel pouzit, je
-v tabulce prijemce, pokud prijemce cte ulozene notes poporade (viz pravidla
-nize).
+Odesilatel nevede zadny citac. Tag spocita z adresy, na kterou plati, a z
+note, ktery vytvari, a z niceho jineho. Prijemce pro kazdy ulozeny note
+spocita jeden hash na kazdy klic protistrany a porovna:
 
 ```text
 For each stored note:
   ss_ecdh = [ivk] * epk                   // once; it does not depend on the ML-KEM key
-  1. Look the tag up. On a hit the table names the counterparty key:
+  1. For each counterparty key, compare the note's tag with
+       BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]
+     On a match:
        ss_pq = ML-KEM-768.Decaps(dk_pq of that counterparty, ct_pq)
-       decrypt; on success extend that counterparty's window.
-  2. With no hit, or if that did not decrypt, try the account's key:
+       decrypt.
+  2. With no match, or if that did not decrypt, try the account's key:
        ss_pq = ML-KEM-768.Decaps(dk_pq of the account, ct_pq)
        decrypt.
 ```
+
+Kazdy note se kontroluje samostatne, takze penezenka nevede zadnou tabulku
+ocekavanych tagu a muze cist ulozene notes v libovolnem poradi.
 
 Pravidla, na kterych design zavisi:
 
 - **Kazdy note nese tag.** Note bez tagu by vycnival. Platba na zverejnenou
   adresu, vraceny zbytek a dummy notes nesou nahodne bajty.
-- **Odesilatel pouzije tag jednou.** Dva notes se stejnym tagem vypadaji
-  souvisejici. Je to povinnost odesilatele, kterou nic nevynucuje, a citac ji
-  nemuze vzdy dodrzet; pripady jsou uvedeny nize.
-- **Shoda, ktera se nedesifruje, nic nemeni.** Kdokoli muze zkopirovat tag,
-  ktery videl, na vlastni note, takze okno posouva jen note, ktery se
-  desifruje. Tabulka si ponechava jiz pouzite tagy, takze note, ktery nektery
-  z nich opakuje, se stale najde.
-- **Note za oknem se prehledne.** Proto odesilatelova mez a prijemcova tabulka
-  pouzivaji stejne `W`.
-- **Prijemce cte ulozene notes v poradi, v jakem byly ulozeny.**
-  Odesilatelova mez pocita jen notes, ktere uz jsou ulozene, takze note, ktery
-  dovoli vyssi `n`, je vzdy ulozen pred notem, ktery ho pouzije. Penezenka,
-  ktera prochazi v jinem poradi, napriklad od nejnovejsich, musi znovu zkusit
-  notes, ktere nedokazala otevrit, pokazde, kdyz se nejake okno posune.
-- **Penezenky porovnavaji tagy lokalne.** Penezenka, ktera se serveru zepta na
-  notes s danymi tagy, tomuto serveru prozradi, ktere notes jsou jeji.
+- **Tag se nemuze opakovat.** Dva notes nikdy nesdileji `rho`, takze dva notes
+  pro jeden klic protistrany nikdy nesdileji tag. Od odesilatele to nic
+  nevyzaduje: odesilatel obnoveny ze seedu nebo platici ze dvou zarizeni
+  pocita sve tagy jako predtim a zadny z nich nemuze zvolit dvakrat.
+- **Zkopirovany tag se s nicim neshoduje.** Prijemce porovnava tag note s
+  hashem vlastniho `rho` tohoto note. Tag zkopirovany na jiny note lezi vedle
+  jineho `rho`, protoze `rho` je zaznamenany nullifier a nelze ho pouzit znovu,
+  takze se neshoduje. Note, jehoz tag se shoduje, muze vytvorit jen ten, kdo
+  drzi adresu.
+- **Penezenky porovnavaji tagy lokalne.** Server, ktery dostane `k_tag`, dokaze
+  rozpoznat kazdy note poslany na tuto adresu, takze penezenka, ktera
+  porovnavani preda serveru, tomuto serveru prozradi, ktere notes jsou jeji.
 - **Adresa pro protistranu jde jedne protistrane.** Kdo ji drzi, muze spocitat
-  jeji tagy a tak rozpoznat kazdou platbu na ni.
+  jeji `k_tag` a, protoze kazde `rho` je verejne, rozpoznat kazdou platbu na
+  ni.
 - **Adresa pro protistranu se prenasi postkvantovym kanalem.** Kdo ji precte
   pri prenosu, zna take jeji tagy.
 - **Tag a `ct_pq` jsou pokryty signature hash bundlu**, stejne jako dnes
-  sifrove texty, takze ani jeden nelze pri prenosu zmenit.
-
-Odesilatel obnoveny ze seedu nema zaznam o `n`, ktera pouzil. Spocita
-`tag_0, tag_1, ...` pro adresu a hleda kazdy z nich mezi ulozenymi notes,
-pricemz note zapocita jen tehdy, kdyz je jeho vlastni. Hledani konci po `W`
-citacich za sebou bez vlastniho note: odesilatelova mez znamena, ze zadna
-mezera mezi dvema jeho ulozenymi notes nemuze byt tak dlouha. Odesilatel pak
-pokracuje o pevnou rezervu za nejvyssim nalezenym `n`. Rezerva je potreba,
-protoze transakce odeslana pred obnovenim muze byt stale nevyrizena a jeji tag
-jeste neni videt. Rezerva je nejvyse `W - 2`, coz odesilatele drzi uvnitr jeho
-meze.
-
-Citac nemuze vyloucit kazde opakovani. Stejne `n` se zvoli dvakrat, kdyz:
-
-- dve zarizeni jednoho odesilatele plati stejne protistrane, zatimco platba
-  jednoho je stale nevyrizena nebo ji druhe jeste nevidelo;
-- obnoveny odesilatel mel vice nevyrizenych transakci, nez rezerva dovoluje;
-- odesilatel je obnoven podruhe nebo na druhem zarizeni, zatimco platba
-  provedena od prvniho obnoveni je stale nevyrizena. Hledani najde stejne
-  nejvyssi `n` a pevna rezerva vede ke stejne volbe, takze staci jedna
-  nevyrizena platba.
-
-Opakovany tag nezpusobi ztratu platby: prijemce najde oba notes. Pozorovateli
-naznacuje, ze dva notes spolu souviseji, stejny odesilatel a stejna
-protistrana, aniz by ukazal, kdo to je. Neni to dukaz, protoze kdokoli muze
-zkopirovat tag, ktery videl, na vlastni note. Tag vazany na note, popsany mezi
-alternativami, se opakovat nemuze.
+  sifrove texty, takze ani jeden nelze pri prenosu zmenit. Ani `rho` nelze
+  zmenit: je to nullifier akce, verejny vstup dukazu.
 
 Tag je 16bajtove pole ulozeneho zaznamu zobrazeneho v casti Dopad na velikost.
 
@@ -534,7 +506,7 @@ Tag je 16bajtove pole ulozeneho zaznamu zobrazeneho v casti Dopad na velikost.
 
 | Kdo | Co se dozvi |
 |-----|-------------|
-| Pozorovatel retezce | Z jednotliveho note nic: tag vypada nahodne a sifrovy text neidentifikuje svuj klic (s vyhradou dukazu anonymity vyse). Dva notes se stejnym tagem naznacuji, ze spolu souviseji |
+| Pozorovatel retezce | Z jednotliveho note nic: tag vypada nahodne a sifrovy text neidentifikuje svuj klic (s vyhradou dukazu anonymity vyse). Zadne dva notes nesdileji tag, takze tagy spolu nespojuji zadne notes |
 | Protistrana | Ktere notes byly poslany na adresu, kterou dostala: jeji vlastni platby |
 | Nekdo jiny, kdo ziska adresu pro protistranu | Ktere notes byly poslany na tuto adresu a kdy. Ne jejich obsah |
 | Dve protistrany porovnavajici sve adresy | Klasicky nic. Kvantovy protivnik je propoji pres `ivk`, stejne jako dnes |
@@ -550,14 +522,18 @@ design. Jsou to vypocty z odhadu, ne mereni.
 |--------|-----------------------|---------------|
 | Dnes | 1 ECDH | ~10 s |
 | Jeden klic na ucet | 1 ECDH + 1 Decaps | ~14 s |
-| Klic na protistranu s tagy | 1 vyhledani + 1 ECDH + 1 Decaps | ~14 s |
+| Klic na protistranu, tag vazany na `rho` (navrhovany) | 1 BLAKE2b na protistranu + 1 ECDH + 1 Decaps | ~17 s pri 50 protistranach, ~64 s pri 1 000 |
+| Klic na protistranu, tag z citace (alternativa) | 1 vyhledani + 1 ECDH + 1 Decaps | ~14 s |
 | Klic na protistranu bez tagu, 50 protistran | 1 ECDH + 50 Decaps | ~3,5 min |
 | Ucet na protistranu bez tagu, 50 protistran | 50 ECDH + 50 Decaps | ~12 min |
 
-S tagy pocet protistran do nakladu nevstupuje. Radek pocita jednu dekapsulaci
-na note. Note, ktery kopiruje znamy tag, aniz by se desifroval, stoji jednu
-navic, asi 40 us, protoze penezenka pak zkusi i klic uctu; ECDH se neopakuje.
-Kdo to dela, zaplati pokazde za note.
+Tag vazany na `rho` stoji jeden BLAKE2b na kazdy klic protistrany pro kazdy
+ulozeny note, pri ~0,5 us na BLAKE2b, ktere predpoklada nasledujici cast:
+~25 us na note pro 50 protistran a ~500 us pro 1 000, oproti ~141 us za
+zkusebni desifrovani. Radky s tagy pocitaji jednu dekapsulaci na note. Note,
+jehoz tag se shoduje, ale ktery se nedesifruje, stoji jednu navic, asi 40 us,
+protoze penezenka pak zkusi i klic uctu; ECDH se neopakuje. Takovy note muze
+vytvorit jen ten, kdo drzi adresu, a pokazde za note zaplati.
 
 #### Zvazovane alternativy
 
@@ -569,19 +545,21 @@ Kdo to dela, zaplati pokazde za note.
   material, potrebuje tagy nebo jedno zkusebni desifrovani na ucet a platba,
   ktera cerpa z notes prijatych od dvou protistran, potrebuje v jednom bundlu
   dva spending keys.
-- **Tag vazany na note, ne na citac.**
-  `tag = BLAKE2b("DashPlatform_NoteTag", k_tag || rho)[0..16]`, s `rho`
-  samotneho note, ktere je ulozeno vedle nej. `rho` je nullifier odhaleny
-  akci note, takze se neopakuje, dokud pool zaznamenava nullifier kazde akce,
-  vcetne dummy utraceni v bundlech pouze s vystupy (Dash Platform to dela od
-  verze protokolu 14). Odesilatel pak nevede zadny citac, tag se nemuze
-  vyskytnout dvakrat a tag zkopirovany na jiny note se s nicim neshoduje.
-  Cenou je, ze prijemce uz nemuze tag vyhledat:
-  pro kazdy ulozeny note spocita jeden hash na kazdy klic protistrany. Pri
-  ~0,5 us na BLAKE2b, ktere predpoklada nasledujici cast, to je ~25 us na note
-  pro 50 protistran a ~500 us pro 1 000, oproti ~141 us za zkusebni
-  desifrovani. Citac udrzuje skenovani nezavisle na poctu protistran; tag
-  vazany na note udrzuje odesilatele bez stavu a vylucuje opakovani.
+- **Tag z citace odesilatele, ne vazany na note.**
+  `tag_n = BLAKE2b("DashPlatform_NoteTag", k_tag || n)[0..16]` pro
+  `n = 0, 1, 2, ...`, kazde `n` pouzite jednou. Prijemce si pro kazdy klic
+  protistrany udrzuje nasledujici tagy ve vyhledavaci tabulce, takze skenovani
+  stoji jedno vyhledani na note bez ohledu na pocet protistran. Cenou je stav
+  na strane odesilatele a opakovani. Odesilatel si musi pamatovat sve `n`;
+  odesilatel a prijemce se musi shodnout na tom, jak daleko dopredu prijemce
+  hleda; odesilatel obnoveny ze seedu musi mezi ulozenymi notes vyhledat sve
+  vlastni, aby zjistil, kde skoncil; a prijemce musi cist notes v poradi, v
+  jakem byly ulozeny. Ani pak citac nemuze vyloucit kazde opakovani: dve
+  zarizeni jednoho odesilatele nebo obnoveny odesilatel s dosud nevyrizenymi
+  platbami mohou zvolit stejne `n` a dva notes se stejnym tagem vypadaji
+  souvisejici. Tag zkopirovany na jiny note se take shoduje s tabulkou. Tag
+  vazany na `rho` udrzuje odesilatele bez stavu a vylucuje opakovani, za cenu
+  jednoho hashe na kazdy klic protistrany pro kazdy ulozeny note.
 - **Nekolik klicu pro zapouzdreni pro jeden klic pro dekapsulaci.** To by byla
   skutecna diverzifikace. ML-KEM ve standardizovane podobe ji nenabizi a
   nenasli jsme zadnou publikovanou konstrukci, takze design na zadnou
@@ -604,9 +582,7 @@ zverejnena adresa.
 #### Otevrene otazky
 
 - Anonymita sifrovych textu ML-KEM podle FIPS 203, jak je uvedeno vyse.
-- Zda se tag ridi citacem, nebo je vazany na note. S citacem: jak se
-  odesilatel s nekolika zarizenimi vyhne dvojimu pouziti jednoho `n`.
-- Velikost tagu, velikost okna `W` a rezerva po obnoveni.
+- Velikost tagu.
 - Co dostane zarizeni urcene jen ke sledovani: `kem_root` a kontexty, nebo jen
   seedy nekterych klicu.
 - Oddelovace domen.
