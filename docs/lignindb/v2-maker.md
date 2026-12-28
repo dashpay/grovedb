@@ -598,7 +598,9 @@ does and goes on with a pass, by as many pages as its caller states.
 - **M69. A layout makes no more pages of a pass than it is given.** When
   nothing waits, the pass is at its end and the next begins with the
   root, at most one in a layout; the pages of the pass before are then
-  pages like any other. A root Merk with no node begins no pass.
+  pages like any other. A root Merk with no node begins no pass, and
+  neither does a root that lies in a page of more than 2,040 records
+  (M85).
 - **M70. The record that names a record the pass took is written again,**
   with the new place. Where its page was made again for nothing else,
   that page is made for this alone, and counted (M74). A record that a
@@ -627,10 +629,34 @@ does and goes on with a pass, by as many pages as its caller states.
   it** (M63).
 - **M74. `MakeReport` counts a pass apart:** the pages it made, the
   records it gave another page, the spine pages it read, the pages made
-  for nothing but a record that names what it took, and the pages that
-  went whole into another. With a pass the spine pages that are made are
-  no more than those of M44, the records that the pass moved, and the
-  pages made for a record that names one of them, together.
+  for nothing but a record that names what it took, the pages that
+  went whole into another, and that it stood still (M85). With a pass
+  the spine pages that are made are no more than those of M44, the
+  records that the pass moved, and the pages made for a record that
+  names one of them, together.
+- **M85. A pass takes no record out of a page that holds more than
+  2,040 records.** A group that makes a long layer puts every record of
+  it into one page (M40), and the layout cuts that page once the pass
+  has made its pages (M41, M84). A record that the pass took out of it
+  would leave what hangs from it there as a tree of its own, and the
+  page may then be cut tree by tree, with a look at all its records for
+  each cut (section 10). So when the record that a pass would take next
+  lies in a page of more than 2,040 records, the pass ends the page
+  that it fills, where it fills one, and makes no further page in that
+  layout; and a pass that would begin with a root in such a page does
+  not begin. The layout then cuts every page that holds too much (M41,
+  M84), so that no page of the write-back holds more than a page may,
+  and the layout after asks the same again as the pass goes on or
+  begins. The layout counts once that its pass stood still
+  (`MakeReport::relay_stood`).
+
+  The number is eight times the 255 records that a page may hold. A
+  page holds more only between the group that filled it and the cut.
+  It is above what the runs of section 10 meet. The fullest page that a
+  pass took a record out of held 854 records in the state grown in key
+  order by 800 nodes a write-back, 818 in the state grown in a random
+  order, 42 in the aging run, and 48 in the tests of the maker that
+  were there before M85.
 
 What a pass does not do, and what it leaves owed:
 
@@ -638,7 +664,15 @@ What a pass does not do, and what it leaves owed:
   that was dropped.** No record names their roots. Their records stay
   where the groups put them.
 - **A store with fewer spine pages than a layout is given is relaid
-  whole with every group:** a pass begins when none goes on.
+  whole with every group in which the pass does not stand still
+  (M85):** a pass begins when none goes on and its root may be taken.
+- **A pass makes no page after the record at which it stands still
+  (M85).** It keeps the pages that it made before in that layout. A
+  load in groups that each bring more than 2,040 records into one page
+  stops the pass in every layout in which it comes to such a page, and
+  the pass goes on in the first layout in which it meets none. A page
+  of some thousands of records, which a pass with pages enough might
+  take whole, is cut by the layout first.
 - **A pass is in memory alone. After an open the caller has none, and
   the first begins at the root.** A pass over a spine of *P* pages at one
   page for a state transition takes *P* transitions, so a node that
@@ -858,13 +892,9 @@ only where it must.
   at the cost of the walks. A build that checks holds the sums of every
   page of up to 1,020 records to the walks.
 
-  A pass of the relayout in the same layout takes this away where it
-  meets the long layer. It takes the records at the top of the new Merk
-  out of the page that the layout then cuts (M67), and what the page
-  keeps hangs from them as many small trees. A cut then moves a subtree
-  that makes the room to a page near it that takes it, and otherwise
-  the one nearest to half of the page, a small one, to a new page; and
-  it looks at the page's records again (section 10).
+  A pass of the relayout in the same layout leaves a long layer to the
+  cuts: it takes no record out of a page of more than 2,040 records
+  (M85).
 
 ### 9.9 The calls, for whoever gives the maker its groups
 
@@ -934,7 +964,8 @@ Each call takes what the call before it gave, by value: a `Layout`, a
 - To `Layout::write`, the `Places` of the store's session whose
   write-back this is to be.
 - To `lay_out_relaying`, the `Pass` and the count of pages. The layout
-  does not change the pass (M65).
+  does not change the pass (M65), and makes no further page of the
+  pass once the pass stands still (M85).
 
 **What the caller keeps from a write-back that was carried out:**
 
@@ -1453,24 +1484,47 @@ with the same run.
   million. 16,000 nodes with a value of 441 bytes each, which the
   layout gives value pages of the Merk's own (M83): 325.7 and 336.2
   million, before 4,591.1 and 4,333.6.
-- **A pass of the relayout in the group that brings the long layer
-  costs the cuts times the page's records, and leaves more pages.**
-  The pass takes the records at the top of the new Merk out of the one
-  page, 26 for each page it makes. What the page keeps hangs from them
-  as many small trees. While the page holds much more than it may none
-  of them makes the room, so a cut moves the one nearest to half of the
-  page, a small one, to a new page, and the page's records are looked
-  at again for the next. With a pass of 200 pages the group of 65,536
-  nodes is looked at 112.8 million times and makes about three times
-  the pages. The table below has the same group with a pass that begins
-  with it.
+- **With M85 a pass that would begin with one of these groups stands
+  still, and the layout is the one with no pass.** With M84 alone the
+  pass takes records at the top of the new Merk out of the one page.
+  What the page keeps then hangs from them as many small trees, and
+  while the page holds much more than it may none of them makes the
+  room: a cut moves the one nearest to half of the page, a small one,
+  to a new page, and the page's records are looked at again for the
+  next. In key order the group of 65,536 nodes with a pass of 200 pages
+  gives the pass 5,200 records, is looked at 112.8 million times and
+  makes 6,059 spine pages. The table below has the group with a pass
+  that begins with it, with M84 alone and with M85. With M85 the pass
+  makes no page, and the spine pages, the cuts and the looks of each
+  group are those of the same group with no pass; so are the
+  instructions, to the million.
+- **The runs of this section do not meet the rule.** In the grown and
+  aged runs below, the fullest page that a pass took a record out of
+  held 854 records where the state is grown in key order, 818 where it
+  is grown in a random order, and 42 in the aging run; in the tests of
+  the maker that were there before M85 it held 48. In none of them does
+  a pass stand still, and every write-back has the digest that it has
+  with M84 alone: 977, 977 and 100 of the three runs, and 4,122 of
+  those tests in each build. A full write-back of the growth in key
+  order brings 800 nodes and gives the pass 200 pages. In key order a
+  group of 4,000 nodes with a pass of 200 pages is relaid into 113
+  spine pages with M84 alone; with M85 the pass stands still and the
+  layout makes 125. What a pass leaves so it can take in the layouts
+  after: the tests of M85 hold a pass that stood still to every record
+  afterwards (section 11). A pass asks of each record that it takes how
+  many records its page holds. The aging run takes 58,935 and 58,936
+  million instructions of user space in two runs with M84 alone and
+  58,939 in both with M85, 5 to 6 parts in a hundred thousand more. The
+  state grown in key order takes 111,774 million with M84 alone and
+  111,841 million with M85, and in a random order 146,880 and 146,834;
+  a second measurement with M85 gave 111,825 and 146,903.
 
-| nodes in the group; pages of the pass | key order: million instructions before; with M84; spine pages made | shuffled |
-| --- | --- | --- |
-| 16,000; 20 | 4,027; 1,267; 669 | 3,568; 1,125; 689 |
-| 65,536; 20 | 32,732; 5,482; 2,068 | 25,561; 3,877; 2,214 |
-| 16,000; 200 | 4,059; 2,141; 1,911 | 3,218; 1,658; 1,620 |
-| 65,536; 200 | 74,119; 26,509; 6,059 | 73,894; 25,835; 5,531 |
+| nodes in the group; pages of the pass | key order, million instructions: M84 alone; with M85 | spine pages made: M84 alone; with M85 | shuffled, million instructions | spine pages made |
+| --- | --- | --- | --- | --- |
+| 16,000; 20 | 1,267; 255 | 669; 500 | 1,125; 260 | 689; 505 |
+| 65,536; 20 | 5,482; 1,183 | 2,068; 2,048 | 3,877; 1,173 | 2,214; 2,160 |
+| 16,000; 200 | 2,141; 255 | 1,911; 500 | 1,658; 260 | 1,620; 505 |
+| 65,536; 200 | 26,509; 1,183 | 6,059; 2,048 | 25,835; 1,173 | 5,531; 2,160 |
 
 The groups of the runs above, with and without M84, by the example
 `v2_age` in a release build of one codegen unit on a virtual machine,
@@ -1549,6 +1603,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M72 | `Layout::front`, `Pass::taken` | `a_pass_that_was_told_nothing_or_is_of_another_store_makes_pages_as_good` |
 | M73 | `lay_out_relaying`, `Pass::taken` | `a_pass_beside_the_groups_leaves_what_the_pages_hold_and_ends_and_begins_again`: every group is made twice, and the write-backs and the passes after them are the same |
 | M74 | `MakeReport` | the same test: the bound of each group; the test of M66: one layout that makes a whole pass reads every spine page once |
+| M85 | `Layout::{relay, in_long_page}`, `LONG` (`make/relay.rs`), `MakeReport::relay_stood` | in `tests/forest.rs`: `a_pass_stands_still_before_a_page_that_one_group_filled_and_the_layout_is_the_one_with_no_pass`: the write-back of a long layer with a pass is the one with no pass, image for image, at its count of looks, and the layout after takes every record; `a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after`: a pass that goes on stands still three layouts running, holds no page that is not there and none twice among those that wait, and then goes on and ends; `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more`; `a_pass_that_stood_still_through_several_layouts_takes_every_record_after_them_as_one_that_never_stood`: the same pages and the same pass as a twin that was laid out with no pass; `a_pass_that_stands_still_makes_no_page_more_though_records_wait_under_the_page_before`: the record that stopped the pass hangs from the page that was ended, the first page still names a record that waits, and the twin with no long layer makes pages of them |
 | M75 | `Bulk::push`, `LinkIn`, `values::entry` | `groves_of_every_shape_read_back_as_they_were_given`, `a_large_merk_under_a_small_budget_keeps_its_chains_and_its_fill`: the walk holds every entry to the length that its record states (M31); `nodes_that_form_no_tree_are_refused_by_name` |
 | M76 | `Layout::{state, restate}` (`make.rs`, `make/outside.rs`) | `a_value_that_stays_under_a_record_of_another_length_has_its_page_made_again`, `an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_two_bytes_hold`; `a_forest_that_groups_change_reads_back_after_every_write_back` and `what_a_forest_holds_is_what_the_pages_hold_after_every_group`: the walk holds every entry to its record after every group |
 | M77 | `Layout::{load, apart, read_of, key, outside, hosted_of}`, `Rec`, `Parts`, `outside::{Ve, Vb}` (`make.rs`, `make/outside.rs`) | every test of the maker of one group, in a build that checks: each record of a page that is read is read whole and what was taken of it held to that; `the_hash_of_a_value_that_an_entry_states_of_a_record_that_keeps_none_makes_the_record_longer` |
@@ -1785,3 +1840,20 @@ build. Every one makes a test fail in both builds. "The count" is
 | M84 | a walk that begins keeps the marks of the walk before it | 24 tests in both builds, `the_records_that_a_walk_met_are_those_of_its_list` among them |
 | M84 | a list that keeps a set takes a value again that it holds | `values_that_come_again_are_taken_once_in_the_order_they_first_came` |
 | M84 | a list that begins to keep a set leaves the values that it holds out of the set | `values_that_come_again_are_taken_once_in_the_order_they_first_came` |
+
+### A pass before a page that one group filled, taken out
+
+Each line is one change of the code of M85, made alone, with the
+maker's tests run over it in a build that checks and in a release
+build. Every one makes a test fail, the same tests in both builds.
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M85 | a pass takes a record out of a page however many records it holds | `a_pass_stands_still_before_a_page_that_one_group_filled_and_the_layout_is_the_one_with_no_pass`, `a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after`, `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more`, `a_pass_that_stood_still_through_several_layouts_takes_every_record_after_them_as_one_that_never_stood`, `a_pass_that_stands_still_makes_no_page_more_though_records_wait_under_the_page_before` |
+| M85 | a page of exactly 2,040 records is one that a pass takes none out of | `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more` |
+| M85 | the bound is 2,041 records | `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more` |
+| M85 | a pass begins though its root lies in such a page | `a_pass_stands_still_before_a_page_that_one_group_filled_and_the_layout_is_the_one_with_no_pass`, `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more`, `a_pass_that_stood_still_through_several_layouts_takes_every_record_after_them_as_one_that_never_stood` |
+| M85 | a pass that ended the page it filled for such a record goes on with what waits under the pages before | `a_pass_that_stands_still_makes_no_page_more_though_records_wait_under_the_page_before` |
+| M85 | the layout does not count that its pass stood still | `a_pass_stands_still_before_a_page_that_one_group_filled_and_the_layout_is_the_one_with_no_pass`, `a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after`, `a_pass_takes_a_record_out_of_a_page_of_eight_times_the_records_of_a_page_and_of_none_that_holds_more`, `a_pass_that_stood_still_through_several_layouts_takes_every_record_after_them_as_one_that_never_stood`, `a_pass_that_stands_still_makes_no_page_more_though_records_wait_under_the_page_before` |
+| M85 | the sum of what layouts counted leaves out that a pass stood still | `a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after` |
+| M85 | a pass that stood still with no page begun can be taken to be at its end, so that another begins where its root may be taken | `a_pass_that_meets_such_a_page_ends_the_page_it_fills_and_goes_on_from_there_in_the_layout_after` |
