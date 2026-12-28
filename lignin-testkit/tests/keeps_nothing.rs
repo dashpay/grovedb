@@ -3936,16 +3936,31 @@ fn put_over_a_child_tree<'db, E: Engine>(
     said
 }
 
+/// The calls of [`put_over_a_child_tree`] that answer on the writer as
+/// they do not on RocksDB: whether the item under the child tree is
+/// there, after the put and after its commit.
+const LEFT_WITH_ITS_ELEMENT: [&str; 2] = [
+    "after the put: has_raw t/y",
+    "after its commit: has_raw t/y",
+];
+
 /// A put at the key of a child tree under a tree that keeps flat
 /// records, where the child tree holds an item: an item or a tree is
 /// put there, direct or by a batch, with the child tree committed, in
 /// the store that the writer was opened over, or written by the
 /// transaction of the put, and with the tree holding a record of its
-/// own or none. On grove versions 1 to 3, which take such a put. Every
-/// call answers and is charged as on RocksDB, and the group of the
-/// put's commit keeps the rules of a group as far as the writer states
-/// one. What the record under the key hosts afterwards is not held
-/// here.
+/// own or none. On grove versions 1 to 3, which take such a put.
+///
+/// The subtree of the child tree leaves with its element, where
+/// RocksDB keeps its records (`engine.md`, "An element written over a
+/// tree"). So RocksDB finds the item under the child tree after the
+/// put and after its commit, the writer does not, and each is charged
+/// for what it read. That is the one difference, and every history
+/// has it: every other call answers and is charged as on RocksDB.
+/// Under the key a Merk stands before the put and none from the put
+/// on. The group of the put's commit keeps the rules of a group as far
+/// as the writer states one, and states the Merk of the child tree as
+/// dropped where a commit before the put's, or the store, held it.
 #[test]
 fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
     let mut wrong: Vec<String> = Vec::new();
@@ -3992,21 +4007,62 @@ fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
                         unkept.engine().database().unchecked_at_close();
                         ran += 1;
                         assert_eq!(wanted.len(), got.len(), "{named}");
+                        // The one difference: RocksDB finds the item and is
+                        // charged for it, the writer finds none.
+                        let mut left: Vec<&str> = Vec::new();
                         for (rocks, here) in wanted.iter().zip(&got) {
-                            if rocks != here {
-                                wrong.push(format!(
-                                    "{named}: RocksDB {rocks:?}, the writer {here:?}"
-                                ));
+                            if rocks == here {
+                                continue;
                             }
+                            let stated = LEFT_WITH_ITS_ELEMENT.contains(&rocks.0.as_str())
+                                && rocks.0 == here.0
+                                && (rocks.1.as_str(), here.1.as_str()) == ("ok true", "ok false")
+                                && rocks.2 != here.2;
+                            match stated {
+                                true => left.push(&rocks.0),
+                                false => wrong.push(format!(
+                                    "{named}: RocksDB {rocks:?}, the writer {here:?}"
+                                )),
+                            }
+                        }
+                        if left != LEFT_WITH_ITS_ELEMENT {
+                            wrong.push(format!(
+                                "{named}: the calls that differ as stated are {left:?}"
+                            ));
                         }
                         let put = got.iter().find(|(what, ..)| what.starts_with("PUT"));
                         if !put.is_some_and(|(_, answer, _)| answer.starts_with("ok")) {
                             wrong.push(format!("{named}: the put is not taken: {put:?}"));
                         }
-                        let (at, (group, in_part), _) = looked.last().expect("three looks");
+                        let [(_, _, before), (_, _, put), (at, (group, in_part), after)] =
+                            &looked[..]
+                        else {
+                            panic!("{named}: three looks");
+                        };
                         assert_eq!(*at, "after its commit", "{named}");
-                        if let Err(fault) = group {
-                            wrong.push(format!("{named}: the group of the put: {fault}"));
+                        if before.is_none() {
+                            wrong.push(format!("{named}: no Merk under the key before the put"));
+                        }
+                        if put.is_some() || after.is_some() {
+                            wrong.push(format!(
+                                "{named}: a Merk stands under the key after the put: {put:?}, \
+                                 and after its commit: {after:?}"
+                            ));
+                        }
+                        // The Merk of the child tree that a commit or the
+                        // store held is stated as dropped. One that the
+                        // transaction of the put made was never committed.
+                        let dropped = usize::from(child != ChildIs::InItsTransaction);
+                        match group {
+                            Ok(group) if group.dropped.len() == dropped => {}
+                            Ok(group) => wrong.push(format!(
+                                "{named}: the group of the put states {} Merks as dropped, and \
+                                 {dropped} left: {group:?}",
+                                group.dropped.len()
+                            )),
+                            Err(fault) => {
+                                wrong.push(format!("{named}: the group of the put: {fault}"))
+                            }
                         }
                         if *in_part {
                             wrong.push(format!("{named}: the group of the put is stated in part"));
