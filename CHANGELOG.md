@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GroveDBOperationsAverageCaseVersions`,
   `GroveDBOperationsWorstCaseVersions` or `GroveDBApplyBatchVersions` by
   hand.
+
+## [7.1.0] - 2026-12-28
+
+### Added
 - Undo scopes on a transaction (`grovedb::Transaction`, `Tx` in
   `grovedb-storage`): `begin_undo_scope`, `finish_undo_scope` and
   `rollback_undo_scope` undo a group of writes by restoring the original
@@ -45,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while one is open, and `set_savepoint` inside one poisons the transaction.
   A native savepoint set before the scope can be rolled back to once the
   scope is closed.
+- Updated the book's quantum cryptography chapter with a proposal for
+  unlinkable post-quantum shielded addresses and a corrected threat
+  analysis, and synced its translations (#1103, #1104).
+- Documented the legacy root-path delete behavior in the audit notes
+  and why Dash Platform does not reach it (#1066).
 
 ## [7.0.0] - 2026-11-24
 

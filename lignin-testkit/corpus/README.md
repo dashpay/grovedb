@@ -180,7 +180,7 @@ dependency.
 The LigninDB crates carry the version of the workspace they are committed
 in and ask the GroveDB crates and each other for it. Where the pinned
 engine is of an earlier release (the pin is at 6.1.1, the workspace at
-7.0.0 since #1068), the script writes the pinned engine's version into the
+7.1.0 since #1136), the script writes the pinned engine's version into the
 worktree's copies of their manifests, for themselves and for what they ask,
 and says so. No trace holds a version of a crate.
 

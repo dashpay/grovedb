@@ -1,7 +1,7 @@
 [package]
 name = "lignin-tree"
 description = "LigninDB tree layer: Merkle host, flat keyspace, subtree directory, lazy hashing and cursors"
-version = "7.0.0"
+version = "7.1.0"
 edition = "2024"
 license = "MIT"
 homepage = "https://www.grovedb.org"
@@ -9,8 +9,8 @@ repository = "https://github.com/dashpay/grovedb"
 publish = false
 
 [dependencies]
-lignin-format = { version = "7.0.0", path = "../lignin-format" }
-lignin-store = { version = "7.0.0", path = "../lignin-store" }
+lignin-format = { version = "7.1.0", path = "../lignin-format" }
+lignin-store = { version = "7.1.0", path = "../lignin-store" }
 
 [features]
 # A check, and nothing to build on: an answer of `Directory::rooted_beside` is held to a
@@ -34,5 +34,5 @@ lignin-store = { version = "7.0.0", path = "../lignin-store" }
 held_reads = []
 
 [dev-dependencies]
-lignin-io = { version = "7.0.0", path = "../lignin-io" }
+lignin-io = { version = "7.1.0", path = "../lignin-io" }
 tempfile = { workspace = true }
