@@ -450,7 +450,10 @@ pub enum Family {
     /// a batch's plain delete removed a tree with records of its own:
     /// the reference, which kept those records, refuses the append for
     /// a store that does not fit the element of the tree, and the
-    /// candidate, which holds none, takes it.
+    /// candidate, which holds none, takes it. And a typed read of such
+    /// a tree, before anything is appended to it, that the reference
+    /// refuses in the same words: the candidate answers what a tree of
+    /// the same element answers where nothing was kept.
     AppendedOverKeptRecords,
     /// What is below a tree that keeps flat records and was cleared
     /// while a child tree of it held an element: the reference keeps
@@ -788,8 +791,8 @@ impl Family {
             }
             Family::AppendedOverKeptRecords => {
                 "an append into a tree that keeps flat records, made again where a batch's plain \
-                 delete removed one with records, which RocksDB refuses over the records it kept \
-                 and LigninDB takes"
+                 delete removed one with records, or a read of it, which RocksDB refuses over \
+                 the records it kept and LigninDB takes"
             }
             Family::BelowAClear => {
                 "below a tree that keeps flat records, cleared while a child tree of it held an \

@@ -23,9 +23,9 @@ use lignin_testkit::{
     diff::{
         engines::keeping_nothing,
         flat_scene::{
-            appends_over_kept_records, ends_cases, refused_for_its_element, refused_the_dump,
-            round_of, round_with_a_child_beside, round_with_an_item_over_the_child_tree, Act,
-            Children, Counts, Standing,
+            appends_over_kept_records, ends_cases, made_again_and_read, refused_for_its_element,
+            refused_the_dump, round_of, round_with_a_child_beside,
+            round_with_an_item_over_the_child_tree, Act, Children, Counts, Standing,
         },
         run, Candidate, Case, Family, Reference, Run, Side, Stored,
     },
@@ -405,6 +405,103 @@ fn an_append_into_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_
                 }
             }
             assert_eq!(ended, REFUSED_BY_ROCKSDB, "{what}");
+        }
+    }
+}
+
+/// How many typed reads of a tree made again over kept records RocksDB
+/// refuses, of all the kinds of tree together: the read of the root and
+/// the read of a range of entries, of one kind.
+const READS_REFUSED_BY_ROCKSDB: usize = 2;
+
+/// What RocksDB alone answers to `read` after `ops`, less the cost: the
+/// lines of its answer.
+fn answered_by_rocksdb(grove_version: &'static GroveVersion, ops: &[Op], read: &Op) -> Vec<String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let dir = tempfile::tempdir().expect("a directory");
+                let db: GroveDb<Reference> =
+                    GroveDb::open_with_engine(dir.path()).expect("it opens");
+                let mut runner = Runner::new(&db, grove_version).expect("a runner");
+                for op in ops {
+                    runner.step(op).expect("a step");
+                }
+                let answer = runner.step(read).expect("the read").step;
+                assert!(!answer.failed(), "{read:?}");
+                answer.detail().split_off(1)
+            })
+            .expect("a thread")
+            .join()
+            .expect("the engine runs")
+    })
+}
+
+/// A typed read of a tree made again where a batch's plain delete
+/// removed a tree with records of its own, before anything is appended
+/// to it, ends the case where RocksDB, which kept those records, refuses
+/// the read for a store that does not fit the element
+/// (`Family::AppendedOverKeptRecords`): LigninDB answers there what a
+/// tree of the same element answers where nothing was kept. The test
+/// holds LigninDB's answer at such a read to one that it computes apart
+/// from the rule: what RocksDB answers to the same read of the tree made
+/// again where the removed tree had no record. Two reads of one kind of
+/// tree are refused so. Every other typed read, of that kind and of the
+/// others, the engines answer alike, and the case runs to its end. Where
+/// the removed tree had no record, no read ends a case. It is so on
+/// LigninDB as it writes today and on the writer that keeps nothing,
+/// with one record kept and with five.
+#[test]
+fn a_read_of_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_refuses_it() {
+    let writers = [Side::<Candidate>::of("LigninDB"), keeping_nothing()];
+    for candidate in &writers {
+        for grove_version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(grove_version);
+            let nothing_kept = made_again_and_read(SEED, &features, 0);
+            for appends in [0, 1, 5] {
+                let mut ended = 0;
+                let kinds = made_again_and_read(SEED, &features, appends);
+                for (kind, (ops, reads)) in kinds.into_iter().enumerate() {
+                    for read in reads {
+                        let what = format!(
+                            "{read:?} after {appends} appends on {} with {}",
+                            grove_version.protocol_version,
+                            candidate.name()
+                        );
+                        let mut ops = ops.clone();
+                        ops.push(read.clone());
+                        let last = ops.len() - 1;
+                        let run = sound(&Case::of(SEED, grove_version, ops), candidate, &what);
+                        match run.ended_at {
+                            None => {}
+                            Some(Family::AppendedOverKeptRecords) => {
+                                let at = run.ended_with.expect("the answer the case ended at");
+                                assert_eq!(at.step, last, "{what}");
+                                assert!(says(&at.reference, "invalid frontier data"), "{what}");
+                                let fresh = answered_by_rocksdb(
+                                    grove_version,
+                                    &nothing_kept[kind].0,
+                                    &read,
+                                );
+                                assert_eq!(at.candidate[1..], fresh[..], "{what}");
+                                ended += 1;
+                            }
+                            other => panic!("{what}: ended at {other:?}"),
+                        }
+                    }
+                }
+                let refused = match appends {
+                    0 => 0,
+                    _ => READS_REFUSED_BY_ROCKSDB,
+                };
+                let what = format!(
+                    "{appends} appends on {} with {}",
+                    grove_version.protocol_version,
+                    candidate.name()
+                );
+                assert_eq!(ended, refused, "{what}");
+            }
         }
     }
 }

@@ -1012,6 +1012,13 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             flat_scene::appends_over_kept_records(reference, candidate, op, case.grove_version)
         })
         .unwrap_or(false);
+        // A typed read of such a tree: its element and the read.
+        let read_over_kept_records = catching(|| {
+            let reference = (reference_db, reference_runner.transactions().block());
+            let candidate = (candidate_db, candidate_runner.transactions().block());
+            flat_scene::reads_over_kept_records(reference, candidate, op, case.grove_version)
+        })
+        .unwrap_or(None);
         // The tree that keeps flat records which the operation clears
         // while a child tree of it holds an element on the reference.
         let clears_above = catching(|| {
@@ -1205,13 +1212,52 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     flat_scene::refused_over_kept_records(&was.step, &is.step, &was.remarks);
                 (over_kept_records && named && refused).then_some(Family::AppendedOverKeptRecords)
             };
+            // The reference refused a typed read of such a tree in the
+            // same words, and the candidate answered it: whether it
+            // answered what a tree of the same element answers where
+            // nothing was kept, one made in a grove of the reference's
+            // engine that holds nothing else. None for an answer that
+            // is none of this.
+            let read_over = || {
+                let (element, read) = read_over_kept_records.as_ref()?;
+                let of_the_read =
+                    |part: &Part| matches!(part, Part::Result | Part::Error | Part::Cost);
+                let named = known.family_named(op, taken) == Some(Family::BelowPlainDelete);
+                let refused =
+                    flat_scene::refused_over_kept_records(&was.step, &is.step, &was.remarks);
+                if !(parts.iter().all(of_the_read) && named && refused) {
+                    return None;
+                }
+                let version = case.grove_version;
+                let answer = catching(|| {
+                    let dir = tempfile::tempdir().ok()?;
+                    let fresh = GroveDb::<A>::open_with_engine(dir.path()).ok()?;
+                    flat_scene::answer_where_nothing_was_kept(&fresh, element, *read, version)
+                });
+                let answer = answer.ok().flatten();
+                Some(answer.is_some_and(|answer| is.step.outcome == answer))
+            };
+            let read_over = read_over();
+            // Such a read is of the family of the append where the
+            // candidate answered so. Where it answered otherwise the
+            // read is of no family: it is not passed over as a read at
+            // a place below a plain delete is.
+            let as_a_fresh_tree = || {
+                let answered = read_over.unwrap_or(false);
+                answered.then_some(Family::AppendedOverKeptRecords)
+            };
+            let of_an_answer = || match read_over {
+                Some(false) => None,
+                _ => known.family_of_answer(op, taken, &parts),
+            };
             let family = refusal
                 .or_else(root_key)
                 .or_else(cost)
                 .or_else(refused_write)
                 .or_else(taken_write)
                 .or_else(appended_over)
-                .or_else(|| known.family_of_answer(op, taken, &parts))
+                .or_else(as_a_fresh_tree)
+                .or_else(of_an_answer)
                 .or_else(through_a_proof);
             // A read from right to left past the last key of its subtree,
             // which the reference alone answers with rows: of its family

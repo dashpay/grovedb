@@ -89,13 +89,16 @@ use super::{
     state::{a_record_that_is_no_node_is_under, node_keys_below, node_keys_under},
 };
 use crate::{
-    golden::step::{Field, Outcome, Step, Value},
+    golden::{
+        run::Runner,
+        step::{Field, Outcome, Step, Value},
+    },
     workload::{
         zoo::{
             append_entry, append_reads, append_tree_kinds, appends_by_a_batch_alone, AppendKind,
         },
         BatchOp, Db, Features, Fetch, Op, Path, Query, QueryItem, Read, Rng, StreamEngine,
-        TransactionOp, Tx, Write,
+        TransactionOp, TreeRead, Tx, Write,
     },
 };
 
@@ -499,6 +502,40 @@ pub fn round_of(
         over: false,
     };
     round_alone(seed, features, set_up)
+}
+
+/// For each kind of tree that keeps flat records which `features` has:
+/// the operations that make one under the root of the scene, append
+/// `appends` entries to it by batches, remove it by a batch's plain
+/// delete and make it again; and each of its typed reads, of which a
+/// case takes one as its last operation.
+pub fn made_again_and_read(
+    seed: u64,
+    features: &Features,
+    appends: usize,
+) -> Vec<(Vec<Op>, Vec<Op>)> {
+    let mut rng = Rng::derive(seed, FLAT, 5);
+    let kinds = append_tree_kinds(features.private_document_store);
+    let made = |(at, (_, element, kind)): (usize, (&str, Element, AppendKind))| {
+        let key = [b't', at as u8];
+        let tree: Path = vec![ROOT.to_vec(), key.to_vec()];
+        let mut ops = vec![
+            insert(&Vec::new(), ROOT, Element::empty_tree()),
+            insert(&root(), &key, element.clone()),
+        ];
+        for _ in 0..appends {
+            let entry = append_entry(kind, &mut rng);
+            let path = tree.clone();
+            ops.push(Op::Batch(vec![BatchOp::Append { path, entry }]));
+        }
+        ops.push(Op::Batch(vec![BatchOp::Delete {
+            path: root(),
+            key: key.to_vec(),
+        }]));
+        ops.push(insert(&root(), &key, element));
+        (ops, append_reads(kind, &tree))
+    };
+    kinds.into_iter().enumerate().map(made).collect()
 }
 
 /// The stream of one round alone, as [`round_of`] makes it for a tree
@@ -1596,10 +1633,11 @@ pub fn dumped_without_the_nodes(
     }
 }
 
-/// The words of GroveDB's refusal of an append for a store that does
-/// not fit the element of its tree. Of the kinds that keep flat records
-/// one refuses so; the others take an append over records that their
-/// element does not count.
+/// The words of GroveDB's refusal of an append, or of a read, for a
+/// store that does not fit the element of its tree. Of the kinds that
+/// keep flat records one refuses so; the others take an append over
+/// records that their element does not count, and answer a read by
+/// what their element counts.
 const STORE_UNLIKE_ITS_ELEMENT: [&str; 1] = ["invalid frontier data"];
 
 /// Whether `op` appends to a tree that keeps flat records and has none
@@ -1623,39 +1661,101 @@ pub fn appends_over_kept_records<'a, 'b, A: StreamEngine, B: StreamEngine>(
         },
         _ => return false,
     };
-    // Whether a record that is no node is under the prefix of the tree
-    // at the path, where the tree keeps flat records and has none by
-    // its element.
-    fn holds<'db, E: StreamEngine>(
-        (db, transaction): (&'db Db<E>, &Tx<'db, E>),
-        path: &Path,
-        grove_version: &GroveVersion,
-    ) -> Option<bool> {
-        let (key, above) = path.split_last()?;
-        let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
-        let element = db
-            .get_raw(
-                above.as_slice().into(),
-                key,
-                Some(transaction),
-                grove_version,
-            )
-            .value
-            .ok()?;
-        let empty =
-            element.uses_non_merk_data_storage() && element.non_merk_entry_count() == Some(0);
-        match empty {
-            true => a_record_that_is_no_node_is_under(db, transaction, path, grove_version).ok(),
-            false => None,
-        }
+    let held = |held: Option<(Element, bool)>| held.map(|(_, a_record)| a_record);
+    held(holds_under_an_empty_tree(reference, path, grove_version)) == Some(true)
+        && held(holds_under_an_empty_tree(candidate, path, grove_version)) == Some(false)
+}
+
+/// The element of the tree at `path`, where the tree keeps flat records
+/// and has none by its element, and whether a record that is no node is
+/// under its prefix.
+fn holds_under_an_empty_tree<'db, E: StreamEngine>(
+    (db, transaction): (&'db Db<E>, &Tx<'db, E>),
+    path: &Path,
+    grove_version: &GroveVersion,
+) -> Option<(Element, bool)> {
+    let (key, above) = path.split_last()?;
+    let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+    let element = db
+        .get_raw(
+            above.as_slice().into(),
+            key,
+            Some(transaction),
+            grove_version,
+        )
+        .value
+        .ok()?;
+    let empty = element.uses_non_merk_data_storage() && element.non_merk_entry_count() == Some(0);
+    if !empty {
+        return None;
     }
-    holds(reference, path, grove_version) == Some(true)
-        && holds(candidate, path, grove_version) == Some(false)
+    let a_record = a_record_that_is_no_node_is_under(db, transaction, path, grove_version).ok()?;
+    Some((element, a_record))
+}
+
+/// The typed read of an append-only tree that `op` is, through the
+/// transaction of the block, with the path of the tree.
+fn typed_read(op: &Op) -> Option<(&Path, TreeRead)> {
+    let (Op::Read(read) | Op::Transaction(TransactionOp::BlockRead(read))) = op else {
+        return None;
+    };
+    match read {
+        Read::Tree { path, read } => Some((path, *read)),
+        _ => None,
+    }
+}
+
+/// Where `op` is a typed read of a tree that keeps flat records and has
+/// none by its element, under whose prefix the reference holds a record
+/// that is no node of a keyed child and the candidate holds none such,
+/// as the block of each sees its database: the element of the tree,
+/// which is the same on both, and the read. Asked before the operation.
+/// It is the tree of [`appends_over_kept_records`], read before
+/// anything was appended to it.
+pub fn reads_over_kept_records<'a, 'b, A: StreamEngine, B: StreamEngine>(
+    reference: (&'a Db<A>, &Tx<'a, A>),
+    candidate: (&'b Db<B>, &Tx<'b, B>),
+    op: &Op,
+    grove_version: &GroveVersion,
+) -> Option<(Element, TreeRead)> {
+    let (path, read) = typed_read(op)?;
+    let (was, kept) = holds_under_an_empty_tree(reference, path, grove_version)?;
+    let (is, held) = holds_under_an_empty_tree(candidate, path, grove_version)?;
+    (was == is && kept && !held).then_some((is, read))
+}
+
+/// The key of the tree that [`answer_where_nothing_was_kept`] makes.
+const MADE_FRESH: &[u8] = b"made-fresh";
+
+/// What a tree of `element` answers to `read` where nothing was kept:
+/// such a tree is made in `fresh`, a grove that holds nothing, and read
+/// there as a step of a case is. None where the tree cannot be made.
+pub fn answer_where_nothing_was_kept<'db, E: StreamEngine>(
+    fresh: &'db Db<E>,
+    element: &Element,
+    read: TreeRead,
+    grove_version: &'db GroveVersion,
+) -> Option<Outcome> {
+    let mut runner = Runner::new(fresh, grove_version).ok()?;
+    let made = Op::Write(Write::Insert {
+        path: Vec::new(),
+        key: MADE_FRESH.to_vec(),
+        element: element.clone(),
+    });
+    if runner.step(&made).ok()?.step.failed() {
+        return None;
+    }
+    let read = Op::Read(Read::Tree {
+        path: vec![MADE_FRESH.to_vec()],
+        read,
+    });
+    Some(runner.step(&read).ok()?.step.outcome)
 }
 
 /// Whether the engines answered an append into such a tree
-/// ([`appends_over_kept_records`]) as RocksDB and LigninDB do: the
-/// reference refused it, and its remarks `said` hold the words of a
+/// ([`appends_over_kept_records`]), or a typed read of it
+/// ([`reads_over_kept_records`]), as RocksDB and LigninDB do:
+/// the reference refused it, and its remarks `said` hold the words of a
 /// store that does not fit the element of its tree; the candidate took
 /// it.
 pub fn refused_over_kept_records(reference: &Step, candidate: &Step, said: &[String]) -> bool {
