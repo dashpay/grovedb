@@ -1,5 +1,6 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod carried;
 mod cursors;
 mod gens;
 mod group;
@@ -8,8 +9,13 @@ mod left_out;
 mod looks;
 mod model;
 mod moves;
+mod named;
+mod outside;
 mod pending;
+mod refused;
+mod scoped;
 mod scopes;
+mod unordered;
 
 use std::{
     collections::BTreeMap,
