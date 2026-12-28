@@ -95,7 +95,8 @@ struct Options {
 /// The system's files, with every `write_at` of more than a page cut
 /// into writes of one page each and one of what is left behind the last
 /// whole page. Everything else is the system's, an append and the syncs
-/// made together among it.
+/// made together among it: every call of the file layer is handed on,
+/// and a lock's guard is the system's own.
 #[derive(Debug)]
 struct ByPage(StdVfs);
 
@@ -163,6 +164,14 @@ impl Vfs for ByPage {
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
         self.0.lock_existing(path)
     }
+
+    fn lock_shared_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        self.0.lock_shared_existing(path)
+    }
+
+    fn links(&self, path: &Path) -> io::Result<u64> {
+        self.0.links(path)
+    }
 }
 
 impl VfsFile for PageFile {
@@ -196,6 +205,10 @@ impl VfsFile for PageFile {
             true => Ok(()),
             false => self.0.write_at(rest, at),
         }
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.0.punch_hole(offset, len)
     }
 
     fn append(&self, buf: &[u8]) -> io::Result<u64> {
