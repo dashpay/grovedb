@@ -69,7 +69,7 @@ system as holes.
 | `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
-| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too; where that look is refused and the session goes on, it punches what is free without it and answers the look's error behind that (H6): an error of the call does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
 | `Store::give_back_spare` | As `Store::give_back`, with the count that the store's rule gives (H5) in place of a count of the caller's: it punches the free places that the next write-backs are not expected to take, the highest first, and leaves the rest. It is the call for whoever gives space back behind each hand-over and has no count of its own. |
 | `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). Where the file system makes no link from the store to that directory, the store of the checkpoint is made of copies of the pages of the state and stands on no pin (MK8); the pin of the call is then released by a look that the call makes before it answers, where the turn is free at that moment, and by the store's next look where it is not. |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
@@ -236,6 +236,7 @@ for. A life that fails is shrunk to the steps that still fail.
 | H3 | A file layer that makes no holes is asked once, and nothing is changed. | `write`: `a_file_layer_that_makes_no_holes_is_asked_once_and_nothing_changes` |
 | H4 | The highest free places are punched first. The free places that a call is to punch are punched from the highest range of them down, a call of the file layer a range, and where one is refused none is made for the ranges of them below it; the places of the range that was refused count as no holes, whatever part of them the file layer made zeros of. A session is given the lowest free places first (S3): one that begins behind the call is given the places that the call left before those that it punched. | `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_punch_that_is_refused_has_made_holes_of_the_highest_places_first`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back` |
 | H5 | What the store has to spare is what its next write-backs do not take (`Store::give_back_spare`). Counted are the places that the write-backs and the tables of the pins of this session took. While no checkpoint stands on a pin of the store, as many free places stay unpunched as the last write-back took. While one stands, as many stay as were taken between the makings of the two newest checkpoints of this session, or since the newest where that is more, and at least a write-back's; a session that has not made two knows no such count and punches nothing. A making that is answered with an error is none for this count, whatever it left in its directory, and one that made copies is none (MK8): what was taken since the newest making runs on, and the rule keeps no less for it. The rule is about cost alone: whatever is punched, H1 and H2 hold. | `write`: `over_cycles_that_are_alike_nothing_is_punched_that_the_next_cycle_takes`, `the_room_of_a_cycle_that_was_heavier_than_those_behind_it_goes_back`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back`, `a_session_that_has_not_made_two_checkpoints_punches_nothing_while_one_stands`, `a_making_that_fails_with_its_names_in_the_checkpoint_is_no_making_for_the_count`; the campaign punches by the rule in its sessions |
+| H6 | Room that needs none does not wait for a record that needs some: where the look of `give_back` at the markers is refused and the session goes on, what is free without it is punched all the same, and the look's error is answered behind the punch. So an error of `give_back` does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. | `write`: `where_the_look_is_refused_what_is_free_is_punched_and_the_error_answered`, `where_the_look_ends_the_session_nothing_is_punched`, `on_a_device_with_no_room_the_steps_bring_room_back` |
 
 ### 3.10 The store of a checkpoint, and inherited files (`write`, `make`, `files`, `space`, `base`)
 
@@ -507,7 +508,7 @@ DF4, DF7, DF8 and DF8a.
 | The making of a checkpoint, before its manifest is given its name | the file layer's error: the directory is no store, and a making clears it. A directory that the making refuses by name (`Error::Locked` while another holds its lock, `Error::NotAMaking`) is left as it was | goes on; the call looks at the markers before it answers, and the pin, whose marker has one name, is released |
 | The rename of a checkpoint's manifest or the sync of its name | the error as it is. The directory may be a store all the same: the call made again answers `Error::Exists` where it is. Such a store has no marker and never opens (`Error::NotHeld`): it is to be removed | goes on; the pin is released as above |
 | The names of a checkpoint's markers, their rename into the checkpoint, their sync, or the open of the store that was made | the error as it is. Where the checkpoint has the names of its markers the directory is a store that an open reads; where it has none, one that never opens | goes on; the pin stands where the checkpoint has its names, and is released by the look of the call where it has none. Where the names could not be removed from the store that made them, the pin stands until that store is opened again |
-| A look that finds a checkpoint gone: the word in the marker, its sync, the append of the record | `Error::Io` from `give_back` and from `checkpoint`, which made nothing; a hand-over and an open answer as if there had been no look. The pin stands, and the next look does it again | goes on |
+| A look that finds a checkpoint gone: the word in the marker, its sync, the append of the record | `Error::Io` from `give_back`, which has punched what was free without the release (H6), and from `checkpoint`, which made nothing; a hand-over and an open answer as if there had been no look. The pin stands, and the next look does it again, behind a base where the append of the record was refused | goes on |
 | The sync of the record of a look's release | `Error::Unsettled`, also from an open, which then has no store to give; a hand-over answers its view, and the call after it says that the session has ended | has ended; the open settles it |
 | An open | the file layer's error, or `Error::Damaged` and its kin by name | there is none; the next open recovers the same store |
 
@@ -517,6 +518,56 @@ that needed room (`lignin_io::sim::Fault::Enospc`), and
 has each operation of a life of commits, loads, write-backs and a base
 refused in turn, as an error of the device and as a full one, and holds
 the store that is opened behind it to what the session was told.
+
+`a_fault_at_any_operation_of_a_life_with_checkpoints_leaves_no_checkpoint_half_open`
+does the same with a life that makes two checkpoints, removes the first
+and goes on. Behind each refusal the store goes on, or it says that it
+has ended and opens again; the directory of the second checkpoint is a
+store at the state it was made of, with its pin held, or it does not
+open; and once the checkpoints are removed and a look is made, the store
+has no pin and no marker (a marker whose removal was refused lies there
+until the next open, with no pin), as many places are taken as before the
+checkpoints, and a write-back is taken.
+
+### 5.1 A device with no room, and room that hangs on pins
+
+What checkpoints hold is in the page files of the store they were made
+of. It comes back only through the release of their pins, and a release
+needs room: a byte in the marker, and a record in the journal of four
+bytes for each place it frees. A caller that keeps a reserve for a full
+device (`disk-full-and-backup.md` DF13) keeps it for that record too. The
+store keeps none of its own: it leaves the names of a caller's reserve in
+its directory alone, as it leaves every name that is not its own, no
+checkpoint takes such a file along, and it answers every refusal for room
+with an error whose source is the file layer's, which says that the
+device is full. The steps, with no room on the device:
+
+1. **Remove the checkpoints that are not needed,** those that do not open
+   among them. A removal needs no room.
+2. **`Store::give_back`.** It looks at the markers and finds the
+   checkpoints gone. Where it has no room for the release, it punches
+   what is free without it all the same (H6): a hole needs no room, and
+   what a hole gives back is room for the record. It answers the error
+   of the look, and the pins stand: an error of this call does not say
+   that nothing was punched. Where the session has ended, before the
+   call or in it (where it settles a doubt, or in its look at a sync
+   that was refused), nothing is punched, and the store is to be opened
+   again.
+3. **Where that gave no room, the caller lets its reserve go.**
+4. **Where the append of the record was refused, a base** (`Store::base`):
+   the journal takes no record before a base has begun its next file, and
+   the store says so (`Error::NotReady`). A base lays its pages in free
+   places and needs room for a file of the journal and for a manifest.
+5. **`Store::give_back` again.** The pins are released, what they alone
+   held is free, and it is given back.
+
+`on_a_device_with_no_room_the_steps_bring_room_back` makes them on a
+device whose capacity is what its files hold, and
+`where_the_look_is_refused_what_is_free_is_punched_and_the_error_answered`
+has the append of the record refused. The simulated device counts the
+lengths of its files, so a hole gives it no room back and a write over
+bytes that are there needs room: the tests hold the steps and the places
+that were punched, and not the bytes of a device.
 
 ## 6. The tests of today's log beside this store's
 

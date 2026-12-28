@@ -214,6 +214,15 @@
 //!   write-backs behind it are given. What a cycle took more than those
 //!   that follow it, and what pins that are gone held, goes back. The
 //!   rule is about cost alone: whatever is punched, H1 and H2 hold.
+//! - **H6. Room that needs none does not wait for a record that needs
+//!   some.** Before it punches, [`Store::give_back`] looks at the
+//!   markers and releases the pins whose checkpoint is gone, and the
+//!   record of a release needs room in the journal. Where that look is
+//!   refused and the session goes on, what is free without it is
+//!   punched all the same, and the error of the look is answered behind
+//!   the punch. So an error of the call does not say that nothing was
+//!   punched. Where the session has ended, before the call or in it
+//!   (where it settles a doubt, or in its look), nothing is punched.
 //! - **CK1. The store of a checkpoint stands on a pin of the store it is
 //!   made of, and its manifest names the pin** ([`Store::checkpoint`];
 //!   `make`, MK7). The call makes the pin, of the newest state, and the
@@ -1271,8 +1280,14 @@ impl Store {
     /// no holes yet are punched out of their files. The highest are taken
     /// first (H4). Before anything is punched, the store looks at the markers
     /// of its pins and releases those whose checkpoint is gone (`mark`,
-    /// MR4), so that what they held can be given back too; what goes
-    /// wrong there is answered, and nothing was punched. A place that
+    /// MR4), so that what they held can be given back too. What goes
+    /// wrong there is answered, behind the punch of what was free
+    /// without it where the session goes on (H6): so an error of this
+    /// call does not say that nothing was punched, and on a device with
+    /// no room the places that are free give room for the record that
+    /// the look could not append. Where the session has ended, before
+    /// the call or in it (where it settles a doubt, or in its look),
+    /// nothing is punched. A place that
     /// was given out may have been written, and the
     /// store does not know whether it was: such a place is punched
     /// whether or not its file reaches it. What is counted as punched is
@@ -1326,8 +1341,15 @@ impl Store {
             });
         };
         self.settle(true)?;
-        self.look(&[])?;
+        // A look that was refused leaves the pin standing that it could
+        // not release. What is free without it is punched all the same,
+        // where the session goes on (H6).
+        let looked = self.look(&[]).map(drop);
+        if looked.is_err() && self.ended().is_some() {
+            return looked.map(|()| GivenBack::default());
+        }
         if self.core.no_holes.load(Ordering::Relaxed) {
+            looked?;
             return Ok(GivenBack {
                 left: self.state().ledger.unpunched()?,
                 ..GivenBack::default()
@@ -1400,7 +1422,7 @@ impl Store {
         };
         given.left = left;
         self.core.holes.fetch_add(given.places, Ordering::Relaxed);
-        match failed {
+        let punched = match failed {
             None => Ok(given),
             Some(error) if error.kind() == std::io::ErrorKind::Unsupported => {
                 self.core.no_holes.store(true, Ordering::Relaxed);
@@ -1408,7 +1430,10 @@ impl Store {
                 Ok(given)
             }
             Some(error) => Err(io("making holes of free places")(error)),
-        }
+        };
+        // The error of the look comes first: it is what is to be done
+        // again.
+        looked.and(punched)
     }
 }
 

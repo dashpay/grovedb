@@ -22,6 +22,7 @@ use lignin_io::{
 
 mod copied;
 mod flight;
+mod full;
 mod held;
 mod holes;
 mod inherit;
