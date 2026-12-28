@@ -4240,3 +4240,249 @@ fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
     );
     assert_eq!(ran, 90);
 }
+
+/// A child under a key that its tree writes a record of its own under,
+/// and that record written after the child in one transaction: each
+/// history on RocksDB and on the writer, by the runner that compares
+/// two engines after every operation (`lignin_testkit::diff::run`).
+#[cfg(grovedb_engine_seam)]
+mod a_record_after_a_child_under_its_key {
+    use grovedb::Element;
+    use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
+    use grovedb_version::version::GROVE_VERSIONS;
+    use lignin_testkit::{
+        diff::{engines::keeping_nothing, run, Case, Reference, Run, Side, Stored},
+        golden::run::STACK_BYTES,
+        workload::{AppendEntry, BatchOp, Op, Write},
+    };
+
+    const ROOT: &[u8] = b"root";
+    const TREE: &[u8] = b"t";
+
+    /// A tree that keeps flat records: its empty element, the key of
+    /// the first record that an append writes, and a value to append.
+    type Kind = (Element, Vec<u8>, fn(u8) -> AppendEntry);
+
+    fn kinds() -> [Kind; 2] {
+        [
+            (
+                Element::empty_mmr_tree(),
+                (1u64 << 63).to_be_bytes().to_vec(),
+                |byte| AppendEntry::Mmr(vec![byte; 20]),
+            ),
+            (
+                Element::empty_dense_tree(3),
+                0u16.to_be_bytes().to_vec(),
+                |byte| AppendEntry::Dense(vec![byte; 14]),
+            ),
+        ]
+    }
+
+    fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    }
+
+    fn insert(at: &[&[u8]], key: &[u8], element: Element) -> Op {
+        Op::Write(Write::Insert {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        })
+    }
+
+    fn put(at: &[&[u8]], key: &[u8], element: Element) -> BatchOp {
+        BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }
+    }
+
+    /// The histories under a tree of `kind`, each with its name. The
+    /// root tree is committed, and the tree is made in the transaction
+    /// of what follows.
+    ///
+    /// - A child tree with an item below it under the key, by one
+    ///   batch; an append, which writes the tree's record under the
+    ///   key; the commit.
+    /// - A child under the key, by an insert or by a batch, deleted
+    ///   again by a batch; two appends; the tree deleted by a batch;
+    ///   the commit.
+    fn histories((element, key, entry): &Kind) -> Vec<(&'static str, Vec<Op>)> {
+        let key = key.as_slice();
+        let made = || {
+            vec![
+                insert(&[], ROOT, Element::empty_tree()),
+                Op::Commit,
+                insert(&[ROOT], TREE, element.clone()),
+            ]
+        };
+        let append = |byte: u8| {
+            Op::Write(Write::Append {
+                path: path(&[ROOT, TREE]),
+                entry: entry(byte),
+            })
+        };
+        let item = || Element::new_item(vec![9; 8]);
+        let mut committed = made();
+        committed.extend([
+            Op::Batch(vec![
+                put(&[ROOT, TREE], key, Element::empty_tree()),
+                put(&[ROOT, TREE, key], b"below", item()),
+            ]),
+            append(7),
+            Op::Commit,
+        ]);
+        let deleted = |by_a_batch: bool| {
+            let mut ops = made();
+            ops.push(match by_a_batch {
+                true => Op::Batch(vec![put(&[ROOT, TREE], key, item())]),
+                false => insert(&[ROOT, TREE], key, item()),
+            });
+            ops.extend([
+                Op::Batch(vec![BatchOp::Delete {
+                    path: path(&[ROOT, TREE]),
+                    key: key.to_vec(),
+                }]),
+                append(1),
+                append(2),
+                Op::Batch(vec![BatchOp::DeleteTree {
+                    path: path(&[ROOT]),
+                    key: TREE.to_vec(),
+                    tree_type: element.tree_type().expect("a tree"),
+                }]),
+                Op::Commit,
+            ]);
+            ops
+        };
+        vec![
+            (
+                "a child tree with an item, an append, the commit",
+                committed,
+            ),
+            ("a child put by an insert, the tree deleted", deleted(false)),
+            ("a child put by a batch, the tree deleted", deleted(true)),
+        ]
+    }
+
+    fn ran(case: &Case) -> Run {
+        let scratch = tempfile::tempdir().expect("a directory");
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    run(
+                        case,
+                        &Side::<Reference>::of("RocksDB"),
+                        &keeping_nothing(),
+                        scratch.path(),
+                        Stored::Every(1),
+                        &|| false,
+                    )
+                })
+                .expect("a thread")
+                .join()
+                .expect("the case runs")
+        })
+        .expect("the run")
+    }
+
+    /// Runs `case` on RocksDB and on the writer and holds the run to
+    /// its end with nothing that differs: every operation has the
+    /// answer, the cost and the root hash of RocksDB on the writer, and
+    /// the two hold the same records after each.
+    fn alike(named: &str, case: &Case) -> Run {
+        let run = ran(case);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(case, "RocksDB", "the writer");
+            panic!("{named}:\n{}", report.join("\n"));
+        }
+        assert_eq!(run.cut_short, None, "{named}");
+        assert_eq!(run.ended_at, None, "{named}");
+        assert_eq!(run.tally.steps, case.ops.len() as u64, "{named}");
+        assert!(
+            run.tally.walks > 0,
+            "{named}: the stored records are compared"
+        );
+        run
+    }
+
+    /// Every history is as on RocksDB to its end ([`alike`]): the commit
+    /// is taken, and no record of a tree that is deleted stays. On the
+    /// grove versions that take a child under such a tree by a batch,
+    /// every operation is taken by both.
+    #[test]
+    fn a_record_written_after_a_child_under_its_key_is_as_on_rocksdb() {
+        let mut taken_whole = 0;
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            for kind in kinds() {
+                for (name, ops) in histories(&kind) {
+                    let named = format!("grove version {}, {name}, {:?}", number + 1, kind.0);
+                    let case = Case::of(1, grove_version, ops);
+                    let run = alike(&named, &case);
+                    if number < 3 {
+                        assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
+                        taken_whole += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            taken_whole, 18,
+            "the histories that both engines take whole"
+        );
+    }
+
+    /// A child tree made again under the key, after the record of its
+    /// tree took the node of the child before, with an item under the
+    /// key of the item that the child before holds. RocksDB takes the
+    /// batch and the commit, and the test holds the writer to its
+    /// answers, its costs, its root hashes and the records it holds
+    /// after each ([`alike`]), on the grove versions that take a child
+    /// under such a tree by a batch. The writer does not take the batch
+    /// yet: a build with debug assertions stops at its check of a node
+    /// that a handle made (`Txn::made_under_no_node`), and a build
+    /// without them takes the batch and keeps both nodes of the child's
+    /// Merk under the one key, the one before and the one that the batch
+    /// made.
+    #[test]
+    #[ignore = "a child made again under a key whose record took the node of the one before: a \
+                build without debug assertions takes the batch and keeps both nodes under the \
+                one key"]
+    fn a_child_made_again_under_a_key_whose_record_took_its_node_is_as_on_rocksdb() {
+        let mut taken_whole = 0;
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate().take(3) {
+            for (element, key, entry) in kinds() {
+                let key = key.as_slice();
+                let child = |byte: u8| {
+                    Op::Batch(vec![
+                        put(&[ROOT, TREE], key, Element::empty_tree()),
+                        put(
+                            &[ROOT, TREE, key],
+                            b"below",
+                            Element::new_item(vec![byte; 8]),
+                        ),
+                    ])
+                };
+                let named = format!("grove version {}, {element:?}", number + 1);
+                let ops = vec![
+                    insert(&[], ROOT, Element::empty_tree()),
+                    Op::Commit,
+                    insert(&[ROOT], TREE, element),
+                    child(1),
+                    Op::Write(Write::Append {
+                        path: path(&[ROOT, TREE]),
+                        entry: entry(7),
+                    }),
+                    child(2),
+                    Op::Commit,
+                ];
+                let case = Case::of(1, grove_version, ops);
+                let run = alike(&named, &case);
+                assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
+                taken_whole += 1;
+            }
+        }
+        assert_eq!(taken_whole, 6, "the histories that both engines take whole");
+    }
+}
