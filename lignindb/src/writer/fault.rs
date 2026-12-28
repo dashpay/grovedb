@@ -273,6 +273,12 @@ pub(super) enum Fault {
     /// since: a transaction that such a commit has met is told of a
     /// host and not of the conflict.
     LeftHostBeforeAConflict,
+    /// A batch that leaves a node which hosts a Merk with no link to it,
+    /// and that was taken because a commit outside had met the
+    /// transaction, is committed where that mark went with the rollback
+    /// of another write scope: the commit is published, and no
+    /// hand-over makes it into pages.
+    LeftHostCommitted,
     /// A commit that states a node of a Merk and nothing of the node
     /// that hosts the Merk keeps nothing of it for the hand-over: the
     /// group reaches the root of the Merk through no entry, and is

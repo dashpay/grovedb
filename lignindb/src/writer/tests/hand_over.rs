@@ -1350,6 +1350,96 @@ fn a_change_set_that_leaves_a_host_behind_a_commit_outside_is_answered_as_a_conf
     }
 }
 
+/// The mark of a commit that met a transaction goes with the rollback of
+/// the write scope whose write it met. A batch of another scope that
+/// leaves a host was taken while the mark stood, and stays: the commit
+/// of the transaction is refused by the name the batch would have been
+/// refused with, and nothing of it is published.
+#[test]
+fn a_change_set_that_leaves_a_host_is_refused_at_the_commit_where_the_scope_that_was_met_is_rolled_back(
+) {
+    let scenario = || {
+        let store = Store::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let host = Store::host(&ONE, &[UNDER]);
+        let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &ONE);
+        let above = [host, over];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+        let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"m")),
+        );
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        let (txn, pages) = store.begin();
+        let opened = txn.stamp();
+        let found = Base::find(&*pages, UNDER, b"m").expect("a read");
+        let (identity, record) = found.expect("the node under the host");
+        let read = Handle {
+            identity,
+            place: record.cell,
+        };
+        // A commit outside tells the node under the host again.
+        let outside = put(b"m", &ONE, ValuePut::Value(b"written since"), None);
+        let write = merk(UNDER, std::slice::from_ref(&outside), &[], RootPut::Keep);
+        store.commit(&[write], &[]).expect("a commit outside");
+        // One scope keeps the value of that node by its read from
+        // before: the commit outside meets it.
+        let first = txn.scope().expect("a write scope");
+        let second = txn.scope().expect("a write scope");
+        let kept = |_: Subtree, _: &[u8]| {
+            Some(Kept {
+                bytes: b"top",
+                read: None,
+                stamp: None,
+            })
+        };
+        let staged = Staged {
+            stamp: Some(opened),
+            oldest: None,
+            kept: &kept,
+            made: &|_, _| false,
+            tight: true,
+        };
+        let keep = put(b"m", &TWO, ValuePut::Keep, Some(read));
+        let write = merk(UNDER, std::slice::from_ref(&keep), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[write],
+            ..Batch::default()
+        };
+        let applied = first.txn().apply(&batch, &staged, &*pages).map(|_| ());
+        assert_eq!(applied, Ok(()), "the batch that is met");
+        // The other lets go of the host, and is taken behind the mark.
+        let over = put(b"k", &TWO, ValuePut::Value(b"over nothing"), None);
+        let write = merk(ROOT, std::slice::from_ref(&over), &[], RootPut::Keep);
+        let applied = Store::apply(second.txn(), &pages, &[write], &[]);
+        assert_eq!(applied, Ok(()), "the batch that leaves the host");
+        first.rollback();
+        second.merge();
+        let refused = txn.commit();
+        assert!(
+            matches!(
+                refused,
+                Err(WriterError::Batch(BatchError::HostUnlinked { subtree })) if subtree == ROOT
+            ),
+            "{refused:?}"
+        );
+        assert!(txn.is_empty());
+        // The commit outside is handed over, and the host stands.
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"h") && store.in_pages(UNDER, b"m"));
+    };
+    assert!(fails_without_its_rule(Fault::LeftHostCommitted, scenario));
+}
+
 /// Over pages, the tree type of a Merk is in the record of its host,
 /// and that of a Merk which no element hosts is in its entry among the
 /// namespaces, which a statement anew does not write: such a statement

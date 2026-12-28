@@ -181,6 +181,9 @@ enum Undo {
     /// A Merk that it had not taken to hold a record which its tree
     /// does not reach before.
     Unreached(Generation),
+    /// A batch that it took with a node under this subtree which hosts
+    /// a Merk and which no node links.
+    LeftHost(Subtree),
     /// A pending mark that it set, or with `false` took off. It is kept
     /// outside the entry, as a look is.
     Pending(Box<(bool, Subtree, Key)>),
@@ -363,6 +366,12 @@ pub(super) struct State {
     /// the transaction applied a batch to each by key, or one that was
     /// not tight.
     unreached: BTreeSet<Generation>,
+    /// The subtrees under which a batch that the transaction took
+    /// leaves a node which hosts a Merk with no link to it. Such a
+    /// batch is taken only while a commit outside has met the
+    /// transaction or the batch, and no commit publishes it
+    /// ([`Txn::commit`]).
+    left_hosts: Vec<Subtree>,
     /// The pending marks that stand: the elements, each by its subtree
     /// and its key, that a write stopped below (`transactions.md`
     /// SC9). No commit is taken while one stands (CM1).
@@ -1690,6 +1699,7 @@ impl State {
             since: _,
             applying: _,
             met: _,
+            left_hosts: _,
             savepoints: _,
             undo_scopes: _,
             poisoned: _,
@@ -2010,6 +2020,15 @@ impl State {
         }
     }
 
+    /// Notes that a batch which the transaction took leaves a node
+    /// under `subtree` that hosts a Merk and that no node links.
+    fn leaves_host(&mut self, subtree: Subtree) {
+        self.left_hosts.push(subtree);
+        if self.marked() {
+            self.undo.push(Undo::LeftHost(subtree));
+        }
+    }
+
     /// Adds `took` to what the transaction took out as a whole.
     fn take_whole(&mut self, mut took: Took) {
         took.serial = self.taken;
@@ -2171,6 +2190,7 @@ impl State {
             since: _,
             applying: _,
             met: _,
+            left_hosts: _,
             savepoints: _,
             undo_scopes: _,
             poisoned: _,
@@ -2466,6 +2486,14 @@ impl State {
                 // the writes before this.
                 Some(Undo::Unreached(merk)) => {
                     self.unreached.remove(&merk);
+                }
+                // The batch goes, and what it left with it. The writes
+                // of two write scopes come in any order.
+                Some(Undo::LeftHost(subtree)) => {
+                    let at = self.left_hosts.iter().rposition(|left| *left == subtree);
+                    if let Some(at) = at {
+                        self.left_hosts.remove(at);
+                    }
                 }
                 Some(Undo::Pending(change)) => {
                     let (set, subtree, key) = *change;
@@ -5891,7 +5919,10 @@ impl<'s> Txn<'s> {
         // can state such a node only for that; a transaction that a
         // commit has met, or whose batch takes a value that a commit
         // wrote since it was read, does not commit, and is answered as
-        // a conflict there.
+        // a conflict there. The batch is noted with what it leaves:
+        // the mark of a commit that met the transaction goes with the
+        // rollback of the write scope that it is of, and the commit
+        // refuses what is noted then (`Self::commit`).
         if let Some(subtree) = planned.left_host
             && ((state.met == 0 && planned.taken.is_empty())
                 || planted(Fault::LeftHostBeforeAConflict))
@@ -5899,6 +5930,9 @@ impl<'s> Txn<'s> {
             return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
         }
         // Everything was read: from here nothing fails.
+        if let Some(subtree) = planned.left_host {
+            state.leaves_host(subtree);
+        }
         for (generation, identity, key, cell) in planned.removed {
             state.put(
                 generation,
@@ -7807,6 +7841,13 @@ impl<'s> Txn<'s> {
     /// afterwards, however the commit ended, but for a commit that is
     /// refused for what the transaction entered: that leaves it as it
     /// was (CV9a).
+    ///
+    /// Over pages a commit is refused as a batch is
+    /// ([`BatchError::HostUnlinked`]) where a batch that the transaction
+    /// took leaves a node which hosts a Merk with no link to it, and no
+    /// commit outside has met the transaction: such a batch is taken
+    /// only behind a mark, and the mark can go with the rollback of the
+    /// write scope that it is of.
     pub fn commit(&self) -> Result<Committed, WriterError> {
         let _one_at_a_time = (self.session.commit.lock()).unwrap_or_else(PoisonError::into_inner);
         let mut state = self.lock();
@@ -7833,6 +7874,19 @@ impl<'s> Txn<'s> {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
             return Err(WriterError::Conflict);
+        }
+        // A batch that leaves a node which hosts a Merk with no link to
+        // it is taken only while a commit outside has met the
+        // transaction or the batch (`Self::apply_rest`). No mark
+        // stands here, so no commit came before that batch: its commit
+        // could not be made into pages, and is refused by the name the
+        // batch would have been refused with.
+        if let Some(subtree) = state.left_hosts.first().copied()
+            && !planted(Fault::LeftHostCommitted)
+        {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
         }
         // An entry names the places it was read at, and the pages that
         // are made of the commit have the list of one hand-over to make
