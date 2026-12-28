@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CommitmentTree::append_raw_deferred_anchor` (`grovedb-commitment-tree`):
+  `append_raw` without deriving the Sinsemilla root, at the same cost.
+
+### Changed
+- A batch of `CommitmentTreeInsert` ops derives the Sinsemilla root once per
+  tree instead of once per note and once more at the end. Roots, stored bytes,
+  errors and costs are unchanged.
+
 ## [7.1.0] - 2026-12-28
 
 ### Added

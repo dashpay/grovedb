@@ -48,6 +48,15 @@ impl CommitmentFrontier {
     /// skips the per-leaf depth-32 root walk, which dominates the cost of
     /// large bulk inserts.
     pub fn append(&mut self, cmx: [u8; 32]) -> CostResult<[u8; 32], CommitmentTreeError> {
+        self.append_deferred_root(cmx).map_ok(|()| self.root_hash())
+    }
+
+    /// [`append`](Self::append) without deriving the root, at the same cost:
+    /// the depth-32 root walk is charged although it is not performed.
+    pub(crate) fn append_deferred_root(
+        &mut self,
+        cmx: [u8; 32],
+    ) -> CostResult<(), CommitmentTreeError> {
         let mut cost = OperationCost::default();
         let leaf = match merkle_hash_from_bytes(&cmx) {
             Some(l) => l,
@@ -70,7 +79,7 @@ impl CommitmentFrontier {
             // the depth-32 tree; never reachable in test or production runs.
             return Err(CommitmentTreeError::TreeFull).wrap_with_cost(cost);
         }
-        Ok(self.root_hash()).wrap_with_cost(cost)
+        Ok(()).wrap_with_cost(cost)
     }
 
     /// Append a commitment without recomputing the root.

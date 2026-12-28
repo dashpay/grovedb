@@ -480,7 +480,8 @@ Step 2: For each group:
         b. Open transactional storage context at ct_path
         c. Load CommitmentTree from data storage (frontier + BulkAppendTree)
         d. For each (cmx, rho, cv_net, payload):
-           - ct.append_raw(cmx, rho, cv_net, payload) — validates size, appends to both
+           - ct.append_raw_deferred_anchor(cmx, rho, cv_net, payload) — validates
+             size, appends to both; the Sinsemilla root is derived once, after the loop
         e. Save updated frontier to data storage
 
 Step 3: Replace all CTInsert ops with one ReplaceNonMerkTreeRoot per group

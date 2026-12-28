@@ -11,7 +11,7 @@
 
 use std::marker::PhantomData;
 
-use grovedb_bulk_append_tree::{BulkAppendTree, RangePage};
+use grovedb_bulk_append_tree::{AppendResult, BulkAppendTree, RangePage};
 use grovedb_costs::{CostResult, CostsExt, OperationCost};
 use grovedb_storage::StorageContext;
 use grovedb_version::version::GroveVersion;
@@ -325,6 +325,37 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
         payload: &[u8],
         grove_version: &GroveVersion,
     ) -> CostResult<CommitmentAppendResult, CommitmentTreeError> {
+        self.append_raw_deferred_anchor(cmx, rho, cv_net, payload, grove_version)
+            .map_ok(|bulk_result| CommitmentAppendResult {
+                sinsemilla_root: self.frontier.root_hash(),
+                bulk_state_root: bulk_result.state_root,
+                global_position: bulk_result.global_position,
+                hash_count: bulk_result.hash_count,
+                compacted: bulk_result.compacted,
+            })
+    }
+
+    /// [`append_raw`](Self::append_raw) without deriving the Sinsemilla root,
+    /// for a caller that appends several notes and reads the root once.
+    ///
+    /// The cost is still that of `append_raw`: each note is charged its
+    /// depth-32 root walk, unlike in
+    /// [`append_many_raw`](Self::append_many_raw), which charges one walk per
+    /// batch. It already includes the returned result's `hash_count` and
+    /// `storage_accounting_cost`, so a caller must not add them again.
+    ///
+    /// The returned `state_root` is the root of the bulk tree alone. After the
+    /// last append, call [`save`](Self::save), take the root to bind from
+    /// [`compute_current_state_root`](Self::compute_current_state_root), and
+    /// call [`commit_mmr`](Self::commit_mmr) once, at the end of the session.
+    pub fn append_raw_deferred_anchor(
+        &mut self,
+        cmx: [u8; 32],
+        rho: [u8; 32],
+        cv_net: [u8; 32],
+        payload: &[u8],
+        grove_version: &GroveVersion,
+    ) -> CostResult<AppendResult, CommitmentTreeError> {
         let mut cost = OperationCost::default();
 
         // Validate cmx is a valid Pallas field element before any mutation.
@@ -379,15 +410,15 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
         // replacement of bytes already paid for, plus the read of the
         // committed slot that sizes a rewrite. Zero under the shipped
         // accounting (GROVE_V1..V3). See `BulkAppendTree` issue #822.
-        cost += bulk_result.storage_accounting_cost;
+        cost += bulk_result.storage_accounting_cost.clone();
 
         // 2. Append cmx to Sinsemilla frontier. The Sinsemilla hashes are
-        //    charged as performed (`32 + trailing_ones(position)`) or, under
+        //    charged root walk included (`32 + trailing_ones(position)`) or, under
         //    the fixed frontier cost model, at the depth-derived model so the
         //    charge does not depend on the position.
-        let sinsemilla_root = match self.frontier.append(cmx) {
+        match self.frontier.append_deferred_root(cmx) {
             grovedb_costs::CostContext {
-                value: Ok(root),
+                value: Ok(()),
                 cost: frontier_cost,
             } => {
                 if fixed_model {
@@ -395,7 +426,6 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
                 } else {
                     cost += frontier_cost;
                 }
-                root
             }
             // codecov:ignore — CommitmentFrontier::append can only fail with InvalidFieldElement
             // (already checked at line 258) or TreeFull (requires 2^32 Sinsemilla appends);
@@ -407,16 +437,9 @@ impl<'db, S: StorageContext<'db>, M: MemoSize> CommitmentTree<S, M> {
                 cost += frontier_cost;
                 return Err(e).wrap_with_cost(cost);
             }
-        };
+        }
 
-        Ok(CommitmentAppendResult {
-            sinsemilla_root,
-            bulk_state_root: bulk_result.state_root,
-            global_position: bulk_result.global_position,
-            hash_count: bulk_result.hash_count,
-            compacted: bulk_result.compacted,
-        })
-        .wrap_with_cost(cost)
+        Ok(bulk_result).wrap_with_cost(cost)
     }
 
     /// Batch-append a sequence of [`CommitmentEntry`] values.
