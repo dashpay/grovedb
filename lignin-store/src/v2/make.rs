@@ -420,6 +420,12 @@ impl Making {
             true => None,
             false => Some(self.copy(on, read)?),
         };
+        let names_last = self.rules().holds(Rule::NamesLast);
+        if copied.is_none() && !names_last {
+            // The defect: the checkpoint has the names of its markers
+            // before it is a store.
+            mark::name_in(&*self.vfs, on.from, on.pin, on.behind, &self.dir)?;
+        }
         let one = FileId::MIN;
         let head = on.table.head();
         let log_start = FIRST_ITEM_OFFSET;
@@ -502,7 +508,9 @@ impl Making {
         // What the linked files hold of the state is durable in the store
         // they are of, and their names here are not yet. The files of a
         // copy are written here, and nothing of them is durable.
+        let own_synced = self.rules().holds(Rule::CopySynced);
         let mut syncs: Vec<SyncItem<'_>> = (self.files.iter())
+            .filter(|_| own_synced)
             .map(|file| SyncItem::Data(file.handle()))
             .collect();
         syncs.extend([
@@ -518,7 +526,7 @@ impl Making {
             Ok(()) => {}
             Err(Install::NotMade(error) | Install::InDoubt(error)) => return Err(error),
         }
-        if copied.is_none() {
+        if copied.is_none() && names_last {
             // The markers get their names here, last and by one rename:
             // until then the directory holds no pin (MR2).
             mark::name_in(&*self.vfs, on.from, on.pin, on.behind, &self.dir)?;

@@ -57,6 +57,10 @@ pub enum Kind {
     /// A store that was not crashed says other than the model, or a call
     /// failed that no fault excuses.
     Session,
+    /// A file that a checkpoint shares with the store it was made of was
+    /// changed where it may not be: the file layer of the sessions
+    /// watches for it.
+    Shared,
     /// The store or the run panicked.
     Panicked,
 }
@@ -71,6 +75,7 @@ impl Kind {
             Self::NotTheSame => "not the same",
             Self::NotRefused => "not refused",
             Self::Session => "session",
+            Self::Shared => "shared",
             Self::Panicked => "panicked",
         }
     }
@@ -255,10 +260,21 @@ pub fn compare_pinned(pinned: &PinnedPages, want: &Pinned) -> Result<(), Wrong> 
     Ok(())
 }
 
-/// Holds the pins that stand in `store` to `pins`: they are the same
-/// pins, and each reads the pages of the state it was made of.
+/// The pins that stand in `store` and have no marker: those that its
+/// caller made. A pin with a marker is a checkpoint's, which the store
+/// releases by itself.
+pub fn callers_pins(store: &Store) -> Vec<u64> {
+    let pins = store.epoch_pins().into_iter();
+    (pins.filter(|pin| pin.marker.is_none()))
+        .map(|pin| pin.id)
+        .collect()
+}
+
+/// Holds the pins that stand in `store` and are its caller's to `pins`:
+/// they are the same pins, and each reads the pages of the state it was
+/// made of.
 pub fn compare_pins(store: &Store, pins: &BTreeMap<u64, Arc<Pinned>>) -> Result<(), Wrong> {
-    let have: Vec<u64> = store.epoch_pins().iter().map(|pin| pin.id).collect();
+    let have = callers_pins(store);
     let want: Vec<u64> = pins.keys().copied().collect();
     if have != want {
         return Err(Wrong::Differs(format!(
@@ -395,6 +411,23 @@ impl<'s> Session<'s> {
             published,
             needs_base: false,
         }
+    }
+
+    /// How many write-backs of the model the newest view has: with them
+    /// the model says what the store says now.
+    pub fn published(&self) -> usize {
+        self.published
+    }
+
+    /// Whether the journal waits for a base before it takes a record.
+    pub fn needs_base(&self) -> bool {
+        self.needs_base
+    }
+
+    /// Whether a write-back of the session is in force and waits for its
+    /// hand-over.
+    pub fn owes_hand_over(&self) -> bool {
+        self.made.is_some()
     }
 
     /// Ends the session: every view that is still held reads what the
@@ -1039,7 +1072,7 @@ pub fn settle(store: &Store, epoch0: u64, t: &mut Tools<'_>) -> Result<(), Failu
             ),
         ));
     }
-    let standing: Vec<u64> = store.epoch_pins().iter().map(|pin| pin.id).collect();
+    let standing = callers_pins(store);
     if let Some(pages) = &expect.pinning {
         let mut new = (standing.iter()).filter(|id| !t.model.pins().contains_key(*id));
         if let (Some(id), None) = (new.next(), new.next()) {

@@ -1695,7 +1695,8 @@ impl Store {
                 target: dir.to_path_buf(),
             };
             let named = self.core.pins_named.load(Ordering::Relaxed);
-            let marker = mark::make(&*self.core.vfs, &self.core.dir, &mark, named)?;
+            let rules = self.options().rules;
+            let marker = mark::make(&*self.core.vfs, &self.core.dir, &mark, named, rules)?;
             self.core.pins_named.store(true, Ordering::Relaxed);
             let pin = match self.pin_with_turn(&view, Some(mark.pin)) {
                 Ok(pin) => pin,
@@ -1730,7 +1731,12 @@ impl Store {
         let made = (|| {
             // The groups that no record covers, behind the pin: the log
             // is durable up to the last of them (P8).
-            let groups = sample.groups_above(table.head().covers)?;
+            let groups = match self.options().rules.holds(Rule::GroupsCopied) {
+                true => sample.groups_above(table.head().covers)?,
+                // The defect: the checkpoint is at the commit that the
+                // pages cover.
+                false => Vec::new(),
+            };
             // Of each file, what the state and the pages of its table
             // need: that much is durable.
             let own = Lies {
@@ -1758,7 +1764,10 @@ impl Store {
         // an error, and behind a copy, which stands on no pin (MK8).
         match &made {
             Ok(store) => {
-                debug_assert_eq!(store.versions().0, sample.last());
+                debug_assert!(
+                    store.versions().0 == sample.last()
+                        || !self.options().rules.holds(Rule::GroupsCopied)
+                );
                 if store.core.stands_on.is_empty() {
                     self.look_in_passing();
                 }

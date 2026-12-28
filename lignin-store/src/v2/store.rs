@@ -629,7 +629,7 @@ impl Store {
         let manifest = read_manifest(&*vfs, dir)?.ok_or(Error::NoStore)?;
         // The store of a checkpoint, before anything of it is read or
         // changed: its markers have to hold its pins.
-        let stands = mark::stand(&*vfs, dir, manifest.stands_on)?;
+        let stands = mark::stand(&*vfs, dir, manifest.stands_on, options.rules)?;
         // The manifest's name is made durable before anything rests on it:
         // a crash could still take back a name that was only given.
         (vfs.sync_dir(dir)).map_err(io("syncing the name of the manifest"))?;

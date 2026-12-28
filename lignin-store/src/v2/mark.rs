@@ -96,7 +96,12 @@ use std::{
 
 use lignin_io::{EntryKind, Vfs, VfsFile, VfsLock};
 
-use super::{error::Error, files::io, store::Store};
+use super::{
+    error::Error,
+    files::io,
+    rules::{Rule, Rules},
+    store::Store,
+};
 
 /// The directory of the markers of a store's own pins.
 pub const PINS_DIR: &str = "pins";
@@ -284,7 +289,11 @@ pub(crate) fn make(
     dir: &Path,
     mark: &Mark,
     named: bool,
+    rules: Rules,
 ) -> Result<Box<dyn VfsLock>, Error> {
+    // The defect, where the rule is out: neither the marker nor its name
+    // is made durable here.
+    let durable = rules.holds(Rule::MarkerFirst);
     let pins = dir.join(PINS_DIR);
     match vfs.create_dir(&pins) {
         Ok(()) => {}
@@ -303,12 +312,17 @@ pub(crate) fn make(
     let written = file_of(&*guard).and_then(|file| {
         (file.write_at(&bytes, 0))
             .and_then(|()| file.set_len(bytes.len() as u64))
-            .and_then(|()| file.sync_all())
+            .and_then(|()| match durable {
+                true => file.sync_all(),
+                false => Ok(()),
+            })
             .map_err(io("writing the marker of a pin"))
     });
-    let made = written.and_then(|()| {
-        vfs.sync_dir(&pins)
-            .map_err(io("syncing the name of a marker"))
+    let made = written.and_then(|()| match durable {
+        true => vfs
+            .sync_dir(&pins)
+            .map_err(io("syncing the name of a marker")),
+        false => Ok(()),
     });
     match made {
         Ok(()) => Ok(guard),
@@ -335,7 +349,12 @@ type Held = (Box<dyn VfsLock>, Mark);
 
 /// Takes the markers that the store at `dir` stands on, which `nearest`
 /// says it does: the pin that its manifest names (MR6).
-pub(crate) fn stand(vfs: &dyn Vfs, dir: &Path, nearest: Option<u64>) -> Result<Stands, Error> {
+pub(crate) fn stand(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    nearest: Option<u64>,
+    rules: Rules,
+) -> Result<Stands, Error> {
     let Some(nearest) = nearest else {
         return Ok(Stands::default());
     };
@@ -349,7 +368,7 @@ pub(crate) fn stand(vfs: &dyn Vfs, dir: &Path, nearest: Option<u64>) -> Result<S
             _ => io("taking the guard of a marker")(error),
         })?;
         let mark = read(&*guard)?.ok_or(not_held(NO_MARKER))?;
-        if !mark.held {
+        if !mark.held && rules.holds(Rule::MarkersHold) {
             return Err(not_held(SAYS_RELEASED));
         }
         Ok((guard, mark))
@@ -524,6 +543,7 @@ impl Store {
     /// look stay as they are.
     pub(super) fn look(&self, said_released: &[u64]) -> Result<Looked, Error> {
         let (vfs, dir) = (&*self.core.vfs, &self.core.dir);
+        let rules = self.options().rules;
         let ids: Vec<u64> = {
             let state = self.state();
             let standing: Vec<u64> = state.ledger.pins().collect();
@@ -542,6 +562,9 @@ impl Store {
             match vfs.links(&path) {
                 Ok(1) => {}
                 Ok(_) if said_released.contains(&id) => {}
+                // The defect, where the rule is out: the names are not
+                // counted.
+                Ok(_) if !rules.holds(Rule::OneName) => {}
                 Ok(_) => {
                     looked.standing += 1;
                     continue;
@@ -554,6 +577,17 @@ impl Store {
             }
             let guard = match vfs.lock_existing(&path) {
                 Ok(guard) => guard,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && !rules.holds(Rule::GuardAsked) =>
+                {
+                    // The defect, where the rule is out: the pin is
+                    // released beside whoever holds its marker.
+                    self.release_with_turn(id)?;
+                    self.state().marked.remove(&id);
+                    let _ = vfs.remove_file(&path);
+                    looked.released += 1;
+                    continue;
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     looked.standing += 1;
                     continue;
@@ -570,17 +604,20 @@ impl Store {
             let mark = read(&*guard)?.filter(|mark| mark.pin == id);
             // With one name nobody has it. With more, only what the
             // marker itself says releases the pin.
-            if !mark.is_some_and(|mark| names == 1 || !mark.held) {
+            let one = names == 1 || !rules.holds(Rule::OneName);
+            if !mark.is_some_and(|mark| one || !mark.held) {
                 looked.standing += 1;
                 continue;
             }
             // The word, durable, before the record (MR5). It is written
             // where it stands already too: whether it is durable there is
             // not known.
-            let file = file_of(&*guard)?;
-            (file.write_at(&[RELEASED], 0))
-                .and_then(|()| file.sync_all())
-                .map_err(io("writing into a marker that its pin is released"))?;
+            if rules.holds(Rule::ReleasedFirst) {
+                let file = file_of(&*guard)?;
+                (file.write_at(&[RELEASED], 0))
+                    .and_then(|()| file.sync_all())
+                    .map_err(io("writing into a marker that its pin is released"))?;
+            }
             self.release_with_turn(id)?;
             self.state().marked.remove(&id);
             let _ = vfs.remove_file(&path);
