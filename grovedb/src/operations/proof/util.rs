@@ -6,7 +6,7 @@ use grovedb_merk::{
 };
 use grovedb_version::version::GroveVersion;
 
-use crate::Element;
+use crate::{query::SinglePathSubquery, Element, PathQuery};
 
 /// A collection of proved key-value pairs.
 #[cfg(any(feature = "minimal", feature = "verify"))]
@@ -208,6 +208,26 @@ pub fn hex_to_ascii(hex_value: &[u8]) -> String {
     }
 }
 
+/// What the query asks for at a proof layer's path. The error writes out the
+/// whole query, so it is built only when it is needed, not once per layer.
+pub(super) fn query_items_at_layer<'a>(
+    query: &'a PathQuery,
+    path: &[&'a [u8]],
+    step: &str,
+    show: impl Fn(&'a [u8]) -> String,
+    grove_version: &GroveVersion,
+) -> Result<SinglePathSubquery<'a>, crate::Error> {
+    query
+        .query_items_at_path(path, grove_version)?
+        .ok_or_else(|| {
+            let path = path.iter().map(|key| show(key)).collect::<Vec<_>>();
+            crate::Error::CorruptedPath(format!(
+                "{step}: path {} should be part of path_query {query}",
+                path.join("/")
+            ))
+        })
+}
+
 /// Converts a path (vector of byte vectors) to a human-readable slash-separated string.
 pub fn path_hex_to_ascii(path: &Path) -> String {
     path.iter()
@@ -244,9 +264,22 @@ mod tests {
     use grovedb_version::version::GroveVersion;
 
     use crate::operations::proof::util::{
-        element_hex_to_ascii, optional_element_hex_to_ascii, ProvedPathKeyOptionalValue,
+        element_hex_to_ascii, optional_element_hex_to_ascii, query_items_at_layer,
+        ProvedPathKeyOptionalValue,
     };
-    use crate::Element;
+    use crate::{Element, PathQuery};
+
+    #[test]
+    fn a_path_outside_the_query_is_reported_with_the_query() {
+        let query = PathQuery::new_single_key(vec![b"root".to_vec()], b"key".to_vec());
+        let version = GroveVersion::latest();
+        let error = query_items_at_layer(&query, &[b"a", b"b"], "verify v1", hex::encode, version)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("corrupted path: verify v1: path 61/62 should be part of path_query {query}")
+        );
+    }
 
     #[test]
     fn test_proved_path_from_single_proved_key_value() {
