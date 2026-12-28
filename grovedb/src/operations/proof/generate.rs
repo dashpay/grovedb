@@ -30,7 +30,7 @@ use grovedb_version::{
 use crate::query_result_type::QueryResultType;
 use crate::{
     operations::proof::{
-        util::{hex_to_ascii, missing_path},
+        util::{hex_to_ascii, query_items_at_layer},
         GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof, MerkOnlyLayerProof, ProofBytes,
         ProveOptions,
     },
@@ -2109,13 +2109,13 @@ impl GroveDb {
 
         let query = cost_return_on_error_no_add!(
             cost,
-            path_query
-                .query_items_at_path(path.as_slice(), grove_version)
-                .and_then(|query_items| {
-                    query_items.ok_or_else(|| {
-                        missing_path("prove subqueries v1", &path, hex_to_ascii, path_query)
-                    })
-                })
+            query_items_at_layer(
+                path_query,
+                &path,
+                "prove subqueries v1",
+                hex_to_ascii,
+                grove_version
+            )
         );
 
         // This frame's per-instance budget: fresh for this subtree,
