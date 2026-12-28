@@ -230,6 +230,70 @@ fn groups_are_appended_made_durable_and_read_back() {
 }
 
 #[test]
+fn a_sample_of_the_log_gives_the_groups_above_a_commit_up_to_its_moment() {
+    let vfs = sim(21);
+    let mut log = log_after(&vfs, 4);
+    for raw in 5..=7 {
+        append(&mut log, raw).expect("an append");
+    }
+    turn(&vfs, &mut log);
+    for raw in 8..=9 {
+        append(&mut log, raw).expect("an append");
+    }
+    let sample = log.sample();
+    assert_eq!(sample.last(), version(9));
+    // What is appended behind the sample is none of it.
+    append(&mut log, 10).expect("an append");
+    let up_to_nine =
+        |from: u64| -> Vec<u8> { (from..=9).flat_map(|raw| group(raw, &[])).collect() };
+    let before = vfs.stats();
+    // Every group above a commit, from the file the log turned from on,
+    // from its middle, and from the file it turned to alone.
+    assert_eq!(
+        sample.groups_above(version(4)).expect("groups"),
+        up_to_nine(5)
+    );
+    assert_eq!(
+        sample.groups_above(version(6)).expect("groups"),
+        up_to_nine(7)
+    );
+    assert_eq!(
+        sample.groups_above(version(7)).expect("groups"),
+        up_to_nine(8)
+    );
+    assert!(sample.groups_above(version(9)).expect("none").is_empty());
+    // It reads, and changes and syncs nothing.
+    let after = vfs.stats();
+    assert_eq!((after.changes, after.syncs), (before.changes, before.syncs));
+
+    // The log is cut of the file it turned from. The sample reads that
+    // file through the handle that wrote it.
+    log.sync().expect("a sync");
+    assert_eq!(log.covered(version(7)), 1);
+    log.dropped(1);
+    let first = dir().join(LOG_DIR).join(numbered_name(FileId::MIN, "log"));
+    assert!(vfs.open(&first, OpenMode::Read).is_err());
+    assert_eq!(
+        sample.groups_above(version(4)).expect("groups"),
+        up_to_nine(5)
+    );
+
+    // A sample that is taken now is of the log as it is now: up to the
+    // tenth commit, and with no group of the file that is gone. Whoever
+    // asks it for one is told, and is given no part of the log.
+    let later = log.sample();
+    assert_eq!(later.last(), version(10));
+    assert_eq!(
+        later.groups_above(version(7)).expect("groups"),
+        [group(8, &[]), group(9, &[]), group(10, &[])].concat()
+    );
+    assert!(matches!(
+        later.groups_above(version(4)),
+        Err(Error::Damaged { what }) if what.contains("does not hold the group")
+    ));
+}
+
+#[test]
 fn the_log_turns_to_another_file_and_drops_what_is_covered() {
     let vfs = sim(2);
     let mut log = log_after(&vfs, 0);

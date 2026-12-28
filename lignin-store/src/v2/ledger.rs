@@ -31,7 +31,7 @@ use lignin_format::{
 };
 
 use super::{
-    base::{lay_out_table, lay_out_with, Lies, OwnPage},
+    base::{lay_out_with, table_page_count, table_pages_at, take_places, Lies, OwnPage},
     error::{Error, Refusal},
     rules::{Rule, Rules},
     seam::WriteBack,
@@ -90,6 +90,125 @@ struct Pinned {
     lies: Lies,
 }
 
+/// How many places of the table of a pin one part of a pass looks at, at
+/// most. The store holds the lock over the ledger for one part, and a
+/// commit, which publishes under that lock, waits for no more. The tests
+/// of this crate take a part of a few places, so that every pass of
+/// theirs is made in several.
+pub(crate) const PASS: usize = if cfg!(test) { 5 } else { 4096 };
+
+/// How a pass reaches the ledger for one part: whoever holds a lock over
+/// the ledger takes it for the part and lets go of it behind.
+pub(crate) type Reach<'a> =
+    &'a mut dyn FnMut(&mut dyn FnMut(&mut Ledger) -> Result<(), Error>) -> Result<(), Error>;
+
+/// Lays a pin of the held state `table` out, a part at a time: gives the
+/// pages of its table places, which are taken from here on, makes their
+/// images, and says which places the pin takes back. Those are the places
+/// that `table` names and that no record names any more, or none yet: a
+/// record freed them, or a commit adopted them and only the log says so.
+///
+/// Whoever calls holds the state and is the only one who records
+/// anything, so no place that the table names changes its state between
+/// two parts: a record alone turns a taken place into a held one, and a
+/// held place that this state names stays held for as long as the state
+/// is.
+pub(crate) fn lay_out_pin(table: &Arc<Table>, reach: Reach<'_>) -> Result<PinPlan, Error> {
+    reach(&mut |ledger| ledger.begin_pin(table))?;
+    let mut taken_back = Vec::new();
+    let mut pages = table.pages();
+    let mut part = Vec::with_capacity(PASS);
+    loop {
+        part.clear();
+        part.extend(pages.by_ref().take(PASS).map(|(_, place)| place));
+        if part.is_empty() {
+            break;
+        }
+        reach(&mut |ledger| ledger.taken_back_of(&part, &mut taken_back))?;
+    }
+    taken_back.sort_unstable();
+    let mut places = Vec::new();
+    reach(&mut |ledger| {
+        places = take_places(&mut ledger.space, table_page_count(table))?;
+        Ok(())
+    })?;
+    // The images are made with no lock held.
+    match table_pages_at(table, &places) {
+        Ok((lies, pages)) => Ok(PinPlan {
+            lies,
+            pages,
+            taken_back,
+        }),
+        Err(error) => {
+            reach(&mut |ledger| ledger.places_not_used(&places))?;
+            Err(error)
+        }
+    }
+}
+
+/// The places that the release of the pin `id` frees, ascending, found a
+/// part at a time: the pages its table lies in, and each place its table
+/// names that the table of no other pin names and that the records do
+/// not leave its page at. Nothing changes.
+pub(crate) fn release_plan(id: u64, reach: Reach<'_>) -> Result<Vec<Place>, Error> {
+    let mut pin = None;
+    reach(&mut |ledger| {
+        let held = ledger.pins.get(&id).ok_or(Error::NoPin { id })?;
+        pin = Some((Arc::clone(&held.table), held.lies.places().collect()));
+        Ok(())
+    })?;
+    let (table, mut freed): (Arc<Table>, Vec<Place>) = pin.ok_or(Error::NoPin { id })?;
+    let mut pages = table.pages();
+    let mut part = Vec::with_capacity(PASS);
+    loop {
+        part.clear();
+        part.extend(pages.by_ref().take(PASS));
+        if part.is_empty() {
+            break;
+        }
+        reach(&mut |ledger| {
+            ledger.alone_of(id, &part, &mut freed);
+            Ok(())
+        })?;
+    }
+    freed.sort_unstable();
+    Ok(freed)
+}
+
+/// The record of the release of the pin `id` is durable, with the places
+/// `freed` that [`release_plan`] gave: the pages its table lay in are
+/// free, and each other place is free once nothing that the running
+/// store holds names it. It is done a part at a time; between two parts
+/// a place that the pin let go of is held, and is nobody's to take.
+pub(crate) fn pin_released(id: u64, freed: &[Place], reach: Reach<'_>) -> Result<(), Error> {
+    let mut pin = None;
+    reach(&mut |ledger| {
+        pin = Some(ledger.take_pin(id)?);
+        Ok(())
+    })?;
+    let pin = pin.ok_or(Error::NoPin { id })?;
+    let mut left = Vec::new();
+    {
+        let mut pages = (pin.table.pages()).filter(|(_, place)| freed.binary_search(place).is_ok());
+        let mut part = Vec::with_capacity(PASS);
+        loop {
+            part.clear();
+            part.extend(pages.by_ref().take(PASS));
+            if part.is_empty() {
+                break;
+            }
+            reach(&mut |ledger| ledger.let_go(&part, &mut left))?;
+        }
+    }
+    // The pin's own hold on its state ends here.
+    drop(pin);
+    reach(&mut |ledger| ledger.released())?;
+    for part in left.chunks(PASS) {
+        reach(&mut |ledger| (part.iter()).try_for_each(|retired| ledger.settle(*retired, None)))?;
+    }
+    Ok(())
+}
+
 /// What the making of a pin writes and what its record says: the pages
 /// its table lies in, with their images, and the places it takes back.
 #[derive(Debug)]
@@ -137,10 +256,6 @@ pub(crate) struct Ledger {
     pending: Option<Pending>,
     /// The pins that stand, by their ids.
     pins: BTreeMap<u64, Pinned>,
-    /// The states of the table that the records cover whole, by their
-    /// order: those in which no page is one that a commit above the
-    /// covered one adopted.
-    whole: BTreeSet<u64>,
 }
 
 fn misplaced(result: Result<(), super::space::Misplaced>) -> Result<(), Error> {
@@ -192,10 +307,6 @@ impl Ledger {
         }
         let latest = Arc::new(latest);
         alive.insert(latest.order(), Arc::downgrade(&latest));
-        let whole = (adoptions.is_empty())
-            .then_some(latest.order())
-            .into_iter()
-            .collect();
         Ok(Self {
             rules,
             space,
@@ -211,7 +322,6 @@ impl Ledger {
             adopted: adoptions,
             pending: None,
             pins,
-            whole,
         })
     }
 
@@ -659,9 +769,6 @@ impl Ledger {
         }
         let table = edit.finish(prepared.head, Arc::from(prepared.moved), after);
         self.publish(table);
-        if self.adopted.is_empty() {
-            self.whole.insert(after);
-        }
         drop(before);
         self.released()?;
         for place in retired {
@@ -706,7 +813,6 @@ impl Ledger {
     pub(crate) fn released(&mut self) -> Result<(), Error> {
         for order in self.lineage.take_released() {
             self.alive.remove(&order);
-            self.whole.remove(&order);
             for retired in self.blocked.remove(&order).unwrap_or_default() {
                 self.settle(retired, Some(order))?;
             }
@@ -736,20 +842,29 @@ impl Ledger {
         (!only_logged).then_some(place)
     }
 
-    /// Lays a pin of the held state `table` out: gives the pages of its
-    /// table places, which are taken from here on, and says which places
-    /// the pin takes back. Those are the places that `table` names and
-    /// that no record names any more, or none yet: a record freed them, or
-    /// a commit adopted them and only the log says so.
+    /// Lays a pin of the held state `table` out as [`lay_out_pin`] does,
+    /// in one call.
+    #[cfg(test)]
     pub(crate) fn lay_out_pin(&mut self, table: &Arc<Table>) -> Result<PinPlan, Error> {
+        lay_out_pin(table, &mut |part| part(self))
+    }
+
+    /// The beginning of the layout of a pin of the held state `table`.
+    fn begin_pin(&mut self, table: &Arc<Table>) -> Result<(), Error> {
         self.released()?;
         if !Arc::ptr_eq(&table.lineage(), &self.lineage) {
             return Err(Error::Damaged {
                 what: "a pin is asked for a state of the table of another store",
             });
         }
-        let mut taken_back = Vec::new();
-        for (_, place) in table.pages() {
+        Ok(())
+    }
+
+    /// Of `places`, a part of the places that the held state of a pin
+    /// names, those that the pin takes back are put into `taken_back`.
+    fn taken_back_of(&self, places: &[Place], taken_back: &mut Vec<Place>) -> Result<(), Error> {
+        debug_assert!(places.len() <= PASS);
+        for &place in places {
             match self.space.state(place) {
                 PlaceState::Taken => {}
                 // Without the rule the defect: nothing is taken back.
@@ -762,13 +877,19 @@ impl Ledger {
                 }
             }
         }
-        taken_back.sort_unstable();
-        let (lies, pages) = lay_out_table(table, &mut self.space, None)?;
-        Ok(PinPlan {
-            lies,
-            pages,
-            taken_back,
-        })
+        Ok(())
+    }
+
+    /// The places that were taken for the pages of a pin's table are
+    /// free again: the pages were not made.
+    fn places_not_used(&mut self, places: &[Place]) -> Result<(), Error> {
+        for place in places {
+            misplaced(
+                self.space
+                    .change(*place, PlaceState::Taken, PlaceState::Free),
+            )?;
+        }
+        Ok(())
     }
 
     /// The pin that `plan` was laid out for was not made: the pages of its
@@ -816,13 +937,6 @@ impl Ledger {
         self.pins.keys().copied()
     }
 
-    /// Whether the records cover `table`, a state of this store, whole:
-    /// it has no page that only the group of a commit above the covered
-    /// one brings.
-    pub(crate) fn covered_whole(&self, table: &Table) -> bool {
-        self.whole.contains(&table.order())
-    }
-
     /// The state that the pin `id` holds.
     pub(crate) fn pin_table(&self, id: u64) -> Option<Arc<Table>> {
         self.pins.get(&id).map(|pin| Arc::clone(&pin.table))
@@ -836,14 +950,18 @@ impl Ledger {
             .collect()
     }
 
-    /// The places that the release of the pin `id` frees, ascending: the
-    /// pages its table lies in, and each place its table names that the
-    /// table of no other pin names and that the records do not leave its
-    /// page at. Nothing changes.
-    pub(crate) fn release_plan(&self, id: u64) -> Result<Vec<Place>, Error> {
-        let pin = self.pins.get(&id).ok_or(Error::NoPin { id })?;
-        let mut freed: Vec<Place> = pin.lies.places().collect();
-        for (page, place) in pin.table.pages() {
+    /// The places that the release of the pin `id` frees, as
+    /// [`release_plan`] finds them, in one call.
+    #[cfg(test)]
+    pub(crate) fn release_plan(&mut self, id: u64) -> Result<Vec<Place>, Error> {
+        release_plan(id, &mut |part| part(self))
+    }
+
+    /// Of `pages`, a part of what the table of the pin `id` names, the
+    /// places that the pin alone holds are put into `freed`.
+    fn alone_of(&self, id: u64, pages: &[(PageNumber, Place)], freed: &mut Vec<Place>) {
+        debug_assert!(pages.len() <= PASS);
+        for &(page, place) in pages {
             // Without the rule the defect: what another holds is freed.
             let alone = !self.rules.holds(Rule::ReleaseAlone)
                 || (!self.pinned(page, place, Some(id))
@@ -852,15 +970,18 @@ impl Ledger {
                 freed.push(place);
             }
         }
-        freed.sort_unstable();
-        Ok(freed)
     }
 
-    /// The record of the release of the pin `id` is durable, with the
-    /// places `freed` that [`Self::release_plan`] gave: the pages its
-    /// table lay in are free, and each other place is free once nothing
-    /// that the running store holds names it.
+    /// The record of the release of the pin `id` is durable, as
+    /// [`pin_released`] takes it, in one call.
+    #[cfg(test)]
     pub(crate) fn pin_released(&mut self, id: u64, freed: &[Place]) -> Result<(), Error> {
+        pin_released(id, freed, &mut |part| part(self))
+    }
+
+    /// Takes the pin `id` out of the pins that stand: the pages its table
+    /// lay in are free. What its state names is as it was.
+    fn take_pin(&mut self, id: u64) -> Result<Pinned, Error> {
         let pin = self.pins.remove(&id).ok_or(Error::NoPin { id })?;
         for place in pin.lies.places() {
             misplaced(
@@ -868,12 +989,20 @@ impl Ledger {
                     .change(place, PlaceState::Taken, PlaceState::Free),
             )?;
         }
+        Ok(pin)
+    }
+
+    /// A released pin lets go of `pages`, a part of the places that its
+    /// release frees: each is held from here on, and those that the
+    /// newest state does not name are put into `left`, to be settled.
+    fn let_go(
+        &mut self,
+        pages: &[(PageNumber, Place)],
+        left: &mut Vec<Retired>,
+    ) -> Result<(), Error> {
+        debug_assert!(pages.len() <= PASS);
         let after = self.next_order;
-        let mut left = Vec::new();
-        for (page, place) in pin.table.pages() {
-            if freed.binary_search(&place).is_err() {
-                continue;
-            }
+        for &(page, place) in pages {
             misplaced(
                 self.space
                     .change(place, PlaceState::Taken, PlaceState::Held),
@@ -884,12 +1013,6 @@ impl Ledger {
             if self.latest.place(page) != Some(place) {
                 left.push(Retired { page, place, after });
             }
-        }
-        // The pin's own hold on its state ends here.
-        drop(pin);
-        self.released()?;
-        for retired in left {
-            self.settle(retired, None)?;
         }
         Ok(())
     }

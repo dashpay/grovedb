@@ -19,11 +19,13 @@ usage: lignin-crash v2 <command> [options]
 commands:
   run       run random lives of the page store of 4 KiB pages: commits,
             loads, write-backs, hand-overs, bases, cuts of the log, views
-            that are held, pins that are made and released and holes that
-            are made of free places; take a crash image at every write
-            boundary, recover every state the crash plans leave and hold
-            each to the model, until a violation is found or an end that
-            the options name is reached
+            that are held, pins that are made and released, holes that
+            are made of free places, and checkpoints that are made, of
+            the store and of one another, opened, written in and removed;
+            take a crash image at every write boundary, recover every
+            state the crash plans leave and hold each to the model, until
+            a violation is found or an end that the options name is
+            reached
   seed      make the run of one seed again
   planted   take a rule of the store out, or have the file layer lie, and
             require the campaign to find it: the acceptance test of the
@@ -49,13 +51,16 @@ options:
                       opened once more; 0 for none (default: 8)
   --writes N          how many writes of a write-back the stores have in
                       flight at most (default: 1, the store's default)
+  --stores N          the most stores of a lineage: the first, and the
+                      checkpoints that are made of it and of one another;
+                      with 1 no checkpoint is made (default: 5)
   --defect NAME       planted: the one defect to plant (default: each in
                       turn); `lignin-crash v2 planted --defect list` names
                       them
   --quiet             print no line for a run
 
-A run is a function of its seed and of --faults, --ops, --lineages, --depth
-and --again, so `seed` takes them as the campaign had them. With --writes
+A run is a function of its seed and of --faults, --ops, --lineages, --depth,
+--again and --stores, so `seed` takes them as the campaign had them. With --writes
 above 1 it is not: threads of the store write the images of a write-back,
 the order in which their writes come to the file layer is theirs, and a
 crash image is taken behind a write that another write has not overtaken.
@@ -88,6 +93,7 @@ const ANY: &[Kind] = &[
     Kind::NotCommitted,
     Kind::NotTheSame,
     Kind::Session,
+    Kind::Shared,
 ];
 
 const fn rule(rule: Rule, kinds: &'static [Kind]) -> Defect {
@@ -148,12 +154,20 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `pin-log-first` | The record of a pin is appended before the log is durable up to the commit of its state. |
 /// | `release-durable` | What the release of a pin frees is free before the record of the release is durable. |
 /// | `punch-free` | A hole is made of a place that is held for another. |
+/// | `marker-first` | The record of a checkpoint's pin is appended before the marker of the pin is durable. |
+/// | `names-last` | A checkpoint has the names of its markers before its manifest. |
+/// | `one-name` | A look releases the pin of a checkpoint whose marker has two names and says held. |
+/// | `guard-asked` | A look releases the pin of a checkpoint beside whoever holds the guard of its marker. |
+/// | `released-first` | The record of a release is appended before the marker says that the pin is released. |
+/// | `markers-hold` | The store of a checkpoint opens with a marker that says that its pin is released. |
+/// | `groups-copied` | A checkpoint is made without the groups of the commits that no record covers. |
+/// | `copy-synced` | The manifest of a checkpoint that is made of copies is durable before its pages. |
 /// | `log-sync` | A sync of a file of the log after its first does nothing: commits are reported durable that are not. |
 /// | `journal-sync` | The same, of a file of the journal: a write-back is in force whose record is not durable. |
 /// | `pages-sync` | No sync of a page file does anything. |
 /// | `manifest-sync` | No sync of the manifest's temporary file does anything. |
 /// | `dir-sync` | No sync of the store's directory does anything: a manifest that was replaced can come back. |
-pub const DEFECTS: [Defect; 32] = [
+pub const DEFECTS: [Defect; 40] = [
     rule(Rule::Reserved, ANY),
     rule(Rule::FreePlaces, ANY),
     rule(Rule::HeldTables, ANY),
@@ -181,6 +195,14 @@ pub const DEFECTS: [Defect; 32] = [
     rule(Rule::PinLogFirst, CRASH),
     rule(Rule::ReleaseDurable, CRASH),
     rule(Rule::PunchFree, ANY),
+    rule(Rule::MarkerFirst, CRASH),
+    rule(Rule::NamesLast, CRASH),
+    rule(Rule::OneName, ANY),
+    rule(Rule::GuardAsked, &[Kind::Session]),
+    rule(Rule::ReleasedFirst, CRASH),
+    rule(Rule::MarkersHold, CRASH),
+    rule(Rule::GroupsCopied, ANY),
+    rule(Rule::CopySynced, CRASH),
     file("log-sync", lost("/log/", 1)),
     file("journal-sync", lost("/journal/", 1)),
     file("pages-sync", lost("/pages/", 0)),
@@ -253,6 +275,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--depth" => shape.depth = number(value()?)? as usize,
             "--again" => shape.again_one_in = number(value()?)?,
             "--writes" => shape.writes = number(value()?)?.max(1) as usize,
+            "--stores" => shape.stores = number(value()?)?.max(1) as usize,
             "--defect" => {
                 let named = value()?;
                 if named == "list" {
@@ -312,6 +335,7 @@ fn again(seed: u64, shape: &Shape) -> String {
         ("--depth", shape.depth as u64, usual.depth as u64),
         ("--again", shape.again_one_in, usual.again_one_in),
         ("--writes", shape.writes as u64, usual.writes as u64),
+        ("--stores", shape.stores as u64, usual.stores as u64),
     ] {
         if value != usual {
             line += &format!(" {option} {value}");

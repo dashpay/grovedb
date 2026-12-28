@@ -72,6 +72,11 @@ use super::{
 pub struct Options {
     /// The room of the pool, in bytes of images.
     pub pool_bytes: usize,
+    /// The room of the pool of a store that stands on a pin, the store
+    /// of a checkpoint, in bytes of images: such a store has this room
+    /// in place of [`Self::pool_bytes`], whoever opens it. Each store
+    /// has a pool of its own, and no two share one.
+    pub checkpoint_pool_bytes: usize,
     /// The highest index a place of a page file may have: a file that has
     /// it is followed by the next.
     pub file_places: u32,
@@ -103,6 +108,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             pool_bytes: 256 << 20,
+            checkpoint_pool_bytes: 32 << 20,
             file_places: Place::MAX_INDEX,
             log_file_bytes: 1 << 20,
             writes_in_flight: 1,
@@ -215,7 +221,18 @@ pub(super) struct Core {
     /// Whether the directory of the store's own markers has a name that
     /// this session made durable.
     pub(super) pins_named: AtomicBool,
+    /// How many parts the passes over the tables of pins were made in,
+    /// and what a test has run between two of them.
+    #[cfg(test)]
+    pub(super) parts: AtomicU64,
+    #[cfg(test)]
+    pub(super) between: Mutex<Option<Between>>,
 }
+
+/// What a test runs between two parts of a pass, with no lock of the
+/// store held but the turn of whoever makes the pass.
+#[cfg(test)]
+pub(super) type Between = Box<dyn FnMut(&Store) + Send>;
 
 impl Core {
     /// The highest index a place of a page file may have.
@@ -612,7 +629,7 @@ impl Store {
         let manifest = read_manifest(&*vfs, dir)?.ok_or(Error::NoStore)?;
         // The store of a checkpoint, before anything of it is read or
         // changed: its markers have to hold its pins.
-        let stands = mark::stand(&*vfs, dir, manifest.stands_on)?;
+        let stands = mark::stand(&*vfs, dir, manifest.stands_on, options.rules)?;
         // The manifest's name is made durable before anything rests on it:
         // a crash could still take back a name that was only given.
         (vfs.sync_dir(dir)).map_err(io("syncing the name of the manifest"))?;
@@ -658,7 +675,10 @@ impl Store {
             dir: dir.to_path_buf(),
             options,
             files: slots,
-            pool: Pool::new(options.pool_bytes / PAGE_SIZE),
+            pool: Pool::new(match stands.pins.is_empty() {
+                true => options.pool_bytes / PAGE_SIZE,
+                false => options.checkpoint_pool_bytes / PAGE_SIZE,
+            }),
             brought_in: AtomicU64::new(0),
             no_file_ready: AtomicU64::new(0),
             brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -669,6 +689,10 @@ impl Store {
             stands_on: stands.pins,
             _stands: stands.guards,
             pins_named: AtomicBool::new(false),
+            #[cfg(test)]
+            parts: AtomicU64::new(0),
+            #[cfg(test)]
+            between: Mutex::new(None),
         });
         let vfs = &*core.vfs;
         let pages = PageFiles {

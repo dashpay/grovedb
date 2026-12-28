@@ -18,7 +18,7 @@ use crate::v2::{
 
 /// Removes the directory `dir` with all it holds, as whoever removes a
 /// checkpoint does: the names of its files, and then its own.
-fn remove_tree(vfs: &SimVfs, dir: &Path) {
+pub(super) fn remove_tree(vfs: &SimVfs, dir: &Path) {
     for entry in vfs.read_dir(dir).expect("a directory") {
         let path = dir.join(&entry.name);
         match entry.kind {
@@ -71,7 +71,7 @@ fn not_held(result: Result<Store, Error>) -> (usize, &'static str) {
 }
 
 /// The bytes of the file at `path`.
-fn bytes_at(vfs: &SimVfs, path: &Path) -> Vec<u8> {
+pub(super) fn bytes_at(vfs: &SimVfs, path: &Path) -> Vec<u8> {
     let file = vfs.open(path, OpenMode::Read).expect("a file");
     let mut bytes = vec![0; file.len().expect("a length") as usize];
     file.read_exact_at(&mut bytes, 0).expect("a read");
@@ -87,7 +87,7 @@ fn change(vfs: &SimVfs, one: &Path, other: &Path) {
 }
 
 /// How many places of the store are taken.
-fn taken(store: &Store) -> usize {
+pub(super) fn taken(store: &Store) -> usize {
     store
         .state()
         .ledger
@@ -984,8 +984,7 @@ fn a_checkpoint_through_the_file_layer_of_the_system_holds_its_pin_until_it_is_g
     // The checkpoint beside the store is linked: its page files and its
     // marker are the store's, under a second name.
     let checkpoint = store.checkpoint(&to).expect("a checkpoint");
-    // It is at the commit that the records cover, one below the last.
-    assert_eq!(checkpoint.versions().0, version(last - 1));
+    assert_eq!(checkpoint.versions().0, version(last));
     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
     let pin = one_pin(&store);
     assert_eq!(pin.marker, Some(to.clone()));

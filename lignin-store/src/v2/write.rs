@@ -112,6 +112,16 @@
 //!   nothing; a call of [`Store::cut_log`] makes the file and turns to
 //!   it, and the commit is taken when it is made again, in the same
 //!   session.
+//! - **W15. A pass over the table of a pin is made a part at a time.**
+//!   The making of a pin looks at every place that its state names, and
+//!   so do the plan of a release and the release itself. Each is made in
+//!   parts of at most 4,096 places, with the lock over what the store
+//!   knows of itself held for one part and let go of between two, and
+//!   the images of a pin's table are made with no lock held. So a
+//!   commit, which publishes under that lock, waits for one part and
+//!   never for a table. Whoever makes the pass has the turn, so nothing
+//!   is recorded beside it, and no place that the table names changes
+//!   its state between two parts.
 //! - **F1. The last page number of every directory range is the store's
 //!   own.** A directory page of the table stands for 1,042,441 page
 //!   numbers, and the format writes none that has no page while a higher
@@ -180,10 +190,12 @@
 //!   is changed.
 //! - **CK1. The store of a checkpoint stands on a pin of the store it is
 //!   made of, and its manifest names the pin** ([`Store::checkpoint`];
-//!   `make`, MK7). The call makes the pin, of the newest state, which
-//!   has to be one that the records cover whole; and the pin has a
-//!   marker, by which the store finds out that the checkpoint is gone
-//!   and releases the pin by itself (`mark`, MR1 to MR7). An error of
+//!   `make`, MK7). The call makes the pin, of the newest state, and the
+//!   checkpoint is at the last commit that was published when the call
+//!   took that state: the groups of the commits that no record covers
+//!   are copied into its log, and no write-back is made for it. The pin
+//!   has a marker, by which the store finds out that the checkpoint is
+//!   gone and releases the pin by itself (`mark`, MR1 to MR7). An error of
 //!   the call does not say that there is no checkpoint: from the rename
 //!   of its manifest on the directory may be a store, and the call made
 //!   again answers [`Error::Exists`] where it is one. Any other error of
@@ -224,7 +236,7 @@ use super::{
     files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOCK, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{Entry, NotRecorded, PinRecorded, Recorded},
-    ledger::SessionId,
+    ledger::{self, Ledger, SessionId},
     log::{group_facts, LogFile, NotAppended},
     make::{Making, StandsOn},
     mark::{self, Mark},
@@ -1444,7 +1456,7 @@ impl Store {
             self.sync_log()?;
         }
         let table = Arc::clone(view.table());
-        let plan = self.state().ledger.lay_out_pin(&table)?;
+        let plan = ledger::lay_out_pin(&table, &mut |part| self.part(part))?;
         let not_made = |store: &Self, error: Error| {
             let _ = store.state().ledger.pin_not_made(&plan);
             error
@@ -1528,7 +1540,7 @@ impl Store {
     /// Releases the pin `id` as [`Self::release_pin`] does, for a caller
     /// that has the turn and has settled what was in doubt.
     pub(super) fn release_with_turn(&self, id: u64) -> Result<(), Error> {
-        let freed = self.state().ledger.release_plan(id)?;
+        let freed = ledger::release_plan(id, &mut |part| self.part(part))?;
         let entry = Entry::PinReleased {
             id,
             freed: freed.clone(),
@@ -1537,7 +1549,33 @@ impl Store {
         // made durable, and the places are free all the same.
         let durable = self.options().rules.holds(Rule::ReleaseDurable);
         (self.record_entry(&entry, durable)).map_err(|(error, _)| error)?;
-        self.state().ledger.pin_released(id, &freed)
+        ledger::pin_released(id, &freed, &mut |part| self.part(part))
+    }
+
+    /// One part of a pass over the table of a pin (W15): the lock over
+    /// what the store knows of itself is held for this part, and let go
+    /// of before the next.
+    fn part(&self, part: &mut dyn FnMut(&mut Ledger) -> Result<(), Error>) -> Result<(), Error> {
+        let done = part(&mut self.state().ledger);
+        #[cfg(test)]
+        self.between_parts();
+        done
+    }
+
+    /// Counts a part of a pass, and runs what a test has put between two
+    /// parts, with no lock of the store held.
+    #[cfg(test)]
+    fn between_parts(&self) {
+        self.core.parts.fetch_add(1, Ordering::Relaxed);
+        let taken = (self.core.between.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut between) = taken {
+            between(self);
+            (self.core.between.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(between);
+        }
     }
 
     /// Makes the store of a checkpoint in `dir`, which holds nothing or
@@ -1562,10 +1600,17 @@ impl Store {
     /// files. It is made as a store is (MK7): until its manifest is
     /// durable the directory is no store.
     ///
-    /// The state has to be one that the records cover whole: with no
-    /// page that a commit above the covered one adopted. The checkpoint
-    /// is at the commit that the state covers; the groups of the commits
-    /// above it are the log's, and are no part of it.
+    /// The checkpoint is at the last commit that was published when the
+    /// call took the state: the state and the end of the log are taken
+    /// at one moment, which a commit waits for and no longer. No
+    /// write-back is made for it. The pin holds the table of the state
+    /// with the pages that the commits above the covered one adopted,
+    /// and the groups of those commits are copied out of the log into
+    /// the first file of the checkpoint's own log, up to the end that
+    /// was taken. They are read through the handles that wrote them,
+    /// with no lock held, so commits and a cut of the log go on beside
+    /// the copy. An open of the checkpoint puts them into its layer as
+    /// any open does, and finds the pages they adopt in its table.
     ///
     /// The pin is this store's to keep: while the checkpoint is there,
     /// this store neither writes nor punches a place that the state
@@ -1597,6 +1642,16 @@ impl Store {
     /// look once its marker has one name: so behind an error that left
     /// `dir` without the names of its markers, and behind the removal of
     /// what the call left in `dir`.
+    ///
+    /// Between the record of a write-back and its hand-over
+    /// ([`Made::hand_over`]) the call answers [`Error::NotReady`] and
+    /// has made nothing: no pin, no marker, nothing in `dir`. The newest
+    /// view is the state before that write-back then, and the log is cut
+    /// up to the commit that its record covers, so the groups that the
+    /// older state needs may be named no more. What the caller waits for
+    /// is that hand-over, which whoever carried the write-back out makes
+    /// next and which waits for nothing; the same call then makes the
+    /// checkpoint. A base and the next write-back answer the same there.
     pub fn checkpoint(&self, dir: &Path) -> Result<Store, Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
@@ -1606,22 +1661,30 @@ impl Store {
         if !at_its_path {
             return Err(Error::Moved);
         }
-        let (pin, marker, table, lies, owners) = {
+        let (pin, marker, table, lies, owners, sample) = {
             let Ok(_turn) = self.turn.try_lock() else {
                 return Err(Error::NotReady {
                     why: "the manifest is being replaced, or a write-back is under way",
                 });
             };
             self.settle(true)?;
-            self.look(&[])?;
-            let view = self.view();
-            let table = Arc::clone(view.table());
-            if !self.state().ledger.covered_whole(&table) {
+            // The newest view is the state before a write-back that is
+            // in force and not handed over, and the log may name no file
+            // any more that holds the groups of the commits which the
+            // record of that write-back covers.
+            if self.state().ledger.owes_hand_over() {
                 return Err(Error::NotReady {
-                    why: "a commit above the covered one adopted a page of the state: a \
-                          write-back has to cover it first",
+                    why: "a write-back waits for its hand-over",
                 });
             }
+            self.look(&[])?;
+            // The state and the end of the log, at one moment: a commit
+            // holds the log's lock from its append to its publication.
+            let (view, sample) = {
+                let log = self.log();
+                (self.view(), log.sample())
+            };
+            let table = Arc::clone(view.table());
             // The marker, durable with its name, before anything of the
             // pin (MR2). The making holds it alone from here until the
             // checkpoint has its names (MR3).
@@ -1632,7 +1695,8 @@ impl Store {
                 target: dir.to_path_buf(),
             };
             let named = self.core.pins_named.load(Ordering::Relaxed);
-            let marker = mark::make(&*self.core.vfs, &self.core.dir, &mark, named)?;
+            let rules = self.options().rules;
+            let marker = mark::make(&*self.core.vfs, &self.core.dir, &mark, named, rules)?;
             self.core.pins_named.store(true, Ordering::Relaxed);
             let pin = match self.pin_with_turn(&view, Some(mark.pin)) {
                 Ok(pin) => pin,
@@ -1662,32 +1726,53 @@ impl Store {
                 .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
                 .collect();
             drop(state);
-            (pin, marker, table, lies, owners)
+            (pin, marker, table, lies, owners, sample)
         };
-        // Of each file, what the state and the pages of its table need:
-        // that much is durable.
-        let own = Lies {
-            free_map: Vec::new(),
-            ..lies
-        };
-        let extents = extents_of(&table, &own, &[], &owners, self.core.file_places())?;
-        let files: Vec<(u8, u64)> = (extents.iter())
-            .map(|(file, extent)| (*file, (u64::from(*extent) + 1) * PAGE_SIZE as u64))
-            .collect();
-        let on = StandsOn {
-            from: &self.core.dir,
-            pin: pin.id,
-            table: &table,
-            directory: &own.directory,
-            files: &files,
-            behind: self.core.stands_on.len(),
-        };
-        let made = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())
-            .and_then(|making| making.finish_on(&on, marker));
-        if made.is_err() {
-            // The guard of the marker is let go of. Where the checkpoint
-            // has no name of it, the pin holds nothing that anyone reads.
-            self.look_in_passing();
+        let made = (|| {
+            // The groups that no record covers, behind the pin: the log
+            // is durable up to the last of them (P8).
+            let groups = match self.options().rules.holds(Rule::GroupsCopied) {
+                true => sample.groups_above(table.head().covers)?,
+                // The defect: the checkpoint is at the commit that the
+                // pages cover.
+                false => Vec::new(),
+            };
+            // Of each file, what the state and the pages of its table
+            // need: that much is durable.
+            let own = Lies {
+                free_map: Vec::new(),
+                ..lies
+            };
+            let extents = extents_of(&table, &own, &[], &owners, self.core.file_places())?;
+            let files: Vec<(u8, u64)> = (extents.iter())
+                .map(|(file, extent)| (*file, (u64::from(*extent) + 1) * PAGE_SIZE as u64))
+                .collect();
+            let on = StandsOn {
+                from: &self.core.dir,
+                pin: pin.id,
+                table: &table,
+                directory: &own.directory,
+                files: &files,
+                behind: self.core.stands_on.len(),
+                groups: &groups,
+            };
+            let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
+            making.finish_on(&on, &*self.core, marker)
+        })();
+        // The guard of the marker is let go of. Where the checkpoint has
+        // no name of it, the pin holds nothing that anyone reads: behind
+        // an error, and behind a copy, which stands on no pin (MK8).
+        match &made {
+            Ok(store) => {
+                debug_assert!(
+                    store.versions().0 == sample.last()
+                        || !self.options().rules.holds(Rule::GroupsCopied)
+                );
+                if store.core.stands_on.is_empty() {
+                    self.look_in_passing();
+                }
+            }
+            Err(_) => self.look_in_passing(),
         }
         made
     }

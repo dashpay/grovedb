@@ -1,8 +1,9 @@
 //! The crash campaign of the page store of 4 KiB pages
 //! (`lignin_testkit::crash::v2`): its runs are clean with every kind of
-//! faults, they make pins, release them and make holes, a run is a
-//! function of its seed, the command says what it did, and a defect that
-//! is planted is found where the same seed is clean without it.
+//! faults, they make pins, release them and make holes, they make
+//! checkpoints, live in them and remove them, a run is a function of its
+//! seed, the command says what it did, and a defect that is planted is
+//! found where the same seed is clean without it.
 
 use lignin_store::v2::rules::Rule;
 use lignin_testkit::crash::v2::{
@@ -12,11 +13,22 @@ use lignin_testkit::crash::v2::{
     watch::Sabotage,
 };
 
+/// A small run of one store: no checkpoint is made in it.
 fn quick() -> Shape {
     Shape {
         ops: 16,
         lineages: 2,
+        stores: 1,
         ..Shape::default()
+    }
+}
+
+/// A run of two lineages that make checkpoints.
+fn with_checkpoints() -> Shape {
+    Shape {
+        ops: 40,
+        stores: 5,
+        ..quick()
     }
 }
 
@@ -77,6 +89,95 @@ fn runs_make_pins_of_new_and_of_held_states_release_them_and_make_holes() {
 }
 
 #[test]
+fn runs_make_checkpoints_of_stores_and_of_checkpoints_live_in_them_and_remove_them() {
+    // Two runs with no fault, which between them make each of these.
+    let mut tally = std::collections::BTreeMap::new();
+    for seed in [13, 17] {
+        let report = campaign_of(seed, 1, with_checkpoints());
+        assert!(report.clean(), "{report}");
+        for (name, count) in &report.tally {
+            *tally.entry(*name).or_insert(0) += count;
+        }
+    }
+    for name in [
+        "checkpoints",
+        "checkpoints of a checkpoint",
+        "checkpoints made of copies",
+        "checkpoints entered",
+        "checkpoints removed",
+        "checkpoints removed under their open store",
+        "checkpoints that waited for a hand-over",
+        "looks beside a removal",
+        "removals made durable",
+        "checkpoints that opened in a crash state",
+        "crash states whose stores were opened the last first",
+        "crash states in which the pin of a checkpoint stood",
+        "checkpoints read behind a store that went on",
+    ] {
+        assert!(
+            tally.get(name).is_some_and(|count| *count > 0),
+            "{name}\n{tally:?}"
+        );
+    }
+}
+
+#[test]
+fn runs_with_checkpoints_are_clean_with_every_kind_of_faults_and_writes_in_flight() {
+    let mut failed = 0;
+    for (seed, faults, writes) in [
+        (2, Faults::Syncs, 1),
+        (7, Faults::All, 1),
+        (12, Faults::None, 4),
+    ] {
+        assert_eq!(Faults::of_seed(seed), faults);
+        let shape = Shape {
+            writes,
+            ..with_checkpoints()
+        };
+        let report = campaign_of(seed, 1, shape);
+        assert!(report.clean(), "{report}");
+        let counted = |name: &str| report.tally.get(name).copied().unwrap_or(0);
+        assert!(counted("checkpoints") > 0, "{report}");
+        failed += counted("checkpoints that a fault failed");
+    }
+    // A making that a fault failed leaves a directory that is a
+    // checkpoint or is none, and the run goes on with it.
+    assert!(failed > 0);
+}
+
+#[test]
+fn a_rule_of_checkpoints_that_is_taken_out_is_found_and_its_seed_is_clean_with_the_rule() {
+    for (rule, kinds) in [
+        // The checkpoint is at the commit that the pages cover.
+        (Rule::GroupsCopied, &[Kind::Session][..]),
+        // A checkpoint that was made does not open, or its pin is
+        // released while it stands.
+        (Rule::OneName, &[Kind::NotRecovered, Kind::Session][..]),
+    ] {
+        let shape = Shape {
+            planted: Some(Planted::Rule(rule)),
+            faults: Some(Faults::None),
+            ops: 16,
+            ..with_checkpoints()
+        };
+        let report = campaign_of(1, 12, shape);
+        let first = report.violations.first();
+        let first = first.unwrap_or_else(|| panic!("{rule} was not found\n{report}"));
+        assert!(kinds.contains(&first.failure.kind), "{rule}: {first}");
+        let clean = Shape {
+            faults: Some(Faults::None),
+            ops: 16,
+            ..with_checkpoints()
+        };
+        assert!(
+            run(first.seed, &clean).violations.is_empty(),
+            "{rule}: seed {}",
+            first.seed
+        );
+    }
+}
+
+#[test]
 fn runs_whose_stores_have_four_writes_in_flight_are_clean() {
     let shape = Shape {
         writes: 4,
@@ -117,6 +218,7 @@ fn found(planted: Planted, runs: u64) -> (u64, Kind, String) {
     let shape = Shape {
         planted: Some(planted),
         faults: Some(Faults::None),
+        stores: 1,
         ..Shape::default()
     };
     let report = campaign_of(1, runs, shape);
@@ -142,6 +244,7 @@ fn a_rule_that_is_taken_out_is_found_and_its_seed_is_clean_with_the_rule() {
         assert!(kinds.contains(&kind), "{rule}: {kind:?}");
         let clean = Shape {
             faults: Some(Faults::None),
+            stores: 1,
             ..Shape::default()
         };
         assert!(
@@ -186,7 +289,8 @@ fn the_command_makes_a_run_and_says_what_it_did() {
         "{said}"
     );
 
-    let (code, said) = command(&["planted", "--defect", "free-places", "--runs", "6"]);
+    let planted = ["planted", "--defect", "free-places", "--runs", "6"];
+    let (code, said) = command(&[&planted[..], &["--stores", "1"]].concat());
     assert_eq!(code, 0, "{said}");
     assert!(said.contains("free-places: found. seed "), "{said}");
     assert!(said.contains("every planted defect was found"), "{said}");
@@ -206,6 +310,7 @@ fn the_command_refuses_what_it_does_not_know() {
         &["run", "--seed", "x"],
         &["run", "--faults", "some"],
         &["run", "--writes"],
+        &["run", "--stores"],
         &["run", "--defect", "log-sync"],
         &["seed", "--runs", "2"],
         &["planted", "--points", "9"],

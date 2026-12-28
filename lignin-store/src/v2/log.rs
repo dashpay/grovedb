@@ -308,6 +308,65 @@ impl SyncTicket {
     }
 }
 
+/// The files of the log as they stand at one moment, to read: of each
+/// the handle that wrote it and the bytes of it that are whole groups,
+/// the oldest first, and the version of the last group. Whoever takes it
+/// holds the log's lock, so no group is half in it; whoever reads it
+/// holds no lock, and reads no byte behind the lengths it was taken at.
+#[derive(Debug)]
+pub(crate) struct LogSample {
+    files: Vec<(Arc<dyn VfsFile>, u64)>,
+    last: CommitVersion,
+}
+
+impl LogSample {
+    /// The version of the last group when the sample was taken.
+    pub(crate) fn last(&self) -> CommitVersion {
+        self.last
+    }
+
+    /// The groups of the commits above `covered`, up to the last of the
+    /// sample, one behind the other: every one of them, or an error. The
+    /// files are read through the handles that wrote them, so a file
+    /// that the log was cut of meanwhile is read all the same.
+    pub(crate) fn groups_above(&self, covered: CommitVersion) -> Result<Vec<u8>, Error> {
+        let mut groups = Vec::new();
+        let mut after = covered;
+        for (file, len) in &self.files {
+            let len = usize::try_from(*len).map_err(|_| Error::Damaged {
+                what: "a file of the log is longer than memory",
+            })?;
+            let mut bytes = vec![0; len];
+            (file.read_exact_at(&mut bytes, 0))
+                .map_err(io_error("reading a file of the log for a checkpoint"))?;
+            let (_, _, mut scanned) = scan(&bytes).map_err(Error::File)?;
+            for (offset, group) in &mut scanned {
+                if group.version() <= covered || group.version() > self.last {
+                    continue;
+                }
+                // The groups of a log follow one another.
+                if after.next() != Some(group.version()) {
+                    return Err(Error::Damaged {
+                        what: "the log does not hold the group of a commit above the covered one",
+                    });
+                }
+                after = group.version();
+                let end = offset as usize + group.encoded_len();
+                groups.extend_from_slice(&bytes[offset as usize..end]);
+            }
+            if let Some(error) = scanned.failure() {
+                return Err(Error::File(error));
+            }
+        }
+        if after != self.last.max(covered) {
+            return Err(Error::Damaged {
+                what: "the log does not hold the group of a commit above the covered one",
+            });
+        }
+        Ok(groups)
+    }
+}
+
 /// The log of an open store.
 #[derive(Debug)]
 pub(crate) struct Log {
@@ -390,6 +449,18 @@ impl Log {
     pub(crate) fn full_at(mut self, full: u64) -> Self {
         self.full = full;
         self
+    }
+
+    /// The files of the log as they stand now, for whoever copies the
+    /// groups of the commits that no record covers into a checkpoint.
+    pub(crate) fn sample(&self) -> LogSample {
+        let files = (self.closed.iter().chain([&self.active]))
+            .map(|file| (Arc::clone(&file.file), file.len))
+            .collect();
+        LogSample {
+            files,
+            last: self.last,
+        }
     }
 
     /// The version of the last group in the log.

@@ -92,11 +92,35 @@ pub enum Rule {
     ReleaseDurable,
     /// A hole is made of a place only while the place is free.
     PunchFree,
+    /// The marker of a checkpoint's pin is durable, with its name,
+    /// before the record of the pin is appended.
+    MarkerFirst,
+    /// A checkpoint is given the names of its markers last: behind its
+    /// manifest.
+    NamesLast,
+    /// A look releases the pin of a checkpoint only where its marker has
+    /// one name, or says that the pin is released.
+    OneName,
+    /// A look releases the pin of a checkpoint only where it is given
+    /// the guard of the marker alone.
+    GuardAsked,
+    /// A marker says that its pin is released, durably, before the
+    /// record of the release is appended.
+    ReleasedFirst,
+    /// The store of a checkpoint opens only where its markers say that
+    /// its pins are held.
+    MarkersHold,
+    /// The groups of the commits that no record covers are copied into
+    /// the log of a checkpoint.
+    GroupsCopied,
+    /// The files of a checkpoint that is made of copies are durable
+    /// before its manifest names them.
+    CopySynced,
 }
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 36] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
@@ -125,6 +149,14 @@ impl Rule {
         Self::PinLogFirst,
         Self::ReleaseDurable,
         Self::PunchFree,
+        Self::MarkerFirst,
+        Self::NamesLast,
+        Self::OneName,
+        Self::GuardAsked,
+        Self::ReleasedFirst,
+        Self::MarkersHold,
+        Self::GroupsCopied,
+        Self::CopySynced,
     ];
 
     /// The rule's name, as a run of the campaign is told it.
@@ -158,6 +190,14 @@ impl Rule {
             Self::PinLogFirst => "pin-log-first",
             Self::ReleaseDurable => "release-durable",
             Self::PunchFree => "punch-free",
+            Self::MarkerFirst => "marker-first",
+            Self::NamesLast => "names-last",
+            Self::OneName => "one-name",
+            Self::GuardAsked => "guard-asked",
+            Self::ReleasedFirst => "released-first",
+            Self::MarkersHold => "markers-hold",
+            Self::GroupsCopied => "groups-copied",
+            Self::CopySynced => "copy-synced",
         }
     }
 

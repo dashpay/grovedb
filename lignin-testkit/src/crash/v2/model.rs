@@ -5,7 +5,11 @@
 //! and a [`Content`], from which the bytes of the page are made again
 //! wherever the store has put it.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// What a page holds: which bytes, and of which kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,146 @@ pub struct Expect {
     /// The pin whose release is being recorded, or was left in doubt.
     pub releasing: Option<u64>,
 }
+
+/// How far a store of a lineage is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// The call that makes the checkpoint is under way, or it answered
+    /// an error: its directory may hold no store, and a store that opens
+    /// there is the checkpoint.
+    InDoubt,
+    /// The first store, or a checkpoint whose making was answered: it
+    /// opens behind every crash.
+    Made,
+    /// Its directory is being removed: some of its names are gone, and a
+    /// crash may bring any of them back.
+    Going,
+    /// Its directory has no name any more, and that is not durable: a
+    /// crash may bring any of it back.
+    Removed,
+    /// Its directory is removed, and no crash brings anything of it
+    /// back.
+    Gone,
+}
+
+/// What a checkpoint was made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    /// The store it was made of, by its number in the world.
+    pub parent: usize,
+    /// The state it was made at, which the pin of that store holds for
+    /// it.
+    pub pinned: Arc<Pinned>,
+    /// Its directory is on the other file system ([`OTHER_FS`]).
+    pub other: bool,
+    /// It is made of copies, and stands on no pin: no file is linked
+    /// from one file system to another, and a state that lies in no page
+    /// file has none to link. Until the making has answered this is what
+    /// the making is expected to do.
+    pub copy: bool,
+}
+
+/// What a checkpoint shares with the store it was made of: the page
+/// files it inherited, by their numbers, and the places in them that the
+/// state it was made at names, each a file and an index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shares {
+    /// The page files that have a second name in its directory.
+    pub files: Vec<u8>,
+    /// The places of its state in those files.
+    pub places: Vec<(u8, u32)>,
+}
+
+/// One store of a lineage: the first, or a checkpoint.
+#[derive(Clone, Debug)]
+pub struct Member {
+    /// What is expected of it.
+    pub expect: Expect,
+    /// How far it is.
+    pub stands: Stands,
+    /// What it was made of; `None` for the first store.
+    pub of: Option<Arc<Origin>>,
+    /// The pin that the store it was made of holds for it, once the
+    /// making has answered.
+    pub pin: Option<u64>,
+    /// What it shares with that store, once the making has answered.
+    pub shares: Option<Arc<Shares>>,
+    /// The files that its directory held when its removal began: with
+    /// all of them there again, a crash brought the whole of it back.
+    pub names: Option<Arc<Vec<PathBuf>>>,
+}
+
+/// The stores of a lineage at a moment: the first, and the checkpoints
+/// that were made of it and of one another.
+#[derive(Clone, Debug)]
+pub struct World {
+    /// The stores, the first at 0 and each checkpoint behind the store
+    /// it was made of.
+    pub members: Vec<Member>,
+    /// The store whose session is at work: what a session says is
+    /// expected, it says of this one.
+    pub current: usize,
+}
+
+impl World {
+    /// A world of one store, of which `expect` is expected.
+    pub fn of(expect: Expect) -> Self {
+        let first = Member {
+            expect,
+            stands: Stands::Made,
+            of: None,
+            pin: None,
+            shares: None,
+            names: None,
+        };
+        Self {
+            members: vec![first],
+            current: 0,
+        }
+    }
+
+    /// The directory of the member `member`: `/db` for the first store,
+    /// and one beside it for each checkpoint, under another first letter
+    /// where it is on another file system.
+    pub fn dir(&self, member: usize) -> PathBuf {
+        match self
+            .members
+            .get(member)
+            .and_then(|member| member.of.as_ref())
+        {
+            None => PathBuf::from("/db"),
+            Some(of) if of.other => PathBuf::from(format!("{OTHER_FS}{member}")),
+            Some(_) => PathBuf::from(format!("/c{member}")),
+        }
+    }
+
+    /// The member whose directory `path` lies in.
+    pub fn owner(&self, path: &Path) -> Option<usize> {
+        (0..self.members.len()).find(|member| path.starts_with(self.dir(*member)))
+    }
+
+    /// Whether the member `member` is a checkpoint that was made of the
+    /// member `parent`.
+    pub fn child_of(&self, member: usize, parent: usize) -> bool {
+        (self.members[member].of.as_ref()).is_some_and(|of| of.parent == parent)
+    }
+
+    /// Whether the member `member` is a checkpoint that stands on a pin
+    /// of the member `parent`.
+    pub fn made_of(&self, member: usize, parent: usize) -> bool {
+        (self.members[member].of.as_ref()).is_some_and(|of| of.parent == parent && !of.copy)
+    }
+
+    /// Whether the directory of the member `member` is on the other file
+    /// system.
+    pub fn other(&self, member: usize) -> bool {
+        (self.members[member].of.as_ref()).is_some_and(|of| of.other)
+    }
+}
+
+/// How the directories that are on another file system begin: no file is
+/// linked from a directory that begins otherwise to one of these.
+pub const OTHER_FS: &str = "/x";
 
 /// The history of a lineage: the state it began with, and the commits and
 /// write-backs since.
@@ -359,6 +503,41 @@ mod tests {
         // Nothing was under way then beyond one commit and one write-back.
         assert!(model.at(&moment, 2, 11).is_err());
         assert!(model.at(&moment, 0, 12).is_err());
+    }
+
+    #[test]
+    fn the_stores_of_a_world_have_a_directory_each() {
+        let mut world = World::of(Expect::default());
+        let pinned = Arc::new(Pinned::default());
+        for (parent, copy) in [(0, false), (1, true), (1, false)] {
+            let of = Origin {
+                parent,
+                pinned: Arc::clone(&pinned),
+                other: copy,
+                copy,
+            };
+            world.members.push(Member {
+                of: Some(Arc::new(of)),
+                stands: Stands::InDoubt,
+                ..world.members[0].clone()
+            });
+        }
+        let dirs: Vec<PathBuf> = (0..4).map(|member| world.dir(member)).collect();
+        let want = ["/db", "/c1", "/x2", "/c3"].map(PathBuf::from);
+        assert_eq!(dirs, want);
+        assert_eq!(world.owner(Path::new("/db/pages/01.pg")), Some(0));
+        assert_eq!(world.owner(Path::new("/c3/MANIFEST")), Some(3));
+        assert_eq!(world.owner(Path::new("/x2")), Some(2));
+        assert_eq!(world.owner(Path::new("/c30/MANIFEST")), None);
+        assert_eq!(world.owner(Path::new("/")), None);
+        // A copy stands on no pin of the store it was made of.
+        assert!(world.made_of(1, 0) && world.made_of(3, 1));
+        assert!(!world.made_of(2, 1) && !world.made_of(3, 0) && !world.made_of(0, 0));
+        assert!(world.child_of(2, 1) && !world.child_of(2, 0));
+        assert_eq!(
+            [0, 1, 2, 3].map(|member| world.other(member)),
+            [false, false, true, false]
+        );
     }
 
     #[test]
