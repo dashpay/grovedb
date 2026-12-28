@@ -746,17 +746,14 @@ impl GroveDb {
         };
         let internal_query_for_dir = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or_else(|| {
-                Error::CorruptedPath(format!(
-                    "count-offset verify: path {} should be part of path_query {}",
-                    current_path
-                        .iter()
-                        .map(hex::encode)
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    query
-                ))
-            })?;
+            .ok_or(Error::CorruptedPath(format!(
+                "count-offset verify: path {} should be part of path_query",
+                current_path
+                    .iter()
+                    .map(hex::encode)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )))?;
 
         // The validator rejects subqueries, so an honest count-offset
         // leaf proof always has empty `lower_layers`. A non-empty
@@ -1860,17 +1857,14 @@ impl GroveDb {
 
         let internal_query = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or_else(|| {
-                Error::CorruptedPath(format!(
-                    "verify v1: path {} should be part of path_query {}",
-                    current_path
-                        .iter()
-                        .map(hex::encode)
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    query
-                ))
-            })?;
+            .ok_or(Error::CorruptedPath(format!(
+                "verify v1: path {} should be part of path_query",
+                current_path
+                    .iter()
+                    .map(hex::encode)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )))?;
 
         // This frame's per-instance budget — fresh for this subtree,
         // bounded by every enclosing cap; `None` throughout on queries
@@ -3169,11 +3163,13 @@ impl GroveDb {
         }
 
         // Get the sub-query items for this path to enforce succinctness.
-        let sub_query = query
-            .query_items_at_path(path, grove_version)?
-            .ok_or_else(|| {
-                Error::InvalidProof(query.clone(), "MMR path not found in query".to_string())
-            })?;
+        let sub_query =
+            query
+                .query_items_at_path(path, grove_version)?
+                .ok_or(Error::InvalidProof(
+                    query.clone(),
+                    "MMR path not found in query".to_string(),
+                ))?;
 
         // Completeness + soundness over position INTERVALS, never an
         // enumerated set. `element_mmr_size` is read from the parent
@@ -3412,14 +3408,13 @@ impl GroveDb {
         T: TryFromVersioned<ProvedPathKeyOptionalValue>,
         Error: From<<T as TryFromVersioned<ProvedPathKeyOptionalValue>>::Error>,
     {
-        let sub_query = query
-            .query_items_at_path(path, grove_version)?
-            .ok_or_else(|| {
-                Error::InvalidProof(
+        let sub_query =
+            query
+                .query_items_at_path(path, grove_version)?
+                .ok_or(Error::InvalidProof(
                     query.clone(),
                     "BulkAppendTree path not found in query".to_string(),
-                )
-            })?;
+                ))?;
 
         // The positions the query selects, as intervals clipped to
         // `total_count` — never enumerated (issue #856).
@@ -3600,14 +3595,13 @@ impl GroveDb {
 
         // Get the sub-query items for this path to build a query for
         // verify_for_query, which enforces both completeness and soundness.
-        let sub_query = query
-            .query_items_at_path(path, grove_version)?
-            .ok_or_else(|| {
-                Error::InvalidProof(
+        let sub_query =
+            query
+                .query_items_at_path(path, grove_version)?
+                .ok_or(Error::InvalidProof(
                     query.clone(),
                     "DenseTree path not found in query".to_string(),
-                )
-            })?;
+                ))?;
         let level_query = Query {
             items: sub_query.items.to_vec(),
             left_to_right: sub_query.left_to_right,
