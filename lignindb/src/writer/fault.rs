@@ -263,6 +263,11 @@ pub(super) enum Fault {
     /// hand-over: the record of its host in the pages names the Merk
     /// with the tree type and at the place it had before.
     StatedAnewUnnamed,
+    /// A change set that leaves a node which hosts a Merk with no link
+    /// to it is taken: the commit is published, and the hand-over,
+    /// which keeps such a node as a flat record, is refused for a
+    /// record that would host a Merk.
+    LeftHostTaken,
     /// The page store in memory has the maker write a write-back into
     /// the store itself and not into a copy of it: a write-back that
     /// fails after its pages are written leaves the numbers and the

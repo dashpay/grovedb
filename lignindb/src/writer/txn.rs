@@ -6175,6 +6175,80 @@ impl<'s> Txn<'s> {
         }
     }
 
+    /// Whether the node under `key` of the Merk under `subtree`, or a
+    /// node that hangs under it, hosts a Merk once the change set
+    /// `merk` is applied: asked of a node that the change set leaves
+    /// with no link to it. A node that the change set puts is as it
+    /// puts it, with what it links; any other is as the transaction
+    /// holds it by its key, and a key that the change set removes holds
+    /// none. A node that keeps what its record hosts is asked for what
+    /// the record names, whatever the batch drops of it.
+    fn left_hosts(
+        &self,
+        state: &State,
+        base: &dyn Base,
+        (subtree, under): (Subtree, &Under),
+        merk: &MerkWrite<'_>,
+        key: &[u8],
+    ) -> Result<bool, WriterError> {
+        let mut ahead: Vec<Key> = vec![Key::new(key)];
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        while let Some(key) = ahead.pop() {
+            if !seen.insert(key.clone()) || merk.removed.iter().any(|removed| **removed == *key) {
+                continue;
+            }
+            let put = merk.nodes.iter().find(|node| *node.key == *key);
+            if let Some(put) = put {
+                let below = [&put.left, &put.right].into_iter().flatten();
+                ahead.extend(below.map(|link| Key::new(link.key)));
+                if let Hosted::Set(hosted) = put.hosted {
+                    if !hosted.is_empty() {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+            }
+            let Some((identity, page)) = self.by_key(state, base, under, subtree, &key)? else {
+                continue;
+            };
+            let record = match page {
+                Some(record) => Arc::new(record),
+                None => {
+                    let entry =
+                        (state.own.get(identity)).or_else(|| state.view.nodes.get(identity));
+                    match entry {
+                        Some(Entry::Record(record) | Entry::Hashes(record)) => Arc::clone(record),
+                        Some(Entry::Removed(_)) | None => continue,
+                    }
+                }
+            };
+            let hosts = match (&record.hosts, record.cell, under.pages) {
+                (Hosts::These(merks), ..) => !merks.is_empty(),
+                (Hosts::Cell, Some(place), Some(pages)) => {
+                    let host = HostName {
+                        subtree: pages,
+                        key: (*key).into(),
+                        position: 0,
+                    };
+                    let at = Handle {
+                        identity,
+                        place: Some(place),
+                    };
+                    base.hosts_any(&host, Some(at)).map_err(WriterError::Base)?
+                }
+                (Hosts::Cell, ..) => false,
+            };
+            if hosts {
+                return Ok(true);
+            }
+            if put.is_none() {
+                let below = [&record.left, &record.right].into_iter().flatten();
+                ahead.extend(below.map(|link| link.key.clone()));
+            }
+        }
+        Ok(false)
+    }
+
     /// The node under `key` as the transaction holds it by its key
     /// (`transactions.md` RD3): the node of its own newest write of the
     /// key, else the committed node under the key, in the Merk that
@@ -6596,6 +6670,41 @@ impl<'s> Txn<'s> {
                     planned.rooted.push(subtree);
                 }
                 planned.unreached.push(generation);
+            }
+        }
+        // Pages keep a node that no node links as a flat record, and a
+        // flat record hosts nothing. A change set that leaves a node
+        // which hosts a Merk with no link to it is refused here, where
+        // nothing of its batch is taken, as a batch over the store's
+        // own pages is: the root that it leaves for another with no
+        // link to it, with what hangs under that root, and a node that
+        // it makes and links nowhere.
+        if state.view.under.pages().is_some() && !planted(Fault::LeftHostTaken) {
+            let linked = |key: &[u8]| {
+                let links = |node: &NodePut<'_>| {
+                    let below = [&node.left, &node.right].into_iter().flatten();
+                    below.into_iter().any(|link| link.key == key)
+                };
+                merk.root == RootPut::Set(Some(key)) || merk.nodes.iter().any(links)
+            };
+            let made = (merk.nodes.iter().zip(&nodes))
+                .filter(|(_, (_, old))| matches!(old, Old::None))
+                .map(|(node, _)| node.key);
+            let mut left: Vec<&[u8]> = made.filter(|key| !linked(key)).collect();
+            let before = match merk.root {
+                RootPut::Set(_) => self.root_under(state, subtree, &under)?,
+                RootPut::Keep => None,
+            };
+            if let Some(before) = &before
+                && merk.root != RootPut::Set(Some(&**before))
+                && !linked(before)
+            {
+                left.push(before);
+            }
+            for key in left {
+                if self.left_hosts(state, base, (subtree, &under), merk, key)? {
+                    return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
+                }
             }
         }
         for key in merk.removed {

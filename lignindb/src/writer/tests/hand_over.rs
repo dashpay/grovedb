@@ -1131,6 +1131,83 @@ fn the_way_to_a_host_starts_at_a_root_that_a_commit_of_its_group_made() {
     ));
 }
 
+/// Pages keep a node that no node of its Merk links as a flat record,
+/// and a flat record hosts nothing. A change set that leaves a node
+/// which hosts a Merk with no link to it is refused where it is
+/// applied, by the name that a batch over the store's own pages is
+/// refused with, and nothing of its batch is taken: the root that it
+/// leaves for a root of one node, and the node under such a root.
+#[test]
+fn a_change_set_that_leaves_a_node_which_hosts_a_merk_is_refused_before_its_commit() {
+    for under_the_root in [false, true] {
+        let scenario = || {
+            let store = Store::new();
+            let enter = [SubtreeWrite::Enter {
+                subtree: UNDER,
+                tree_type: &[0],
+                host: Some(HOST),
+            }];
+            let host = Store::host(&ONE, &[UNDER]);
+            let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+            over.left = link(b"h", &ONE);
+            let (above, top): (Vec<NodePut<'_>>, &[u8]) = match under_the_root {
+                true => (vec![over, host], b"k"),
+                false => (vec![host], b"h"),
+            };
+            let above = merk(ROOT, &above, &[], RootPut::Set(Some(top)));
+            let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+            let below = merk(
+                UNDER,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"m")),
+            );
+            store.commit(&[above, below], &enter).expect("a commit");
+            store.hand_over();
+            // A root of one node, which says nothing of the root before.
+            let alone = put(b"n", &TWO, ValuePut::Value(b"alone"), None);
+            let write = merk(
+                ROOT,
+                std::slice::from_ref(&alone),
+                &[],
+                RootPut::Set(Some(b"n")),
+            );
+            let (txn, pages) = store.begin();
+            let refused = Store::apply(&txn, &pages, &[write], &[]);
+            assert!(
+                matches!(
+                    refused,
+                    Err(WriterError::Batch(BatchError::HostUnlinked { subtree })) if subtree == ROOT
+                ),
+                "{refused:?}"
+            );
+            assert!(txn.is_empty());
+            // The same root is taken where it removes the host with the
+            // Merk under it.
+            let removed: [&[u8]; 2] = [b"h", b"k"];
+            let removed = match under_the_root {
+                true => &removed[..],
+                false => &removed[..1],
+            };
+            let alone = put(b"n", &TWO, ValuePut::Value(b"alone"), None);
+            let write = merk(
+                ROOT,
+                std::slice::from_ref(&alone),
+                removed,
+                RootPut::Set(Some(b"n")),
+            );
+            let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+            store.commit(&[write], &drop).expect("a commit");
+            store.hand_over();
+            assert!(store.in_pages(ROOT, b"n") && !store.in_pages(ROOT, b"h"));
+        };
+        assert!(
+            fails_without_its_rule(Fault::LeftHostTaken, scenario),
+            "the host under the root that is left: {under_the_root}"
+        );
+    }
+}
+
 /// Over pages, the tree type of a Merk is in the record of its host,
 /// and that of a Merk which no element hosts is in its entry among the
 /// namespaces, which a statement anew does not write: such a statement
