@@ -56,7 +56,7 @@
 //! # A divergence
 //!
 //! The run stops, says what differs at which step, and shrinks the stream
-//! to the operations the divergence needs ([`shrink`]). The seed of the
+//! to the operations the divergence needs ([`shrink()`]). The seed of the
 //! case reproduces it.
 //!
 //! # Using it

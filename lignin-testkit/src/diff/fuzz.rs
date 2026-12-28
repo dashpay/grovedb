@@ -11,7 +11,7 @@
 //! case diverges, the cases with higher numbers are abandoned and the ones
 //! with lower numbers run to their end, since one of them may diverge too.
 //! So a run of a given number of cases reports the same case whatever the
-//! number of workers. The stream is then shrunk ([`super::shrink`]).
+//! number of workers. The stream is then shrunk ([`super::shrink()`]).
 
 use std::{
     path::{Path, PathBuf},

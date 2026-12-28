@@ -56,7 +56,7 @@
 //! every engine. So where the subtree of such a tree holds a node, its
 //! data is listed through the cursor of nodes, which on every engine
 //! shows a flat record as it is stored and a node in Merk's encoding
-//! ([`flat_subtree`]). A node is listed as a node and any other record
+//! (`flat_subtree`). A node is listed as a node and any other record
 //! as a flat record, and a tree among the nodes is walked as one in a
 //! Merk is. A record is taken for a node where it reads as a node of a
 //! Merk with an element.
@@ -498,7 +498,7 @@ fn without_a_column_shown_twice(records: Vec<Record>) -> Vec<Record> {
 
 /// Whether a secondary tree of the indexed tree at `path` holds a row as
 /// `transaction` sees `db`: a node under the tag of one of the axes an
-/// indexed tree can be ranked on ([`AXES`]).
+/// indexed tree can be ranked on (`AXES`).
 pub fn a_secondary_holds_a_row<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,

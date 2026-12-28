@@ -167,7 +167,7 @@
 //!   nor a tree with elements, or, where the batch lists plain deletes
 //!   alone, a tree in which GroveDB's look for such elements finds one
 //!   or cannot be followed to its end
-//!   ([`Known::may_touch_backward_references`]),
+//!   (`Known::may_touch_backward_references`),
 //!   so that the Merks the
 //!   batch opens by the element above them are those of its operations
 //!   and the ones above them. That the record is one the
@@ -1746,7 +1746,7 @@ impl Known {
     /// operation is applied, and handed to [`Known::took`] once both
     /// engines took it. A child tree of a tree that keeps flat records
     /// is one where a record is stored under its own path
-    /// ([`holds_records_as_a_keyed_child`]).
+    /// (`holds_records_as_a_keyed_child`).
     pub fn trees_under<'db, E: StreamEngine>(
         db: &'db Db<E>,
         transaction: &Tx<'db, E>,
@@ -1916,7 +1916,7 @@ impl Known {
     ///   element that takes part in backward references.
     /// - `op` is a batch or a batch with the flags callbacks that lists
     ///   plain deletes and nothing else: it puts no tree, follows no
-    ///   reference, and opens the paths of [`opened_by`] alone.
+    ///   reference, and opens the paths of `opened_by` alone.
     /// - Either way the subtree is the first that the batch cannot open
     ///   on `candidate`.
     /// - The record under the subtree's key in the subtree above is one
@@ -2006,7 +2006,7 @@ impl Known {
     /// one of two holds.
     ///
     /// - One at least of the subtrees it writes into
-    ///   ([`written_subtrees`]) is at or below a place of
+    ///   (`written_subtrees`) is at or below a place of
     ///   [`Family::BelowPlainDelete`] and every other is the subtree such
     ///   a removed tree was in. The subtrees are those of every
     ///   operation the batch lists, with what the caller of a partial
@@ -2017,7 +2017,7 @@ impl Known {
     ///   ([`Known::under_a_left_record`]); the candidate's answer is
     ///   `InvalidPath` and its remark GroveDB's for no element above
     ///   that subtree, printed so by no other path of the batch
-    ///   ([`says_no_element_above_alone`]); and one of two holds.
+    ///   (`says_no_element_above_alone`); and one of two holds.
     ///   - The reference holds the record as the element of a tree that
     ///     keeps a Merk. Its answer is `InvalidPath`, its remark is
     ///     GroveDB's for no element above a path that the batch opens
@@ -2033,7 +2033,7 @@ impl Known {
     ///     subtree, and refused at one it came to afterwards.
     ///   - The reference holds the record as another element. Its answer
     ///     is `CorruptedPath`, and its remark GroveDB's for a parent
-    ///     that is no tree ([`PARENT_IS_NO_TREE`]). Those words name no
+    ///     that is no tree (`PARENT_IS_NO_TREE`). Those words name no
     ///     path: the reference opened every subtree before that one as
     ///     the candidate did, since the candidate holds each as a tree,
     ///     and refused at the record it kept. Its cost is not held: one of
@@ -2101,7 +2101,7 @@ impl Known {
         .then_some(Family::RefusedBelowPlainDelete)
     }
 
-    /// The subtrees that `op` writes elements into ([`written_subtrees`])
+    /// The subtrees that `op` writes elements into (`written_subtrees`)
     /// and that only a record which a plain delete left names. `op` is a
     /// direct insert ([`Write::Insert`]), a batch ([`Op::Batch`]) or a
     /// batch with the flags callbacks ([`Op::FlagsBatch`]), which the
@@ -2109,11 +2109,11 @@ impl Known {
     /// read in; a partial batch, a handover batch and every other
     /// operation have none, and so has one that puts a reference or
     /// lists any operation but plain deletes and puts that are made
-    /// whatever the key holds ([`opens_its_own_paths_alone`]): what
+    /// whatever the key holds (`opens_its_own_paths_alone`): what
     /// such an operation opens is not looked into here. In a case that
     /// has met an element which takes part in backward references, an
     /// operation that may touch one has none either
-    /// ([`Known::may_touch_backward_references`]): from grove version 4
+    /// (`Known::may_touch_backward_references`): from grove version 4
     /// on a delete or a put over such an element opens the subtree of
     /// the element at the other end. Asked before the operation is
     /// applied.
@@ -2127,7 +2127,7 @@ impl Known {
     /// that the case has not forgotten since ([`Known::left_records`],
     /// [`Known::forgets`]); `reference` holds a node record under the
     /// key now, and `candidate` holds none; and no operation of the
-    /// batch puts an element under that key ([`places_put_at`]): a batch
+    /// batch puts an element under that key (`places_put_at`): a batch
     /// that puts the tree brings its own, and a refusal of it is no
     /// evidence of a kept record. GroveDB reads an element by its key under the
     /// prefix of its subtree, so RocksDB finds such a record though no
@@ -2283,9 +2283,9 @@ impl Known {
     /// one subtree it writes into. For a batch, which may write into
     /// other subtrees too, the candidate must say so, in GroveDB's words
     /// for a batch at a path whose element it cannot read, with the path
-    /// and the key of such a subtree ([`refuses_for_no_element_above`]),
+    /// and the key of such a subtree (`refuses_for_no_element_above`),
     /// where no other path that the batch opens prints so
-    /// ([`says_no_element_above_alone`]): a refusal in other words, or
+    /// (`says_no_element_above_alone`): a refusal in other words, or
     /// one that may be for another path, is of no family here. None
     /// otherwise.
     pub fn family_of_taken_write(
@@ -2474,7 +2474,7 @@ impl Known {
     /// batch, the candidate's answer is the error `NotSupported`, and one
     /// of its messages is, word for word, the candidate's refusal of an
     /// empty indexed tree over an indexed tree whose rows the batch does
-    /// not remove ([`refusal_of_rows_left`]) for the key of one of the
+    /// not remove (`refusal_of_rows_left`) for the key of one of the
     /// trees. None otherwise.
     pub fn family_of_insert_only_refusal(
         over: &[Path],
@@ -2560,7 +2560,7 @@ impl Known {
     /// sees them: asked of the reference before an operation for the
     /// trees its plain deletes remove ([`Known::trees_under_a_plain_delete`]),
     /// and handed to [`Known::left_records`] once both engines took it.
-    /// A tree with more than [`MOST_LISTED_BELOW`] records, or one that
+    /// A tree with more than `MOST_LISTED_BELOW` records, or one that
     /// cannot be read, gives none.
     pub fn records_below<'db, E: StreamEngine>(
         db: &'db Db<E>,
@@ -2915,7 +2915,7 @@ impl Known {
     /// The trees made again at a dropped path whose record is pending
     /// ([`Known::made_again`]) that a proof of `op` binds: those under a
     /// key that the items of the query select, or those of a subquery it
-    /// comes to ([`reads`]), where `op` is a raw query of committed state.
+    /// comes to (`reads`), where `op` is a raw query of committed state.
     /// None for any other operation.
     pub fn trees_a_proof_binds(&self, op: &Op) -> Vec<Path> {
         let Op::Read(Read::Query(query)) = op else {
@@ -2946,7 +2946,7 @@ impl Known {
     ///   hash of its committed state and gives those rows, path, key and
     ///   bytes.
     ///
-    /// The first and the last are [`Known::proof_holds`].
+    /// The first and the last are `Known::proof_holds`.
     pub fn through_a_proof(
         &self,
         op: &Op,
@@ -3045,13 +3045,13 @@ impl Known {
     /// The family an answer to `op` that differs in `parts` is of, where
     /// `taken` says whether the reference took the operation. Only a read
     /// is of one: a read that returns neither a proof nor the root of an
-    /// append-only tree as its result ([`returns_a_proof_or_a_root`]),
+    /// append-only tree as its result (`returns_a_proof_or_a_root`),
     /// where the engines differ in its result, its error or its cost and
     /// in no other part. It is of the family the read names
     /// ([`Known::family_named`]), and where that is
     /// [`Family::BelowPlainDelete`], only where the read takes the records
     /// of a subtree at or below a plain delete as they are
-    /// ([`Known::reads_below_a_plain_delete`]). A write is of no family,
+    /// (`Known::reads_below_a_plain_delete`). A write is of no family,
     /// whatever place it names and whatever part of its answer differs: a
     /// root hash, a proof, a cost, or a write that one engine takes and
     /// the other refuses.
@@ -3113,7 +3113,7 @@ impl Known {
     }
 
     /// The family of the first place `op` names that is of one
-    /// ([`places`]), where `taken` says whether the reference took the
+    /// (`places`), where `taken` says whether the reference took the
     /// operation, and else, for a query, that of a subtree below its own
     /// that it reads. A run names it with a step at which the engines
     /// differ, also where the answer is of no family
@@ -3501,7 +3501,7 @@ impl Known {
     /// the cost and in no other part; both returned the same value,
     /// with no row; and the costs differ in the bytes loaded alone, the
     /// candidate's the larger by no more than a cursor is charged for
-    /// its key where it stands on no record ([`NO_RECORD_BYTES`]),
+    /// its key where it stands on no record (`NO_RECORD_BYTES`),
     /// which the candidate was charged in the place of the key that
     /// the reference read. A read with no row for which the reference
     /// was charged the more is none.
