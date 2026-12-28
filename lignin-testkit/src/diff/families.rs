@@ -7185,4 +7185,60 @@ mod tests {
         let proof = Read::Prove(Prove::Many(Vec::new()));
         assert!(read_through_the_block(&Op::Read(proof)).is_none());
     }
+
+    /// The records that a delete left are told from those that an
+    /// element leads to on a grove version whose writes carry to the
+    /// root as they are made, the fifth being the last. On a later one
+    /// an element may be behind the Merk that it hosts: nothing is said
+    /// of the records, under the name of a link that could not be
+    /// followed. Where the block holds no record at or below a removed
+    /// tree, there is nothing to tell on any version.
+    #[test]
+    fn what_a_delete_left_is_not_told_on_a_grove_version_whose_writes_do_not_carry() {
+        let dir = scratch();
+        let db: GroveDb<RocksDbEngine> = GroveDb::open_with_engine(dir.path()).expect("a database");
+        let version = GroveVersion::latest();
+        assert_eq!(
+            version.protocol_version,
+            LAST_VERSION_THAT_CARRIES_AT_THE_WRITE
+        );
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let mut transactions = Transactions::new(&db);
+        for op in [
+            insert(&[], b"p", Element::empty_tree()),
+            insert(&[b"p"], b"t", Element::empty_tree()),
+            insert(&[b"p", b"t"], b"a", Element::new_item(vec![1])),
+            Op::Commit,
+            Op::Batch(vec![BatchOp::Delete {
+                path: path(&[b"p"]),
+                key: b"t".to_vec(),
+            }]),
+            Op::Commit,
+        ] {
+            transactions
+                .apply(&op, version)
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+        }
+        let known = Known {
+            plain_deletes: vec![path(&[b"p", b"t"])],
+            ..Known::default()
+        };
+        let left = |known: &Known, version: &GroveVersion| {
+            known.left_below_plain_deletes(&db, transactions.block(), version)
+        };
+        let the_record: BTreeSet<NodeKey> = [(path(&[b"p", b"t"]), b"a".to_vec())].into();
+        assert_eq!(left(&known, version), Ok(the_record));
+        let mut later = version.clone();
+        later.protocol_version = LAST_VERSION_THAT_CARRIES_AT_THE_WRITE + 1;
+        let said = left(&known, &later).expect_err("a later grove version");
+        assert!(said.starts_with(NOT_FOLLOWED), "{said}");
+        assert_eq!(left(&Known::default(), &later), Ok(BTreeSet::new()));
+    }
 }

@@ -5862,17 +5862,30 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
 ///
 /// A write below a tree that a plain delete removed is refused by both
 /// engines with other costs, which a copy is asked about. Before it, a
-/// node record of the root tree that a link names is removed from
-/// RocksDB's block: one that neither engine reads for the write.
+/// node record of the root tree that a link names, one that neither
+/// engine reads for the write, is spoiled in RocksDB's block in one of
+/// three ways: it is removed; bytes that read as no node are put under
+/// its key; or the bytes of the node that links it are put under its
+/// key, so that it links itself.
 #[test]
 fn a_link_of_the_reference_that_cannot_be_followed_ends_the_case_by_name() {
+    use grovedb::engine::Engine;
+    use grovedb_path::SubtreePath;
+    use grovedb_storage::StorageContext;
     use lignin_testkit::{
         diff::{
-            state::{take_away, NOT_FOLLOWED},
+            state::{node_under, take_away, NOT_FOLLOWED},
             Case, BROKEN_IN_THE_INSTRUMENT,
         },
         workload::{BatchOp, Op, Write},
     };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Spoiled {
+        Removed,
+        NoNode,
+        LinkedTwice,
+    }
 
     let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
         segments.iter().map(|segment| segment.to_vec()).collect()
@@ -5917,26 +5930,54 @@ fn a_link_of_the_reference_that_cannot_be_followed_ends_the_case_by_name() {
         assert_eq!(run.cut_short, None, "grove version {number}");
         assert_eq!(run.tally.asked_again, 1, "grove version {number}");
 
-        let broken = Side::<Reference>::of("RocksDB").planted_by(move |db, block, step| {
-            if step == refused {
-                let gone = (Vec::new(), b"z".to_vec());
-                take_away(db, block, &[&gone]).expect("taken away");
-            }
-        });
-        let run = ran_between(&case, &broken, &Side::<Candidate>::of("LigninDB"));
-        assert_eq!(run.divergence, None, "grove version {number}");
-        assert_eq!(run.cut_short_at, Some(refused), "grove version {number}");
-        let why = run.cut_short.as_deref().unwrap_or_default();
-        assert!(why.contains(BROKEN_IN_THE_INSTRUMENT), "{number}: {why}");
-        assert!(why.contains(NOT_FOLLOWED), "{number}: {why}");
-        assert!(
-            why.contains("a link names the key 7a in /, where no node is"),
-            "{number}: {why}"
-        );
-        // No copy was made, and nothing was passed over.
-        assert_eq!(run.tally.made_again, 0, "grove version {number}");
-        assert_eq!(run.tally.broken, 1, "grove version {number}");
-        assert!(run.passed_refusals.is_empty(), "grove version {number}");
+        for (spoiled, said) in [
+            (
+                Spoiled::Removed,
+                "a link names the key 7a in /, where no node is",
+            ),
+            (
+                Spoiled::NoNode,
+                "the record under the key 7a in / reads as no node",
+            ),
+            (Spoiled::LinkedTwice, "two links name the key 7a in /"),
+        ] {
+            let what = format!("grove version {number}, {spoiled:?}");
+            let broken = Side::<Reference>::of("RocksDB").planted_by(move |db, block, step| {
+                if step != refused {
+                    return;
+                }
+                let root_tree: Vec<Vec<u8>> = Vec::new();
+                let bytes = match spoiled {
+                    Spoiled::Removed => {
+                        let gone = (Vec::new(), b"z".to_vec());
+                        return take_away(db, block, &[&gone]).expect("taken away");
+                    }
+                    Spoiled::NoNode => vec![0xff; 5],
+                    Spoiled::LinkedTwice => {
+                        let above = node_under(db, block, &root_tree, b"p", grove_version);
+                        above.expect("read").expect("the node that links it").0
+                    }
+                };
+                let handle = db
+                    .engine()
+                    .immediate_subtree(SubtreePath::from(root_tree.as_slice()), block)
+                    .unwrap();
+                StorageContext::put(&handle, b"z", &bytes, None, None)
+                    .unwrap()
+                    .expect("a record");
+            });
+            let run = ran_between(&case, &broken, &Side::<Candidate>::of("LigninDB"));
+            assert_eq!(run.divergence, None, "{what}");
+            assert_eq!(run.cut_short_at, Some(refused), "{what}");
+            let why = run.cut_short.as_deref().unwrap_or_default();
+            assert!(why.contains(BROKEN_IN_THE_INSTRUMENT), "{what}: {why}");
+            assert!(why.contains(NOT_FOLLOWED), "{what}: {why}");
+            assert!(why.contains(said), "{what}: {why}");
+            // No copy was made, and nothing was passed over.
+            assert_eq!(run.tally.made_again, 0, "{what}");
+            assert_eq!(run.tally.broken, 1, "{what}");
+            assert!(run.passed_refusals.is_empty(), "{what}");
+        }
     }
 }
 
@@ -5975,5 +6016,77 @@ fn a_divergence_at_a_step_stands_where_the_candidates_store_is_left_unsound() {
             "grove version {number}: {:?}",
             found.parts
         );
+    }
+}
+
+/// What a test plants is given the block of its engine before every
+/// operation of a case, once each and in the order of the case: before
+/// a write, before a read, before a commit, and before an operation
+/// that the run leaves out on both engines for the contract of a put.
+#[test]
+fn a_plant_is_given_the_block_before_every_operation_of_a_case() {
+    use std::sync::{Arc, Mutex};
+
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Read, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Batch(vec![BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        }])
+    };
+    let tree = grovedb::Element::empty_tree;
+    let item = || grovedb::Element::new_item(vec![5; 4]);
+    let ops = vec![
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"p".to_vec(),
+            element: tree(),
+        }),
+        put(&[b"p"], b"t", tree()),
+        put(&[b"p", b"t"], b"k", item()),
+        Op::Commit,
+        // Left out: an insert known not to replace, at a key that holds
+        // a tree.
+        Op::Batch(vec![BatchOp::InsertOnly {
+            path: path(&[b"p"]),
+            key: b"t".to_vec(),
+            element: item(),
+        }]),
+        Op::Read(Read::Get {
+            path: path(&[b"p", b"t"]),
+            key: b"k".to_vec(),
+        }),
+        Op::Commit,
+    ];
+    let every: Vec<usize> = (0..ops.len()).collect();
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        let case = Case::of(53, grove_version, ops.clone()).keeping_the_put_contract(true);
+        let of_the_reference = Arc::new(Mutex::new(Vec::new()));
+        let of_the_candidate = Arc::new(Mutex::new(Vec::new()));
+        let reference = {
+            let steps = Arc::clone(&of_the_reference);
+            Side::<Reference>::of("RocksDB")
+                .planted_by(move |_, _, step| steps.lock().expect("a lock").push(step))
+        };
+        let candidate = {
+            let steps = Arc::clone(&of_the_candidate);
+            Side::<Candidate>::of("LigninDB")
+                .planted_by(move |_, _, step| steps.lock().expect("a lock").push(step))
+        };
+        let run = ran_between(&case, &reference, &candidate);
+        assert_eq!(run.divergence, None, "grove version {number}");
+        assert_eq!(run.tally.left_out, 1, "grove version {number}");
+        let seen = |steps: &Arc<Mutex<Vec<usize>>>| steps.lock().expect("a lock").clone();
+        assert_eq!(seen(&of_the_reference), every, "grove version {number}");
+        assert_eq!(seen(&of_the_candidate), every, "grove version {number}");
     }
 }
