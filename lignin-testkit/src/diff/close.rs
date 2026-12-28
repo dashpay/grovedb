@@ -18,7 +18,7 @@
 //!
 //! - On versions 4 and 5 the rules name no such hash, and one is a
 //!   finding as any other hash that differs. The close of a debug build
-//!   is told the same ([`opened`]).
+//!   is told the same (`opened`).
 //! - On versions 1 to 3 the rules name it and the checker counts it
 //!   apart. Each one must then be at a place the reference's own check
 //!   (`verify_grovedb`) reports. That check also reports hashes the

@@ -6,7 +6,7 @@
 //! with the caller's marks of its requests and of the blocks it finalized
 //! ([`stream`]).
 //!
-//! [`replay`] makes the calls on a fresh database of the reference engine
+//! [`replay()`] makes the calls on a fresh database of the reference engine
 //! and of the candidate, in the order of the stream and through the
 //! transactions of the stream, and holds the two answers of each call
 //! against each other: the outcome (a value by its `Debug` text, an error

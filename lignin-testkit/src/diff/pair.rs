@@ -958,33 +958,37 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             under_an_insert_only,
             plain_deletes,
             root_delete,
-            kept,
+            looked,
             no_element,
             below_plain_deletes,
+            below_over,
             under_a_left_record,
             under_a_dedicated_insert,
         ) = catching(|| {
             let (db, version) = (reference_db, case.grove_version);
             let block = reference_runner.transactions().block();
             let candidate = (candidate_db, candidate_runner.transactions().block());
-            let kept = known.kept_below_a_removed_tree((db, block), candidate, op, version);
+            let looked = known.looked_through((db, block), candidate, op, version);
             let no_element =
                 known.named_by_a_kept_record_alone((db, block), candidate, op, version);
             let under_a_left_record =
                 known.under_a_left_record((db, block), candidate, op, version);
             let plain_deletes = Known::trees_under_a_plain_delete(db, block, op, version);
             let below_plain_deletes = Known::records_below(db, block, &plain_deletes, version);
+            let over = Known::trees_under(db, block, op, version);
+            let below_over = Known::records_below(db, block, &over, version);
             let under_a_dedicated_insert =
                 Known::tree_under_a_dedicated_insert((db, block), candidate, op, version);
             (
-                Known::trees_under(db, block, op, version),
+                over,
                 Known::indexed_under(db, block, op, version),
                 Known::indexed_under_an_insert_only(db, block, op, version),
                 plain_deletes,
                 Known::trees_under_a_root_delete(db, block, op, version),
-                kept,
+                looked,
                 no_element,
                 below_plain_deletes,
+                below_over,
                 under_a_left_record,
                 under_a_dedicated_insert,
             )
@@ -1164,16 +1168,10 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let unchanged =
                 roots.0.is_some() && was.step.root_hash == roots.0 && is.step.root_hash == roots.1;
             let cost = || {
-                // Where both refused the batch: each has the root hash
-                // it had, and both refused after the look through the
-                // trees whose removal the batch lists before the
-                // operation it was refused at, which alone count.
-                let (was_said, is_said) = (&was.remarks, &is.remarks);
-                let looked = known
-                    .refused_after_the_look(op, &kept, was_said, is_said)
-                    .filter(|_| unchanged);
-                let kept = looked.as_ref().unwrap_or(&kept);
-                Known::family_of_cost(kept, &was.step, &is.step, &parts, looked.is_some())
+                // Where both refused the batch, each has the root hash
+                // it had.
+                let (was, is) = (&was.step, &is.step);
+                Known::family_of_cost(looked.as_ref(), was, is, &parts, unchanged)
             };
             let refused_write = || {
                 // The reference read what the candidate did not: it
@@ -1433,6 +1431,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             });
             known.took(op, over, left.unwrap_or_default(), root_delete);
             known.left_records(below_plain_deletes);
+            known.left_records(below_over);
             known.cleared(clears_above);
         }
         // The trees whose flat drop has a pending record now, as the

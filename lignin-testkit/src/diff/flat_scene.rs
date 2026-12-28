@@ -33,7 +33,7 @@
 //!   by a batch; a dump; a dump that is loaded into an empty tree of its
 //!   kind beside it. One time in six the act is made after a savepoint
 //!   or inside an undo scope, rolled back, looked at, and made again.
-//! - **Afterwards** come looks at the tree ([`looks`]), an append where
+//! - **Afterwards** come looks at the tree (`looks`), an append where
 //!   a tree stands, and where the tree is gone, sometimes, a tree at
 //!   the key again with a child and an append; then a commit and the
 //!   looks again. A tree is made again at the key of a flat drop only
