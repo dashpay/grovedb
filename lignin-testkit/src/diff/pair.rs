@@ -17,6 +17,7 @@
 )]
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::BTreeSet,
     panic::{self, AssertUnwindSafe},
@@ -31,13 +32,12 @@ use super::{
     case::Case,
     close::{self, Closes},
     families::{
-        breaks_the_put_contract, read_back, Answer, AtALeftRecord, Behind, Counts, Family, Known,
-        ReadBack,
+        breaks_the_put_contract, read_through_the_block, Answer, AtALeftRecord, Counts, Family,
+        Known, Without,
     },
     state::{
-        a_pending_drop_frees_behind, a_reached_record_is_behind, first_difference, nodes_held,
-        pending_drop_paths, records_behind_are, stored, stored_by_both_cursors, Listing, Place,
-        Record,
+        first_difference, held_of, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
+        take_away, Listing, NodeKey, Place, Record,
     },
 };
 use crate::{
@@ -367,6 +367,19 @@ pub struct Tally {
     /// ([`Family::TakenBelowPlainDelete`]): how often it found nothing,
     /// reported places, and failed.
     pub reference_checks: [u64; 3],
+    /// The reads that a copy of the reference was asked without the
+    /// records that a plain delete left ([`Family::PastTheLastKey`]).
+    pub asked_again: u64,
+    /// Those of them that the copy then answered otherwise than the
+    /// candidate had: reads of no family.
+    pub asked_again_otherwise: u64,
+    /// The operations that were made again for those copies.
+    pub made_again: u64,
+    /// The cases, among those cut short, that ended because that
+    /// question could not be put: no copy of the reference could be
+    /// made, or the copy was not as the reference is. It is a fault of
+    /// the runner and of no engine.
+    pub broken: u64,
 }
 
 impl Tally {
@@ -388,6 +401,10 @@ impl Tally {
         for (sum, more) in self.reference_checks.iter_mut().zip(other.reference_checks) {
             *sum += more;
         }
+        self.asked_again += other.asked_again;
+        self.asked_again_otherwise += other.asked_again_otherwise;
+        self.made_again += other.made_again;
+        self.broken += other.broken;
     }
 }
 
@@ -571,77 +588,399 @@ fn observe<E: StreamEngine>(runner: &mut Runner<'_, E>, op: &Op) -> Seen<Box<Obs
     }
 }
 
-/// The family of an answer to a read from right to left past the last
-/// key of its subtree ([`ReadBack`]), where the case shows the cause:
-/// what lies behind the subtree on each engine as the transaction of
-/// its block sees it, the root hash of each block, and what the
-/// reference answers to a read of what lies past the end of the range
-/// and to the same read from left to right. The read went through that
-/// transaction, so its own writes and removals are among what is seen.
-/// What cannot be shown is of no family.
-fn past_the_last_key<'db, A: StreamEngine, B: StreamEngine>(
+/// How the line of a case begins that ended because the runner's own
+/// question to a copy of the reference could not be put.
+pub const BROKEN_IN_THE_INSTRUMENT: &str = "broken in the instrument: ";
+
+/// What came of asking a copy of the reference a read without the
+/// records that a plain delete left ([`asked_without_the_left_records`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AskedAgain {
+    /// It was not asked: the read is none that the family judges, or
+    /// the case shows no such record on the reference alone.
+    NotAsked,
+    /// Without the records the copy answered as the candidate had.
+    AsTheCandidate,
+    /// It answered otherwise: the read is of no family.
+    Otherwise,
+    /// The question could not be put, and why: the reference's block
+    /// could not be read, no copy of the reference could be made, the
+    /// copy is not as the reference is, or it could not be asked.
+    Broken(String),
+    /// The candidate's block could not be read before the question
+    /// where the reference's could, and why: a finding against the
+    /// candidate, and no fault of the instrument.
+    Unread(String),
+}
+
+/// How the line begins that a divergence carries where the candidate's
+/// block could not be read before a question and the reference's could.
+pub const UNREAD_BEFORE_A_QUESTION: &str =
+    "its block could not be read where the reference's could, before a question about this read: ";
+
+/// The lines of the candidate's answer at a divergence where its block
+/// could not be read before a question and the reference's could
+/// ([`AskedAgain::Unread`]): its answer, and why its block was not read.
+fn unread_before_a_question(mut candidate: Vec<String>, why: &str) -> Vec<String> {
+    candidate.push(format!("# {UNREAD_BEFORE_A_QUESTION}{why}"));
+    candidate
+}
+
+/// A fresh database of the reference's engine in a directory of its
+/// own, which is removed when it is dropped, or why there is none.
+type Fresh<'a, E> = dyn Fn() -> Result<(tempfile::TempDir, GroveDb<E>), String> + 'a;
+
+/// What a database was given before a step of a case, in its order: the
+/// operations of the case that the run made, each as the case has it,
+/// those that the engine refused among them, the steps on undo scopes
+/// and on savepoints, and what commits beside the block; and the reads
+/// that the run made of its own, each where the run made it. An
+/// operation that the run left out, for the contract of a put, was
+/// given to neither engine and is not among them.
+type Given<'a> = [Cow<'a, Op>];
+
+/// A read at its step of a case, with the answers that differ.
+#[derive(Clone, Copy)]
+struct Differing<'a> {
+    /// What the reference was given before the read.
+    before: &'a Given<'a>,
+    /// The read.
+    op: &'a Op,
+    /// The parts in which the answers differ.
+    parts: &'a [Part],
+    /// The reference's and the candidate's step of the read.
+    answers: (&'a Step, &'a Step),
+}
+
+/// What a copy of the reference showed of a read ([`asked_of_a_copy`]).
+struct Copied {
+    /// How many of the records the copy holds, or why that is not
+    /// known.
+    held: Result<usize, String>,
+    /// The root hash of the copy's block, or why it could not be read.
+    root: Result<[u8; 32], String>,
+    /// The copy's step of the read as it is, or why there is none.
+    as_it_is: Result<Step, String>,
+    /// What taking the records away from the copy came to.
+    taken: Result<(), String>,
+    /// The copy's step of the read without them, or why there is none.
+    without: Result<Step, String>,
+}
+
+/// What the runner saw of its question to a copy of the reference
+/// ([`asked_without_the_left_records`]), for [`judged`].
+struct Question<'a> {
+    /// The reference's and the candidate's step of the read.
+    answers: (&'a Step, &'a Step),
+    /// How many of the records the reference holds.
+    kept: usize,
+    /// The root hash of the reference's block.
+    root: [u8; 32],
+    /// What the copy showed, or why there was no copy.
+    copied: Result<Copied, String>,
+}
+
+/// What a question to a copy of the reference came to. The copy has to
+/// be as the reference is: it holds every record that is to be taken
+/// away, its block has the root hash of the reference's block, and it
+/// answers the read as the reference did, in every part. The root hash
+/// is asked beside the answer because RocksDB can answer a read alike
+/// from records that it kept under an element of another kind.
+/// Where there was no copy or it was not so, where the records could
+/// not be taken away from it, or where it could not be asked the read,
+/// the instrument is broken, and what the copy answered says nothing
+/// of an engine. Only a copy that was as the reference is judged by
+/// its answer.
+fn judged(question: Question<'_>) -> AskedAgain {
+    let Question {
+        answers,
+        kept,
+        root,
+        copied,
+    } = question;
+    let broken = |why: String| AskedAgain::Broken(why);
+    let copied = match copied {
+        Ok(copied) => copied,
+        Err(why) => return broken(why),
+    };
+    match copied.held {
+        Ok(held) if held == kept => {}
+        Ok(held) => {
+            return broken(format!(
+                "the copy of the reference holds {held} of the {kept} records"
+            ))
+        }
+        Err(why) => {
+            return broken(format!(
+                "the records could not be read in the copy of the reference: {why}"
+            ))
+        }
+    }
+    match copied.root {
+        Ok(of_the_copy) if of_the_copy == root => {}
+        Ok(_) => return broken("the copy of the reference has another root hash than it".into()),
+        Err(why) => {
+            return broken(format!(
+                "the root hash of the copy of the reference could not be read: {why}"
+            ))
+        }
+    }
+    match copied.as_it_is {
+        Ok(as_it_is) if as_it_is == *answers.0 => {}
+        Ok(_) => {
+            return broken("the copy of the reference answers the read otherwise than it".into())
+        }
+        Err(why) => {
+            return broken(format!(
+                "the read could not be asked of the copy of the reference: {why}"
+            ))
+        }
+    }
+    if let Err(why) = copied.taken {
+        return broken(format!(
+            "the records could not be taken away from the copy of the reference: {why}"
+        ));
+    }
+    match copied.without {
+        Ok(without) if without == *answers.1 => AskedAgain::AsTheCandidate,
+        Ok(_) => AskedAgain::Otherwise,
+        Err(why) => broken(format!(
+            "the read could not be asked without the records: {why}"
+        )),
+    }
+}
+
+/// The step of `op` as `runner` observes it, or why there is none.
+fn asked_of<E: StreamEngine>(runner: &mut Runner<'_, E>, op: &Op) -> Result<Step, String> {
+    match catching(|| runner.step(op)) {
+        Ok(Ok(observed)) => Ok(observed.step),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(panic) => Err(format!("{PANICKED}{panic}")),
+    }
+}
+
+/// Makes again on `db`, a fresh database, what a database was given
+/// before a step of a case, and hands on the runner that made it: a
+/// copy of that database at the step. Each operation is made as it was
+/// given and in its order, and has to be observed, as each was by the
+/// run that reached the step. `made` counts those that were.
+fn made_again<'c, E: StreamEngine>(
+    db: &'c GroveDb<E>,
+    given: &Given<'_>,
+    grove_version: &'c grovedb_version::version::GroveVersion,
+    made: &mut u64,
+) -> Result<Runner<'c, E>, String> {
+    let mut runner = Runner::new(db, grove_version).map_err(|error| error.to_string())?;
+    for (at, op) in given.iter().enumerate() {
+        asked_of(&mut runner, op).map_err(|why| {
+            format!("the operation given as number {at} could not be made again: {why}")
+        })?;
+        *made += 1;
+    }
+    Ok(runner)
+}
+
+/// What the reference's block showed before a question: the records
+/// that it holds of those that a plain delete left, and its root hash.
+type Kept = (Vec<NodeKey>, [u8; 32]);
+
+/// What the candidate's block showed before a question: how many of
+/// those records it holds, and its root hash.
+type Beside = (usize, [u8; 32]);
+
+/// What a look at the blocks of the two engines before a question
+/// leads to: the records to take away from a copy with the root hash
+/// of the reference's block, or what came of the question without it
+/// being put. Nothing is asked where the reference holds none of the
+/// records, the candidate holds one, or the blocks have two root
+/// hashes. A block of the reference that could not be read breaks the
+/// instrument, whether or not the candidate's could be: the read then
+/// cannot be said to be of no family. A block of the candidate that
+/// could not be read where the reference's could is the candidate's
+/// own failure.
+fn before_asking(
+    reference: Result<Kept, String>,
+    candidate: Result<Beside, String>,
+) -> Result<Kept, AskedAgain> {
+    match (reference, candidate) {
+        (Err(why), _) => Err(AskedAgain::Broken(format!(
+            "the reference's block could not be read before the question: {why}"
+        ))),
+        (Ok(_), Err(why)) => Err(AskedAgain::Unread(why)),
+        (Ok((kept, root)), Ok((0, of_the_candidate)))
+            if !kept.is_empty() && root == of_the_candidate =>
+        {
+            Ok((kept, root))
+        }
+        (Ok(_), Ok(_)) => Err(AskedAgain::NotAsked),
+    }
+}
+
+/// Asks the reference's engine the read of `read` without the records
+/// that a plain delete left, where the answers to it differ as a read
+/// past the last key does ([`Known::family_past_the_last_key`]), and
+/// says with it how many operations were made again for the question.
+///
+/// The question goes to a copy of the reference and never to the
+/// reference: a fresh database of its engine (`fresh`) on which
+/// everything that the reference was given before the read is made
+/// again in its order ([`Given`]). The copy has to hold the records, to
+/// have the root hash of the reference's block and to answer the read
+/// as the reference did ([`judged`]). Then the left records of
+/// the model that the reference holds are removed from the block of the
+/// copy, and the copy is asked the read once more: it answers without
+/// those records as the reference would had it never kept them. The
+/// reference's own block is only read here. No savepoint is set on it
+/// and nothing is written through it, so what it tracks for its commit
+/// is what the case made it track, with an undo scope open or none: a
+/// savepoint that is set inside an open undo scope poisons a
+/// transaction of the RocksDB engine.
+///
+/// Nothing is asked where the read is none of that form, the case
+/// remembers no such record, the reference holds none or the candidate
+/// holds one, or the blocks have two root hashes ([`before_asking`]).
+/// Where the candidate's block cannot be read for that and the
+/// reference's can, nothing is asked either, and the caller has a
+/// finding against the candidate ([`AskedAgain::Unread`]).
+fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
     known: &Known,
-    back: &ReadBack,
-    parts: &[Part],
-    answers: (&Step, &Step),
-    reference: (&'db GroveDb<A>, &mut Runner<'db, A>),
+    read: Differing<'_>,
+    reference: (&'db GroveDb<A>, &Runner<'db, A>),
     candidate: (&'db GroveDb<B>, &Runner<'db, B>),
+    fresh: &Fresh<'_, A>,
     grove_version: &grovedb_version::version::GroveVersion,
-) -> Option<Family> {
-    if !Known::loses_every_row(parts, answers.0, answers.1)
-        && !Known::stands_on_no_record(parts, answers.0, answers.1)
+) -> (AskedAgain, u64) {
+    let Differing {
+        before,
+        op,
+        parts,
+        answers,
+    } = read;
+    let not_asked = (AskedAgain::NotAsked, 0);
+    if read_through_the_block(op).is_none()
+        || !Known::differs_as_a_read_back(parts, answers.0, answers.1)
     {
-        return None;
+        return not_asked;
     }
     let (reference_db, reference_runner) = reference;
     let (candidate_db, candidate_runner) = candidate;
-    let place = &back.place;
-    let left = known.left_behind(place);
+    let left = known.left_by_plain_deletes();
     if left.is_empty() {
-        return None;
+        return not_asked;
     }
-    let behind = catching(|| -> Result<(usize, bool, bool, bool), String> {
+    let looked = |root: Result<[u8; 32], grovedb::Error>| {
+        root.map_err(|error| format!("reading the root hash of a block: {error}"))
+    };
+    fn flat<T>(seen: Result<Result<T, String>, String>) -> Result<T, String> {
+        seen.map_err(|panic| format!("{PANICKED}{panic}"))
+            .and_then(|seen| seen)
+    }
+    let of_the_reference = flat(catching(|| -> Result<Kept, String> {
         let was = reference_runner.transactions().block();
+        let kept = held_of(reference_db, was, &left)?;
+        let root = looked(reference_db.root_hash(Some(was), grove_version).unwrap())?;
+        Ok((kept.into_iter().cloned().collect(), root))
+    }));
+    let of_the_candidate = flat(catching(|| -> Result<Beside, String> {
         let is = candidate_runner.transactions().block();
-        // The left records that the reference holds behind the subtree,
-        // and whether its column has so many records there and no more.
-        let kept = nodes_held(reference_db, was, &left)?;
-        let left_alone = kept > 0 && records_behind_are(reference_db, was, place, kept)?;
-        let beside = nodes_held(candidate_db, is, &left)? > 0
-            || a_reached_record_is_behind(candidate_db, is, grove_version, place)?
-            || a_pending_drop_frees_behind(candidate_db, is, place)?
-            || a_pending_drop_frees_behind(reference_db, was, place)?;
-        let read = |root: Result<[u8; 32], grovedb::Error>| {
-            root.map_err(|error| format!("reading the root hash of a block: {error}"))
-        };
-        let root_was = read(reference_db.root_hash(Some(was), grove_version).unwrap())?;
-        let root_is = read(candidate_db.root_hash(Some(is), grove_version).unwrap())?;
-        Ok((kept, left_alone, beside, root_was == root_is))
-    });
-    let Ok(Ok((left, left_alone, beside, one_root))) = behind else {
-        return None;
+        let beside = nodes_held(candidate_db, is, &left)?;
+        let root = looked(candidate_db.root_hash(Some(is), grove_version).unwrap())?;
+        Ok((beside, root))
+    }));
+    let (kept, root) = match before_asking(of_the_reference, of_the_candidate) {
+        Ok(seen) => seen,
+        Err(came) => return (came, 0),
     };
-    if !left_alone || beside || !one_root {
-        return None;
+    let kept: Vec<&NodeKey> = kept.iter().collect();
+    let (copied, made_again) = asked_of_a_copy(before, op, &kept, fresh, grove_version);
+    let without = copied
+        .as_ref()
+        .ok()
+        .and_then(|copied| copied.without.as_ref().ok());
+    let shown = Without {
+        one_root: true,
+        kept: kept.len(),
+        beside: 0,
+        without: without.unwrap_or(answers.0),
+    };
+    let of_the_family = Known::family_past_the_last_key(parts, answers.0, answers.1, &shown);
+    let question = Question {
+        answers,
+        kept: kept.len(),
+        root,
+        copied,
+    };
+    let asked = match judged(question) {
+        AskedAgain::AsTheCandidate if of_the_family.is_none() => AskedAgain::Otherwise,
+        asked => asked,
+    };
+    (asked, made_again)
+}
+
+/// Makes a copy of the reference at the read `op` of a case, which was
+/// given `before` it, and asks the copy the read as it is and without
+/// the node records `kept`: a fresh database of the reference's engine
+/// (`fresh`), what the reference was given made again on it, how many
+/// of the records its block holds, the root hash of its block, the
+/// read, the records removed from its block, and the read once more.
+/// The copy and its directory are
+/// gone when this returns. An error is why no copy could be opened or
+/// made; the number is of the operations that were made again.
+fn asked_of_a_copy<A: StreamEngine>(
+    before: &Given<'_>,
+    op: &Op,
+    kept: &[&NodeKey],
+    fresh: &Fresh<'_, A>,
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> (Result<Copied, String>, u64) {
+    // The directory of the copy outlives its database, and the database
+    // its runner.
+    let (_directory, copy) = match catching(fresh) {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(why)) => {
+            let why = format!("no copy of the reference could be opened: {why}");
+            return (Err(why), 0);
+        }
+        Err(panic) => {
+            let why = format!("no copy of the reference could be opened: {PANICKED}{panic}");
+            return (Err(why), 0);
+        }
+    };
+    let mut made = 0;
+    let mut runner = match made_again(&copy, before, grove_version, &mut made) {
+        Ok(runner) => runner,
+        Err(why) => {
+            let why = format!("no copy of the reference could be made: {why}");
+            return (Err(why), made);
+        }
+    };
+    fn flat<T>(seen: Result<Result<T, String>, String>) -> Result<T, String> {
+        seen.and_then(|done| done)
     }
-    // A read changes nothing, and these two leave no trace in the run.
-    let mut answered = |read: &Read| {
-        let op = Op::Read(read.clone());
-        catching(|| reference_runner.step(&op)).ok()?.ok()
+    let held = flat(catching(|| {
+        nodes_held(&copy, runner.transactions().block(), kept)
+    }));
+    let root = flat(catching(|| {
+        let block = runner.transactions().block();
+        let root = copy.root_hash(Some(block), grove_version).unwrap();
+        root.map_err(|error| error.to_string())
+    }));
+    let as_it_is = asked_of(&mut runner, op);
+    let taken = flat(catching(|| {
+        take_away(&copy, runner.transactions().block(), kept)
+    }));
+    let without = match &taken {
+        Ok(()) => asked_of(&mut runner, op),
+        Err(why) => Err(why.clone()),
     };
-    let beyond = answered(&back.beyond)?;
-    let ascending = answered(&back.ascending)?;
-    let shown = Behind {
-        left,
-        left_alone,
-        beside,
-        one_root,
-        ascending: &ascending.step,
-        beyond: &beyond.step,
-        limit: back.limit,
-        whole_below: back.whole_below,
+    let copied = Copied {
+        held,
+        root,
+        as_it_is,
+        taken,
+        without,
     };
-    known.family_past_the_last_key(parts, answers.0, answers.1, &shown)
+    (Ok(copied), made)
 }
 
 /// Lists the records a database stores, as the open transaction of its
@@ -753,9 +1092,19 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     let candidate_db = candidate.open(&dir.path().join("candidate"))?;
     let grove_version = case.grove_version;
     close::opened(&candidate_db, grove_version);
+    let fresh = || -> Result<(tempfile::TempDir, GroveDb<A>), String> {
+        let at = tempfile::Builder::new()
+            .prefix("copy-")
+            .tempdir_in(dir.path())
+            .map_err(|error| error.to_string())?;
+        let copy = reference
+            .open(at.path())
+            .map_err(|error| error.to_string())?;
+        Ok((at, copy))
+    };
     let mut run = compared(
         case,
-        &reference_db,
+        (&reference_db, &fresh),
         &candidate_db,
         stored_check,
         interrupted,
@@ -804,13 +1153,14 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
-    reference_db: &'db GroveDb<A>,
+    reference: (&'db GroveDb<A>, &Fresh<'_, A>),
     candidate_db: &'db GroveDb<B>,
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
     keeps_nothing: bool,
     by_both_cursors: bool,
 ) -> Result<Run, Error> {
+    let (reference_db, fresh) = reference;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
 
@@ -858,6 +1208,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     let cut_short = |mut tally: Tally, step: usize, why: String| {
         tally.cut_short = 1;
         ended(tally, None, Some((step, why)), false)
+    };
+    // The runner's own question to a copy of the reference could not be
+    // put: the case ends, cut short, by a name of its own.
+    let broken = |mut tally: Tally, step: usize, why: String| {
+        tally.broken = 1;
+        cut_short(tally, step, format!("{BROKEN_IN_THE_INSTRUMENT}{why}"))
     };
     // Walks what both engines store at `step` and compares it, but for
     // the records of a named open difference: what ends the run there,
@@ -916,6 +1272,10 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     // The root hash of each engine after the last operation that has
     // one.
     let mut roots: (Option<[u8; 32]>, Option<[u8; 32]>) = (None, None);
+    // What the reference was given so far, in its order: the operations
+    // of the case that were not left out, and the dumps that the run
+    // made of its own. A copy of the reference is given the same.
+    let mut given: Vec<Cow<'_, Op>> = Vec::new();
     for (step, op) in case.ops.iter().enumerate() {
         tally.families = known.counts();
         if interrupted() {
@@ -1051,6 +1411,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // The act that the operation is on a tree of the scene of trees
         // that keep flat records, with what it meets there.
         let met = watch.met(op);
+        let given_before = given.len();
+        given.push(Cow::Borrowed(op));
         let was = observe(&mut reference_runner, op);
         // A put of an indexed tree over an indexed tree that the reference
         // took is counted, whatever the candidate did.
@@ -1098,6 +1460,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 path: path.clone(),
                 key: key.clone(),
             });
+            given.push(Cow::Owned(dump.clone()));
             let was_dumped = catching(|| reference_runner.step(&dump));
             let is_dumped = catching(|| candidate_runner.step(&dump));
             let lacks_the_nodes = match (was_dumped, is_dumped) {
@@ -1259,20 +1622,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 .or_else(as_a_fresh_tree)
                 .or_else(of_an_answer)
                 .or_else(through_a_proof);
-            // A read from right to left past the last key of its subtree,
-            // which the reference alone answers with rows: of its family
-            // where the case shows the cause, as the block of each engine
-            // sees what lies behind the subtree.
-            let family = family.or_else(|| {
-                let back = read_back(op)?;
-                let answers = (&was.step, &is.step);
-                let reference = (reference_db, &mut reference_runner);
-                let candidate = (candidate_db, &candidate_runner);
-                let version = case.grove_version;
-                past_the_last_key(
-                    &known, &back, &parts, answers, reference, candidate, version,
-                )
-            });
             // A move or a dump of a tree that keeps flat records and
             // has a keyed child, where the candidate writes as LigninDB
             // does today. The move: the stored records were compared
@@ -1320,6 +1669,45 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 }
                 _ => None,
             });
+            // A read whose cursor stepped back from past the last key of
+            // a subtree, where the reference alone had a record behind
+            // it: of its family where a copy of the reference, asked
+            // the read without the records that a plain delete left,
+            // answers as the candidate did. It is asked last, of an
+            // answer that no other rule takes: a question costs a copy.
+            let family = match family {
+                Some(family) => Some(family),
+                None => {
+                    let read = Differing {
+                        before: &given[..given_before],
+                        op,
+                        parts: &parts,
+                        answers: (&was.step, &is.step),
+                    };
+                    let reference = (reference_db, &reference_runner);
+                    let candidate = (candidate_db, &candidate_runner);
+                    let version = case.grove_version;
+                    let (asked, made_again) = asked_without_the_left_records(
+                        &known, read, reference, candidate, fresh, version,
+                    );
+                    let put = !matches!(asked, AskedAgain::NotAsked | AskedAgain::Unread(_));
+                    tally.made_again += made_again;
+                    tally.asked_again += u64::from(put);
+                    tally.asked_again_otherwise += u64::from(asked == AskedAgain::Otherwise);
+                    match asked {
+                        AskedAgain::AsTheCandidate => Some(Family::PastTheLastKey),
+                        AskedAgain::NotAsked | AskedAgain::Otherwise => None,
+                        AskedAgain::Broken(why) => return broken(tally, step, why),
+                        // The candidate could not read its own block: a
+                        // divergence of its own, with its error.
+                        AskedAgain::Unread(why) => {
+                            let candidate = unread_before_a_question(lines(&is), &why);
+                            let named = known.family_named(op, taken);
+                            return diverged(tally, step, parts, lines(&was), candidate, named);
+                        }
+                    }
+                }
+            };
             let Some(family) = family else {
                 let named = known.family_named(op, taken);
                 return diverged(tally, step, parts, lines(&was), lines(&is), named);
@@ -1632,12 +2020,12 @@ mod tests {
 
     use super::{testing::*, *};
     use crate::{
-        diff::engines::{Fault, StandIn},
+        diff::engines::{Candidate, Fault, Reference, StandIn},
         golden::{
             record::on_a_deep_stack,
             step::{Proved, Value, Verification},
         },
-        workload::{AppendEntry, Query, QueryItem, Read, Write},
+        workload::{AppendEntry, BatchOp, Query, QueryItem, Read, Write},
     };
 
     fn insert(key: &[u8], value: Vec<u8>) -> Op {
@@ -2343,6 +2731,10 @@ mod tests {
             ended: 8,
             passed: 9,
             reference_checks: [1, 2, 3],
+            asked_again: 11,
+            asked_again_otherwise: 12,
+            made_again: 14,
+            broken: 13,
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -2362,8 +2754,518 @@ mod tests {
                 ended: 16,
                 passed: 18,
                 reference_checks: [2, 4, 6],
+                asked_again: 22,
+                asked_again_otherwise: 24,
+                made_again: 28,
+                broken: 26,
             }
         );
+    }
+
+    /// The operations `ops` as what a database was given.
+    fn given(ops: &[Op]) -> Vec<Cow<'_, Op>> {
+        ops.iter().map(Cow::Borrowed).collect()
+    }
+
+    /// A copy is given what the database was given, in its order: an
+    /// operation that the engine refuses is made again and refused
+    /// again, and one that stands earlier in what was given is made
+    /// earlier. `made` counts each.
+    #[test]
+    fn a_copy_is_given_what_the_database_was_given_in_its_order() {
+        let grove_version = GroveVersion::latest();
+        let tree = Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"t".to_vec(),
+            element: Element::empty_tree(),
+        });
+        let under = Op::Write(Write::Insert {
+            path: vec![b"t".to_vec()],
+            key: b"x".to_vec(),
+            element: Element::new_item(vec![1]),
+        });
+        let below = Op::Read(Read::Query(Query {
+            path: vec![b"t".to_vec()],
+            items: vec![QueryItem::RangeFull],
+            subquery_path: None,
+            subquery_all: false,
+            limit: None,
+            left_to_right: true,
+            raw: true,
+        }));
+        let rows = |ops: &[Op], read: &Op| {
+            let at = scratch();
+            let db = GroveDb::<StandIn>::open_with_engine(at.path()).expect("it opens");
+            let mut made = 0;
+            let mut runner =
+                made_again(&db, &given(ops), grove_version, &mut made).expect("a copy");
+            assert_eq!(made as usize, ops.len());
+            match asked_of(&mut runner, read).expect("the read").outcome {
+                Outcome::Returned(Value::Rows(rows)) => rows.len(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (a, c) = (insert(b"a", vec![1]), insert(b"c", vec![3]));
+        // The insert below `t` is refused where no tree `t` is made
+        // before it, and the copy goes on.
+        let refused = [a.clone(), under.clone(), c.clone()];
+        assert_eq!(rows(&refused, &all()), 2);
+        let taken = [a.clone(), tree.clone(), under.clone(), c.clone()];
+        assert_eq!(rows(&taken, &all()), 3);
+        assert_eq!(rows(&taken, &below), 1);
+        let too_late = [a, under, tree, c];
+        assert_eq!(rows(&too_late, &all()), 3);
+        assert_eq!(rows(&too_late, &below), 0);
+    }
+
+    /// The blocks of the two engines are read before a question. The
+    /// question is put where the reference holds a record that a plain
+    /// delete left, the candidate none, and the blocks have one root
+    /// hash; it is not put, and the read is judged without it, where
+    /// one of the three is not so. A block of the reference that could
+    /// not be read breaks the instrument, also where the candidate's
+    /// could not be read either.
+    #[test]
+    fn blocks_that_cannot_be_read_before_a_question_break_the_instrument() {
+        let key: NodeKey = (vec![b"a".to_vec()], b"x".to_vec());
+        let root = [7; 32];
+        let kept = || Ok((vec![key.clone()], root));
+        let beside = || Ok((0, root));
+        assert_eq!(
+            before_asking(kept(), beside()),
+            Ok((vec![key.clone()], root))
+        );
+        let not_asked = Err(AskedAgain::NotAsked);
+        assert_eq!(before_asking(Ok((Vec::new(), root)), beside()), not_asked);
+        assert_eq!(before_asking(kept(), Ok((1, root))), not_asked);
+        assert_eq!(before_asking(kept(), Ok((0, [8; 32]))), not_asked);
+        let gone = || Err("reading the root hash of a block: gone".to_string());
+        let why = "the reference's block could not be read before the question: reading the root \
+                   hash of a block: gone";
+        let broken = Err(AskedAgain::Broken(why.into()));
+        assert_eq!(before_asking(gone(), beside()), broken);
+        assert_eq!(
+            before_asking(gone(), Err("the candidate's too".into())),
+            broken
+        );
+    }
+
+    /// A block of the candidate that cannot be read before a question,
+    /// where the reference's can, is a finding against the candidate
+    /// and no fault of the instrument: nothing is asked of a copy, and
+    /// the divergence at the read carries the candidate's error in its
+    /// lines.
+    #[test]
+    fn a_block_that_the_candidate_alone_cannot_read_before_a_question_is_a_finding() {
+        let key: NodeKey = (vec![b"a".to_vec()], b"x".to_vec());
+        let kept = Ok((vec![key], [7; 32]));
+        let unread = before_asking(
+            kept,
+            Err("listing the node records: an error of its store".into()),
+        );
+        let why = "listing the node records: an error of its store";
+        assert_eq!(unread, Err(AskedAgain::Unread(why.into())));
+        let lines = unread_before_a_question(vec!["rows 0".into()], why);
+        let said = "# its block could not be read where the reference's could, before a question \
+                    about this read: listing the node records: an error of its store";
+        assert_eq!(lines, ["rows 0".to_string(), said.to_string()]);
+        assert!(!said.contains(BROKEN_IN_THE_INSTRUMENT));
+    }
+
+    /// The step of a read that loaded so many bytes.
+    fn loaded(bytes: u64) -> Step {
+        Step {
+            cost: OperationCost {
+                storage_loaded_bytes: bytes,
+                ..Default::default()
+            },
+            outcome: Outcome::Returned(Value::Nothing),
+            root_hash: None,
+            proof: None,
+        }
+    }
+
+    /// A question to a copy of the reference is judged by the copy's
+    /// answer without the records, to the byte of the cost, only where
+    /// the copy held the records and answered the read as the reference
+    /// did. Whatever else came of it breaks the instrument, also where
+    /// the copy's answer without the records is the candidate's.
+    #[test]
+    fn a_question_is_judged_by_its_answer_only_where_the_copy_was_as_the_reference() {
+        let (reference, candidate) = (loaded(971), loaded(288));
+        let copied = || Copied {
+            held: Ok(2),
+            root: Ok([7; 32]),
+            as_it_is: Ok(reference.clone()),
+            taken: Ok(()),
+            without: Ok(candidate.clone()),
+        };
+        let judged_of = |copied: Result<Copied, String>| {
+            judged(Question {
+                answers: (&reference, &candidate),
+                kept: 2,
+                root: [7; 32],
+                copied,
+            })
+        };
+        assert_eq!(judged_of(Ok(copied())), AskedAgain::AsTheCandidate);
+        for bytes in [287, 289, 971] {
+            let otherwise = Copied {
+                without: Ok(loaded(bytes)),
+                ..copied()
+            };
+            assert_eq!(judged_of(Ok(otherwise)), AskedAgain::Otherwise, "{bytes}");
+        }
+        let broken = |copied: Result<Copied, String>, why: &str| match judged_of(copied) {
+            AskedAgain::Broken(said) => assert!(said.contains(why), "{said}: expected {why}"),
+            other => panic!("{other:?}: expected {why}"),
+        };
+        broken(Err("no copy: no directory".into()), "no directory");
+        let fewer = Copied {
+            held: Ok(1),
+            ..copied()
+        };
+        broken(Ok(fewer), "holds 1 of the 2 records");
+        let unread = Copied {
+            held: Err("unread".into()),
+            ..copied()
+        };
+        broken(
+            Ok(unread),
+            "could not be read in the copy of the reference: unread",
+        );
+        let another_root = Copied {
+            root: Ok([8; 32]),
+            ..copied()
+        };
+        broken(Ok(another_root), "has another root hash");
+        let no_root = Copied {
+            root: Err("gone".into()),
+            ..copied()
+        };
+        broken(
+            Ok(no_root),
+            "the root hash of the copy of the reference could not be read: gone",
+        );
+        for another in [candidate.clone(), loaded(970)] {
+            let unlike = Copied {
+                as_it_is: Ok(another),
+                ..copied()
+            };
+            broken(Ok(unlike), "answers the read otherwise");
+        }
+        let unasked = Copied {
+            as_it_is: Err("it panicked".into()),
+            ..copied()
+        };
+        broken(
+            Ok(unasked),
+            "could not be asked of the copy of the reference: it panicked",
+        );
+        let untaken = Copied {
+            taken: Err("refused".into()),
+            ..copied()
+        };
+        broken(
+            Ok(untaken),
+            "could not be taken away from the copy of the reference: refused",
+        );
+        let unanswered = Copied {
+            without: Err("gone".into()),
+            ..copied()
+        };
+        broken(
+            Ok(unanswered),
+            "could not be asked without the records: gone",
+        );
+    }
+
+    /// A copy of the reference cannot be made where no database opens,
+    /// or where an operation before the read cannot be made again, and
+    /// the question says which, with how many operations were made
+    /// again before it.
+    #[test]
+    fn a_copy_that_cannot_be_made_says_which_operation_failed() {
+        let grove_version = GroveVersion::latest();
+        let key: NodeKey = (Vec::new(), b"a".to_vec());
+        let none = || -> Result<(tempfile::TempDir, GroveDb<StandIn>), String> {
+            Err("no room".to_string())
+        };
+        let unopened = asked_of_a_copy(&given(&[]), &all(), &[&key], &none, grove_version);
+        assert_eq!(unopened.1, 0);
+        let why = unopened.0.err().expect("no copy");
+        assert_eq!(why, "no copy of the reference could be opened: no room");
+        let panics = || -> Result<(tempfile::TempDir, GroveDb<StandIn>), String> {
+            panic!("no database at all")
+        };
+        let unopened = asked_of_a_copy(&given(&[]), &all(), &[&key], &panics, grove_version);
+        assert_eq!(unopened.1, 0);
+        let why = unopened.0.err().expect("no copy");
+        assert!(
+            why.starts_with("no copy of the reference could be opened: panicked: "),
+            "{why}"
+        );
+        // The engine panics at the second operation each time it is made.
+        let (before, when_added) = two_inserts();
+        let faulty = || -> Result<(tempfile::TempDir, GroveDb<StandIn>), String> {
+            let at = scratch();
+            let engine = StandIn::open_with_fault(at.path(), Fault::Panic { when_added })
+                .map_err(|error| error.to_string())?;
+            Ok((at, GroveDb::from_engine(engine)))
+        };
+        let unmade = asked_of_a_copy(&given(&before), &all(), &[&key], &faulty, grove_version);
+        // The first operation was made again, the second was not.
+        assert_eq!(unmade.1, 1);
+        let why = unmade.0.err().expect("no copy");
+        let begins =
+            "no copy of the reference could be made: the operation given as number 1 could \
+                      not be made again: ";
+        assert!(why.starts_with(begins), "{why}");
+    }
+
+    /// The operations of a case before a read from right to left past
+    /// the last key of a tree `s`, the read, and the record that RocksDB
+    /// keeps: `s` holds three items and the tree `beside` it one, both
+    /// committed, and `removal` then removes the tree `beside` by a
+    /// batch's plain delete in the block.
+    fn before_a_read_past_the_last_key(beside: &[u8], removal: &[Op]) -> (Vec<Op>, Op, NodeKey) {
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: at.iter().map(|segment| segment.to_vec()).collect(),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let mut ops = vec![insert(&[], b"s", Element::empty_tree())];
+        for key in 1..=3u8 {
+            ops.push(insert(&[b"s"], &[key], Element::new_item(vec![key])));
+        }
+        ops.extend([
+            insert(&[], beside, Element::empty_tree()),
+            insert(&[beside], b"x", Element::new_item(vec![9])),
+            Op::Commit,
+        ]);
+        ops.extend(removal.iter().cloned());
+        let read = Op::Read(Read::Query(Query {
+            path: vec![b"s".to_vec()],
+            items: vec![QueryItem::RangeTo(vec![9])],
+            subquery_path: None,
+            subquery_all: false,
+            limit: None,
+            left_to_right: false,
+            raw: true,
+        }));
+        (ops, read, (vec![beside.to_vec()], b"x".to_vec()))
+    }
+
+    /// A copy that was given something the reference was not is no copy
+    /// of it, also where it holds the records and answers the read as
+    /// the reference did. Here a batch puts an item over the tree `s`
+    /// on the copy alone. RocksDB keeps what `s` held and answers the
+    /// read of its path from those records as before, but the block of
+    /// the copy has another root hash, and the question breaks. The
+    /// copy that was given what the reference was is judged by its
+    /// answer.
+    #[test]
+    fn a_copy_that_was_given_another_operation_is_not_judged_by_its_answer() {
+        let grove_version = GroveVersion::latest();
+        let mut broken = 0;
+        for name in 0..12 {
+            let what = format!("a{name}");
+            let beside = what.clone().into_bytes();
+            let removed = Op::Batch(vec![BatchOp::Delete {
+                path: Vec::new(),
+                key: beside.clone(),
+            }]);
+            let (before, read, key) = before_a_read_past_the_last_key(&beside, &[removed]);
+            let dirs = [scratch(), scratch()];
+            let reference_db =
+                GroveDb::<Reference>::open_with_engine(dirs[0].path()).expect("it opens");
+            let candidate_db =
+                GroveDb::<Candidate>::open_with_engine(dirs[1].path()).expect("it opens");
+            let mut reference =
+                made_again(&reference_db, &given(&before), grove_version, &mut 0).expect(&what);
+            let mut candidate =
+                made_again(&candidate_db, &given(&before), grove_version, &mut 0).expect(&what);
+            let was = asked_of(&mut reference, &read).expect("the read");
+            let is = asked_of(&mut candidate, &read).expect("the read");
+            if was == is {
+                continue;
+            }
+            let block = reference.transactions().block();
+            let root = reference_db.root_hash(Some(block), grove_version).unwrap();
+            let root = root.expect("a root hash");
+            let fresh = || -> Result<(tempfile::TempDir, GroveDb<Reference>), String> {
+                let at = scratch();
+                let copy = GroveDb::open_with_engine(at.path())
+                    .map_err(|error: grovedb::Error| error.to_string())?;
+                Ok((at, copy))
+            };
+            let judged_with = |before: &[Op]| {
+                let (copied, _) =
+                    asked_of_a_copy(&given(before), &read, &[&key], &fresh, grove_version);
+                if let Ok(copied) = &copied {
+                    assert_eq!(copied.held, Ok(1), "{what}");
+                    assert_eq!(copied.as_it_is.as_ref(), Ok(&was), "{what}");
+                }
+                judged(Question {
+                    answers: (&was, &is),
+                    kept: 1,
+                    root,
+                    copied,
+                })
+            };
+            assert_eq!(judged_with(&before), AskedAgain::AsTheCandidate, "{what}");
+            let mut other = before.clone();
+            other.push(Op::Batch(vec![BatchOp::InsertOrReplace {
+                path: Vec::new(),
+                key: b"s".to_vec(),
+                element: Element::new_item(vec![7]),
+            }]));
+            let why = "the copy of the reference has another root hash than it";
+            assert_eq!(
+                judged_with(&other),
+                AskedAgain::Broken(why.into()),
+                "{what}"
+            );
+            broken += 1;
+        }
+        assert!(broken > 0);
+    }
+
+    /// What the block of `runner` came to after the operations `after`,
+    /// a commit from outside its transaction that removes the node
+    /// record `key`, and its own commit: the step of the commit and of
+    /// the read `read` after it.
+    fn ended_after_a_commit_from_outside<'db, E: StreamEngine>(
+        db: &'db GroveDb<E>,
+        runner: &mut Runner<'db, E>,
+        after: &[Op],
+        key: &NodeKey,
+        read: &Op,
+    ) -> (Step, Step) {
+        for op in after {
+            asked_of(runner, op).expect("an operation after the read");
+        }
+        let outside = db.start_transaction();
+        take_away(db, &outside, &[key]).expect("the record is removed from outside");
+        let committed = db.commit_transaction(outside).unwrap();
+        committed.expect("the commit from outside");
+        let commit = asked_of(runner, &Op::Commit).expect("the commit of the block");
+        (commit, asked_of(runner, read).expect("the read after it"))
+    }
+
+    /// The question about a read past the last key writes nothing into
+    /// the reference's block. Two databases of RocksDB are brought to
+    /// the read by the same operations, with the plain delete in the
+    /// open block, and LigninDB beside them. One of the two is asked of:
+    /// a copy of it, without the record that RocksDB kept, answers as
+    /// LigninDB does. Then a commit from outside the block removes that
+    /// record's key on both, and both blocks commit: the commit and a
+    /// read after it end on the one that was asked of as on the one
+    /// that was not, and the commit is taken. It is so with no undo
+    /// scope, with one open around the plain delete and the question
+    /// that is finished after it, with such a one that is rolled back
+    /// after it, and with one that is opened and finished after the
+    /// question. A savepoint on the block in place of the copy would
+    /// poison its transaction inside the open scope.
+    #[test]
+    fn a_question_to_a_copy_leaves_the_commit_of_the_references_block_as_it_would_have_been() {
+        let scope = |step: TransactionOp| Op::Transaction(step);
+        let (begin, finish, roll_back) = (
+            scope(TransactionOp::BeginUndoScope),
+            scope(TransactionOp::FinishUndoScope),
+            scope(TransactionOp::RollbackUndoScope),
+        );
+        let grove_version = GroveVersion::latest();
+        let mut asked = [0; 4];
+        for name in 0..12 {
+            let beside = format!("a{name}").into_bytes();
+            let removed = Op::Batch(vec![BatchOp::Delete {
+                path: Vec::new(),
+                key: beside.clone(),
+            }]);
+            let scoped = vec![begin.clone(), removed.clone()];
+            let written_in_a_scope = vec![begin.clone(), insert(b"z", vec![7]), finish.clone()];
+            let arrangements = [
+                (vec![removed.clone()], Vec::new()),
+                (scoped.clone(), vec![finish.clone()]),
+                (scoped, vec![roll_back.clone()]),
+                (vec![removed], written_in_a_scope),
+            ];
+            for (number, (removal, after)) in arrangements.iter().enumerate() {
+                let what = format!("a{name}, arrangement {number}");
+                let (before, read, key) = before_a_read_past_the_last_key(&beside, removal);
+                let dirs = [scratch(), scratch(), scratch()];
+                let open =
+                    |at: &tempfile::TempDir| GroveDb::<Reference>::open_with_engine(at.path());
+                let asked_db = open(&dirs[0]).expect("it opens");
+                let left_db = open(&dirs[1]).expect("it opens");
+                let candidate_db =
+                    GroveDb::<Candidate>::open_with_engine(dirs[2].path()).expect("it opens");
+                let mut asked_runner =
+                    made_again(&asked_db, &given(&before), grove_version, &mut 0).expect(&what);
+                let mut left_runner =
+                    made_again(&left_db, &given(&before), grove_version, &mut 0).expect(&what);
+                let mut candidate_runner =
+                    made_again(&candidate_db, &given(&before), grove_version, &mut 0).expect(&what);
+                let was = asked_of(&mut asked_runner, &read).expect("the read");
+                assert_eq!(
+                    asked_of(&mut left_runner, &read).as_ref(),
+                    Ok(&was),
+                    "{what}"
+                );
+                let is = asked_of(&mut candidate_runner, &read).expect("the read");
+                if was == is {
+                    continue;
+                }
+                let kept = [&key];
+                let held = nodes_held(&asked_db, asked_runner.transactions().block(), &kept);
+                assert_eq!(held, Ok(1), "{what}");
+                let beside_it = nodes_held(
+                    &candidate_db,
+                    candidate_runner.transactions().block(),
+                    &kept,
+                );
+                assert_eq!(beside_it, Ok(0), "{what}");
+                let fresh = || -> Result<(tempfile::TempDir, GroveDb<Reference>), String> {
+                    let at = scratch();
+                    let copy = GroveDb::open_with_engine(at.path())
+                        .map_err(|error: grovedb::Error| error.to_string())?;
+                    Ok((at, copy))
+                };
+                let (copied, made) =
+                    asked_of_a_copy(&given(&before), &read, &kept, &fresh, grove_version);
+                assert_eq!(made as usize, before.len(), "{what}");
+                let block = asked_runner.transactions().block();
+                let root = asked_db.root_hash(Some(block), grove_version).unwrap();
+                let question = Question {
+                    answers: (&was, &is),
+                    kept: 1,
+                    root: root.expect("a root hash"),
+                    copied,
+                };
+                assert_eq!(judged(question), AskedAgain::AsTheCandidate, "{what}");
+                asked[number] += 1;
+                let of_the_asked = ended_after_a_commit_from_outside(
+                    &asked_db,
+                    &mut asked_runner,
+                    after,
+                    &key,
+                    &read,
+                );
+                let of_the_other = ended_after_a_commit_from_outside(
+                    &left_db,
+                    &mut left_runner,
+                    after,
+                    &key,
+                    &read,
+                );
+                assert_eq!(of_the_asked, of_the_other, "{what}");
+                assert!(!of_the_asked.0.failed(), "{what}: {:?}", of_the_asked.0);
+            }
+        }
+        assert!(asked.iter().all(|asked| *asked > 0), "{asked:?}");
     }
 
     #[test]

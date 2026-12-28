@@ -270,35 +270,26 @@
 //!   reference: the words are the candidate's. Every answer before the
 //!   refusal is compared, and the candidate's store is checked when the
 //!   case has ended.
-//! - [`Family::PastTheLastKey`]: a read of one subtree from right to
-//!   left by a range with an exclusive end seeks to that end and steps
-//!   back, and past the last key the step comes onto that key only
-//!   where a record lies behind the subtree in its column. After a
-//!   batch's plain delete of a tree that held elements the reference
-//!   has such a record and the candidate has none, so the reference
-//!   answers the rows and the candidate no row. An answer that no other
-//!   family takes is of the family only where the case shows that cause
-//!   ([`read_back`], [`Known::family_past_the_last_key`]): the read is
-//!   a query with one such range and no subquery, or a bounded band of
-//!   an axis in descending order, through the transaction of the block;
-//!   the engines differ in the result and the cost alone, the candidate
-//!   has none of the reference's rows and was charged no more than the
-//!   reference and no less than a read that finds nothing at the end of
-//!   the range, and the blocks have one root hash; the reference holds
-//!   nothing at and past the end of the range; behind the subtree the
-//!   column of the reference holds left records of the model and no
-//!   other record, by the count of its own cursor, and the candidate
-//!   has nothing there, no mark of a flat drop either, all as the block
-//!   sees it; and the reference's rows are those of the same read from
-//!   left to right, whole, in reverse and then cut to the limit. The
-//!   read is counted and passed over, and the case goes on. Where the
-//!   range holds no row, the reference's step back comes onto a key
-//!   before the range and both engines answer no row: such a read is
-//!   of the family under the same conditions where the engines differ
-//!   in the bytes loaded alone, the candidate the larger by no more
-//!   than a cursor on no record is charged for its key
-//!   ([`Known::stands_on_no_record`]). Any other
-//!   difference at such a read that no other family takes ends the run.
+//! - [`Family::PastTheLastKey`]: a range that is read from right to
+//!   left by an exclusive end seeks to that end and steps back, and
+//!   past the last key the step comes onto that key only where a record
+//!   lies behind the subtree in its column. After a batch's plain
+//!   delete of a tree that held elements the reference has such a
+//!   record and the candidate has none, so at the last subtree of the
+//!   candidate's column the reference reads rows, or a key before the
+//!   range, where the candidate stands on no record. An answer to a
+//!   read through the transaction of the block that no other family
+//!   takes is of the family only where the reference's engine itself
+//!   shows that cause ([`read_through_the_block`],
+//!   [`Known::family_past_the_last_key`]): the engines differ in the
+//!   result and the cost alone and both returned a value; the blocks
+//!   have one root hash; the reference holds left records of the model
+//!   that a plain delete left and the candidate holds none of them; and
+//!   a copy of the reference, asked the same read while those records
+//!   are taken away from its block, answers as the candidate did, in
+//!   every part and to the byte of the cost. The read is counted and
+//!   passed over, and the case goes on. Any other difference at such a
+//!   read that no other family takes ends the run.
 //!
 //! A case keeps the paths it made so ([`Known`]), from the operations both
 //! engines took. Of a batch it counts the operations by a rule about its
@@ -351,28 +342,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use grovedb_costs::OperationCost;
 use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
-use grovedb_merk::proofs::query::{IndexAxis, ReadMode};
 use grovedb_path::SubtreePath;
 use grovedb_storage::prefix::build_prefix;
 use grovedb_version::version::GroveVersion;
 
-use grovedb::{
-    operations::proof::util::hex_to_ascii, AxisQuery, AxisTraversal, Element, GroveDb, PathQuery,
-    SubqueryBranch,
-};
+use grovedb::{operations::proof::util::hex_to_ascii, Element, GroveDb, SubqueryBranch};
 
 use super::batch_reads::{self, walk_of, Held, Looked, Previous, Reads};
 use super::pair::Part;
 use super::state::Record;
 use super::state::{
-    a_node_is_under, a_record_is_under, a_secondary_holds_a_row, comes_behind, node_keys_below,
-    node_keys_under, node_records_below, node_under, nodes_held, none_takes_part_below,
-    walked_below, Below, Keyspace, NodeKey, Place,
+    a_node_is_under, a_record_is_under, a_secondary_holds_a_row, node_keys_below, node_keys_under,
+    node_records_below, node_under, nodes_held, none_takes_part_below, walked_below, Below,
+    Keyspace, NodeKey,
 };
-use crate::golden::step::{Field, Outcome, Proof, Proved, Step, Value, Verification};
+use crate::golden::step::{Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
-    BatchOp, Db, Op, Path, Prove, Query, QueryItem, Read, StreamEngine, TransactionOp, TreeRead,
-    Tx, Write,
+    BatchOp, Db, Op, Path, Prove, Read, StreamEngine, TransactionOp, TreeRead, Tx, Write,
 };
 
 /// A named open difference.
@@ -423,12 +409,13 @@ pub enum Family {
     /// removal of what the child held: RocksDB keeps the removal in the
     /// caller's transaction and LigninDB rolls it back.
     SweptByARefusedInsert,
-    /// A read of one subtree from right to left that ends past its last
-    /// key, with nothing behind that subtree in its column but records
-    /// the reference kept of a tree that a batch's plain delete removed:
-    /// the reference steps back from such a record onto the last key and
-    /// answers the rows, and the candidate, which holds no record there,
-    /// answers none.
+    /// A read whose cursor steps back from past the last key of a
+    /// subtree, with nothing behind that subtree in its column but
+    /// records the reference kept of a tree that a batch's plain delete
+    /// removed: the reference steps back from such a record onto the
+    /// last key, and the candidate, which holds no record there, stands
+    /// on none. Without those records the reference answers the read as
+    /// the candidate does.
     PastTheLastKey,
     /// A batch that moves a tree that keeps flat records and has a
     /// keyed child, which the reference takes and the candidate refuses
@@ -3236,362 +3223,87 @@ impl Known {
     }
 }
 
-/// A read of one subtree from right to left by a range with an
-/// exclusive end, through the transaction of the block: what
-/// [`Known::family_past_the_last_key`] judges. GroveDB makes such a read
-/// by a seek to the end of the range and a step back, and the step comes
-/// onto the last key of the subtree only where a record lies behind the
-/// subtree in its column.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReadBack {
-    /// The subtree whose records the read walks: the one at the path of
-    /// the query, or for a band of an axis the secondary tree that the
-    /// axis is stored in.
-    pub place: Place,
-    /// The same read from left to right: with no limit, or for a band
-    /// with the greatest limit a band takes ([`ReadBack::whole_below`]).
-    pub ascending: Read,
-    /// A read from left to right of what the subtree holds at and past
-    /// the end of the range, which is nothing where the end is past its
-    /// last key.
-    pub beyond: Read,
-    /// The most rows the read returns.
-    pub limit: Option<usize>,
-    /// For a band, the limit of its read from left to right: an answer
-    /// to that read with fewer rows is the whole band, and one with so
-    /// many shows no whole band.
-    pub whole_below: Option<usize>,
-}
-
-/// The tag that the secondary tree of an axis is stored under: the tag
-/// of the axis, but for the big sum axis, whose rows GroveDB keeps under
-/// the tag of the sum axis.
-fn stored_under(axis: IndexAxis) -> u8 {
-    match axis {
-        IndexAxis::BigSum => IndexAxis::Sum.tag(),
-        IndexAxis::Count | IndexAxis::Sum | IndexAxis::Avg => axis.tag(),
-    }
-}
-
-/// `op` as a read of one subtree from right to left by a range with an
-/// exclusive end ([`ReadBack`]), where it is one of the two that the
-/// model can show the rows of:
-///
-/// - a query of one subtree, with one item that is a range with an
-///   exclusive end and with no subquery, read from right to left;
-/// - a bounded band of an axis read in descending order, by a path query
-///   that is nothing but the band, with an upper bound that is no less
-///   than the least value of the axis and below its greatest: GroveDB
-///   reads such a band as a range that ends before the next value, and
-///   a band up to the greatest value as a range with no end.
-///
-/// The read is one through the transaction of the block. A read
-/// through a snapshot is none: what lies behind a subtree is shown as
-/// the block sees it. The form alone is looked at: a read that GroveDB
-/// refuses has it as well, and is of no family by its answer.
-pub fn read_back(op: &Op) -> Option<ReadBack> {
+/// The read that `op` asks through the transaction of the block, where
+/// it is one that [`Known::family_past_the_last_key`] judges: any read
+/// but a proof made through an entry point of its own, which is of
+/// committed state and sees nothing of that transaction.
+pub fn read_through_the_block(op: &Op) -> Option<&Read> {
     let (Op::Read(read) | Op::Transaction(TransactionOp::BlockRead(read))) = op else {
         return None;
     };
-    match read {
-        Read::Query(query) => {
-            let [item] = query.items.as_slice() else {
-                return None;
-            };
-            let (QueryItem::Range(_, end) | QueryItem::RangeTo(end)) = item else {
-                return None;
-            };
-            if query.left_to_right || query.subquery_path.is_some() || query.subquery_all {
-                return None;
-            }
-            let from_the_left = |items: Vec<QueryItem>, limit: Option<u16>| {
-                Read::Query(Query {
-                    items,
-                    limit,
-                    left_to_right: true,
-                    ..query.clone()
-                })
-            };
-            Some(ReadBack {
-                place: Place {
-                    path: query.path.clone(),
-                    secondary: None,
-                    data: Keyspace::Nodes,
-                },
-                ascending: from_the_left(query.items.clone(), None),
-                beyond: from_the_left(vec![QueryItem::RangeFrom(end.clone())], Some(1)),
-                limit: query.limit.map(usize::from),
-                whole_below: None,
-            })
-        }
-        Read::PathQuery { query, .. } => {
-            let Some(ReadMode::Axis(band)) = query.query.query.read_mode.as_deref() else {
-                return None;
-            };
-            let AxisTraversal::Bounded { lo, hi, limit } = band.traversal else {
-                return None;
-            };
-            if !band.descending || **query != PathQuery::new_axis(query.path.clone(), band.clone())
-            {
-                return None;
-            }
-            // The values an axis is ranked by, as GroveDB clamps the
-            // bounds of a band to them.
-            let (least, greatest) = match band.axis {
-                IndexAxis::Count => (0, i128::from(u64::MAX)),
-                IndexAxis::Sum => (i128::from(i64::MIN), i128::from(i64::MAX)),
-                IndexAxis::Avg | IndexAxis::BigSum => (i128::MIN, i128::MAX),
-            };
-            if hi < least || hi >= greatest {
-                return None;
-            }
-            let from_the_left = |lo: i128, hi: i128, limit: u16| {
-                let band = AxisQuery {
-                    traversal: AxisTraversal::Bounded { lo, hi, limit },
-                    descending: false,
-                    ..band.clone()
-                };
-                Read::PathQuery {
-                    query: Box::new(PathQuery::new_axis(query.path.clone(), band)),
-                    proven: false,
-                }
-            };
-            Some(ReadBack {
-                place: Place {
-                    path: query.path.clone(),
-                    secondary: Some(stored_under(band.axis)),
-                    data: Keyspace::Nodes,
-                },
-                ascending: from_the_left(lo, hi, u16::MAX),
-                beyond: from_the_left(hi + 1, i128::MAX, 1),
-                limit: Some(usize::from(limit)),
-                whole_below: Some(usize::from(u16::MAX)),
-            })
-        }
-        _ => None,
-    }
+    (!matches!(read, Read::Prove(_))).then_some(read)
 }
 
-/// What a run shows of a read from right to left ([`ReadBack`]) at its
-/// step, as the transaction of the block sees each engine.
+/// What a run shows of a read at its step where a copy of the reference
+/// was asked it while the records that a plain delete left were taken
+/// away from the copy's block: what [`Known::family_past_the_last_key`]
+/// judges.
 #[derive(Clone, Copy, Debug)]
-pub struct Behind<'a> {
-    /// How many of the left records of the model that lie behind the
-    /// subtree ([`Known::left_behind`]) the reference holds.
-    pub left: usize,
-    /// Whether the records behind the subtree in the column of the
-    /// reference are so many and no more, by the reference's own cursor
-    /// ([`records_behind_are`](super::state::records_behind_are)): every
-    /// record there is one of those left records.
-    pub left_alone: bool,
-    /// Whether the candidate has something behind the subtree: one of
-    /// those left records, or a record that a walk from the root tree
-    /// reaches; or whether a flat drop that waits to be flushed frees a
-    /// prefix there on either engine, for which the candidate keeps a
-    /// mark.
-    pub beside: bool,
+pub struct Without<'a> {
     /// Whether the blocks of the two engines have the same root hash.
     pub one_root: bool,
-    /// The reference's step of the read from left to right.
-    pub ascending: &'a Step,
-    /// The reference's step of the read of what lies at and past the
-    /// end of the range.
-    pub beyond: &'a Step,
-    /// The most rows the read returns.
-    pub limit: Option<usize>,
-    /// [`ReadBack::whole_below`].
-    pub whole_below: Option<usize>,
-}
-
-/// `value` with its rows in reverse and no more than `limit` of them:
-/// what the read that returned it from left to right, with no limit,
-/// returns from right to left. The limit is applied after the reversal:
-/// before it, it would keep the rows of the other end. Only for the rows
-/// of a query and for a record with one list of rows or of items.
-fn turned(value: &Value, limit: Option<usize>) -> Option<Value> {
-    fn back<T: Clone>(rows: &[T], limit: Option<usize>) -> Vec<T> {
-        let most = limit.unwrap_or(usize::MAX);
-        rows.iter().rev().take(most).cloned().collect()
-    }
-    match value {
-        Value::Rows(rows) => Some(Value::Rows(back(rows, limit))),
-        Value::Record(kind, fields) => {
-            rows_in(value)?;
-            let fields = fields.iter().map(|(name, field)| {
-                let field = match field {
-                    Field::Rows(rows) => Field::Rows(back(rows, limit)),
-                    Field::List(items) => Field::List(back(items, limit)),
-                    other => other.clone(),
-                };
-                (*name, field)
-            });
-            Some(Value::Record(kind, fields.collect()))
-        }
-        Value::Nothing | Value::Element(_) => None,
-    }
-}
-
-/// How many rows `value` lists: the rows of a query, or those of the one
-/// list of rows or of items in a record. None for a value of another
-/// shape.
-fn rows_in(value: &Value) -> Option<usize> {
-    match value {
-        Value::Rows(rows) => Some(rows.len()),
-        Value::Record(_, fields) => {
-            let mut lists = fields.iter().filter_map(|(_, field)| match field {
-                Field::Rows(rows) => Some(rows.len()),
-                Field::List(items) => Some(items.len()),
-                _ => None,
-            });
-            let rows = lists.next()?;
-            lists.next().is_none().then_some(rows)
-        }
-        Value::Nothing | Value::Element(_) => None,
-    }
-}
-
-/// What a cursor is charged for its key where it stands on no record of
-/// its subtree: the longest stored key, 32 bytes of prefix and 256 of
-/// key (`grovedb_costs::cost_model`).
-const NO_RECORD_BYTES: u64 = 32 + 256;
-
-/// Whether `cost` is no more than `most` in the seeks, the bytes loaded
-/// and the hash calls.
-fn charged_no_more(cost: &OperationCost, most: &OperationCost) -> bool {
-    cost.seek_count <= most.seek_count
-        && cost.storage_loaded_bytes <= most.storage_loaded_bytes
-        && cost.hash_node_calls <= most.hash_node_calls
+    /// How many of the left records of the model that a plain delete
+    /// left ([`Known::left_by_plain_deletes`]) the reference holds: the
+    /// records that were taken away.
+    pub kept: usize,
+    /// How many of them the candidate holds.
+    pub beside: usize,
+    /// The step of the same read of a copy of the reference that held
+    /// none of them.
+    pub without: &'a Step,
 }
 
 impl Known {
-    /// The left records of the model that lie behind `place` in a
-    /// column: the node records, at and below a tree that a batch's
-    /// plain delete removed, of a subtree whose prefix is the greater.
-    pub fn left_behind(&self, place: &Place) -> Vec<&NodeKey> {
-        let behind = |record: &&NodeKey| {
-            comes_behind(&record.0, place) && self.left_by_a_plain_delete(record)
-        };
-        self.left_records.iter().filter(behind).collect()
+    /// The left records of the model that a batch's plain delete left:
+    /// the node records at and below a tree that it removed.
+    pub fn left_by_plain_deletes(&self) -> Vec<&NodeKey> {
+        let left = |record: &&NodeKey| self.left_by_a_plain_delete(record);
+        self.left_records.iter().filter(left).collect()
     }
 
-    /// Whether the engines differ at a read as they do where the
-    /// candidate loses every row of it: in the result, and the cost, and
-    /// in no other part; both returned a value, the reference's with a
-    /// row and the candidate's the same with none; the candidate was
-    /// charged no more seeks, bytes loaded and hash calls than the
-    /// reference; and in the bytes added, replaced and removed, which a
-    /// read has none of, the two costs are the same.
-    pub fn loses_every_row(parts: &[Part], reference: &Step, candidate: &Step) -> bool {
+    /// Whether the engines differ at a read as they can where a cursor
+    /// steps back from past the last key of its subtree: in the result
+    /// or the cost and in no other part, and both returned a value.
+    pub fn differs_as_a_read_back(parts: &[Part], reference: &Step, candidate: &Step) -> bool {
         let of_the_read = |part: &Part| matches!(part, Part::Result | Part::Cost);
-        let (Outcome::Returned(was), Outcome::Returned(is)) =
-            (&reference.outcome, &candidate.outcome)
-        else {
-            return false;
-        };
-        let (more, less) = (&reference.cost, &candidate.cost);
-        parts.contains(&Part::Result)
+        let returned = |step: &Step| matches!(step.outcome, Outcome::Returned(_));
+        !parts.is_empty()
             && parts.iter().all(of_the_read)
-            && rows_in(was).is_some_and(|rows| rows > 0)
-            && turned(was, Some(0)).as_ref() == Some(is)
-            && charged_no_more(less, more)
-            && less.storage_cost == more.storage_cost
-            && less.sinsemilla_hash_calls == more.sinsemilla_hash_calls
+            && returned(reference)
+            && returned(candidate)
     }
 
-    /// Whether the engines differ at a read as they do where the step
-    /// back from past the last key comes onto a key that is none of the
-    /// read's on the reference, and onto no record on the candidate: in
-    /// the cost and in no other part; both returned the same value,
-    /// with no row; and the costs differ in the bytes loaded alone, the
-    /// candidate's the larger by no more than a cursor is charged for
-    /// its key where it stands on no record (`NO_RECORD_BYTES`),
-    /// which the candidate was charged in the place of the key that
-    /// the reference read. A read with no row for which the reference
-    /// was charged the more is none.
-    pub fn stands_on_no_record(parts: &[Part], reference: &Step, candidate: &Step) -> bool {
-        let (Outcome::Returned(was), Outcome::Returned(is)) =
-            (&reference.outcome, &candidate.outcome)
-        else {
-            return false;
-        };
-        let (less, more) = (&reference.cost, &candidate.cost);
-        let loaded_alone = OperationCost {
-            storage_loaded_bytes: more.storage_loaded_bytes,
-            ..less.clone()
-        } == *more;
-        let above = (more.storage_loaded_bytes).checked_sub(less.storage_loaded_bytes);
-        parts == [Part::Cost]
-            && was == is
-            && rows_in(was) == Some(0)
-            && loaded_alone
-            && above.is_some_and(|bytes| 0 < bytes && bytes <= NO_RECORD_BYTES)
-    }
-
-    /// The family of an answer to a read of one subtree from right to
-    /// left ([`ReadBack`]) that differs in `parts`: that of a read past
-    /// the last key, only where the case shows the cause, never by the
-    /// kind of read alone.
+    /// The family of an answer to a read through the transaction of the
+    /// block ([`read_through_the_block`]) that differs in `parts`: that
+    /// of a read past the last key, only where the reference shows the
+    /// cause itself, never by the kind of read alone.
     ///
-    /// - The engines differ as where the candidate loses every row
-    ///   ([`Known::loses_every_row`]): no error is among the parts, no
-    ///   root hash and no proof, and the blocks of the two engines have
-    ///   the same root hash. Or they differ as where the range holds no
-    ///   row, the reference steps back onto a key before the range and
-    ///   the candidate stands on no record
-    ///   ([`Known::stands_on_no_record`]): in the bytes loaded alone.
-    /// - The end of the range is past the last key of the subtree: the
-    ///   reference holds nothing at and past it.
+    /// - The engines differ in the result or the cost and in no other
+    ///   part, and both returned a value
+    ///   ([`Known::differs_as_a_read_back`]).
+    /// - The blocks of the two engines have the same root hash.
     /// - A batch's plain delete of a tree that held something came
-    ///   before the read, and what it left is all that lies behind the
-    ///   subtree: the reference holds left records of the model there,
-    ///   and its cursor counts so many records behind the subtree in
-    ///   the column and no more.
-    /// - The candidate has nothing there: none of those records, no
-    ///   record that a walk reaches, and no mark of a flat drop.
-    /// - The reference's rows are the rows of the range: those the same
-    ///   read returns from left to right, whole, in reverse, and then
-    ///   no more than the limit of the read.
-    /// - The candidate was charged no less than the reference for the
-    ///   read of what lies at and past the end of the range, which
-    ///   opens the same subtree, seeks to the same key and finds
-    ///   nothing.
+    ///   before the read: the reference holds left records of the model
+    ///   that such a delete left, and the candidate holds none of them.
+    /// - A copy of the reference, asked the same read while those
+    ///   records are taken away from its block, answered as the
+    ///   candidate did: the same step, in the result, in the cost to
+    ///   the byte and in the proof where the read has one.
     ///
-    /// What the candidate holds behind the subtree with no element
-    /// leading to it, other than those left records, is not looked for:
-    /// a walk does not reach it, and the candidate's cursor is what is
-    /// judged.
+    /// So nothing but those records makes the difference. A record of
+    /// another kind that the reference alone holds behind a subtree,
+    /// one under an element that was put over a tree among them, leaves
+    /// the reference's answer different from the candidate's, and the
+    /// read is of no family.
     pub fn family_past_the_last_key(
-        &self,
         parts: &[Part],
         reference: &Step,
         candidate: &Step,
-        shown: &Behind<'_>,
+        shown: &Without<'_>,
     ) -> Option<Family> {
-        if !Self::loses_every_row(parts, reference, candidate)
-            && !Self::stands_on_no_record(parts, reference, candidate)
-        {
-            return None;
-        }
-        let Outcome::Returned(was) = &reference.outcome else {
-            return None;
-        };
-        let (Outcome::Returned(from_the_left), Outcome::Returned(beyond)) =
-            (&shown.ascending.outcome, &shown.beyond.outcome)
-        else {
-            return None;
-        };
-        let past_the_last_key = rows_in(beyond) == Some(0);
-        let nothing_but_left = shown.left > 0 && shown.left_alone && !shown.beside;
-        let whole = rows_in(from_the_left)
-            .is_some_and(|rows| shown.whole_below.is_none_or(|most| rows < most));
-        let the_rows_of_the_range =
-            whole && turned(from_the_left, shown.limit).as_ref() == Some(was);
-        let charged_for_the_seek = charged_no_more(&shown.beyond.cost, &candidate.cost);
-        (past_the_last_key
-            && nothing_but_left
-            && shown.one_root
-            && the_rows_of_the_range
-            && charged_for_the_seek)
+        let differs = Self::differs_as_a_read_back(parts, reference, candidate);
+        let nothing_but_left = shown.kept > 0 && shown.beside == 0;
+        (differs && nothing_but_left && shown.one_root && shown.without == candidate)
             .then_some(Family::PastTheLastKey)
     }
 }
@@ -3605,7 +3317,7 @@ mod tests {
     use crate::{
         diff::pair::testing::scratch,
         golden::{run::Runner, step::Row},
-        workload::{IndexedTree, PartialBatch, Transactions},
+        workload::{IndexedTree, PartialBatch, Query, QueryItem, Transactions},
     };
 
     impl Known {
@@ -7863,474 +7575,123 @@ mod tests {
         }
     }
 
-    /// The step of a read with that outcome, charged that many seeks.
-    fn read_step(outcome: Outcome, seeks: u32) -> Step {
-        let cost = OperationCost {
-            seek_count: seeks,
+    /// An answer to a read is of the family of a read past the last key
+    /// where a copy of the reference, asked the read without the
+    /// records that a plain delete left, answered as the candidate did:
+    /// in the rows and in the cost to the byte. It is of no family where
+    /// the engines differ in another part or one of them failed, where
+    /// the blocks have two root hashes, where the reference holds no
+    /// such record or the candidate holds one, and where the
+    /// reference's second answer is not the candidate's in the rows or
+    /// by one byte of the cost.
+    #[test]
+    fn a_read_past_the_last_key_is_of_its_family_where_the_reference_without_the_left_records_answers_as_the_candidate(
+    ) {
+        let loaded = |bytes: u64| OperationCost {
+            seek_count: 2,
+            storage_loaded_bytes: bytes,
             ..Default::default()
         };
-        charged(outcome, cost)
-    }
-
-    /// An answer to a read from right to left is of the family of a read
-    /// past the last key where the engines differ in the result and the
-    /// cost alone, the candidate has none of the reference's rows and
-    /// was charged no more than the reference and no less than a read
-    /// that finds nothing at the end of the range, with no bytes written
-    /// that the reference has not, the blocks have one root hash,
-    /// nothing lies at and past the end of the range, the records behind
-    /// the subtree on the reference are left records of the model, at
-    /// least one and no other, the candidate has nothing there, and the
-    /// reference's rows are those of the whole read from left to right,
-    /// in reverse. Without any one of these it is of no family.
-    #[test]
-    fn a_read_past_the_last_key_is_of_its_family_only_where_the_case_shows_the_cause() {
-        let known = Known::default();
-        let from_the_left = read_step(rows_of(&[1, 2, 3]), 5);
-        let nothing = read_step(rows_of(&[]), 2);
-        let shown = Behind {
-            left: 1,
-            left_alone: true,
-            beside: false,
-            one_root: true,
-            ascending: &from_the_left,
-            beyond: &nothing,
-            limit: None,
-            whole_below: None,
-        };
-        let parts = [Part::Cost, Part::Result];
-        let (was, is) = (
-            read_step(rows_of(&[3, 2, 1]), 5),
-            read_step(rows_of(&[]), 3),
-        );
-        let family = |parts: &[Part], was: &Step, is: &Step, shown: &Behind<'_>| {
-            known.family_past_the_last_key(parts, was, is, shown)
+        let both = [Part::Result, Part::Cost];
+        let reference = charged(rows_of(&[3, 2, 1]), loaded(971));
+        let candidate = charged(rows_of(&[]), loaded(288));
+        fn shown(without: &Step) -> Without<'_> {
+            Without {
+                one_root: true,
+                kept: 1,
+                beside: 0,
+                without,
+            }
+        }
+        let family = |parts: &[Part], shown: &Without<'_>| {
+            Known::family_past_the_last_key(parts, &reference, &candidate, shown)
         };
         let of_the_family = Some(Family::PastTheLastKey);
-        assert_eq!(family(&parts, &was, &is, &shown), of_the_family);
-        // Charged the same as the reference, so that the result alone
-        // differs, or the same as the read that finds nothing.
-        let charged_the_same = read_step(rows_of(&[]), 5);
-        assert_eq!(
-            family(&[Part::Result], &was, &charged_the_same, &shown),
-            of_the_family
+        assert_eq!(family(&both, &shown(&candidate)), of_the_family);
+        // The cost alone differs, the candidate the larger.
+        let before_the_range = charged(rows_of(&[]), loaded(68));
+        let cost_alone = Known::family_past_the_last_key(
+            &[Part::Cost],
+            &before_the_range,
+            &candidate,
+            &shown(&candidate),
         );
-        let charged_the_least = read_step(rows_of(&[]), 2);
-        assert_eq!(
-            family(&parts, &was, &charged_the_least, &shown),
-            of_the_family
-        );
-
-        // Another part differs as well, or the cost alone.
-        let others = [
-            Part::RootHash,
-            Part::Proof,
-            Part::ProofCost,
-            Part::Error,
-            Part::Stored,
-        ];
-        for other in others {
-            let parts = [Part::Cost, Part::Result, other];
-            assert_eq!(family(&parts, &was, &is, &shown), None, "{other:?}");
+        assert_eq!(cost_alone, of_the_family);
+        // Another part differs, or no part.
+        for part in [Part::Error, Part::RootHash, Part::Proof, Part::Stored] {
+            assert_eq!(family(&[Part::Result, part], &shown(&candidate)), None);
         }
-        assert_eq!(family(&[Part::Cost], &was, &is, &shown), None);
-        // No row on either engine, and the bytes loaded alone differ,
-        // the candidate's the larger by no more than a cursor on no
-        // record is charged: the reference stepped back onto a key
-        // before the range. The reference's read from left to right
-        // has no row either.
-        let none_from_the_left = read_step(rows_of(&[]), 5);
-        let no_row = Behind {
-            ascending: &none_from_the_left,
-            ..shown
+        assert_eq!(family(&[], &shown(&candidate)), None);
+        // One of the engines failed.
+        let failed = charged(Outcome::Failed("PathKeyNotFound".to_string()), loaded(288));
+        let with_a_failure = |reference: &Step, candidate: &Step| {
+            Known::family_past_the_last_key(&both, reference, candidate, &shown(candidate))
         };
-        let loaded = |bytes: u64| {
-            let cost = OperationCost {
-                seek_count: 3,
-                storage_loaded_bytes: bytes,
-                hash_node_calls: 2,
-                ..Default::default()
-            };
-            charged(rows_of(&[]), cost)
-        };
-        let cost_alone =
-            |was: u64, is: u64| family(&[Part::Cost], &loaded(was), &loaded(is), &no_row);
-        assert_eq!(cost_alone(90, 288), of_the_family);
-        assert_eq!(cost_alone(90, 91), of_the_family);
-        assert_eq!(cost_alone(90, 90 + NO_RECORD_BYTES), of_the_family);
-        // The candidate is the larger by more than that, or the
-        // reference is the larger.
-        assert_eq!(cost_alone(90, 91 + NO_RECORD_BYTES), None);
-        assert_eq!(cost_alone(288, 90), None);
-        assert_eq!(cost_alone(91, 90), None);
-        // With a row on both, with the result among the parts, with a
-        // seek more, or where the read from left to right has a row.
-        let with_a_row = |bytes: u64| {
-            let cost = OperationCost {
-                seek_count: 3,
-                storage_loaded_bytes: bytes,
-                hash_node_calls: 2,
-                ..Default::default()
-            };
-            charged(rows_of(&[3]), cost)
-        };
-        assert_eq!(
-            family(&[Part::Cost], &with_a_row(90), &with_a_row(288), &no_row),
-            None
-        );
-        assert_eq!(
-            family(
-                &[Part::Cost, Part::Result],
-                &loaded(90),
-                &loaded(288),
-                &no_row
-            ),
-            None
-        );
-        let one_seek_more = charged(
-            rows_of(&[]),
-            OperationCost {
-                seek_count: 4,
-                storage_loaded_bytes: 288,
-                hash_node_calls: 2,
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            family(&[Part::Cost], &loaded(90), &one_seek_more, &no_row),
-            None
-        );
-        assert_eq!(
-            family(&[Part::Cost], &loaded(90), &loaded(288), &shown),
-            None
-        );
-        // The candidate has a row.
-        let with_a_row = read_step(rows_of(&[3]), 3);
-        assert_eq!(family(&parts, &was, &with_a_row, &shown), None);
-        // It was charged more than the reference, in the seeks, in the
-        // bytes loaded or in the hash calls; or less than the read that
-        // finds nothing at the end of the range, in any of the three; or
-        // bytes written, or a hash call of the other kind, that the
-        // reference was not charged.
-        let cost = |seeks: u32, loaded: u64, hashes: u32| OperationCost {
-            seek_count: seeks,
-            storage_loaded_bytes: loaded,
-            hash_node_calls: hashes,
-            ..Default::default()
-        };
-        let was_charged = charged(rows_of(&[3, 2, 1]), cost(5, 90, 4));
-        let least = charged(rows_of(&[]), cost(2, 30, 1));
-        let against = Behind {
-            beyond: &least,
-            ..shown
-        };
-        let with = |cost: OperationCost| {
-            let is = charged(rows_of(&[]), cost);
-            family(&parts, &was_charged, &is, &against)
-        };
-        assert_eq!(with(cost(3, 40, 2)), of_the_family);
-        assert_eq!(with(cost(5, 90, 4)), of_the_family);
-        assert_eq!(with(cost(2, 30, 1)), of_the_family);
-        let outside = [
-            cost(6, 40, 2),
-            cost(3, 91, 2),
-            cost(3, 40, 5),
-            cost(1, 40, 2),
-            cost(3, 29, 2),
-            cost(3, 40, 0),
-        ];
-        for cost in outside {
-            assert_eq!(with(cost.clone()), None, "{cost:?}");
-        }
-        let mut written = cost(3, 40, 2);
-        written.storage_cost.added_bytes = 1;
-        assert_eq!(with(written), None);
-        let mut replaced = cost(3, 40, 2);
-        replaced.storage_cost.replaced_bytes = 1;
-        assert_eq!(with(replaced), None);
-        let mut of_the_other_kind = cost(3, 40, 2);
-        of_the_other_kind.sinsemilla_hash_calls = 1;
-        assert_eq!(with(of_the_other_kind), None);
-        // The reference has no row, or one of the two failed.
-        let no_row = read_step(rows_of(&[]), 5);
-        assert_eq!(family(&parts, &no_row, &is, &shown), None);
-        let failed = read_step(Outcome::Failed("PathKeyNotFound".to_string()), 3);
-        assert_eq!(family(&parts, &was, &failed, &shown), None);
-        assert_eq!(family(&parts, &failed, &is, &shown), None);
-        // A key at or past the end of the range.
-        let a_key = read_step(rows_of(&[9]), 2);
-        let beyond = Behind {
-            beyond: &a_key,
-            ..shown
-        };
-        assert_eq!(family(&parts, &was, &is, &beyond), None);
-        // No left record behind the subtree that the reference holds; a
-        // record behind it that is none of them; something behind it on
-        // the candidate; another root hash.
-        let none_left = Behind { left: 0, ..shown };
-        assert_eq!(family(&parts, &was, &is, &none_left), None);
-        let another_record = Behind {
-            left_alone: false,
-            ..shown
-        };
-        assert_eq!(family(&parts, &was, &is, &another_record), None);
-        let beside = Behind {
-            beside: true,
-            ..shown
-        };
-        assert_eq!(family(&parts, &was, &is, &beside), None);
-        let another_root = Behind {
+        assert_eq!(with_a_failure(&failed, &candidate), None);
+        assert_eq!(with_a_failure(&reference, &failed), None);
+        // Two root hashes; no record that the reference kept; one that
+        // the candidate holds.
+        let two_roots = Without {
             one_root: false,
-            ..shown
+            ..shown(&candidate)
         };
-        assert_eq!(family(&parts, &was, &is, &another_root), None);
-        // The reference's rows are not the rows of the range, or not in
-        // their order from the right.
-        let fewer = read_step(rows_of(&[1, 2]), 5);
-        let another_range = Behind {
-            ascending: &fewer,
-            ..shown
+        assert_eq!(family(&both, &two_roots), None);
+        let none_kept = Without {
+            kept: 0,
+            ..shown(&candidate)
         };
-        assert_eq!(family(&parts, &was, &is, &another_range), None);
-        let from_the_left_still = read_step(rows_of(&[1, 2, 3]), 5);
-        assert_eq!(family(&parts, &from_the_left_still, &is, &shown), None);
-        // The read from left to right failed, or returned as many rows
-        // as its limit lets it: not shown to be the whole range.
-        let unread = read_step(Outcome::Failed("PathKeyNotFound".to_string()), 5);
-        let not_shown = Behind {
-            ascending: &unread,
-            ..shown
+        assert_eq!(family(&both, &none_kept), None);
+        let one_beside = Without {
+            beside: 1,
+            ..shown(&candidate)
         };
-        assert_eq!(family(&parts, &was, &is, &not_shown), None);
-        let filled = Behind {
-            whole_below: Some(3),
-            ..shown
-        };
-        assert_eq!(family(&parts, &was, &is, &filled), None);
-        let whole = Behind {
-            whole_below: Some(4),
-            ..shown
-        };
-        assert_eq!(family(&parts, &was, &is, &whole), of_the_family);
-    }
-
-    /// The rows of a read from right to left with a limit are the last
-    /// rows of the range, the last first: the limit is applied after the
-    /// reversal. The first rows of the range, which a limit before the
-    /// reversal would keep, are another set, and an answer with them is
-    /// of no family. A record with one list of items is turned as rows
-    /// are.
-    #[test]
-    fn the_rows_of_a_read_past_the_last_key_are_cut_to_the_limit_after_the_reversal() {
-        let known = Known::default();
-        let from_the_left = read_step(rows_of(&[1, 2, 3]), 5);
-        let nothing = read_step(rows_of(&[]), 2);
-        let shown = Behind {
-            left: 2,
-            left_alone: true,
-            beside: false,
-            one_root: true,
-            ascending: &from_the_left,
-            beyond: &nothing,
-            limit: Some(2),
-            whole_below: None,
-        };
-        let parts = [Part::Cost, Part::Result];
-        let is = read_step(rows_of(&[]), 3);
-        let family = |rows: &[u8]| {
-            let was = read_step(rows_of(rows), 5);
-            known.family_past_the_last_key(&parts, &was, &is, &shown)
-        };
-        assert_eq!(family(&[3, 2]), Some(Family::PastTheLastKey));
-        assert_eq!(family(&[2, 1]), None);
-        assert_eq!(family(&[3, 2, 1]), None);
-        assert_eq!(family(&[3]), None);
-
-        let entries = |values: &[i128]| {
-            let items = values.iter().map(|value| vec![Field::Number(*value)]);
-            let fields = vec![
-                ("axis", Field::Word("sum")),
-                ("entries", Field::List(items.collect())),
-                ("skipped", Field::Absent),
-            ];
-            Outcome::Returned(Value::Record("axis-entries", fields))
-        };
-        let from_the_left = read_step(entries(&[10, 20, 30]), 5);
-        let nothing = read_step(entries(&[]), 2);
-        let shown = Behind {
-            ascending: &from_the_left,
-            beyond: &nothing,
-            whole_below: Some(usize::from(u16::MAX)),
-            ..shown
-        };
-        let is = read_step(entries(&[]), 3);
-        let family = |values: &[i128]| {
-            let was = read_step(entries(values), 5);
-            known.family_past_the_last_key(&parts, &was, &is, &shown)
-        };
-        assert_eq!(family(&[30, 20]), Some(Family::PastTheLastKey));
-        assert_eq!(family(&[20, 10]), None);
-        // Another field of the record differs.
-        let of_another_axis = Outcome::Returned(Value::Record(
-            "axis-entries",
-            vec![
-                ("axis", Field::Word("count")),
-                ("entries", Field::List(Vec::new())),
-                ("skipped", Field::Absent),
-            ],
-        ));
-        let was = read_step(entries(&[30, 20]), 5);
-        let is = read_step(of_another_axis, 3);
+        assert_eq!(family(&both, &one_beside), None);
+        // Without the records the copy of the reference answers another
+        // row, or is charged one byte more or less.
         assert_eq!(
-            known.family_past_the_last_key(&parts, &was, &is, &shown),
+            family(&both, &shown(&charged(rows_of(&[1]), loaded(288)))),
             None
         );
+        assert_eq!(
+            family(&both, &shown(&charged(rows_of(&[]), loaded(289)))),
+            None
+        );
+        assert_eq!(
+            family(&both, &shown(&charged(rows_of(&[]), loaded(287)))),
+            None
+        );
+        assert_eq!(family(&both, &shown(&reference)), None);
     }
 
-    /// An operation is a read of one subtree from right to left by a
-    /// range with an exclusive end in two forms: a query with one such
-    /// range and no subquery, and a bounded band of an axis in descending
-    /// order whose upper bound is below the greatest value of the axis.
-    /// It goes through the transaction of the block. Every other read is
-    /// none: from left to right, with an inclusive end or no end, with a
-    /// second item or a subquery, through a snapshot, a band up to the
-    /// greatest value, a page at a rank. The subtree of a band is the
-    /// one its axis is stored in, which for the big sum axis is that of
-    /// the sum axis.
+    /// A read through the transaction of the block is a read, or a read
+    /// that a stream asks inside its block, of any form but a proof made
+    /// through an entry point of its own. A read through a snapshot and
+    /// every operation that is no read are none.
     #[test]
-    fn a_read_from_right_to_left_by_an_exclusive_end_is_found_in_its_two_forms_alone() {
-        let query = |items: Vec<QueryItem>| Query {
-            path: vec![b"s".to_vec()],
-            items,
-            subquery_path: None,
-            subquery_all: false,
-            limit: Some(2),
-            left_to_right: false,
-            raw: true,
-        };
-        let to_nine = || vec![QueryItem::RangeTo(vec![9])];
-        let read = |query: Query| Op::Read(Read::Query(query));
-        let in_s = Place {
-            path: vec![b"s".to_vec()],
-            secondary: None,
-            data: Keyspace::Nodes,
-        };
-        let back = read_back(&read(query(to_nine()))).expect("a read from right to left");
-        assert_eq!(back.place, in_s);
-        assert_eq!((back.limit, back.whole_below), (Some(2), None));
-        let from_the_left = Query {
-            limit: None,
-            left_to_right: true,
-            ..query(to_nine())
-        };
-        assert_eq!(back.ascending, Read::Query(from_the_left));
-        let beyond = Query {
-            limit: Some(1),
-            left_to_right: true,
-            ..query(vec![QueryItem::RangeFrom(vec![9])])
-        };
-        assert_eq!(back.beyond, Read::Query(beyond));
-        let between = vec![QueryItem::Range(vec![1], vec![9])];
-        assert!(read_back(&read(query(between))).is_some());
-        let through_the_block = TransactionOp::BlockRead(Read::Query(query(to_nine())));
-        assert!(read_back(&Op::Transaction(through_the_block)).is_some());
-        let through_a_snapshot = TransactionOp::SnapshotRead(Read::Query(query(to_nine())));
-        assert_eq!(read_back(&Op::Transaction(through_a_snapshot)), None);
-        let others = [
-            vec![QueryItem::RangeInclusive(vec![1], vec![9])],
-            vec![QueryItem::RangeFull],
-            vec![QueryItem::RangeFrom(vec![1])],
-            vec![QueryItem::RangeAfter(vec![1])],
-            vec![QueryItem::Key(vec![1])],
-            vec![QueryItem::RangeTo(vec![9]), QueryItem::Key(vec![1])],
-            Vec::new(),
-        ];
-        for items in others {
-            assert_eq!(read_back(&read(query(items.clone()))), None, "{items:?}");
-        }
-        let from_the_left = Query {
-            left_to_right: true,
-            ..query(to_nine())
-        };
-        assert_eq!(read_back(&read(from_the_left)), None);
-        let into_every_tree = Query {
-            subquery_all: true,
-            ..query(to_nine())
-        };
-        assert_eq!(read_back(&read(into_every_tree)), None);
-        let down_a_path = Query {
-            subquery_path: Some(vec![b"t".to_vec()]),
-            ..query(to_nine())
-        };
-        assert_eq!(read_back(&read(down_a_path)), None);
-
-        let ranked = || vec![b"r".to_vec()];
-        let band = |axis: IndexAxis, hi: i128, descending: bool| {
-            let band = AxisQuery::bounded(axis, -5, hi, 3, descending);
-            Op::Read(Read::PathQuery {
-                query: Box::new(PathQuery::new_axis(ranked(), band)),
-                proven: true,
+    fn a_read_through_the_block_is_any_read_but_a_proof_of_its_own() {
+        let query = || {
+            Read::Query(Query {
+                path: vec![b"s".to_vec()],
+                items: vec![QueryItem::RangeTo(vec![9])],
+                subquery_path: None,
+                subquery_all: false,
+                limit: None,
+                left_to_right: false,
+                raw: true,
             })
         };
-        let back = read_back(&band(IndexAxis::Sum, 7, true)).expect("a band");
-        let of_the_axis = Place {
-            path: ranked(),
-            secondary: Some(IndexAxis::Sum.tag()),
-            data: Keyspace::Nodes,
+        let get = Read::Get {
+            path: vec![b"s".to_vec()],
+            key: vec![1],
         };
-        assert_eq!(back.place, of_the_axis);
-        let greatest_limit = usize::from(u16::MAX);
-        assert_eq!(
-            (back.limit, back.whole_below),
-            (Some(3), Some(greatest_limit))
-        );
-        let from_the_left = |lo: i128, hi: i128, limit: u16| {
-            let band = AxisQuery::bounded(IndexAxis::Sum, lo, hi, limit, false);
-            Read::PathQuery {
-                query: Box::new(PathQuery::new_axis(ranked(), band)),
-                proven: false,
-            }
-        };
-        assert_eq!(back.ascending, from_the_left(-5, 7, u16::MAX));
-        assert_eq!(back.beyond, from_the_left(8, i128::MAX, 1));
-        assert_eq!(read_back(&band(IndexAxis::Sum, 7, false)), None);
-        // Each axis is stored under its own tag, but for the big sum
-        // axis, which is stored under the tag of the sum axis.
-        let stored_under = |axis: IndexAxis| {
-            let back = read_back(&band(axis, 7, true)).expect("a band");
-            assert_eq!(back.place.path, ranked(), "{axis:?}");
-            back.place.secondary
-        };
-        for axis in [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg] {
-            assert_eq!(stored_under(axis), Some(axis.tag()), "{axis:?}");
-        }
-        assert_eq!(stored_under(IndexAxis::BigSum), Some(IndexAxis::Sum.tag()));
-        assert_ne!(IndexAxis::BigSum.tag(), IndexAxis::Sum.tag());
-        // A band up to the greatest value of its axis is a range with no
-        // end, and one below the least value holds nothing.
-        let greatest_sum = i128::from(i64::MAX);
-        assert_eq!(read_back(&band(IndexAxis::Sum, greatest_sum, true)), None);
-        assert!(read_back(&band(IndexAxis::Sum, greatest_sum - 1, true)).is_some());
-        let least_sum = i128::from(i64::MIN);
-        assert!(read_back(&band(IndexAxis::Sum, least_sum, true)).is_some());
-        assert_eq!(read_back(&band(IndexAxis::Sum, least_sum - 1, true)), None);
-        let greatest_count = i128::from(u64::MAX);
-        assert_eq!(
-            read_back(&band(IndexAxis::Count, greatest_count, true)),
-            None
-        );
-        assert!(read_back(&band(IndexAxis::Count, greatest_count - 1, true)).is_some());
-        assert!(read_back(&band(IndexAxis::Count, 0, true)).is_some());
-        assert_eq!(read_back(&band(IndexAxis::Count, -1, true)), None);
-        assert_eq!(read_back(&band(IndexAxis::Avg, i128::MAX, true)), None);
-        assert!(read_back(&band(IndexAxis::Avg, i128::MAX - 1, true)).is_some());
-        assert_eq!(read_back(&band(IndexAxis::BigSum, i128::MAX, true)), None);
-        assert!(read_back(&band(IndexAxis::BigSum, i128::MAX - 1, true)).is_some());
-        let page = AxisQuery::top_k(IndexAxis::Sum, 3, 0, true);
-        let page = Op::Read(Read::PathQuery {
-            query: Box::new(PathQuery::new_axis(ranked(), page)),
-            proven: false,
-        });
-        assert_eq!(read_back(&page), None);
+        assert!(read_through_the_block(&Op::Read(query())).is_some());
+        assert!(read_through_the_block(&Op::Read(get.clone())).is_some());
+        let in_the_block = Op::Transaction(TransactionOp::BlockRead(query()));
+        assert!(read_through_the_block(&in_the_block).is_some());
+        let through_a_snapshot = Op::Transaction(TransactionOp::SnapshotRead(query()));
+        assert!(read_through_the_block(&through_a_snapshot).is_none());
+        assert!(read_through_the_block(&Op::Commit).is_none());
+        let proof = Read::Prove(Prove::Many(Vec::new()));
+        assert!(read_through_the_block(&Op::Read(proof)).is_none());
     }
 }

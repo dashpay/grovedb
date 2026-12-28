@@ -92,7 +92,10 @@ use grovedb::{
     engine::{Engine, SubtreeHandle},
     Element,
 };
-use grovedb_merk::{element::decode::ElementDecodeExtensions, store::NodeStore};
+use grovedb_merk::{
+    element::decode::ElementDecodeExtensions,
+    store::{NodeChangeSet, NodeStore},
+};
 use grovedb_path::SubtreePath;
 use grovedb_storage::{
     flat::{pending_prefix_drops_namespace, PendingPrefixDropRecord, SubtreePrefix},
@@ -649,91 +652,6 @@ pub fn a_record_that_is_no_node_is_under<'db, E: StreamEngine>(
     Ok(by_nodes.iter().chain(&by_flat).any(apart))
 }
 
-/// Whether a record that a walk from the root tree reaches lies behind
-/// `place` in the column of its data as `transaction` sees `db`: a node
-/// or a flat record of a subtree whose prefix is greater than the prefix
-/// of `place`. The prefixes order the subtrees of a column. A record
-/// that no element leads to is not looked for: a walk does not reach it.
-pub fn a_reached_record_is_behind<'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    grove_version: &GroveVersion,
-    place: &Place,
-) -> Result<bool, String> {
-    let listing = stored(db, transaction, grove_version, &BTreeSet::new())?;
-    let of = prefix(place);
-    Ok(listing.records.iter().any(|record| {
-        let data = matches!(record.keyspace, Keyspace::Nodes | Keyspace::Flat);
-        let at = Place {
-            path: record.path.clone(),
-            secondary: record.secondary,
-            data: record.keyspace,
-        };
-        data && prefix(&at) > of
-    }))
-}
-
-/// Whether the subtree at `path` comes behind `place` in a column: its
-/// prefix is the greater of the two.
-pub fn comes_behind(path: &[Vec<u8>], place: &Place) -> bool {
-    let at = Place {
-        path: path.to_vec(),
-        secondary: None,
-        data: Keyspace::Nodes,
-    };
-    prefix(&at) > prefix(place)
-}
-
-/// Whether exactly `count` records lie behind the last record of
-/// `place` in the column of its data as `transaction` sees `db`, by the
-/// engine's own cursor: a cursor of the subtree that stands on its last
-/// record takes `count` steps on and as many back and stands on that
-/// record again, and with one step more each way it does not.
-///
-/// It is a statement of an engine that keeps the subtrees of a column
-/// in one order, under their prefixes, whose cursor steps on from the
-/// records of one subtree to those of the next and takes no step from
-/// the end of the column: the reference. There every record of the
-/// column behind the subtree is counted, whether or not an element
-/// leads to it. Of an engine that keeps its subtrees apart the answer
-/// says nothing of what it holds.
-pub fn records_behind_are<'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    place: &Place,
-    count: usize,
-) -> Result<bool, String> {
-    let engine = db.engine();
-    let handle = match place.secondary {
-        None => {
-            let path = SubtreePath::from(place.path.as_slice());
-            engine.subtree(path, None, transaction).unwrap()
-        }
-        Some(_) => engine
-            .subtree_by_prefix(prefix(place), None, transaction)
-            .unwrap(),
-    };
-    let comes_back = |steps: usize| -> Result<bool, String> {
-        let mut cursor = NodeStore::cursor(&handle);
-        cursor.seek_to_last().unwrap();
-        let Some(last) = cursor.key().unwrap().map(<[u8]>::to_vec) else {
-            return Err("the subtree holds no record to count from".to_string());
-        };
-        for _ in 0..steps {
-            cursor.next().unwrap();
-        }
-        for _ in 0..steps {
-            cursor.prev().unwrap();
-        }
-        let back = cursor.key().unwrap() == Some(last.as_slice());
-        cursor
-            .status()
-            .map_err(|error| format!("a cursor stopped on an error: {error}"))?;
-        Ok(back)
-    };
-    Ok(comes_back(count)? && !comes_back(count + 1)?)
-}
-
 /// How many of the node records `keys` are stored as `transaction` sees
 /// `db`, each under its key in the subtree at its path, whether or not
 /// an element leads to it.
@@ -762,36 +680,45 @@ pub fn nodes_held<'db, E: StreamEngine>(
     Ok(held)
 }
 
-/// Whether a flat drop that waits to be flushed frees a prefix behind
-/// `place`, as the engine reports its drops and as `transaction` sees
-/// their records, the ones it staged itself among them: the prefix of
-/// the dropped tree or one of those the drop is to free is the greater.
-/// A record that does not decode counts as one that does: what it frees
-/// cannot be read.
-pub fn a_pending_drop_frees_behind<'db, E: StreamEngine>(
+/// Those of the node records `keys` that are stored as `transaction`
+/// sees `db` ([`nodes_held`] counts them).
+pub fn held_of<'k, 'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
-    place: &Place,
-) -> Result<bool, String> {
-    let of = prefix(place);
-    let behind = |drop: &PendingPrefixDropRecord| {
-        drop.primary_prefix > of || drop.doomed_prefixes.iter().any(|doomed| *doomed > of)
-    };
-    let engine = db.engine();
-    let reported = engine
-        .pending_prefix_drop_records()
-        .map_err(|error| format!("reading the pending drops: {error}"))?;
-    let mut frees = reported.iter().any(behind);
-    let namespace = engine
-        .subtree_by_prefix(*pending_prefix_drops_namespace(), None, transaction)
-        .unwrap();
-    walk(FlatStore::cursor(&namespace.meta()), |key, value| {
-        frees |= match PendingPrefixDropRecord::decode(key, value) {
-            Ok(drop) => behind(&drop),
-            Err(_) => true,
-        };
-    })?;
-    Ok(frees)
+    keys: &[&'k NodeKey],
+) -> Result<Vec<&'k NodeKey>, String> {
+    let mut held = Vec::new();
+    for key in keys.iter().copied() {
+        if nodes_held(db, transaction, &[key])? == 1 {
+            held.push(key);
+        }
+    }
+    Ok(held)
+}
+
+/// Removes the node records `keys` from `db` inside `transaction`, each
+/// at once through the engine's own handle of its subtree, with no
+/// element or Merk told of it. It is for a copy of a database that is
+/// thrown away after: what the transaction holds then is no grove of
+/// GroveDB's.
+pub fn take_away<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    keys: &[&NodeKey],
+) -> Result<(), String> {
+    for (path, key) in keys.iter().copied() {
+        let segments: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        let handle = db
+            .engine()
+            .immediate_subtree(SubtreePath::from(segments.as_slice()), transaction)
+            .unwrap();
+        let mut changes = NodeStore::change_set(&handle);
+        changes.delete_node(key, None);
+        NodeStore::commit(&handle, changes)
+            .unwrap()
+            .map_err(|error| format!("removing a node record: {error}"))?;
+    }
+    Ok(())
 }
 
 /// A node record by the path of its subtree and its key.
@@ -1737,120 +1664,5 @@ mod tests {
         let tags: BTreeSet<u8> = AXES.iter().map(|axis| axis.tag()).collect();
         assert_eq!(tags.len(), AXES.len());
         assert_eq!(listed(IndexAxis::BigSum), AXES.len() - 1);
-    }
-
-    /// The cursor of the reference counts the records behind a subtree
-    /// in its column as the walks list them: under every greater prefix
-    /// the nodes that an element leads to, those a transaction wrote and
-    /// has not committed, and those that a batch's plain delete left
-    /// with no element leading to them. A flat drop that waits to be
-    /// flushed frees a prefix behind the subtrees before its tree.
-    #[test]
-    fn the_reference_counts_the_records_behind_a_subtree_as_the_walks_list_them() {
-        let grove_version = GroveVersion::latest();
-        let (_dir, db) = open::<RocksDbEngine>();
-        let names: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
-        let mut ops = Vec::new();
-        for name in names {
-            ops.push(insert(&[], name, Element::empty_tree()));
-            ops.push(insert(&[name], b"x", Element::new_item(vec![1])));
-            ops.push(insert(&[name], b"y", Element::new_item(vec![2])));
-        }
-        applied(&db, &ops);
-        let before = listed_after(&db, &BTreeSet::new()).handed_on();
-        let plain_delete = BatchOp::Delete {
-            path: Vec::new(),
-            key: b"b".to_vec(),
-        };
-        applied(&db, &[Op::Batch(vec![plain_delete])]);
-
-        let of = |name: &[u8]| Place {
-            path: vec![name.to_vec()],
-            secondary: None,
-            data: Keyspace::Nodes,
-        };
-        let transaction = db.start_transaction();
-        let in_c: &[&[u8]] = &[b"c"];
-        db.insert(
-            in_c,
-            b"z",
-            Element::new_item(vec![3]),
-            Some(INSERT_OPTIONS),
-            Some(&transaction),
-            grove_version,
-        )
-        .unwrap()
-        .expect("an insert");
-        let listing = stored(&db, &transaction, grove_version, &before).expect("a listing");
-        let nodes: Vec<&Record> = (listing.records.iter())
-            .filter(|record| record.keyspace == Keyspace::Nodes)
-            .collect();
-        let left = nodes.iter().filter(|record| record.left_behind).count();
-        assert_eq!(left, 2, "the two nodes of the removed tree");
-        let at = |record: &Record| {
-            prefix(&Place {
-                path: record.path.clone(),
-                secondary: None,
-                data: Keyspace::Nodes,
-            })
-        };
-        let mut with_some_behind = 0;
-        for name in names {
-            let place = of(name);
-            let behind = (nodes.iter())
-                .filter(|record| at(record) > prefix(&place))
-                .count();
-            let are = |count: usize| records_behind_are(&db, &transaction, &place, count);
-            let name = String::from_utf8_lossy(name);
-            assert_eq!(are(behind), Ok(true), "{name}: {behind}");
-            assert_eq!(are(behind + 1), Ok(false), "{name}: {behind}");
-            if behind > 0 {
-                assert_eq!(are(behind - 1), Ok(false), "{name}: {behind}");
-                with_some_behind += 1;
-            }
-        }
-        assert!(with_some_behind >= 3, "{with_some_behind}");
-        let empty = of(b"never");
-        assert!(records_behind_are(&db, &transaction, &empty, 0).is_err());
-
-        // The nodes of the removed tree are held, and the node that the
-        // transaction wrote; a key that never was is not.
-        let node = |name: &[u8], key: &[u8]| (vec![name.to_vec()], key.to_vec());
-        let keys = [node(b"b", b"x"), node(b"b", b"y"), node(b"c", b"z")];
-        let held = |keys: &[NodeKey]| {
-            let keys: Vec<&NodeKey> = keys.iter().collect();
-            nodes_held(&db, &transaction, &keys)
-        };
-        assert_eq!(held(&keys), Ok(3));
-        assert_eq!(held(&[node(b"b", b"q"), node(b"e", b"x")]), Ok(0));
-        assert_eq!(held(&[]), Ok(0));
-        drop(transaction);
-
-        // A drop of `d` that waits to be flushed.
-        let frees = |name: &[u8]| {
-            let transaction = db.start_transaction();
-            a_pending_drop_frees_behind(&db, &transaction, &of(name))
-        };
-        for name in names {
-            assert_eq!(frees(name), Ok(false));
-        }
-        let drop_flat = Write::DropFlat {
-            path: Vec::new(),
-            key: b"d".to_vec(),
-        };
-        applied(&db, &[Op::Write(drop_flat)]);
-        let mut freed_behind = 0;
-        for name in [b"a".as_slice(), b"b", b"c"] {
-            let behind = prefix(&of(b"d")) > prefix(&of(name));
-            assert_eq!(frees(name), Ok(behind));
-            freed_behind += usize::from(behind);
-        }
-        assert_eq!(frees(b"d"), Ok(false), "its own prefix is not behind it");
-        println!("the drop of d frees a prefix behind {freed_behind} of a, b and c");
-        db.flush_pending_prefix_drops(grove_version)
-            .expect("the drop is flushed");
-        for name in names {
-            assert_eq!(frees(name), Ok(false));
-        }
     }
 }
