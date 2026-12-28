@@ -1744,6 +1744,29 @@ impl Store {
     /// next and which waits for nothing; the same call then makes the
     /// checkpoint. A base and the next write-back answer the same there.
     pub fn checkpoint(&self, dir: &Path) -> Result<Store, Error> {
+        self.checkpoint_of(dir, true)
+    }
+
+    /// Makes a backup of the store in the directory `dir`: a checkpoint
+    /// that is made of copies wherever `dir` lies (`make`, MK8), and so
+    /// a store that shares no file with this one and stands on no pin.
+    /// It is at the last commit that was published when the call took
+    /// its state, as a checkpoint is, and it is an ordinary store: it
+    /// opens with no marker, and it is copied, moved and restored as
+    /// the directory of a closed store is.
+    ///
+    /// The call is [`Self::checkpoint`] in everything else: what it
+    /// answers and when, what an error leaves in `dir`, and the pin,
+    /// which holds the state while its pages are copied and is released
+    /// by the look that the call makes before it answers, or by the
+    /// store's next look. Commits and write-backs go on beside the copy;
+    /// what the pin holds meanwhile is not free until that release.
+    pub fn backup(&self, dir: &Path) -> Result<Store, Error> {
+        self.checkpoint_of(dir, false)
+    }
+
+    /// [`Self::checkpoint`], or with no `links` [`Self::backup`].
+    fn checkpoint_of(&self, dir: &Path, links: bool) -> Result<Store, Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
@@ -1846,6 +1869,7 @@ impl Store {
                 files: &files,
                 behind: self.core.stands_on.len(),
                 groups: &groups,
+                links,
             };
             let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
             making.finish_on(&on, &*self.core, marker)
