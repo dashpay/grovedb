@@ -17,8 +17,9 @@ The code is `lignin_store::v2`. It stands beside today's store, and
 nothing uses it but its tests, the test kit and the benchmarks. It knows
 no tree, no key and no hash: a page is an image that its maker sealed.
 It holds a state of the table across a crash (a pin), makes the store of
-a checkpoint, which shares its page files, and gives free places back to
-the file system as holes.
+a checkpoint, which shares its page files, finds out by itself that a
+checkpoint is gone (a marker), and gives free places back to the file
+system as holes.
 
 ## 1. Terms
 
@@ -43,6 +44,11 @@ the file system as holes.
 - **Checkpoint.** A store in another directory that **stands on** a pin
   of this one: it is the state of that pin, and the page files of this
   store are its **inherited** files, which it reads and never writes.
+- **Marker.** The file by which a store finds out that a checkpoint is
+  gone: one file with two names, `pins/<id>.mark` in the store that
+  holds the pin and `stands/01.mark` in the checkpoint. It says whether
+  the pin is held or released. A **look** is the store counting the
+  names of its markers. A marker is no file of the format.
 - **Session.** One open store, from its open to its end.
 - **Ended.** A session that takes no commit, no load and no write-back
   any more and says why. Reads go on. The store is opened again.
@@ -58,13 +64,13 @@ the file system as holes.
 | `Store::commit` | Appends the one whole group of the next commit, and adopts the pages of a load. Makes nothing durable. Where its group fills the file of the log and a file is ready, it turns the log, by one more append. |
 | `Store::sync_log` | Makes every commit durable that has happened. |
 | `Store::load`, `LoadSession`, `Loaded` | Numbers and places for pages that a commit adopts; `finish` makes their images durable. |
-| `Store::write_back`, `WriteSession::carry_out`, `Made::hand_over` | Numbers and places for a write-back; the write-back as one call, in the order of W7; its publication. |
+| `Store::write_back`, `WriteSession::carry_out`, `Made::hand_over` | Numbers and places for a write-back; the write-back as one call, in the order of W7; its publication, behind which the store looks at its markers where it has any. |
 | `Store::base` | Writes the table as its last record left it, with its free map, and replaces the manifest. |
 | `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
-| `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered; its release; the pins that stand. |
+| `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
-| `Store::give_back`, `GivenBack` | Makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
-| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint that stands on a pin of this store, and answers it open. An error does not say that there is none: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). |
+| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open. The call looks at the markers, makes a marker and a pin of that state, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::take_replayed` | The groups that the open of the session read, as bytes: the groups of the commits above the one that the pages cover, one behind the other, all that the open took and none that it did not. They are what the log of the session begins with. The first call answers them, with no byte where there is none, and every later call `None`. |
 | `Store::base_figures`, `BaseFigures` | What a rule for the next base weighs: the bytes of the records of the journal behind the base in force, those of pins and of their releases among them, and the pages that the base lies in. It makes no call of the file layer and waits for no sync. The two figures are read one after the other: beside a thread that appends a record or makes a base they are no pair of one moment. |
@@ -108,7 +114,7 @@ exists only once the record is durable.
 | MK3 | The manifest is the last thing a making makes durable. | `store`: `a_manifest_that_is_not_the_last_thing_made_durable_is_found_by_a_crash`; the campaign: `manifest-last` |
 | MK4 | A making clears only what a making left, and refuses everything else with nothing changed. | `store`: `a_making_makes_again_what_a_making_left_that_did_not_end`, `a_making_refuses_a_store_and_changes_nothing`, `a_store_whose_manifest_was_taken_away_is_not_made_again`, `a_making_refuses_a_directory_that_holds_what_no_making_wrote`, `a_crash_at_any_moment_of_the_clearing_leaves_what_a_making_makes_again`; `files`: `a_directory_holds_nothing_a_store_what_a_making_left_or_something_else`, `what_no_making_writes_is_named` |
 | MK5 | Once the manifest is durable it counts, and the open removes the marker. | `store`: `an_open_removes_the_marker_that_a_crash_left_beside_the_manifest` |
-| MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_no_store_there_or_the_whole_one` |
+| MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable but one: behind it the markers are given their names (MR2). | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
 | MK6 | A making locks the directory before it makes or clears anything else, and looks again under the lock. | `store`: `a_directory_that_is_filled_between_the_look_and_the_lock_is_refused`, `a_lock_file_that_goes_between_the_look_and_the_lock_is_not_made_again`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused`, `what_has_the_name_of_the_manifest_or_of_the_lock_file_and_is_no_file_is_refused`; `files`: `the_lock_of_a_store_is_held_once`, `a_lock_file_that_was_listed_and_went_is_not_made_again`, `what_has_the_name_of_the_lock_file_and_is_no_file_is_not_locked` |
 
 ### 3.3 The open and the reads (`store`, `pool`, `base`)
@@ -230,9 +236,78 @@ for. A life that fails is shrunk to the steps that still fail.
 
 | Rule | What it says | Tests |
 | --- | --- | --- |
-| CK1 | The store of a checkpoint stands on a pin of the store it is made of, and its manifest names the pin; it is made of a state that the records cover whole, by the session that made the pin. An error of the call does not say that there is no checkpoint: the call made again answers `Error::Exists` where there is one, and can fail as a making does. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_checkpoint_is_made_of_a_state_that_its_pin_holds_and_that_the_records_cover_whole`, `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked` |
+| CK1 | The store of a checkpoint stands on a pin of the store it is made of, and its manifest names the pin. The call makes the pin, of the newest state, which has to be one that the records cover whole, and the pin has a marker. An error of the call does not say that there is no checkpoint: the call made again answers `Error::Exists` where there is one, and can fail as a making does. Whether a store that is there opens is its markers' to say, and so is whether its pin stands. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_checkpoint_is_made_of_the_newest_state_once_the_records_cover_it_whole`, `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked`, `a_store_that_is_no_longer_at_its_path_makes_no_checkpoint` |
 | CK2 | A page file that a store inherited is read and nothing else: no place of it is given out, and none is made a hole. | The type: `files::Readable` has no call that writes, truncates or punches, and a store has nothing else of such a file. `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (no byte of an inherited file changes through commits, write-backs, holes and a base); `base`: `the_free_map_has_no_page_for_a_file_that_the_store_inherited`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out` |
-| CK3 | A file keeps its number in every store that inherits it, and a store's own page files have the numbers that are left; the 64th is refused by name. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (a checkpoint of a checkpoint), `the_sixty_fourth_page_file_is_refused_by_name` |
+| CK3 | A file keeps its number in every store that inherits it, and a store's own page files have the numbers that are left; the 64th is refused by name. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (a checkpoint of a checkpoint), `the_sixty_fourth_page_file_is_refused_by_name`, `a_checkpoint_that_has_written_no_page_is_made_a_checkpoint_of` |
+
+### 3.11 The markers of the pins that checkpoints stand on (`mark`, `write`, `store`, `make`)
+
+Whoever removes a checkpoint removes a directory and tells nobody. So a
+pin that a checkpoint stands on has a marker: one file with a name in
+each of the two directories. The store that holds the pin counts the
+names, and the checkpoint opens only with a marker that says that the
+pin is held.
+
+```text
+<store>/pins/<id>.mark          the marker of the store's pin <id>
+<checkpoint>/stands/01.mark     the same file, under its second name
+<checkpoint>/stands/02.mark     for a checkpoint of a checkpoint: the
+                                marker that the store it was made of
+                                stands on, and so on
+<store>/pins/<id>.stand/        while the checkpoint is being made: the
+                                directory that becomes its `stands`
+```
+
+A marker is text, and no file of the format: it has no header, and no
+manifest lists it. Its first byte is `H` while the pin is held and `R`
+once it is released. Behind it stand the pin's id, the ids of the pins
+that the store which holds the pin stands on itself (the nearest first),
+and the directory the checkpoint was made in, which is a hint for
+whoever reads the file and is never read back.
+
+| Rule | What it says | Tests |
+| --- | --- | --- |
+| MR1 | A marker says in its first byte whether its pin is held or released, and behind it which pin it is the marker of. All but the first byte is written once; the release writes one byte, so that its write cannot tear. | `mark`: `a_marker_reads_as_what_it_was_made_with`, `bytes_that_are_no_marker_read_as_none`, `the_names_of_markers_are_read_back_as_they_are_written`; `write`: `what_a_marker_reads_as_is_what_it_was_made_with` |
+| MR2 | The marker and its name in the store are durable before the record of its pin, and the checkpoint is given the names of its markers by one rename, which is the last thing that its making makes. The names are made in a directory of the store that makes the checkpoint, beside the markers of its pins: the second name of the pin's marker, and for a checkpoint of a checkpoint one name more of each marker that the store stands on itself. A crash before the rename leaves a directory that does not open and holds no name of a marker, of this store's or of a store's behind it. A making that fails before the rename removes the names it made; what is left of them the next open of that store removes, and its look releases the pin. A making that fails behind the rename, at a sync of the two directories, has given the checkpoint its names: the pin stands, and a crash keeps the rename or undoes it whole. | `write`: `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` (in every state the pin stands exactly where the checkpoint opens, and no marker is left that no pin has), `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_of_a_checkpoint_leaves_no_pin_to_what_does_not_open` (with the first checkpoint removed behind the crash, the store's pin is held exactly where the second opens), `a_checkpoint_of_a_checkpoint_whose_making_fails_has_no_name_of_a_marker_where_it_does_not_open`, `the_names_that_a_failed_making_could_not_remove_stay_in_its_store_until_the_next_open` |
+| MR3 | Whoever uses a marker holds a guard on it: the making alone until the checkpoint has its names, the store of a checkpoint a shared one for as long as it is open, also once its directory was removed under it, and a release alone. | `write`: `a_pin_is_released_at_the_next_look_once_its_checkpoint_is_gone` (a look leaves the pin of a checkpoint that is open with no directory), `the_store_of_a_checkpoint_opens_only_where_its_marker_holds_its_pin` (an open is not ready while a guard is held alone) |
+| MR4 | The store looks at the markers of its pins by itself: when it is opened, before it makes a checkpoint, behind each hand-over and before it gives space back. With two names or more a checkpoint has the marker, or names that a making made lie in the store: of a checkpoint that is being made, or of one whose making failed before the rename and could not remove them, which count until the store is opened again. With one, the look asks for its guard alone, and where that is given no checkpoint is there and none can come to be. Nothing has to happen in the store for a pin to be released but one of these. | `write`: `a_pin_is_released_at_the_next_look_once_its_checkpoint_is_gone` (each of the four), `a_hundred_checkpoints_made_and_removed_with_no_write_back_between_leave_what_the_kept_ones_need`, `a_copy_of_a_checkpoint_opens_and_a_copy_with_its_links_kept_holds_the_pin` |
+| MR5 | A release writes into the marker that the pin is released and makes that durable before the record of the release is appended; the name of the marker is removed last. A directory that a crash brings back behind a release has a marker that says released and does not open. A store reads what its markers say when it is opened, and releases a pin whose marker says released whatever names it has. | `write`: `a_crash_at_any_moment_of_a_release_leaves_the_pin_or_what_it_held_free`, `the_store_of_a_checkpoint_opens_only_where_its_marker_holds_its_pin` |
+| MR6 | The store of a checkpoint opens only where its markers hold its pins: the first is there, says held and names the pin of the manifest; for each pin that it names behind it the next is there, says held, names that pin and the same pins behind it; and the directory holds those markers and no other. Each failure is refused by name (`Error::NotHeld`), before anything of the directory is read further or changed. | `write`: `the_store_of_a_checkpoint_opens_only_where_its_marker_holds_its_pin` (not there, no marker, says released, the marker of another pin, one marker more), `a_checkpoint_of_a_checkpoint_holds_every_marker_that_its_first_one_names` (the second not there, says released, of another pin, with other pins behind it; the two changed for one another, with pins of one id and of two) |
+| MR7 | A pin without a marker is its caller's, and no look releases it. A pin with a marker is released by a look alone. A marker that no pin has is removed when the store is opened. A pin whose marker lost its name in the store is released by nothing, and the list of the pins shows it as one without a marker. | `write`: `a_pin_whose_marker_lost_its_name_in_the_store_is_shown_and_released_by_nothing`, `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (`release_pin` refuses a pin with a marker), `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
+
+What stands after a crash, or after a removal that was half made:
+
+| What was left | What stands |
+| --- | --- |
+| the marker made, no record of the pin | a marker that no pin has: the open removes it |
+| the pin stands, the marker has no second name | one name: the pin is released at the open, or at the next look of a session that went on |
+| names of the markers made in the store, not yet moved into the checkpoint | they are no checkpoint's: the open of the store removes them and releases the pin; the pins of the stores behind are held by that store as before, and by nothing more |
+| the manifest of the checkpoint durable, the names not moved in | a directory that never opens (`Error::NotHeld`) and holds no pin, of the store it was made of or of a store behind that; no making clears it, it is to be removed |
+| the names moved in | the checkpoint, whole; its pin stands |
+| a removal half made, the marker's name in the checkpoint gone | released once no open checkpoint holds the guard |
+| a removal half made, the marker's name still there, in the checkpoint's `stands` or among names that a making left in its `pins` | the pin stands; the directory opens or does not, and is one to remove again |
+| the word released durable, the record of the release not | the open reads the word and writes the record |
+| the directory comes back behind a release | its marker says released: it does not open, and neither does a copy that kept its links |
+
+A copy of a checkpoint's directory has files of its own and a marker of
+its own, with one name, that says held: it opens, and nobody else
+writes its files. It is whole only if the checkpoint stood while it was
+copied. A copy that kept the links is more names of the same files and
+of the same marker: it holds the pin as the checkpoint does.
+
+A checkpoint of a checkpoint reads the page files of both stores behind
+it, so it holds the markers of both pins: its first marker is that of
+the pin it was made on, and names the pins behind it. The manifest
+names the nearest pin and the markers the rest; the format has one
+field for the pin and is not changed. Each store numbers its own pins,
+so two pins of one chain may have one id: what tells two markers apart
+that were changed for one another is then the pins that each names
+behind it.
+
+A store whose directory was removed, renamed or replaced while it was
+open makes no checkpoint (`Error::Moved`): its files are linked by their
+names. So the store of a checkpoint whose directory is gone reads on and
+makes no checkpoint of itself.
 
 ## 4. What is durable, and the recovery
 
@@ -380,8 +455,11 @@ is there. Where it is not, it makes the checkpoint or fails as a making
 does, with the file layer's error or with `Error::Locked` while another
 holds the lock of the directory, and that answer says no more than the
 first. The pin it stands on is the other store's to keep, in that
-store's journal, and is not released behind an error before the
-directory is known to hold no store, or was removed.
+store's journal. Nobody has to know whether the directory holds a
+store: the pin stands for as long as its marker has a name there, and
+the store that holds it releases it at its next look once it has none
+(section 3.11). A store that is there without the marker's name does
+not open.
 
 ## 5. When the file layer fails
 
@@ -406,8 +484,13 @@ DF4, DF7, DF8 and DF8a.
 | The sync of a pin's record, or of the record of a release | `Error::Unsettled`: whether the pin stands is not known | has ended; the open settles it, and the pin's places are as the open finds them |
 | The append of the record of a release | `Error::Io`: the pin stands | goes on, as behind a pin's record |
 | A punch | `Error::Io`: the places that were not punched are free as they were, and so are those that were | goes on; where the file layer answers that it makes no holes, that is no failure: the call says so and the file layer is not asked again |
-| The making of a checkpoint, before its manifest is given its name | the file layer's error: the directory is no store, and a making clears it. A directory that the making refuses by name (`Error::Locked` while another holds its lock, `Error::NotAMaking`) is left as it was | goes on; the pin stands |
-| The rename of a checkpoint's manifest, the sync of its name, or the open of the store that was made | the error as it is. The directory may be a store all the same: the call made again answers `Error::Exists` where it is, and an open reads it. Any other error of that call, `Error::Locked` among them, says no more than the first | goes on; the pin stands, and is not released before the directory is known to hold no store, or was removed |
+| The marker of a checkpoint's pin: its making, its write, its sync, the sync of its name | the file layer's error: there is no pin, and the marker is removed where it was made | goes on |
+| The pin of a checkpoint | as a pin: `Error::Io` and no pin, with the marker removed; or `Error::Unsettled`, with the marker left for the open, which releases a pin that stands with a marker of one name | as behind a pin |
+| The making of a checkpoint, before its manifest is given its name | the file layer's error: the directory is no store, and a making clears it. A directory that the making refuses by name (`Error::Locked` while another holds its lock, `Error::NotAMaking`) is left as it was | goes on; the call looks at the markers before it answers, and the pin, whose marker has one name, is released |
+| The rename of a checkpoint's manifest or the sync of its name | the error as it is. The directory may be a store all the same: the call made again answers `Error::Exists` where it is. Such a store has no marker and never opens (`Error::NotHeld`): it is to be removed | goes on; the pin is released as above |
+| The names of a checkpoint's markers, their rename into the checkpoint, their sync, or the open of the store that was made | the error as it is. Where the checkpoint has the names of its markers the directory is a store that an open reads; where it has none, one that never opens | goes on; the pin stands where the checkpoint has its names, and is released by the look of the call where it has none. Where the names could not be removed from the store that made them, the pin stands until that store is opened again |
+| A look that finds a checkpoint gone: the word in the marker, its sync, the append of the record | `Error::Io` from `give_back` and from `checkpoint`, which made nothing; a hand-over and an open answer as if there had been no look. The pin stands, and the next look does it again | goes on |
+| The sync of the record of a look's release | `Error::Unsettled`, also from an open, which then has no store to give; a hand-over answers its view, and the call after it says that the session has ended | has ended; the open settles it |
 | An open | the file layer's error, or `Error::Damaged` and its kin by name | there is none; the next open recovers the same store |
 
 A full device is no case of its own: it is the refusal of the operation
@@ -550,9 +633,10 @@ The one rule that is not planted there is RC1's position in the journal
 (section 3.6).
 
 What the campaign does not make is the store of a checkpoint. The
-making of one is crashed at every change by `lignin-store`'s own test
-(MK7), and a checkpoint that is opened is a store whose first page files
-are read only: what it then does is what the campaign's stores do.
+making of one and the release of its pin are crashed at every change by
+`lignin-store`'s own tests (MK7, MR2, MR5), and a checkpoint that is
+opened is a store whose first page files are read only: what it then
+does is what the campaign's stores do.
 
 ## 8. Locks, threads and syncs
 
@@ -594,7 +678,7 @@ counts them:
 
 | Call | Syncs |
 | --- | --- |
-| a commit, also one that turns the log, a hand-over, a read, `verify` | none; a commit whose append was taken back has the log made durable before it answers (section 5) |
+| a commit, also one that turns the log, a hand-over, a read, `verify` | none; a commit whose append was taken back has the log made durable before it answers (section 5); a hand-over whose look finds the checkpoint of a pin gone makes the two of that release |
 | the end of a load | one for each page file it wrote to |
 | `sync_log` | one, and none where every commit is durable |
 | a write-back | one for each page file it wrote to and one for the journal; one more where the log is not durable up to the commit it covers |
@@ -604,7 +688,9 @@ counts them:
 | a base | five with one page file: its pages, the file the journal goes on in and its name, the new manifest and its name |
 | a pin | two with one page file: the pages of its table, and its record; before them one for each file of the log that is not durable |
 | the release of a pin | one: its record |
-| holes | none |
+| the marker of a checkpoint's pin | two: the marker and its name; one more for the first of a session, for the name of the directory of the markers |
+| a look | none, and one call of the file layer for each pin that has a marker; where the checkpoint of a pin is gone, two: the word in the marker, and the record of the release |
+| holes | none; the look before them as above |
 
 What the turn costs the commit that makes it, counted on the commit
 alone (`lignin-store/examples/v2_commit_turn.rs`: instructions in user
@@ -620,8 +706,9 @@ The turn is one more append, of the start record, and no sync. The
 header of the file, 20 bytes, is written by the cut that made it.
 
 A store at rest uses no processor time and makes no call of the file
-layer: it has no thread, and holes are made only by the call that is
-told to make them.
+layer: it has no thread, holes are made only by the call that is told
+to make them, and the markers are looked at only inside the calls that
+section 3.11 names.
 
 ## 9. The lock file
 
@@ -636,6 +723,13 @@ directory listed no lock file and someone else filled it between the
 look and the lock, the empty lock file that the making made stays. A lock
 file that is removed while something may lock it by its name excludes
 nobody, so the file layer forbids removing it.
+
+A marker is a lock file too, with other rules (MR3): it has two names,
+it is held alone or shared, and it is removed, by the store that made
+it, once its pin is released. Its guard is on the file and not on a
+name, so whoever asks by either name is kept out by a guard that was
+taken by the other, and an open checkpoint keeps its guard when its
+directory is removed.
 
 ## 10. Choices made here that the design left open
 
@@ -703,16 +797,58 @@ nobody, so the file layer forbids removing it.
   counter and the root of the flat tree are the checkpoint's to keep, in
   its own manifest. So the pages of a pin are read through a type of
   their own (`PinnedPages`), which shows numbers, places and images and
-  no head, and a checkpoint is made by the session that made the pin.
+  no head, and a checkpoint is made by the call that makes its pin.
 - **A checkpoint is made of a state that the records cover whole,** and
   is at the commit that the state covers. The groups of the commits
   above the covered one are the log's; a state with a page that only
   such a group brings is refused by name, and a write-back that covers
   the commit makes it one. Carrying groups into a checkpoint is left to
   whoever joins a state of the pages with the layer above it.
+- **A marker is a file outside the format, and the manifest keeps its
+  one field for the pin.** The format is frozen (`v2-format.md`, section
+  7), and a list of pins in the manifest or a kind in the record of a
+  pin would be a later version of it. So the manifest of a checkpoint
+  names the nearest pin, the markers name the rest, and whether a pin is
+  a checkpoint's is said by its marker's name in `pins/`, which is
+  durable before the pin's record. It is weaker than a kind in the
+  record in one case: a marker whose name in the store someone removed
+  by hand. Such a pin is released by nothing but `release_pin`, and
+  `epoch_pins` shows it as a pin with no marker.
+- **The word of a marker is one byte.** A release has to say durably
+  that the pin is released before it frees anything, since a crash can
+  bring a removed directory back; a word of one byte is written whole
+  or not at all on any device.
+- **A look in a session counts names and reads nothing.** It is one
+  call of the file layer for each pin with a marker, behind every
+  hand-over. What a marker says is read when the store is opened, which
+  is when a crash can have left a marker that says released under two
+  names.
+- **The names of a checkpoint's markers are moved into it by one
+  rename.** A checkpoint of a checkpoint needs a name of every marker
+  behind it, and a name is made by one call. Made in the checkpoint one
+  after the other, a making that stopped between two of them would
+  leave a directory that never opens and has a name of a marker of a
+  store further behind, which that store counts and nobody removes. So
+  the names are made in the store that makes the checkpoint, which
+  holds those pins itself for as long as it is there, and its directory
+  of names is given its name in the checkpoint by a rename: the
+  checkpoint has all of its names or none. While the names lie in the
+  store, the marker of the new pin has two names and no checkpoint: a
+  look of the session leaves that pin, and the open of the store
+  removes the names before it looks.
+- **The pin of a checkpoint is made before the directory is looked
+  at.** A directory that is refused (a store is there, another holds
+  its lock) costs a marker, a pin and its release. The order is the one
+  that needs no second way to fail: a call that fails at any step
+  leaves a pin whose marker has one name, and the look that the call
+  makes before it answers releases it.
 - **Every page file of the store is linked into a checkpoint,** also one
   that the state names no place in: a file keeps its number, and the
-  checkpoint's own files begin behind all of them.
+  checkpoint's own files begin behind all of them. The files are those
+  that the store has behind the pin of the call: a store that has
+  written no page of its own, the store of a checkpoint among them,
+  writes the table of the pin into a file that the pin is the first to
+  name.
 - **A hole is no durable knowledge** (H2). The free map of a base says
   which places are free and not which of them are holes, so the first
   calls behind an open punch what was punched before. The store makes

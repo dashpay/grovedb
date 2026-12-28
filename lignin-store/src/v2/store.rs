@@ -26,6 +26,7 @@
 //!   table, and the lock of the store is held for as long as a view is.
 
 use std::{
+    collections::BTreeMap,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -58,6 +59,7 @@ use super::{
     ledger::Ledger,
     log::{Log, LogFile},
     make::Making,
+    mark,
     pool::{Frame, Pin, Pool, PoolStats, Top},
     recover::{recover, PageFiles},
     rules::Rules,
@@ -202,7 +204,17 @@ pub(super) struct Core {
     pub(super) no_holes: AtomicBool,
     /// One maker of a page file at a time.
     making: Mutex<()>,
-    _lock: Box<dyn VfsLock>,
+    /// The lock of the store's directory.
+    pub(super) lock: Box<dyn VfsLock>,
+    /// The pins that the store stands on, the nearest first: none for a
+    /// store that is no checkpoint's.
+    pub(super) stands_on: Vec<u64>,
+    /// The guards of the markers of those pins, which are held for as
+    /// long as the store is open ([`mark`], MR3).
+    _stands: Vec<Box<dyn VfsLock>>,
+    /// Whether the directory of the store's own markers has a name that
+    /// this session made durable.
+    pub(super) pins_named: AtomicBool,
 }
 
 impl Core {
@@ -479,6 +491,9 @@ pub(super) struct State {
     pub(super) ended: Option<&'static str>,
     /// A replacement of the manifest that did not end (W13).
     pub(super) doubt: Option<Doubt>,
+    /// The pins that have a marker, each with the directory its
+    /// checkpoint was made in ([`mark`], MR7).
+    pub(super) marked: BTreeMap<u64, PathBuf>,
 }
 
 /// What a replacement of the manifest is for: what is done once the new
@@ -555,6 +570,14 @@ impl Store {
     /// refused by the name of that. A store that lists no lock file is
     /// refused too, and none is made. Nothing is changed in a directory
     /// that is refused (O1).
+    ///
+    /// The store of a checkpoint opens only where its markers hold the
+    /// pins it stands on ([`mark`], MR6), and is refused by name where
+    /// one does not ([`Error::NotHeld`]). A store looks at the markers of
+    /// its own pins when it is opened (MR4): a marker that no pin has is
+    /// removed, and a pin whose checkpoint is gone is released. What goes
+    /// wrong with such a release is left to the next look, unless the
+    /// session has ended over it.
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, options: Options) -> Result<Self, Error> {
         let (found, listed) = survey(&*vfs, dir)?;
         match found {
@@ -587,6 +610,9 @@ impl Store {
         lock: Box<dyn VfsLock>,
     ) -> Result<Self, Error> {
         let manifest = read_manifest(&*vfs, dir)?.ok_or(Error::NoStore)?;
+        // The store of a checkpoint, before anything of it is read or
+        // changed: its markers have to hold its pins.
+        let stands = mark::stand(&*vfs, dir, manifest.stands_on)?;
         // The manifest's name is made durable before anything rests on it:
         // a crash could still take back a name that was only given.
         (vfs.sync_dir(dir)).map_err(io("syncing the name of the manifest"))?;
@@ -639,7 +665,10 @@ impl Store {
             holes: AtomicU64::new(0),
             no_holes: AtomicBool::new(false),
             making: Mutex::new(()),
-            _lock: lock,
+            lock,
+            stands_on: stands.pins,
+            _stands: stands.guards,
+            pins_named: AtomicBool::new(false),
         });
         let vfs = &*core.vfs;
         let pages = PageFiles {
@@ -761,7 +790,7 @@ impl Store {
             what: "a commit of the log adopts a page at a place that is not free",
         })?;
         let view = View::new(Arc::clone(&core), ledger.latest(), Top::default());
-        Ok(Self {
+        let store = Self {
             core,
             state: Mutex::new(State {
                 manifest: next,
@@ -771,6 +800,7 @@ impl Store {
                 ledger,
                 ended: None,
                 doubt: None,
+                marked: BTreeMap::new(),
             }),
             log: Mutex::new(log),
             journal: Mutex::new(journal),
@@ -778,7 +808,17 @@ impl Store {
             sync_turn: Mutex::new(()),
             replayed: Mutex::new(Some(recovered.log.groups)),
             journal_behind,
-        })
+        };
+        // The markers of its own pins, and the first look at them.
+        let said_released = store.survey_marks()?;
+        let looked = match store.turn.try_lock() {
+            Ok(_turn) => store.look(&said_released).map(|_| ()),
+            Err(_) => Ok(()),
+        };
+        match (looked, store.ended()) {
+            (Err(error), Some(_)) => Err(error),
+            _ => Ok(store),
+        }
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State> {

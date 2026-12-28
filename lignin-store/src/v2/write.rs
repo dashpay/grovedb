@@ -180,12 +180,15 @@
 //!   is changed.
 //! - **CK1. The store of a checkpoint stands on a pin of the store it is
 //!   made of, and its manifest names the pin** ([`Store::checkpoint`];
-//!   `make`, MK7). It is made of a state that the records cover whole,
-//!   by the session that made the pin. An error of the call does not
-//!   say that there is no checkpoint: from the rename of its manifest on
-//!   the directory may be a store, and the call made again answers
-//!   [`Error::Exists`] where it is one. Any other error of that call says
-//!   no more than the first.
+//!   `make`, MK7). The call makes the pin, of the newest state, which
+//!   has to be one that the records cover whole; and the pin has a
+//!   marker, by which the store finds out that the checkpoint is gone
+//!   and releases the pin by itself (`mark`, MR1 to MR7). An error of
+//!   the call does not say that there is no checkpoint: from the rename
+//!   of its manifest on the directory may be a store, and the call made
+//!   again answers [`Error::Exists`] where it is one. Any other error of
+//!   that call says no more than the first. Whether such a store opens
+//!   is its markers' to say, and so is whether its pin stands.
 //! - **CK2. A page file that a store inherited is read and nothing
 //!   else.** Its type has no call that writes, truncates or punches; no
 //!   place of it is given out, and none is made a hole.
@@ -197,7 +200,7 @@
 use std::{
     cell::Cell,
     collections::BTreeSet,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
@@ -218,12 +221,13 @@ use lignin_io::SyncItem;
 use super::{
     base::{extents_of, Lies},
     error::{Error, Refusal},
-    files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOG_DIR, PAGES_DIR},
+    files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOCK, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{Entry, NotRecorded, PinRecorded, Recorded},
     ledger::SessionId,
     log::{group_facts, LogFile, NotAppended},
     make::{Making, StandsOn},
+    mark::{self, Mark},
     pool::{Frame, Pin},
     rules::Rule,
     seam::{Load, Pages, Places, WriteBack},
@@ -1198,6 +1202,13 @@ pub struct EpochPin {
     pub epoch: Epoch,
     /// The places of the directory pages of that state's table.
     pub directory: Vec<Place>,
+    /// For a pin that has a marker, the directory that its checkpoint
+    /// was made in: the store releases such a pin by itself once the
+    /// checkpoint is gone. `None` for a pin with no marker, which nothing
+    /// but [`Store::release_pin`] releases: it is its caller's, or it is
+    /// a checkpoint's whose marker lost its name in this store
+    /// (`mark`, MR7).
+    pub marker: Option<PathBuf>,
 }
 
 /// What a call of [`Store::give_back`] did.
@@ -1220,7 +1231,11 @@ impl Store {
     /// Gives free places back to the file system: up to `most` places of
     /// the store's own files that are free, were given out once and are
     /// no holes yet are punched out of their files. The lowest are taken
-    /// first. A place that was given out may have been written, and the
+    /// first. Before anything is punched, the store looks at the markers
+    /// of its pins and releases those whose checkpoint is gone (`mark`,
+    /// MR4), so that what they held can be given back too; what goes
+    /// wrong there is answered, and nothing was punched. A place that
+    /// was given out may have been written, and the
     /// store does not know whether it was: such a place is punched
     /// whether or not its file reaches it. What is counted as punched is
     /// what a call of the file layer was made for. A place of a file that
@@ -1253,6 +1268,7 @@ impl Store {
             });
         };
         self.settle(true)?;
+        self.look(&[])?;
         if self.core.no_holes.load(Ordering::Relaxed) {
             return Ok(GivenBack {
                 left: self.state().ledger.unpunched()?,
@@ -1399,6 +1415,9 @@ impl Store {
     /// keeps it or loses it. The session has ended with the places as
     /// they are, and the next open says whether the pin stands
     /// ([`Self::epoch_pins`]).
+    ///
+    /// The pin has no marker: it is its caller's, and nothing but
+    /// [`Self::release_pin`] releases it.
     pub fn pin_epoch(&self, view: &View) -> Result<EpochPin, Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
@@ -1409,6 +1428,13 @@ impl Store {
             });
         };
         self.settle(true)?;
+        self.pin_with_turn(view, None)
+    }
+
+    /// Makes a pin as [`Self::pin_epoch`] does, for a caller that has the
+    /// turn and has settled what was in doubt. `marked` is the id that
+    /// the marker of the pin was made under, for the pin of a checkpoint.
+    fn pin_with_turn(&self, view: &View, marked: Option<u64>) -> Result<EpochPin, Error> {
         // The log, before anything of the pin is written (P8). Without
         // the rule the defect: the pin's record can be durable and the
         // group of the commit that its state was published at lost.
@@ -1450,9 +1476,10 @@ impl Store {
         }
         // The record. Once it is durable the pin stands.
         let pin = EpochPin {
-            id: self.journal().next_pin(),
+            id: marked.unwrap_or_else(|| self.journal().next_pin()),
             epoch: table.epoch(),
             directory: plan.lies.directory.clone(),
+            marker: None,
         };
         let entry = Entry::PinMade(PinRecorded {
             id: pin.id,
@@ -1478,6 +1505,10 @@ impl Store {
     /// answer is [`Error::Unsettled`]: the record is in the journal, and
     /// a crash keeps it or loses it. The session has ended with what the
     /// pin held as it was, and the next open says whether the pin stands.
+    ///
+    /// A pin that has a marker is a checkpoint's and is refused
+    /// ([`Error::CheckpointsPin`]): the store releases it by itself once
+    /// the checkpoint is gone (`mark`, MR7).
     pub fn release_pin(&self, id: u64) -> Result<(), Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
@@ -1488,6 +1519,15 @@ impl Store {
             });
         };
         self.settle(true)?;
+        if self.state().marked.contains_key(&id) {
+            return Err(Error::CheckpointsPin { id });
+        }
+        self.release_with_turn(id)
+    }
+
+    /// Releases the pin `id` as [`Self::release_pin`] does, for a caller
+    /// that has the turn and has settled what was in doubt.
+    pub(super) fn release_with_turn(&self, id: u64) -> Result<(), Error> {
         let freed = self.state().ledger.release_plan(id)?;
         let entry = Entry::PinReleased {
             id,
@@ -1501,8 +1541,17 @@ impl Store {
     }
 
     /// Makes the store of a checkpoint in `dir`, which holds nothing or
-    /// is not there: a store of the state that `view` reads, which stands
-    /// on `pin`, the pin of that state. It is answered open.
+    /// is not there: a store of the newest state, which stands on a pin
+    /// of that state that the call makes. It is answered open.
+    ///
+    /// The pin has a marker (`mark`): a file in this store's directory,
+    /// which has a second name in `dir` from the last step of the making
+    /// on. From then on this store counts the names. Whoever removes
+    /// the checkpoint removes its directory and tells nobody: at its
+    /// next look this store finds one name left, and releases the pin.
+    /// Before it makes anything, the call looks at the markers of the
+    /// pins that stand, so that checkpoints which are made and removed
+    /// leave no pin behind them, whatever else the store does meanwhile.
     ///
     /// Every page file of this store is linked into it under its number
     /// (`Vfs::hard_link`) and is inherited there: the checkpoint reads
@@ -1513,59 +1562,107 @@ impl Store {
     /// files. It is made as a store is (MK7): until its manifest is
     /// durable the directory is no store.
     ///
-    /// The state has to be one that the records cover whole: the view
-    /// that a hand-over answered or that an open found, with no page
-    /// that a commit above the covered one adopted. The checkpoint is at
-    /// the commit that the state covers; the groups of the commits above
-    /// it are the log's, and are no part of it. The pin has to be the
-    /// one that this session made of that state: of what a state stands
-    /// for, a pin keeps the epoch alone across an open.
+    /// The state has to be one that the records cover whole: with no
+    /// page that a commit above the covered one adopted. The checkpoint
+    /// is at the commit that the state covers; the groups of the commits
+    /// above it are the log's, and are no part of it.
     ///
     /// The pin is this store's to keep: while the checkpoint is there,
     /// this store neither writes nor punches a place that the state
-    /// names. Whoever releases the pin says that the checkpoint is gone.
+    /// names. [`Self::release_pin`] refuses it.
+    ///
+    /// The store has to be at its path still, since its files are linked
+    /// by their names: one whose directory was removed, renamed or
+    /// replaced while it was open is refused ([`Error::Moved`]), and so
+    /// the store of a checkpoint whose directory is gone makes no
+    /// checkpoint of itself.
     ///
     /// An error does not say that there is no checkpoint. What goes
     /// wrong before the manifest of the checkpoint is given its name
     /// leaves a directory that is no store, which a making clears. From
     /// there on `dir` may be a store whatever is answered: the rename of
-    /// the manifest or the sync of its name was refused, or the open of
-    /// the store that was made failed. So the pin is not released behind
-    /// an error before `dir` is known to hold no store, or was removed.
-    /// The call made again asks: where the store is there it answers
-    /// [`Error::Exists`], and an open then reads it. Where it is not, it
-    /// makes the checkpoint, and can fail as any making can: with the
-    /// file layer's error, or with a refusal of the directory, which is
-    /// [`Error::Locked`] while another holds its lock and
-    /// [`Error::NotAMaking`] where it holds what no making wrote. Such
-    /// an answer says no more of the directory than the first, and the
-    /// pin stays.
-    pub fn checkpoint(&self, view: &View, pin: &EpochPin, dir: &Path) -> Result<Store, Error> {
+    /// the manifest or the sync of its name was refused, the markers
+    /// were not given their names, or the open of the store that was
+    /// made failed. The call made again asks: where the store is there
+    /// it answers [`Error::Exists`], and an open then reads it, or
+    /// refuses it by name where its markers do not hold its pin
+    /// ([`Error::NotHeld`]): such a directory is to be removed. Where no
+    /// store is there, the call makes the checkpoint, with a pin of its
+    /// own, and can fail as any making can: with the file layer's error,
+    /// or with a refusal of the directory, which is [`Error::Locked`]
+    /// while another holds its lock and [`Error::NotAMaking`] where it
+    /// holds what no making wrote.
+    ///
+    /// Whatever is answered, the pin of a call is released by the next
+    /// look once its marker has one name: so behind an error that left
+    /// `dir` without the names of its markers, and behind the removal of
+    /// what the call left in `dir`.
+    pub fn checkpoint(&self, dir: &Path) -> Result<Store, Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
-        let (table, lies, owners) = {
-            let state = self.state();
-            let standing = state.ledger.standing();
-            let Some((_, table, lies)) = standing.into_iter().find(|(id, ..)| *id == pin.id) else {
-                return Err(Error::NoPin { id: pin.id });
-            };
-            if !Arc::ptr_eq(&table, view.table()) {
+        let at_its_path = (self.core.lock.is_at(&self.core.dir.join(LOCK)))
+            .map_err(io("looking at the lock file of a store"))?;
+        if !at_its_path {
+            return Err(Error::Moved);
+        }
+        let (pin, marker, table, lies, owners) = {
+            let Ok(_turn) = self.turn.try_lock() else {
                 return Err(Error::NotReady {
-                    why: "the pin is not one that this session made of the state the view reads",
+                    why: "the manifest is being replaced, or a write-back is under way",
                 });
-            }
-            if !state.ledger.covered_whole(&table) {
+            };
+            self.settle(true)?;
+            self.look(&[])?;
+            let view = self.view();
+            let table = Arc::clone(view.table());
+            if !self.state().ledger.covered_whole(&table) {
                 return Err(Error::NotReady {
                     why: "a commit above the covered one adopted a page of the state: a \
                           write-back has to cover it first",
                 });
             }
+            // The marker, durable with its name, before anything of the
+            // pin (MR2). The making holds it alone from here until the
+            // checkpoint has its names (MR3).
+            let mark = Mark {
+                held: true,
+                pin: self.journal().next_pin(),
+                through: self.core.stands_on.clone(),
+                target: dir.to_path_buf(),
+            };
+            let named = self.core.pins_named.load(Ordering::Relaxed);
+            let marker = mark::make(&*self.core.vfs, &self.core.dir, &mark, named)?;
+            self.core.pins_named.store(true, Ordering::Relaxed);
+            let pin = match self.pin_with_turn(&view, Some(mark.pin)) {
+                Ok(pin) => pin,
+                Err(error) => {
+                    // No record of the pin was appended: no pin has the
+                    // marker, now or after a crash. Where the record's
+                    // sync was refused the marker stays: the next open
+                    // says whether the pin stands, and releases one
+                    // whose marker has one name.
+                    if !matches!(error, Error::Unsettled { .. }) {
+                        let path = mark::pin_mark(&self.core.dir, mark.pin);
+                        let _ = self.core.vfs.remove_file(&path);
+                    }
+                    return Err(error);
+                }
+            };
+            let mut state = self.state();
+            state.marked.insert(pin.id, mark.target.clone());
+            let standing = state.ledger.standing();
+            let Some((_, _, lies)) = standing.into_iter().find(|(id, ..)| *id == pin.id) else {
+                return Err(Error::NoPin { id: pin.id });
+            };
+            // The page files, behind the pin: the pages of its table may
+            // lie in a file that the pin was the first to name.
             let owners: Vec<(u8, bool)> = (state.manifest.files.iter())
                 .filter(|file| file.kind() == FileKind::Pages)
                 .map(|file| (file.number() as u8, file.state() != FileState::Inherited))
                 .collect();
-            (table, lies, owners)
+            drop(state);
+            (pin, marker, table, lies, owners)
         };
         // Of each file, what the state and the pages of its table need:
         // that much is durable.
@@ -1577,14 +1674,22 @@ impl Store {
         let files: Vec<(u8, u64)> = (extents.iter())
             .map(|(file, extent)| (*file, (u64::from(*extent) + 1) * PAGE_SIZE as u64))
             .collect();
-        let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
-        making.finish_on(&StandsOn {
+        let on = StandsOn {
             from: &self.core.dir,
             pin: pin.id,
             table: &table,
             directory: &own.directory,
             files: &files,
-        })
+            behind: self.core.stands_on.len(),
+        };
+        let made = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())
+            .and_then(|making| making.finish_on(&on, marker));
+        if made.is_err() {
+            // The guard of the marker is let go of. Where the checkpoint
+            // has no name of it, the pin holds nothing that anyone reads.
+            self.look_in_passing();
+        }
+        made
     }
 
     /// The pages of the state that the pin `id` holds.
@@ -1596,13 +1701,16 @@ impl Store {
         })
     }
 
-    /// The pins that stand, by their ids.
+    /// The pins that stand, by their ids, each with its marker or with
+    /// none.
     pub fn epoch_pins(&self) -> Vec<EpochPin> {
-        (self.state().ledger.standing().into_iter())
+        let state = self.state();
+        (state.ledger.standing().into_iter())
             .map(|(id, table, lies)| EpochPin {
                 id,
                 epoch: table.epoch(),
                 directory: lies.directory,
+                marker: state.marked.get(&id).cloned(),
             })
             .collect()
     }
@@ -1800,6 +1908,11 @@ pub struct Made<'s> {
 impl Made<'_> {
     /// Publishes the write-back (W9), and answers the view of its epoch,
     /// which keeps the pages of the top that the write-back named.
+    ///
+    /// Behind it the store looks at the markers of its pins, where it
+    /// has any and the turn is free (`mark`, MR4): a pin whose checkpoint
+    /// is gone is released. What goes wrong there is not this call's to
+    /// answer, and is left to the next look.
     pub fn hand_over(self) -> Result<View, Error> {
         let store = self.store;
         for frame in self.frames {
@@ -1810,7 +1923,9 @@ impl Made<'_> {
             let table = state.ledger.hand_over()?;
             state.view = store.view_of(table);
         }
-        store.keep_top(&self.top)
+        let view = store.keep_top(&self.top)?;
+        store.look_in_passing();
+        Ok(view)
     }
 }
 

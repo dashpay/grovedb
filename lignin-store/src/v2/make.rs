@@ -48,6 +48,11 @@
 //!   first file of the log and of the journal and their names are
 //!   durable before the manifest is given its name (MK3), so what a crash
 //!   leaves of the making is no store (MK2) and a making clears it (MK4).
+//!   Behind the manifest one step is left, and it is the last: the
+//!   markers of the pins it stands on are given their names in it
+//!   ([`mark`], MR2). A directory with the manifest and
+//!   without them is a store that never opens, which no making clears:
+//!   it is to be removed.
 
 use std::{
     io::ErrorKind,
@@ -76,6 +81,7 @@ use super::{
         NO_MANIFEST_FILE, PAGES_DIR,
     },
     image::held,
+    mark,
     rules::{Rule, Rules},
     seam::{Load, Places},
     space::{PlaceState, Space},
@@ -111,6 +117,9 @@ pub(crate) struct StandsOn<'a> {
     /// The page files of that store, each with the length that the state
     /// needs of it.
     pub(crate) files: &'a [(u8, u64)],
+    /// How many pins that store stands on itself: the markers behind the
+    /// pin's own.
+    pub(crate) behind: usize,
 }
 
 /// How many images a making writes with one call at most.
@@ -362,7 +371,14 @@ impl Making {
     /// Ends the making as that of the store of a checkpoint (MK7): the
     /// store that stands on the pin of `on` is made when this returns
     /// `Ok`, and not before. Nothing was written into the making.
-    pub(crate) fn finish_on(self, on: &StandsOn<'_>) -> Result<Store, Error> {
+    /// `marker` is the guard that the making holds alone on the marker of
+    /// the pin: it is let go of once the marker has its name here, so
+    /// that the store can be opened.
+    pub(crate) fn finish_on(
+        self,
+        on: &StandsOn<'_>,
+        marker: Box<dyn VfsLock>,
+    ) -> Result<Store, Error> {
         let pages_dir = self.dir.join(PAGES_DIR);
         let from = on.from.join(PAGES_DIR);
         for &(file, _) in on.files {
@@ -443,6 +459,10 @@ impl Making {
             Ok(()) => {}
             Err(Install::NotMade(error) | Install::InDoubt(error)) => return Err(error),
         }
+        // The markers get their names here, last and by one rename:
+        // until then the directory holds no pin (MR2).
+        mark::name_in(&*self.vfs, on.from, on.pin, on.behind, &self.dir)?;
+        drop(marker);
         let Self {
             vfs,
             dir,

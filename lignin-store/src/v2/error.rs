@@ -134,6 +134,29 @@ pub enum Error {
         /// What it is.
         what: &'static str,
     },
+    /// The store is the store of a checkpoint, and a marker of a pin it
+    /// stands on does not hold that pin for it: the marker `marker` of
+    /// its directory `stands`, counted from 1, for the reason `why`
+    /// ([`mark`](super::mark), MR6). Nothing was changed. The store reads
+    /// page files of the store it was made of, which is free to write
+    /// them once the pin is released: the directory is to be removed.
+    NotHeld {
+        /// Which of its markers.
+        marker: usize,
+        /// What is wrong with it.
+        why: &'static str,
+    },
+    /// The pin is a checkpoint's: it has a marker, and the store releases
+    /// it by itself once the checkpoint is gone. Nothing was changed.
+    CheckpointsPin {
+        /// The pin's id.
+        id: u64,
+    },
+    /// The store is no longer at its path: its directory was removed,
+    /// renamed or replaced while it was open. A checkpoint links the
+    /// files of the store by their names, so none was made, and nothing
+    /// was changed.
+    Moved,
     /// The store's own account of its places does not hold: a place is in
     /// another state than the step that changes it requires. The step was
     /// not made. This is a defect of the store and no answer to its caller.
@@ -205,6 +228,19 @@ impl fmt::Display for Error {
                 "the store holds {what} of a kind that this version does not give: a later \
                  version wrote it, and nothing was cut"
             ),
+            Self::NotHeld { marker, why } => write!(
+                f,
+                "the store of a checkpoint does not open: marker {marker} of the pins it stands \
+                 on does not hold its pin: {why}"
+            ),
+            Self::CheckpointsPin { id } => write!(
+                f,
+                "pin {id} is a checkpoint's: the store releases it once the checkpoint is gone"
+            ),
+            Self::Moved => write!(
+                f,
+                "the store is no longer at its path, so no checkpoint is made of it"
+            ),
             Self::Misplaced(misplaced) => {
                 write!(f, "the account of the places does not hold: {misplaced}")
             }
@@ -237,6 +273,9 @@ impl std::error::Error for Error {
             | Self::NoFileReady
             | Self::Ended { .. }
             | Self::LaterVersion { .. }
+            | Self::NotHeld { .. }
+            | Self::CheckpointsPin { .. }
+            | Self::Moved
             | Self::Damaged { .. } => None,
         }
     }
