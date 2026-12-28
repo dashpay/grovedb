@@ -1485,7 +1485,7 @@ impl Session {
             };
             if hosts {
                 return Err(format!(
-                    "the Merk under {prefix:?} holds a node that its root does not reach and that hosts a Merk: the pages keep no such node as a flat record"
+                    "the Merk under {prefix:?} holds a record that no node links, and that record or one under it hosts a Merk: the pages keep no such record as a flat row"
                 ));
             }
             let value = match (&record.value, pages, at) {
@@ -1499,7 +1499,7 @@ impl Session {
                 }
                 (Value::Cell, ..) => {
                     return Err(format!(
-                        "the Merk under {prefix:?} holds a node that its root does not reach, whose value is its page's and which has no place in the pages"
+                        "the Merk under {prefix:?} holds a record that no node links, and the value of that record or of one under it is its page's while it has no place in the pages"
                     ));
                 }
             };

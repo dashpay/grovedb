@@ -747,7 +747,7 @@ fn keeps_flat(tree_type: &[u8]) -> bool {
 /// hand-over before wrote as a record of the Merk, whose record is
 /// removed, and one that the same group made.
 #[test]
-fn a_node_that_no_root_reaches_is_handed_over_as_a_flat_row() {
+fn a_record_that_no_node_links_is_handed_over_as_a_flat_row() {
     for between in [true, false] {
         let scenario = || {
             let store = Store::told(|session| session.with_flat_kinds(keeps_flat));
