@@ -625,3 +625,149 @@ fn an_entry_states_what_its_record_states_on_both_sides_of_the_longest_length_tw
         assert_eq!(stated(&bench) == MerkLen::BY_ARITHMETIC, states.is_none());
     }
 }
+
+/// The key of the `at`th of `count` nodes that come in one group: in
+/// the order of the keys, or in an order that goes through them by a
+/// stride that has no divisor in common with their count.
+fn layer_key(at: u32, count: u32, shuffled: bool) -> [u8; 4] {
+    match shuffled {
+        true => ((at * 7919 + 13) % count).to_be_bytes(),
+        false => at.to_be_bytes(),
+    }
+}
+
+impl Bench {
+    /// Gives the root Merk a node that hosts a Merk, in the forest and
+    /// in the model, and gives the key of the host.
+    fn host_base(&mut self) -> Vec<u8> {
+        let (base, kind) = (self.forest.base(), ValueKind([0, 0]));
+        let host = b"host".to_vec();
+        let node = self.forest.put(base, &host, &[1; 20], kind, true);
+        (self.model.entry(Vec::new()).or_default()).insert(host.clone(), vec![1; 20]);
+        self.hosts.insert(host.clone(), self.forest.host(node, 3));
+        host
+    }
+
+    /// Puts `value` under `key` in the Merk that the node under `host`
+    /// hosts, in the forest and in the model.
+    fn put_hosted(&mut self, host: &[u8], key: &[u8], value: &[u8]) {
+        let merk = self.hosts[host];
+        (self.forest).put(merk, key, value, ValueKind([0, 0]), true);
+        (self.model.entry(host.to_vec()).or_default()).insert(key.to_vec(), value.to_vec());
+    }
+}
+
+#[test]
+fn a_group_that_makes_a_long_layer_looks_at_a_record_a_few_times_for_each_halving_of_its_page() {
+    // Thousands of nodes come into one Merk in one group. Every record
+    // of them begins in one page, that of the record that names the
+    // first: the root Merk's first page, or the page of the host. That
+    // page is cut until no page holds more than it may, and each cut
+    // takes the subtree nearest to half of the page into a new page. The
+    // layout counts the records it looks at for it: each record of a
+    // page that is cut a few times. So the count is a few times the
+    // records for each time that the pages are halved, and not what the
+    // square of the records gives.
+    for (count, shuffled, hosted) in [
+        (4_096u32, false, false),
+        (4_096, true, true),
+        (16_384, false, true),
+    ] {
+        let mut bench = Bench::new(7, (1, 1));
+        let host = hosted.then(|| {
+            let host = bench.host_base();
+            let made = bench.write_back(None);
+            bench.holds(&made, "the host");
+            host
+        });
+        for at in 0..count {
+            let key = layer_key(at, count, shuffled);
+            match &host {
+                Some(host) => bench.put_hosted(host, &key, &[7; 20]),
+                None => bench.put_base(&key, &[7; 20], None),
+            }
+        }
+        let made = bench.write_back(None);
+        let report = made.report();
+        let what = format!("{count} records, {report:?}");
+        // Every new page came by a cut, but the first of a store with no
+        // page.
+        assert_eq!(report.new, report.split + u64::from(!hosted), "{what}");
+        assert!(report.split >= u64::from(count) / 64, "{what}");
+        let halvings = u64::from(report.new.ilog2()) + 1;
+        assert!(report.looked >= u64::from(count), "{what}");
+        assert!(report.looked <= 4 * u64::from(count) * halvings, "{what}");
+        bench.holds(&made, "the long layer");
+        // The next group meets pages like any others: a node more looks
+        // at no more records than two pages hold.
+        match &host {
+            Some(host) => bench.put_hosted(host, &[0xff; 4], &[7; 20]),
+            None => bench.put_base(&[0xff; 4], &[7; 20], None),
+        }
+        let made = bench.write_back(None);
+        assert!(made.report().looked <= 1024, "{:?}", made.report());
+        bench.holds(&made, "a node more");
+    }
+}
+
+/// One group of new nodes in a hosted Merk, laid out and written back,
+/// for whoever measures it: the variable `LAYER` holds the count of the
+/// nodes, `key` or `shuffled` for their order, what each is (`items`
+/// with a value of 20 bytes in its record, `values` with one of 441
+/// bytes outside it, `trees`: a node that hosts a Merk with no node),
+/// and `full` or `puts`: with `puts` the run ends before the group is
+/// laid out, so that the two runs differ by the write-back. A number
+/// behind them is how many pages a pass of the relayout, which begins
+/// with this group, makes with it. Without the variable it does
+/// nothing.
+#[test]
+#[ignore = "a run for a measurement: it needs the variable LAYER"]
+fn a_long_layer_as_the_variable_asks_is_written_back() {
+    let Ok(spec) = std::env::var("LAYER") else {
+        return;
+    };
+    let mut parts = spec.split_whitespace();
+    let mut part = || {
+        parts
+            .next()
+            .expect("LAYER: count, order, what, full or puts")
+    };
+    let count: u32 = part().parse().expect("a count");
+    let shuffled = part() == "shuffled";
+    let what = part().to_string();
+    let full = part() == "full";
+    let relay: u32 = parts
+        .next()
+        .map_or(0, |pages| pages.parse().expect("pages of a pass"));
+    let kind = ValueKind([0, 0]);
+    let mut bench = Bench::new(7, (1, 1));
+    let host = bench.host_base();
+    bench.write_back(None);
+    let merk = bench.hosts[&host];
+    let value = match what.as_str() {
+        "values" => vec![7u8; 441],
+        _ => vec![7u8; 20],
+    };
+    for at in 0..count {
+        let key = layer_key(at, count, shuffled);
+        let node = bench.forest.put(merk, &key, &value, kind, true);
+        if what == "trees" {
+            bench.forest.host(node, 3);
+        }
+    }
+    if !full {
+        println!("LAYER {spec}: puts only");
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut pass = Pass::new();
+    let made = match relay {
+        0 => bench.write_back(None),
+        pages => bench.write_back(Some((&mut pass, pages))),
+    };
+    println!(
+        "LAYER {spec}: seconds={:.3} {:?}",
+        began.elapsed().as_secs_f64(),
+        made.report()
+    );
+}

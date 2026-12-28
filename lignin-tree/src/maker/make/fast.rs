@@ -112,11 +112,90 @@ impl Lowest {
     }
 }
 
+/// The records that a walk through a page met, in the order it met
+/// them, each once.
+#[derive(Debug, Default)]
+pub(super) struct Met {
+    pub(super) list: Vec<usize>,
+    /// Whether a record is in the list, by its index among the records.
+    among: Vec<bool>,
+    /// The records that were met since they were last asked for.
+    looked: u64,
+}
+
+impl Met {
+    /// Forgets the records it holds.
+    pub(super) fn clear(&mut self) {
+        for &index in &self.list {
+            self.among[index] = false;
+        }
+        self.list.clear();
+    }
+
+    pub(super) fn has(&self, index: usize) -> bool {
+        self.among.get(index).is_some_and(|&met| met)
+    }
+
+    pub(super) fn push(&mut self, index: usize) {
+        if self.among.len() <= index {
+            self.among.resize(index + 1, false);
+        }
+        self.among[index] = true;
+        self.list.push(index);
+        self.looked += 1;
+    }
+
+    /// The records that the walks met since this was last asked.
+    pub(super) fn looked(&mut self) -> u64 {
+        std::mem::take(&mut self.looked)
+    }
+}
+
+/// The most values that a list of [`Once`] looks through before it
+/// keeps a set of them.
+const LOOKED_THROUGH: usize = 32;
+
+/// Values in the order they came, each once. A list of a few is looked
+/// through; a longer one keeps a set beside it.
+#[derive(Debug)]
+pub(super) struct Once<T> {
+    pub(super) list: Vec<T>,
+    set: Option<Set<T>>,
+}
+
+impl<T: Copy + Eq + std::hash::Hash> Once<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            set: None,
+        }
+    }
+
+    /// Takes `value` behind the others where it is not among them.
+    pub(super) fn add(&mut self, value: T) {
+        match &mut self.set {
+            Some(set) => {
+                if set.insert(value) {
+                    self.list.push(value);
+                }
+            }
+            None => {
+                if !self.list.contains(&value) {
+                    self.list.push(value);
+                    if self.list.len() > LOOKED_THROUGH {
+                        self.set = Some(self.list.iter().copied().collect());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::hash::{BuildHasher, BuildHasherDefault};
 
-    use super::{Lowest, Map, Mix};
+    use super::{Lowest, Map, Met, Mix, Once, LOOKED_THROUGH};
 
     #[test]
     fn the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives() {
@@ -150,6 +229,61 @@ mod tests {
             assert_eq!(lowest.pop_first(), Some(page));
         }
         assert_eq!(lowest.first(), None);
+    }
+
+    /// Numbers below `bound`, the same whenever they are asked for.
+    fn numbers(count: usize, bound: u64) -> Vec<usize> {
+        let mut state = 54321u64;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 33) % bound) as usize
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_that_come_again_are_taken_once_in_the_order_they_first_came() {
+        // Few values and many, so that the list is looked through and
+        // then keeps a set: after each value it is the list that a
+        // look through all of it gives.
+        for bound in [8, 5 * LOOKED_THROUGH as u64, 4_000] {
+            let mut once = Once::new();
+            let mut plain: Vec<usize> = Vec::new();
+            for value in numbers(3_000, bound) {
+                once.add(value);
+                if !plain.contains(&value) {
+                    plain.push(value);
+                }
+                assert_eq!(once.list, plain);
+            }
+            assert_eq!(plain.len() > LOOKED_THROUGH, bound > 8);
+        }
+    }
+
+    #[test]
+    fn the_records_that_a_walk_met_are_those_of_its_list() {
+        // Records met in some order, some of them asked for before they
+        // are met and some beyond every record that was: a record is
+        // among them where the list holds it, and none is once the list
+        // is cleared.
+        let mut met = Met::default();
+        for round in 0..3 {
+            let mut plain: Vec<usize> = Vec::new();
+            for index in numbers(400 + 100 * round, 700) {
+                assert_eq!(met.has(index), plain.contains(&index));
+                if !plain.contains(&index) {
+                    met.push(index);
+                    plain.push(index);
+                }
+                assert!(met.has(index) && !met.has(10_000));
+                assert_eq!(met.list, plain);
+            }
+            met.clear();
+            assert!(met.list.is_empty() && plain.iter().all(|&index| !met.has(index)));
+        }
     }
 
     #[test]

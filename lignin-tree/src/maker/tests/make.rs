@@ -20,6 +20,7 @@ use lignin_format::{
 use lignin_store::v2::{Load, Pages, Places, TOP_LEVELS};
 
 use super::model::Rng;
+use crate::maker::make::by_walks;
 use crate::maker::{
     check::{self, Seen, Walk},
     group::{
@@ -1371,10 +1372,12 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
             }
         }
         // The same group over the same pages, with the same numbers and
-        // places to take, gives the same write-back, byte for byte.
+        // places to take, gives the same write-back, byte for byte:
+        // also where the layout sums the records of each page that it
+        // cuts by a walk from every one of them (M84).
         let mut twin = store.clone();
         let ((twin_root, twin_moved, twin_images, _), twin_rest) =
-            write_back_whole(&mut twin, &group)
+            by_walks(|| write_back_whole(&mut twin, &group))
                 .unwrap_or_else(|error| panic!("round {round}: {error}"));
         let ((root, moved, images, report), rest) = write_back_whole(&mut store, &group)
             .unwrap_or_else(|error| panic!("round {round}: {error}"));
@@ -3192,6 +3195,105 @@ fn links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layou
     assert_eq!((&made.1, &made.2), (&expected.1, &expected.2));
     let root = take(&mut after, &group, &made.0, &made.1);
     hold(&bench.store, &after, root);
+}
+
+#[test]
+fn a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record() {
+    let key = |at: u16| at.to_be_bytes();
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for at in 0..120u16 {
+            model.put(MerkAt::Base, &key(at * 7 % 120), vec![1; 20]);
+        }
+    });
+    let before = bench.model.clone();
+    let page_of = |node: u64| before.places[&node].page();
+    // The nodes at and under a node.
+    let under = |top: u64| {
+        let (mut all, mut next) = (HashSet::new(), vec![top]);
+        while let Some(node) = next.pop() {
+            all.insert(node);
+            next.extend(
+                before.nodes[&node]
+                    .left
+                    .iter()
+                    .chain(&before.nodes[&node].right),
+            );
+        }
+        all
+    };
+    // A record whose two children lie in its page, the one with the
+    // fewest nodes under it, and the page with its right link naming the
+    // left child too: that child is named twice in the page, and the
+    // right child by none.
+    let (parent, twice) = (before.nodes.iter())
+        .filter_map(|(&node, held)| {
+            let (left, right) = (held.left?, held.right?);
+            let page = page_of(node);
+            (page_of(left) == page && page_of(right) == page).then_some((node, left))
+        })
+        .min_by_key(|&(node, _)| (under(node).len(), node))
+        .expect("a record with both children in its page");
+    let apart = under(parent);
+    let (from, twice) = (before.places[&parent], before.places[&twice]);
+    let number = from.page();
+    let (place, image) = bench.store.get(number).expect("the page of the record");
+    let page = SpinePage::from_opened(image).unwrap();
+    let mut builder = lignin_format::v2::SpineBuilder::new(number);
+    for index in 0..Slot::PER_PAGE {
+        let slot = Slot::new(index).unwrap();
+        let Some(mut node) = page.node(slot).unwrap() else {
+            continue;
+        };
+        if slot == from.slot() {
+            node.right.as_mut().expect("a right link").child = twice;
+        }
+        builder.push(slot, &node).unwrap();
+    }
+    let mut damaged = bench.store.clone();
+    damaged.swap(number, Box::new(builder.finish(place).unwrap()));
+    // The values of the other records of the page grow, so that the page
+    // holds too much. The group reaches neither the record nor what
+    // lies under it: nothing there changed.
+    let mut after = before.clone();
+    let others: Vec<Vec<u8>> = (before.nodes.iter())
+        .filter(|&(node, _)| page_of(*node) == number && !apart.contains(node))
+        .map(|(_, held)| held.key.clone())
+        .collect();
+    assert!(others.len() >= 8, "{}", others.len());
+    for key in &others {
+        after.put(MerkAt::Base, key, vec![3; 120]);
+    }
+    let group = OwnedGroup::between(&before, &after, bench.round + 1, &mut bench.rng);
+    // What a layout over a store makes, and what it counted.
+    let lay = |store: &MemStore| {
+        write_back_whole(&mut store.clone(), &group)
+            .map(|((roots, moved, images, report), rest)| ((roots, moved, images, rest), report))
+    };
+    // Over the pages as they were the page is cut, the two ways give the
+    // same pages, and the sums look at fewer records than the walks.
+    let (sums, walks) = (
+        lay(&bench.store).unwrap(),
+        by_walks(|| lay(&bench.store)).unwrap(),
+    );
+    assert!(sums.0 == walks.0);
+    assert!(sums.1.split + sums.1.shared > 0, "{:?}", sums.1);
+    assert!(sums.1.looked < walks.1.looked, "{:?} {:?}", sums.1, walks.1);
+    // Over the damaged page the layout walks without being asked: the
+    // same pages again, and as many records looked at.
+    let (sums, walks) = (lay(&damaged), by_walks(|| lay(&damaged)));
+    match (sums, walks) {
+        (Ok(sums), Ok(walks)) => {
+            assert!(sums.0 == walks.0);
+            assert!(sums.1.split + sums.1.shared > 0, "{:?}", sums.1);
+            assert_eq!(sums.1.looked, walks.1.looked);
+        }
+        (sums, walks) => panic!(
+            "{:?} {:?}",
+            sums.map(|made| made.1),
+            walks.map(|made| made.1)
+        ),
+    }
 }
 
 #[test]
