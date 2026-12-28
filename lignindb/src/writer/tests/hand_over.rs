@@ -1348,6 +1348,49 @@ fn a_change_set_that_leaves_a_host_behind_a_commit_outside_is_answered_as_a_conf
             "a transaction that was met before its batch: {met_before}"
         );
     }
+    // A commit outside that wrote nothing of what the batch writes
+    // leaves the refusal where it is: the batch is behind and leaves
+    // the host all the same, and nothing of it is taken.
+    let store = Store::new();
+    let enter = [SubtreeWrite::Enter {
+        subtree: UNDER,
+        tree_type: &[0],
+        host: Some(HOST),
+    }];
+    let host = Store::host(&ONE, &[UNDER]);
+    let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+    over.left = link(b"h", &ONE);
+    let above = [host, over];
+    let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+    let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+    let below = merk(
+        UNDER,
+        std::slice::from_ref(&node),
+        &[],
+        RootPut::Set(Some(b"m")),
+    );
+    store.commit(&[above, below], &enter).expect("a commit");
+    store.hand_over();
+    let (txn, pages) = store.begin();
+    let opened = txn.stamp();
+    let outside = put(b"m", &ONE, ValuePut::Value(b"written since"), None);
+    let write = merk(UNDER, std::slice::from_ref(&outside), &[], RootPut::Keep);
+    store.commit(&[write], &[]).expect("a commit outside");
+    let over = put(b"k", &TWO, ValuePut::Value(b"over nothing"), None);
+    let write = merk(ROOT, std::slice::from_ref(&over), &[], RootPut::Keep);
+    let batch = Batch {
+        merks: &[write],
+        ..Batch::default()
+    };
+    let refused = txn.apply(&batch, &Staged::at(opened), &*pages);
+    assert!(
+        matches!(
+            refused,
+            Err(WriterError::Batch(BatchError::HostUnlinked { subtree })) if subtree == ROOT
+        ),
+        "{refused:?}"
+    );
+    assert!(txn.is_empty());
 }
 
 /// The mark of a commit that met a transaction goes with the rollback of
@@ -1679,6 +1722,36 @@ fn a_merk_that_no_commit_of_the_group_writes_stays_under_a_host_that_is_stated_a
     store.hand_over();
     assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
     assert_ne!(under_the_host(&store), PagesHosted::Nothing);
+}
+
+/// A Merk that no element hosts, beside the base Merk, has its entry
+/// among the namespaces, and its root hangs from that entry. A node
+/// that a commit writes into such a Merk behind its first hand-over is
+/// handed over like any other, with the root kept and with the root
+/// stated.
+#[test]
+#[ignore = "until the entry among the namespaces is kept, the hand-over fails: the entry of the \
+            node is reached from no root"]
+fn a_node_written_into_a_merk_that_no_element_hosts_behind_its_first_hand_over_is_handed_over() {
+    for stated in [false, true] {
+        let store = Store::new();
+        store.hand_over_elsewhere(1);
+        assert!(store.in_pages(ELSEWHERE, b"e"));
+        let pages_before = store.pages.len();
+        let again = put(b"e", &TWO, ValuePut::Value(b"told again"), None);
+        let root = match stated {
+            true => RootPut::Set(Some(b"e")),
+            false => RootPut::Keep,
+        };
+        let write = merk(ELSEWHERE, std::slice::from_ref(&again), &[], root);
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ELSEWHERE, b"e"), "the root stated: {stated}");
+        assert!(
+            store.pages.len() > pages_before,
+            "the root stated: {stated}"
+        );
+    }
 }
 
 /// The hand-over states a host that no commit stated with the way to
