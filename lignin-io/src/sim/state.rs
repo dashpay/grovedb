@@ -102,11 +102,23 @@ struct Report {
     after_op: u64,
 }
 
+/// `Guard` is the lock file through a guard that is alone
+/// ([`VfsLock::file`](crate::vfs::VfsLock::file)): it writes as `Write`
+/// does, and it is no writer that an open has to ask about, since nothing
+/// is said of a lock file that is opened beside its guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
     Read,
     Write,
     Append,
+    Guard,
+}
+
+impl Access {
+    /// Whether a handle of this kind writes at an offset.
+    fn writes_in_place(self) -> bool {
+        matches!(self, Access::Write | Access::Guard)
+    }
 }
 
 #[derive(Debug)]
@@ -326,7 +338,9 @@ pub(super) struct State {
     dirs: BTreeMap<DirId, Dir>,
     files: BTreeMap<FileId, File>,
     handles: BTreeMap<u64, Handle>,
-    locks: BTreeSet<FileId>,
+    /// The files that are locked: `None` by a guard that is alone, or
+    /// else by so many shared guards. Each guard keeps its file.
+    locks: BTreeMap<FileId, Option<u32>>,
     name_ops: BTreeMap<u64, NameOp>,
 }
 
@@ -394,7 +408,7 @@ impl State {
             dirs: BTreeMap::from([(ROOT, root)]),
             files: BTreeMap::new(),
             handles: BTreeMap::new(),
-            locks: BTreeSet::new(),
+            locks: BTreeMap::new(),
             name_ops: BTreeMap::new(),
         }
     }
@@ -851,7 +865,8 @@ impl State {
     /// what the files of the device hold, as operations see them. A file
     /// whose last name was removed and that no handle has open holds
     /// nothing any more, whether or not the removal is durable, and
-    /// whether or not a lock is held on it.
+    /// whether or not a lock is held on it. The file that a guard has
+    /// given is an open handle.
     pub(super) fn used_bytes(&self) -> u64 {
         let named = self.dirs.values().flat_map(|dir| dir.cells.values());
         let mut files: BTreeSet<FileId> = named
@@ -930,7 +945,7 @@ impl State {
                 Some(Node::File(file)) => {
                     let open = &state.files[&file];
                     let busy = match access {
-                        Access::Read => false,
+                        Access::Read | Access::Guard => false,
                         Access::Write => open.appender,
                         Access::Append => open.appender || open.writers > 0,
                     };
@@ -955,7 +970,7 @@ impl State {
             open.refs += 1;
             open.handles += 1;
             match access {
-                Access::Read => {}
+                Access::Read | Access::Guard => {}
                 Access::Write => open.writers += 1,
                 Access::Append => open.appender = true,
             }
@@ -979,7 +994,7 @@ impl State {
         let handle = self.handles.remove(&handle).expect("an open handle exists");
         let file = self.file_mut(handle.file);
         match handle.access {
-            Access::Read => {}
+            Access::Read | Access::Guard => {}
             Access::Write => file.writers -= 1,
             Access::Append => file.appender = false,
         }
@@ -1188,8 +1203,9 @@ impl State {
     }
 
     /// Locks the file at `path`, which is made if it is not there and
-    /// `create` says so.
-    pub(super) fn lock(&mut self, path: &Path, create: bool) -> io::Result<FileId> {
+    /// `create` says so: alone, or with `shared` beside other shared
+    /// guards.
+    pub(super) fn lock(&mut self, path: &Path, create: bool, shared: bool) -> io::Result<FileId> {
         let paths = (canonical(path), None);
         self.run(OpKind::Lock, paths, (0, 0), |state, op| {
             let (dir, name) = state.parent(path, &op.path, ErrorKind::IsADirectory)?;
@@ -1197,21 +1213,85 @@ impl State {
                 Some(Node::Dir(_)) => {
                     return Err(refuse(ErrorKind::IsADirectory, &op.path, "is a directory"));
                 }
-                Some(Node::File(file)) if state.locks.contains(&file) => {
-                    return Err(refuse(ErrorKind::WouldBlock, &op.path, "is locked"));
-                }
-                Some(Node::File(file)) => Some(file),
+                Some(Node::File(file)) => match state.locks.get(&file) {
+                    Some(Some(_)) if shared => Some(file),
+                    Some(_) => {
+                        return Err(refuse(ErrorKind::WouldBlock, &op.path, "is locked"));
+                    }
+                    None => Some(file),
+                },
                 None if create => None,
                 None => return Err(refuse(ErrorKind::NotFound, &op.path, "is not there")),
             };
             let file = state.file_or_create(existing, dir, name, op)?;
-            state.locks.insert(file);
+            match state.locks.get_mut(&file) {
+                Some(Some(guards)) => *guards += 1,
+                _ => {
+                    state.locks.insert(file, shared.then_some(1));
+                }
+            }
+            state.retain(Node::File(file));
             Ok(file)
         })
     }
 
     pub(super) fn unlock(&mut self, file: FileId) {
-        self.locks.remove(&file);
+        match self.locks.get_mut(&file) {
+            Some(Some(guards)) if *guards > 1 => *guards -= 1,
+            _ => {
+                self.locks.remove(&file);
+            }
+        }
+        self.release(Node::File(file));
+    }
+
+    /// How many names the file at `path` has now. It is no operation:
+    /// nothing is counted for it, and no fault falls on it.
+    pub(super) fn links(&self, path: &Path) -> io::Result<u64> {
+        if self.powered_off {
+            return Err(SimError::PowerLoss.into());
+        }
+        components(path)?;
+        let shown = canonical(path);
+        let (dir, name) = self.parent(path, &shown, ErrorKind::IsADirectory)?;
+        match self.now(dir, &name) {
+            Some(Node::File(file)) => self.links_of(file),
+            Some(Node::Dir(_)) => Err(refuse(ErrorKind::IsADirectory, &shown, "is a directory")),
+            None => Err(refuse(ErrorKind::NotFound, &shown, "does not exist")),
+        }
+    }
+
+    /// How many names `file` has now, which is no operation either.
+    pub(super) fn links_of(&self, file: FileId) -> io::Result<u64> {
+        if self.powered_off {
+            return Err(SimError::PowerLoss.into());
+        }
+        let cells = self.dirs.values().flat_map(|dir| dir.cells.values());
+        let named = cells.filter(|cell| cell.now == Some(Node::File(file)));
+        Ok(named.count() as u64)
+    }
+
+    /// A handle of the file that a guard holds, shown under `path`: one
+    /// that writes for a guard that is alone, one that reads for a shared
+    /// one. It is no operation.
+    pub(super) fn open_locked(&mut self, file: FileId, alone: bool, path: Arc<str>) -> u64 {
+        let handle = self.id();
+        let open = self.file_mut(file);
+        open.refs += 1;
+        open.handles += 1;
+        let handle_state = Handle {
+            file,
+            access: match alone {
+                true => Access::Guard,
+                false => Access::Read,
+            },
+            path,
+            sync_failed: false,
+            append_broken: false,
+            owed: open.unreported,
+        };
+        self.handles.insert(handle, handle_state);
+        handle
     }
 
     fn handle(&self, handle: u64) -> (FileId, Access, Paths) {
@@ -1282,7 +1362,7 @@ impl State {
         let (file, access, paths) = self.handle(handle);
         let extent = (offset, buf.len() as u64);
         self.run_on(file, OpKind::Write, paths, extent, |state, op| {
-            if access != Access::Write {
+            if !access.writes_in_place() {
                 return Err(refuse(
                     ErrorKind::InvalidInput,
                     &op.path,
@@ -1315,7 +1395,7 @@ impl State {
     pub(super) fn punch_hole(&mut self, handle: u64, offset: u64, len: u64) -> io::Result<()> {
         let (file, access, paths) = self.handle(handle);
         self.run_on(file, OpKind::Write, paths, (offset, len), |state, op| {
-            if access != Access::Write {
+            if !access.writes_in_place() {
                 return Err(refuse(
                     ErrorKind::InvalidInput,
                     &op.path,
@@ -1650,6 +1730,10 @@ impl State {
         assert_eq!(under_the_root, named, "a directory with a name is found");
         for handle in self.handles.values() {
             *file_refs.entry(handle.file).or_default() += 1;
+        }
+        for (file, guards) in &self.locks {
+            assert_ne!(*guards, Some(0), "a file with no guard is not locked");
+            *file_refs.entry(*file).or_default() += guards.unwrap_or(1);
         }
         for (id, file) in &self.files {
             assert_eq!(Some(&file.refs), file_refs.get(id), "references of {id:?}");

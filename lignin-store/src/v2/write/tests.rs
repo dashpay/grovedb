@@ -24,6 +24,7 @@ mod flight;
 mod held;
 mod holes;
 mod inherit;
+mod marks;
 mod pins;
 
 use flight::{Flight, Meeting};
@@ -3161,6 +3162,17 @@ fn a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for() {
     assert_eq!(made_since(&vfs), 1);
     assert!(store.give_back(usize::MAX).expect("holes").places > 0);
     assert_eq!(made_since(&vfs), 0);
+    // A pin behind a commit that is not durable: the log first, one
+    // sync for each of its files that is not durable. They are two
+    // here, since the commit turned the log.
+    let last = store.versions().0.get();
+    (store.commit(&group(last + 1, &[]), None)).expect("a commit");
+    assert_eq!(made_since(&vfs), 0);
+    let pin = store.pin_epoch(&store.view()).expect("a pin");
+    assert_eq!(made_since(&vfs), 4);
+    assert_eq!(store.versions().1, version(last + 1));
+    store.release_pin(pin.id).expect("a release");
+    assert_eq!(made_since(&vfs), 1);
 }
 
 #[test]

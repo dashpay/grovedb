@@ -21,8 +21,15 @@ pub struct Content {
 /// slot.
 pub type MovedNode = (u64, u32, u8);
 
-/// The pages of the state that a pin holds, by number.
-pub type Pinned = BTreeMap<u32, Content>;
+/// The state that a pin holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pinned {
+    /// Its pages, by number.
+    pub pages: BTreeMap<u32, Content>,
+    /// The commit that the state was published at: a pin that stands is
+    /// of a commit that has happened.
+    pub at: u64,
+}
 
 /// What a store says at a version, after a number of write-backs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -358,9 +365,12 @@ mod tests {
     fn a_store_at_rest_has_the_pins_that_were_made_and_not_released() {
         let mut model = Model::new(start(), 10);
         assert!(model.at_rest().pins.is_empty());
-        let pages = Arc::new(start().pages);
+        let pages = Arc::new(Pinned {
+            pages: start().pages,
+            at: 10,
+        });
         model.pinned(7, Arc::clone(&pages));
-        model.pinned(9, Arc::new(Pinned::new()));
+        model.pinned(9, Arc::new(Pinned::default()));
         model.released(9);
         let rest = model.at_rest();
         assert_eq!(rest.pins, [(7, pages)].into());

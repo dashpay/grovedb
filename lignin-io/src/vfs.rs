@@ -158,7 +158,11 @@
 //!
 //! A lock is held in a lock file by one guard at a time ([`Vfs::lock`]):
 //! in this process, and for the files of an operating system in every
-//! other. It is what lets one process at a time into a directory.
+//! other. It is what lets one process at a time into a directory. A lock
+//! file is also held by any number of shared guards at a time
+//! ([`Vfs::lock_shared_existing`]), and then by no guard that is alone:
+//! many may say that they use what the file stands for, and one finds out
+//! that nobody does.
 //!
 //! - **The guard is on the file, not on its name**, as a handle is. When
 //!   the lock file is removed, or its directory is removed and made
@@ -169,7 +173,18 @@
 //!   new path, and the old one is free for whatever is put there.
 //!   [`VfsLock::is_at`] says whether a path names the guard's file. It
 //!   compares the two files, by device and inode number where an operating
-//!   system has them, and takes no lock and writes nothing.
+//!   system has them, and takes no lock and writes nothing. A file with
+//!   several names ([`Vfs::hard_link`]) is one file: a guard that was
+//!   taken by one of them keeps out whoever asks by another.
+//! - **A file's names are counted** by [`Vfs::links`], and those of a
+//!   guard's file by [`VfsLock::links`], whatever names it has left. A
+//!   lock file that is given a second name in another directory tells its
+//!   holder so whether that directory still has it: the count is one
+//!   again once the name is removed, and nobody has to say so.
+//! - **A guard gives its lock file** ([`VfsLock::file`]): to write for a
+//!   guard that is alone, to read for a shared one. What the lock is of is
+//!   written there by the one that holds it alone, and read by those that
+//!   share it.
 //! - **[`Vfs::lock`] makes the lock file if it is missing**, which is a
 //!   change of names like any creation. [`Vfs::lock_existing`] makes none:
 //!   it fails with [`NotFound`], and a directory that was looked at and is
@@ -190,11 +205,11 @@
 //! | [`IsADirectory`] | [`Vfs::open`]: the path is a directory. [`Vfs::rename`] of a file: `to` is a directory. |
 //! | [`NotADirectory`] | [`Vfs::read_dir`], [`Vfs::sync_dir`] or a [`SyncItem::Dir`]: the path is not a directory. [`Vfs::rename`] of a directory: `to` is a file. |
 //! | [`DirectoryNotEmpty`] | [`Vfs::remove_dir`]: the directory has entries. [`Vfs::rename`] of a directory: `to` is a directory with entries. A backend answers this kind whichever error its system has for the two: POSIX allows `ENOTEMPTY` and `EEXIST`, and a file system may say either. |
-//! | [`WouldBlock`] | [`Vfs::lock`], [`Vfs::lock_existing`]: the lock is held. |
+//! | [`WouldBlock`] | [`Vfs::lock`], [`Vfs::lock_existing`]: the lock is held, by a guard that is alone or by shared ones. [`Vfs::lock_shared_existing`]: it is held by a guard that is alone. |
 //! | [`UnexpectedEof`] | [`VfsFile::read_exact_at`]: the file ends before the buffer is full. |
 //! | [`InvalidInput`] | The handle's [`OpenMode`] does not allow the operation. [`Vfs::rename`] of a directory: `to` is in that directory or below it. |
 //! | [`StorageFull`], [`QuotaExceeded`] | The device, or a quota on it, has no space left. |
-//! | [`Unsupported`] | [`VfsFile::punch_hole`]: the file layer makes no holes, or the file system keeps none. |
+//! | [`Unsupported`] | [`VfsFile::punch_hole`]: the file layer makes no holes, or the file system keeps none. [`Vfs::lock_shared_existing`], [`Vfs::links`], [`VfsLock::links`]: the file layer has no shared guards, or counts no names. |
 //! | [`CrossesDevices`] | [`Vfs::hard_link`] or [`Vfs::rename`]: the two paths are on different filesystems. |
 //!
 //! Every other kind is whatever the system reported and may differ between
@@ -441,6 +456,39 @@ pub trait Vfs: fmt::Debug + Send + Sync {
     /// between the two. A file layer that is put over another passes the
     /// call on to it.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>>;
+
+    /// As [`Self::lock_existing`], for a shared guard. Any number of
+    /// shared guards of one file are alive at a time, and none while a
+    /// guard of [`Self::lock`] or of [`Self::lock_existing`] is: this
+    /// fails with [`WouldBlock`](io::ErrorKind::WouldBlock) then, and
+    /// those two fail so while a shared guard is alive. Fails with
+    /// [`IsADirectory`](io::ErrorKind::IsADirectory) if `path` names a
+    /// directory.
+    ///
+    /// A file layer that has no shared guards answers
+    /// [`Unsupported`](io::ErrorKind::Unsupported), as this default does.
+    /// A file layer that is put over another passes the call on to it.
+    fn lock_shared_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// How many names the file at `path` has: one, and one more for each
+    /// [`Self::hard_link`] of it whose name is still there. Fails with
+    /// [`NotFound`](io::ErrorKind::NotFound) if `path` names nothing and
+    /// with [`IsADirectory`](io::ErrorKind::IsADirectory) if it names a
+    /// directory. No handle is given and no lock is asked for.
+    ///
+    /// The names are counted as they are now, durable or not: a name
+    /// whose removal a crash does not keep is there again afterwards.
+    ///
+    /// A file layer that counts no names answers
+    /// [`Unsupported`](io::ErrorKind::Unsupported), as this default does.
+    /// A file layer that is put over another passes the call on to it.
+    fn links(&self, path: &Path) -> io::Result<u64> {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// One open file.
@@ -556,7 +604,8 @@ pub trait VfsFile: Any + fmt::Debug + Send + Sync {
     fn set_len(&self, len: u64) -> io::Result<()>;
 }
 
-/// A held lock from [`Vfs::lock`]. Dropping it releases the lock.
+/// A held lock from [`Vfs::lock`], [`Vfs::lock_existing`] or
+/// [`Vfs::lock_shared_existing`]. Dropping it releases the lock.
 pub trait VfsLock: fmt::Debug + Send + Sync {
     /// Whether the file this guard is on is the file that `path` names
     /// now. It is not once the lock file was removed or renamed away, or
@@ -574,4 +623,31 @@ pub trait VfsLock: fmt::Debug + Send + Sync {
     /// file layer that is put over another and gives paths another
     /// meaning gives guards that read them so too.
     fn is_at(&self, path: &Path) -> io::Result<bool>;
+
+    /// How many names the file of this guard has now, as [`Vfs::links`]
+    /// counts them. It is the file that is asked, by whatever names it
+    /// has left: none, once the last was removed.
+    ///
+    /// A guard that counts no names answers
+    /// [`Unsupported`](io::ErrorKind::Unsupported), as this default does.
+    fn links(&self) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// The lock file itself: the bytes that say what the lock is of. It
+    /// is read and written through its guard, since nothing is said of
+    /// another handle of a file that is locked ([`Vfs::lock`]).
+    ///
+    /// The file of a guard that is alone works as one that was opened
+    /// with [`OpenMode::Write`]: whoever holds the lock alone writes it,
+    /// and makes it durable with a sync as any other file. The file of a
+    /// shared guard works as one that was opened with [`OpenMode::Read`].
+    /// It is the same file each time it is asked for, and it is the
+    /// guard's: it is good for as long as the guard lives, also once the
+    /// file has no name left.
+    ///
+    /// `None` from a guard that gives no such file, as this default does.
+    fn file(&self) -> Option<&dyn VfsFile> {
+        None
+    }
 }

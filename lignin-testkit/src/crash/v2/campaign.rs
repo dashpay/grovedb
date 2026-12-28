@@ -723,6 +723,16 @@ impl Run<'_> {
                 );
                 return Err(Failure::new(Kind::NotCommitted, what));
             };
+            // A pin is of a commit that has happened: the log was
+            // durable up to it before the pin's record.
+            if pages.at > version {
+                let what = format!(
+                    "the pin {} stands and holds the state of the commit {}, and the store is \
+                     at the commit {version}",
+                    pin.id, pages.at
+                );
+                return Err(Failure::new(Kind::NotCommitted, what));
+            }
             pins.insert(pin.id, Arc::clone(pages));
         }
         match compare_pins(&store, &pins) {
@@ -810,7 +820,11 @@ impl Run<'_> {
             }
             (true, None) => {
                 let pin = (store.pin_epoch(&store.view())).map_err(|error| step("a pin", error))?;
-                pins.insert(pin.id, Arc::new(state.pages.clone()));
+                let pinned = Pinned {
+                    pages: state.pages.clone(),
+                    at: version,
+                };
+                pins.insert(pin.id, Arc::new(pinned));
             }
         }
         (store.commit(&group(next, &[], 0), None)).map_err(|error| step("a commit", error))?;

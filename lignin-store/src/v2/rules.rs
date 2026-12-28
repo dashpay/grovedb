@@ -84,6 +84,9 @@ pub enum Rule {
     /// The pages of a pin's table are durable before the record of the
     /// pin is appended.
     PinPagesFirst,
+    /// The log is durable up to the last commit before the record of a
+    /// pin is appended.
+    PinLogFirst,
     /// What the release of a pin frees is free only once the record of
     /// the release is durable.
     ReleaseDurable,
@@ -93,7 +96,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Reserved,
         Self::FreePlaces,
         Self::HeldTables,
@@ -119,6 +122,7 @@ impl Rule {
         Self::TakenBack,
         Self::ReleaseAlone,
         Self::PinPagesFirst,
+        Self::PinLogFirst,
         Self::ReleaseDurable,
         Self::PunchFree,
     ];
@@ -151,6 +155,7 @@ impl Rule {
             Self::TakenBack => "taken-back",
             Self::ReleaseAlone => "release-alone",
             Self::PinPagesFirst => "pin-pages-first",
+            Self::PinLogFirst => "pin-log-first",
             Self::ReleaseDurable => "release-durable",
             Self::PunchFree => "punch-free",
         }

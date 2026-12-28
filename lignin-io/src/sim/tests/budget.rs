@@ -246,3 +246,16 @@ fn a_file_that_only_a_lock_holds_is_not_counted() {
     drop(lock);
     assert_eq!(fs.used_bytes(), 0);
 }
+
+/// The file that a guard has given is a handle for the count.
+#[test]
+fn a_file_that_a_guard_has_given_is_counted() {
+    let fs = fs(7);
+    appender(&fs, "/LOCK").append(&[1; 500]).expect("an append");
+    let lock = fs.lock_existing(Path::new("/LOCK")).expect("the lock");
+    lock.file().expect("its file");
+    fs.remove_file(Path::new("/LOCK")).expect("its name goes");
+    assert_eq!(fs.used_bytes(), 500);
+    drop(lock);
+    assert_eq!(fs.used_bytes(), 0);
+}

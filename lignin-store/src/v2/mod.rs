@@ -16,6 +16,8 @@
 //! - [`store`] is the store itself: [`Store`] opens one, and a [`View`] reads
 //!   one state of it.
 //! - [`make`] makes a store from pages alone.
+//! - [`mark`] is the markers of the pins that checkpoints stand on: the
+//!   files by which a store finds out that a checkpoint is gone.
 //! - [`pool`] is the images in memory, asked by place.
 //! - [`files`] is the files of a store and what a directory holds.
 //! - [`rules`] names the rules of the store that a test can take out, one
@@ -33,6 +35,7 @@ pub(crate) mod journal;
 pub(crate) mod ledger;
 pub(crate) mod log;
 pub mod make;
+pub mod mark;
 pub mod pool;
 pub(crate) mod recover;
 pub mod rules;

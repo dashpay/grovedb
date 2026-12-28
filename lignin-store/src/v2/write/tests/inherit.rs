@@ -5,13 +5,18 @@ use lignin_format::v2::manifest::Manifest;
 use lignin_io::EntryKind;
 
 use super::*;
-use crate::v2::{files::LOCK, space::PlaceState, EpochPin, View};
+use crate::v2::{
+    files::LOCK,
+    mark::{self, pin_mark_name, stand_mark_name, PINS_DIR, STANDS_DIR},
+    space::PlaceState,
+    EpochPin,
+};
 
-fn checkpoint_dir() -> PathBuf {
+pub(super) fn checkpoint_dir() -> PathBuf {
     PathBuf::from("/checkpoint")
 }
 
-fn manifest_at(vfs: &SimVfs, dir: &Path) -> Manifest {
+pub(super) fn manifest_at(vfs: &SimVfs, dir: &Path) -> Manifest {
     (read_manifest(vfs, dir).expect("a manifest that reads")).expect("a manifest")
 }
 
@@ -41,35 +46,52 @@ fn page_bytes(vfs: &SimVfs, dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
 
 /// What `store` reads, as `reads` holds it, in a store that does not
 /// hold its whole check: the pages by number with their bytes.
-fn reads_pages(store: &Store, pages: &Expected) -> Result<(), String> {
+pub(super) fn reads_pages(store: &Store, pages: &Expected) -> Result<(), String> {
     reads(store, &expected(pages))
 }
 
-/// A store with a write-back that covers its one commit, the view of
-/// that write-back and a pin of it, and what the state says.
-fn pinned_store(vfs: &SimVfs, options: Options) -> (Store, View, EpochPin, Expected) {
+/// A store with a write-back that covers its one commit, and what its
+/// state says.
+pub(super) fn covered_store(vfs: &SimVfs, options: Options) -> (Store, Expected) {
     let store = made(vfs, options);
     store
         .commit(&group(MADE_AT + 1, &[]), None)
         .expect("a commit");
     let (made, new) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
-    let view = made.hand_over().expect("a hand-over");
-    let pin = store.pin_epoch(&view).expect("a pin");
+    drop(made.hand_over().expect("a hand-over"));
     let mut pages = made_pages();
     pages.remove(&7);
     pages.extend([(2, 1), (5, 1), (new[0], 1)]);
-    (store, view, pin, pages)
+    (store, pages)
+}
+
+/// The one pin of `store`.
+pub(super) fn one_pin(store: &Store) -> EpochPin {
+    let pins = store.epoch_pins();
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    pins[0].clone()
+}
+
+/// How many names the marker of the pin `id` of the store at `dir` has.
+pub(super) fn names(vfs: &SimVfs, dir: &Path, id: u64) -> u64 {
+    (vfs.links(&dir.join(PINS_DIR).join(pin_mark_name(id)))).expect("a marker")
 }
 
 #[test]
 fn the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited() {
     let vfs = sim(61);
-    let (store, view, pin, pages) = pinned_store(&vfs, in_order());
+    let (store, pages) = covered_store(&vfs, in_order());
     let source_files = page_files(&manifest_at(&vfs, &dir()));
     assert!(source_files.iter().all(|(_, own)| *own));
 
-    let checkpoint = (store.checkpoint(&view, &pin, &checkpoint_dir())).expect("a checkpoint");
-    drop(view);
+    let checkpoint = (store.checkpoint(&checkpoint_dir())).expect("a checkpoint");
+    // The call made the pin, which has a marker with a name in each of
+    // the two directories.
+    let pin = one_pin(&store);
+    assert_eq!(pin.marker, Some(checkpoint_dir()));
+    assert_eq!(names(&vfs, &dir(), pin.id), 2);
+    let second_name = checkpoint_dir().join(STANDS_DIR).join(stand_mark_name(1));
+    assert_eq!(vfs.links(&second_name).expect("its second name"), 2);
     // Its manifest names the pin, and every page file of the store it
     // is made of under its number, as inherited: it has none of its own,
     // and so no free map.
@@ -86,15 +108,21 @@ fn the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherite
     assert_eq!(checkpoint.versions().0, version(MADE_AT + 1));
     assert_eq!(checkpoint.view().epoch(), pin.epoch);
     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    assert!(checkpoint.epoch_pins().is_empty());
     drop(checkpoint);
 
     // The store goes on: it writes pages of the state again and gives
     // one up, punches what is free, and makes a base. The checkpoint
-    // reads what it read.
+    // reads what it read, and its pin stands through every look.
     let (made, _) = write_back(&store, MADE_AT + 1, &[1, 2, 3], 2, &[5], 3).expect("a write-back");
     drop(made.hand_over().expect("a hand-over"));
     store.give_back(usize::MAX).expect("holes");
     store.base().expect("a base");
+    assert_eq!(one_pin(&store), pin);
+    assert!(matches!(
+        store.release_pin(pin.id),
+        Err(Error::CheckpointsPin { id }) if id == pin.id
+    ));
     let checkpoint = open_at(&vfs, &checkpoint_dir()).expect("the checkpoint");
     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
     drop(store);
@@ -156,25 +184,31 @@ fn the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherite
     assert_eq!(page_bytes(&vfs, &dir()), before);
 
     // A checkpoint of the checkpoint inherits all of them under their
-    // numbers, its own among them.
+    // numbers, its own among them. It stands on a pin of the checkpoint,
+    // and through it on the pin that the checkpoint stands on: it has
+    // the markers of both.
     let (made, _) = write_back(&checkpoint, MADE_AT + 2, &[8], 0, &[], 6).expect("a write-back");
-    let view = made.hand_over().expect("a hand-over");
+    drop(made.hand_over().expect("a hand-over"));
     after.insert(8, 6);
-    let second = checkpoint.pin_epoch(&view).expect("a pin");
     let nested = PathBuf::from("/nested");
-    let inner = (checkpoint.checkpoint(&view, &second, &nested)).expect("a checkpoint of it");
+    let inner = (checkpoint.checkpoint(&nested)).expect("a checkpoint of it");
+    let second = one_pin(&checkpoint);
     let manifest = manifest_at(&vfs, &nested);
     assert_eq!(manifest.stands_on, Some(second.id));
     let all: Vec<(u32, bool)> = (files.iter()).map(|(number, _)| (*number, false)).collect();
     assert_eq!(page_files(&manifest), all);
     assert_eq!(reads_pages(&inner, &after), Ok(()));
+    assert_eq!(names(&vfs, &checkpoint_dir(), second.id), 2);
+    assert_eq!(names(&vfs, &dir(), pin.id), 3);
+    let behind = nested.join(STANDS_DIR).join(stand_mark_name(2));
+    assert_eq!(vfs.links(&behind).expect("the marker behind it"), 3);
     let (made, _) = write_back(&inner, MADE_AT + 2, &[9], 0, &[], 7).expect("a write-back");
     drop(made.hand_over().expect("a hand-over"));
     let place = (inner.view().table().place(page(9))).expect("a place");
     assert_eq!(place.file(), own_number + 1);
 }
 
-fn open_at(vfs: &SimVfs, dir: &Path) -> Result<Store, Error> {
+pub(super) fn open_at(vfs: &SimVfs, dir: &Path) -> Result<Store, Error> {
     Store::open(Arc::new(vfs.clone()), dir, in_order())
 }
 
@@ -187,75 +221,107 @@ fn not_ready_why<T>(result: Result<T, Error>) -> &'static str {
 }
 
 #[test]
-fn a_checkpoint_is_made_of_a_state_that_its_pin_holds_and_that_the_records_cover_whole() {
+fn a_checkpoint_is_made_of_the_newest_state_once_the_records_cover_it_whole() {
     let vfs = sim(67);
-    let (store, view, pin, pages) = pinned_store(&vfs, in_order());
+    let (store, pages) = covered_store(&vfs, in_order());
     let to = checkpoint_dir();
 
-    // No such pin, and a pin of another state than the view reads.
-    let no_pin = EpochPin {
-        id: pin.id + 1,
-        ..pin.clone()
-    };
-    assert!(matches!(
-        store.checkpoint(&view, &no_pin, &to),
-        Err(Error::NoPin { id }) if id == pin.id + 1
-    ));
+    // A state with a page that only the log brings: nothing is made, in
+    // the directory or of a pin, and no marker is left.
     let (load, adopted) = loaded(&store, 2, 5);
     (store.commit(&group(MADE_AT + 2, &adopted), Some(&load))).expect("a commit");
     drop(load);
-    let newest = store.view();
-    let why = not_ready_why(store.checkpoint(&newest, &pin, &to));
-    assert!(
-        why.contains("the pin is not one that this session made"),
-        "{why}"
-    );
-
-    // A state with a page that only the log brings.
-    let logged = store.pin_epoch(&newest).expect("a pin");
-    let why = not_ready_why(store.checkpoint(&newest, &logged, &to));
+    let why = not_ready_why(store.checkpoint(&to));
     assert!(why.contains("a write-back has to cover it first"), "{why}");
-    store.release_pin(logged.id).expect("a release");
     assert!(
         matches!(vfs.read_dir(&to), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     );
+    assert!(store.epoch_pins().is_empty());
+    assert!(
+        matches!(vfs.read_dir(&dir().join(PINS_DIR)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    );
 
-    // Once a write-back covers the commit, the state of its hand-over
-    // is one.
+    // Once a write-back covers the commit, the newest state is one.
     let (made, _) = write_back(&store, MADE_AT + 2, &[], 0, &[], 0).expect("a write-back");
-    let covered = made.hand_over().expect("a hand-over");
-    let second = store.pin_epoch(&covered).expect("a pin");
+    drop(made.hand_over().expect("a hand-over"));
     let mut with_load = pages.clone();
     with_load.extend(adopted.iter().map(|adopted| (adopted.page.get(), 5)));
-    let other = PathBuf::from("/other");
-    let checkpoint = store
-        .checkpoint(&covered, &second, &other)
-        .expect("a checkpoint");
+    let checkpoint = store.checkpoint(&to).expect("a checkpoint");
     assert_eq!(checkpoint.versions().0, version(MADE_AT + 2));
     assert_eq!(reads_pages(&checkpoint, &with_load), Ok(()));
     drop(checkpoint);
+    let pin = one_pin(&store);
 
-    // The first pin is of the older state, and its checkpoint is that.
-    let checkpoint = store.checkpoint(&view, &pin, &to).expect("a checkpoint");
-    assert_eq!(checkpoint.versions().0, version(MADE_AT + 1));
-    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
-    drop(checkpoint);
-    // A directory that holds a store takes no checkpoint.
-    assert!(matches!(
-        store.checkpoint(&view, &pin, &to),
-        Err(Error::Exists)
-    ));
+    // A directory that holds a store takes no checkpoint. The pin that
+    // the refused call made has a marker of one name, and the call
+    // released it before it answered.
+    assert!(matches!(store.checkpoint(&to), Err(Error::Exists)));
+    assert_eq!(one_pin(&store), pin);
+    let listed = (vfs.read_dir(&dir().join(PINS_DIR))).expect("the markers");
+    assert_eq!(listed.len(), 1);
 
-    // A pin that an open found keeps the epoch alone: no checkpoint is
-    // made of it.
-    drop((store, view, newest, covered));
+    // A second checkpoint, of the same state, has a pin and a marker of
+    // its own.
+    let other = PathBuf::from("/other");
+    let second = store.checkpoint(&other).expect("a checkpoint");
+    assert_eq!(reads_pages(&second, &with_load), Ok(()));
+    let pins = store.epoch_pins();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0], pin);
+    assert_eq!(pins[1].marker, Some(other.clone()));
+    assert_ne!(pins[0].directory, pins[1].directory);
+
+    // An open finds both pins with their markers.
+    drop((store, second));
     let store = open(&vfs, in_order()).expect("the store");
-    assert_eq!(store.epoch_pins().len(), 2);
-    let why = not_ready_why(store.checkpoint(&store.view(), &pin, &PathBuf::from("/third")));
+    assert_eq!(store.epoch_pins(), pins);
+}
+
+#[test]
+fn a_checkpoint_that_has_written_no_page_is_made_a_checkpoint_of() {
+    let vfs = sim(97);
+    let (store, pages) = covered_store(&vfs, in_order());
+    let checkpoint = store.checkpoint(&checkpoint_dir()).expect("a checkpoint");
+    let files_at = |dir: &Path| page_files(&manifest_at(&vfs, dir));
+    // The checkpoint writes none of its page files: each is the store's.
+    let linked = files_at(&checkpoint_dir());
+    assert!(!linked.is_empty());
+    assert!(linked.iter().all(|(_, own)| !own), "{linked:?}");
+
+    // The table of the pin that the second checkpoint stands on lies in
+    // a page file that the pin is the first to name: the first file the
+    // checkpoint writes, behind all the linked ones.
+    let nested = PathBuf::from("/nested");
+    let inner = checkpoint.checkpoint(&nested).expect("a checkpoint of it");
+    assert_eq!(reads_pages(&inner, &pages), Ok(()));
+    drop(inner);
+    let own = linked
+        .iter()
+        .map(|(number, _)| number + 1)
+        .max()
+        .expect("one");
+    let mut with_own = linked.clone();
+    with_own.push((own, true));
+    assert_eq!(files_at(&checkpoint_dir()), with_own);
+    let inherited: Vec<(u32, bool)> = (with_own.iter())
+        .map(|(number, _)| (*number, false))
+        .collect();
+    assert_eq!(files_at(&nested), inherited);
+    let pin = one_pin(&checkpoint);
+    assert!(!pin.directory.is_empty());
     assert!(
-        why.contains("the pin is not one that this session made"),
-        "{why}"
+        (pin.directory.iter()).all(|place| u32::from(place.file()) == own),
+        "{pin:?}"
     );
+    assert_eq!(manifest_at(&vfs, &nested).stands_on, Some(pin.id));
+
+    // It opens again, with the store and the first checkpoint open and
+    // with both closed.
+    let inner = open_at(&vfs, &nested).expect("the checkpoint of the checkpoint");
+    assert_eq!(reads_pages(&inner, &pages), Ok(()));
+    drop((inner, checkpoint, store));
+    let inner = open_at(&vfs, &nested).expect("the checkpoint of the checkpoint");
+    assert_eq!(reads_pages(&inner, &pages), Ok(()));
 }
 
 #[test]
@@ -276,8 +342,7 @@ fn the_sixty_fourth_page_file_is_refused_by_name() {
     }
     let (made, _) = write_back(&store, at, &[], 0, &[], 0).expect("a write-back");
     let view = made.hand_over().expect("a hand-over");
-    let pin = store.pin_epoch(&view).expect("a pin");
-    let checkpoint = (store.checkpoint(&view, &pin, &checkpoint_dir())).expect("a checkpoint");
+    let checkpoint = (store.checkpoint(&checkpoint_dir())).expect("a checkpoint");
     let manifest = manifest_at(&vfs, &checkpoint_dir());
     let numbers: Vec<u32> = (page_files(&manifest).iter())
         .map(|(number, _)| *number)
@@ -304,58 +369,96 @@ fn the_sixty_fourth_page_file_is_refused_by_name() {
 
 #[test]
 fn a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says() {
-    let (mut none, mut there, mut made_all_the_same) = (0, 0, 0);
+    let (mut none, mut there, mut never_opens, mut ended, mut made_all_the_same) = (0, 0, 0, 0, 0);
+    let mut waited = 0;
     for op in 1.. {
         let vfs = sim(79);
-        let (store, view, pin, pages) = pinned_store(&vfs, in_order());
+        let (store, pages) = covered_store(&vfs, in_order());
         let before = vfs.stats();
         vfs.add_rule(FaultRule::new(Fault::Eio).from_op(before.ops + op).times(1));
-        let made = store.checkpoint(&view, &pin, &checkpoint_dir());
+        let made = store.checkpoint(&checkpoint_dir());
         let fell = vfs.stats().faults > before.faults;
         vfs.clear_rules();
-        // The store it is made of goes on, and its pin stands.
-        assert_eq!(store.ended(), None, "operation {op}");
-        assert_eq!(store.epoch_pins(), std::slice::from_ref(&pin));
         if !fell {
             // The making had fewer operations: each was met by a fault.
             made.expect("a checkpoint that no fault met");
             break;
         }
+        if store.ended().is_some() {
+            // A sync of the log, of a page file or of the pin's record
+            // was refused: the session has ended before anything was
+            // made in the directory. The next open settles the pin: one
+            // that stands has a marker of one name, and is released.
+            assert!(made.is_err(), "operation {op}");
+            drop((made, store));
+            let store = open(&vfs, in_order()).expect("the store");
+            assert!(store.epoch_pins().is_empty(), "operation {op}");
+            assert_eq!(reads_pages(&store, &pages), Ok(()), "operation {op}");
+            assert!(vfs.read_dir(&checkpoint_dir()).is_err(), "operation {op}");
+            ended += 1;
+            continue;
+        }
         if let Ok(checkpoint) = made {
             // A fault that the making got over.
             assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "operation {op}");
+            assert_eq!(one_pin(&store).marker, Some(checkpoint_dir()));
             made_all_the_same += 1;
             continue;
         }
         // An error does not say that there is no store. The call made
         // again does: it makes the checkpoint where there is none, and
         // answers that a store is there where the manifest had its name.
-        match store.checkpoint(&view, &pin, &checkpoint_dir()) {
+        let again = match store.checkpoint(&checkpoint_dir()) {
+            // The record of the pin was not appended: the journal takes
+            // records again in the file that a base begins.
+            Err(Error::NotReady { .. }) => {
+                waited += 1;
+                store.base().expect("a base");
+                store.checkpoint(&checkpoint_dir())
+            }
+            other => other,
+        };
+        match again {
             Ok(checkpoint) => {
                 none += 1;
                 assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "operation {op}");
+                // The pin of the call that failed is gone: this one's
+                // is the only one.
+                assert_eq!(names(&vfs, &dir(), one_pin(&store).id), 2);
             }
-            Err(Error::Exists) => {
-                there += 1;
-                let checkpoint = (open_at(&vfs, &checkpoint_dir()))
-                    .unwrap_or_else(|error| panic!("operation {op}: {error}"));
-                assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "operation {op}");
-                let manifest = manifest_at(&vfs, &checkpoint_dir());
-                assert_eq!(manifest.stands_on, Some(pin.id));
-            }
+            Err(Error::Exists) => match open_at(&vfs, &checkpoint_dir()) {
+                // The store is there and whole, and its pin stands.
+                Ok(checkpoint) => {
+                    there += 1;
+                    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "operation {op}");
+                    let manifest = manifest_at(&vfs, &checkpoint_dir());
+                    assert_eq!(manifest.stands_on, Some(one_pin(&store).id));
+                }
+                // The store is there and its marker has no name in it:
+                // it never opens, and holds no pin.
+                Err(Error::NotHeld { marker: 1, why }) => {
+                    never_opens += 1;
+                    assert_eq!(why, mark::MISSING, "operation {op}");
+                    assert!(store.epoch_pins().is_empty(), "operation {op}");
+                }
+                Err(other) => panic!("operation {op}: {other}"),
+            },
             Err(other) => panic!("operation {op}: {other}"),
         }
     }
     eprintln!(
-        "the making of a checkpoint that a fault meets: {none} left no store, {there} left the          store and answered an error, {made_all_the_same} were made all the same"
+        "the making of a checkpoint that a fault meets: {none} left no store, {there} left the \
+         store and answered an error, {never_opens} left a store that never opens and holds no \
+         pin, {ended} ended the session, {made_all_the_same} were made all the same; {waited} of \
+         the calls made again waited for a base"
     );
-    assert!(none > 5 && there > 0, "{none} {there}");
+    assert!(none > 5 && there > 0 && never_opens > 0 && ended > 0 && waited > 0);
 }
 
 #[test]
 fn a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked() {
     let vfs = sim(83);
-    let (store, view, pin, pages) = pinned_store(&vfs, in_order());
+    let (store, pages) = covered_store(&vfs, in_order());
     // Another holds the lock of the directory, which holds nothing else.
     vfs.create_dir(&checkpoint_dir()).expect("a directory");
     let lock = (vfs.lock(&checkpoint_dir().join(LOCK))).expect("a lock");
@@ -364,58 +467,76 @@ fn a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it
 
     // The call is refused, and made again it is refused again: the
     // answer is neither that a store is there nor a checkpoint. Nothing
-    // is made in the directory, the store goes on and its pin stands.
+    // is made in the directory, the store goes on, and the pin of each
+    // call is released before the call answers.
     for _ in 0..2 {
         assert!(matches!(
-            store.checkpoint(&view, &pin, &checkpoint_dir()),
+            store.checkpoint(&checkpoint_dir()),
             Err(Error::Locked)
         ));
         assert_eq!(listed(&vfs), 1);
+        assert!(store.epoch_pins().is_empty());
     }
     assert_eq!(store.ended(), None);
-    assert_eq!(store.epoch_pins(), std::slice::from_ref(&pin));
 
     // Once the lock is let go of, the call makes the checkpoint.
     drop(lock);
-    let checkpoint = (store.checkpoint(&view, &pin, &checkpoint_dir())).expect("a checkpoint");
+    let checkpoint = (store.checkpoint(&checkpoint_dir())).expect("a checkpoint");
     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    assert_eq!(one_pin(&store).marker, Some(checkpoint_dir()));
 }
 
 #[test]
-fn a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_no_store_there_or_the_whole_one() {
-    let (mut none, mut whole, mut states) = (0, 0, 0);
+fn a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin() {
+    let (mut none, mut never_opens, mut whole, mut states) = (0, 0, 0, 0);
     for point in 1.. {
         let vfs = sim(73);
-        let (store, view, pin, pages) = pinned_store(&vfs, in_order());
+        let (store, pages) = covered_store(&vfs, in_order());
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
-        let made = store.checkpoint(&view, &pin, &checkpoint_dir());
+        let made = store.checkpoint(&checkpoint_dir());
         let ended = !vfs.is_powered_off();
-        drop((made, view, store));
+        drop((made, store));
         for after in crash_states(&vfs) {
             states += 1;
-            // The store it is made of is as it was, and its pin stands.
+            // The store it is made of is as it was. Its open has looked
+            // at the markers: the pin stands exactly where the checkpoint
+            // opens.
             let source = open(&after, in_order()).expect("the store");
             assert_eq!(reads_pages(&source, &pages), Ok(()), "after change {point}");
-            assert_eq!(source.epoch_pins(), std::slice::from_ref(&pin));
-            drop(source);
             match open_at(&after, &checkpoint_dir()) {
                 Ok(checkpoint) => {
                     whole += 1;
                     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "{point}");
                     let manifest = manifest_at(&after, &checkpoint_dir());
+                    let pin = one_pin(&source);
                     assert_eq!(manifest.stands_on, Some(pin.id));
+                    assert_eq!(names(&after, &dir(), pin.id), 2);
                 }
-                Err(Error::NoStore | Error::Unfinished) => none += 1,
+                Err(Error::NoStore | Error::Unfinished) => {
+                    none += 1;
+                    assert!(source.epoch_pins().is_empty(), "after change {point}");
+                }
+                Err(Error::NotHeld { marker: 1, why }) => {
+                    never_opens += 1;
+                    assert_eq!(why, mark::MISSING, "after change {point}");
+                    assert!(source.epoch_pins().is_empty(), "after change {point}");
+                }
                 Err(other) => panic!("after change {point}: {other}"),
             }
+            // No marker is left that no pin has.
+            let markers = match after.read_dir(&dir().join(PINS_DIR)) {
+                Ok(markers) => markers.len(),
+                Err(_) => 0,
+            };
+            assert_eq!(markers, source.epoch_pins().len(), "after change {point}");
         }
         if ended {
             break;
         }
     }
     eprintln!(
-        "the making of a checkpoint: {states} states, of which {none} hold no store there and \
-         {whole} the whole one"
+        "the making of a checkpoint: {states} states, of which {none} hold no store there, \
+         {never_opens} one that never opens and holds no pin, and {whole} the whole one"
     );
-    assert!(none > 10 && whole > 0, "{none} {whole}");
+    assert!(none > 10 && never_opens > 0 && whole > 0);
 }

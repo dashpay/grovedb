@@ -232,13 +232,13 @@ pub fn compare(view: &View, state: &State) -> Result<(), Wrong> {
 /// state names.
 pub fn compare_pinned(pinned: &PinnedPages, want: &Pinned) -> Result<(), Wrong> {
     let have: Vec<u32> = pinned.numbers().map(PageNumber::get).collect();
-    let numbers: Vec<u32> = want.keys().copied().collect();
+    let numbers: Vec<u32> = want.pages.keys().copied().collect();
     if have != numbers {
         return Err(Wrong::Differs(format!(
             "it has the pages {have:?}, and the model {numbers:?}"
         )));
     }
-    for (&number, &content) in want {
+    for (&number, &content) in &want.pages {
         let Some(place) = pinned.place(page(number)) else {
             return Err(Wrong::Differs(format!("the page {number} has no place")));
         };
@@ -373,8 +373,8 @@ pub struct Session<'s> {
     /// A write-back that is in force and not handed over.
     made: Option<Made<'s>>,
     /// Views that are held, each with what the store said when it was
-    /// taken.
-    held: Vec<(View, State)>,
+    /// taken and the commit it was taken at.
+    held: Vec<(View, State, u64)>,
     /// How many write-backs of the model the newest view has.
     published: usize,
     /// The journal takes no record before a base has given it a file.
@@ -401,7 +401,7 @@ impl<'s> Session<'s> {
     /// store said when it was taken. A read that a fault of `watch` failed
     /// is none.
     pub fn close(self, watch: Option<&Watch>) -> Result<(), Failure> {
-        for (view, state) in &self.held {
+        for (view, state, _) in &self.held {
             match compare(view, state) {
                 Ok(()) => {}
                 Err(_) if watch.is_some_and(Watch::take_fault) => {}
@@ -691,7 +691,8 @@ impl<'s> Session<'s> {
         if self.held.len() >= 3 {
             return self.release(t);
         }
-        (self.held).push((self.store.view(), t.model.now(self.published)));
+        let at = t.model.last();
+        (self.held).push((self.store.view(), t.model.now(self.published), at));
         count(t.tally, "views held", 1);
         Ok(Step::Done)
     }
@@ -700,7 +701,8 @@ impl<'s> Session<'s> {
         if self.held.is_empty() {
             return Ok(Step::Done);
         }
-        let (view, state) = (self.held).swap_remove(t.rng.below(self.held.len() as u64) as usize);
+        let (view, state, _) =
+            (self.held).swap_remove(t.rng.below(self.held.len() as u64) as usize);
         match compare(&view, &state) {
             Ok(()) => Ok(Step::Done),
             Err(_) if t.faults && t.watch.take_fault() => Ok(Step::Done),
@@ -739,13 +741,16 @@ impl<'s> Session<'s> {
             return self.unpin(t);
         }
         let older = !self.held.is_empty() && t.rng.chance(Chance::new(1, 2));
-        let (view, pages) = if older {
-            let (view, state) = &self.held[t.rng.below(self.held.len() as u64) as usize];
-            (view.clone(), state.pages.clone())
+        // The state with the commit it was published at: the pin is of
+        // that commit, and stands in no state of a crash that lost it.
+        let (view, pages, at) = if older {
+            let (view, state, at) = &self.held[t.rng.below(self.held.len() as u64) as usize];
+            (view.clone(), state.pages.clone(), *at)
         } else {
-            (self.store.view(), t.model.now(self.published).pages)
+            let pages = t.model.now(self.published).pages;
+            (self.store.view(), pages, t.model.last())
         };
-        let pages = Arc::new(pages);
+        let pages = Arc::new(Pinned { pages, at });
         t.watch
             .expecting(|expect| expect.pinning = Some(Arc::clone(&pages)));
         match self.store.pin_epoch(&view) {

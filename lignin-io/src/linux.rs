@@ -581,6 +581,14 @@ impl Vfs for DirectVfs {
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
         StdVfs.lock_existing(path)
     }
+
+    fn lock_shared_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        StdVfs.lock_shared_existing(path)
+    }
+
+    fn links(&self, path: &Path) -> io::Result<u64> {
+        StdVfs.links(path)
+    }
 }
 
 /// A file that is open for direct reads.

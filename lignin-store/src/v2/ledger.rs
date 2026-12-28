@@ -812,7 +812,6 @@ impl Ledger {
     }
 
     /// The ids of the pins that stand.
-    #[cfg(test)]
     pub(crate) fn pins(&self) -> impl Iterator<Item = u64> + '_ {
         self.pins.keys().copied()
     }

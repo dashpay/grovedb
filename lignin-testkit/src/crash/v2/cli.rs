@@ -145,6 +145,7 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `taken-back` | A pin takes back no place that its table names and that a record has freed. |
 /// | `release-alone` | The release of a pin frees what the table of the store or of another pin still names. |
 /// | `pin-pages-first` | The record of a pin is appended before the pages of its table are durable. |
+/// | `pin-log-first` | The record of a pin is appended before the log is durable up to the commit of its state. |
 /// | `release-durable` | What the release of a pin frees is free before the record of the release is durable. |
 /// | `punch-free` | A hole is made of a place that is held for another. |
 /// | `log-sync` | A sync of a file of the log after its first does nothing: commits are reported durable that are not. |
@@ -152,7 +153,7 @@ const fn lost(part: &'static str, after: u64) -> Sabotage {
 /// | `pages-sync` | No sync of a page file does anything. |
 /// | `manifest-sync` | No sync of the manifest's temporary file does anything. |
 /// | `dir-sync` | No sync of the store's directory does anything: a manifest that was replaced can come back. |
-pub const DEFECTS: [Defect; 31] = [
+pub const DEFECTS: [Defect; 32] = [
     rule(Rule::Reserved, ANY),
     rule(Rule::FreePlaces, ANY),
     rule(Rule::HeldTables, ANY),
@@ -177,6 +178,7 @@ pub const DEFECTS: [Defect; 31] = [
     rule(Rule::TakenBack, ANY),
     rule(Rule::ReleaseAlone, ANY),
     rule(Rule::PinPagesFirst, CRASH),
+    rule(Rule::PinLogFirst, CRASH),
     rule(Rule::ReleaseDurable, CRASH),
     rule(Rule::PunchFree, ANY),
     file("log-sync", lost("/log/", 1)),
