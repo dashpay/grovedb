@@ -110,9 +110,6 @@ pub(super) enum Fault {
     /// A Merk is looked for in the record of its host under the prefix
     /// that the record names, and not by its generation alone.
     HostedByThePrefixOfTheRecord,
-    /// A move leaves under the old prefix the mark of a Merk that the
-    /// record of no host says yet.
-    MoveLeavesUnsaidMarks,
     /// The committed read of a key shows what the transaction wrote
     /// under it.
     CommittedReadShowsItsWrites,
@@ -126,9 +123,9 @@ pub(super) enum Fault {
     /// A put that says what its node hosts and leaves out a Merk which
     /// hangs under the node does not name that Merk.
     LeftOutUnnamed,
-    /// The check of the hosts at a commit and the rule of the unsaid
-    /// mark pass over every Merk, as they pass over one at a place that
-    /// the element of its host has not.
+    /// A commit passes over every Merk that it is the first to mark,
+    /// as it passes over one at a place that the element of its host
+    /// has not: it brings no host for its mark.
     PlaceUnasked,
     /// A change set of a batch whose stamp stands is applied as its
     /// handle read whatever the subtrees of the batch did under its
@@ -184,10 +181,15 @@ pub(super) enum Fault {
     /// root and puts none there leaves the root as it was stated. A
     /// test of the commits plants it.
     RemovalOfTheRootSaysNothing,
-    /// A commit that moved the root of a Merk and holds no entry of the
-    /// node which hosts it brings no entry of that node into its group.
-    /// A test of the commits plants it.
+    /// A commit that moved the root of a Merk, or is the first to mark
+    /// it, and holds no entry of the node which hosts it brings no
+    /// entry of that node into its group. A test of the commits plants
+    /// it.
     HostNotBrought,
+    /// A commit that is the first to mark a Merk states the record of
+    /// the Merk's host as it changed, and not whole: its group does not
+    /// say the mark. A test of the commits plants it.
+    MarkLeavesTheHostInPart,
     /// The namespaces of the pages are not asked: a subtree that no
     /// host's record answers for is found only where a host's record
     /// answers for it, which is nowhere.

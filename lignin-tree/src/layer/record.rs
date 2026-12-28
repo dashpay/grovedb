@@ -104,11 +104,6 @@ pub struct HostedMerk {
     /// where an entry entered it: `None` for a Merk that the pages
     /// under the layer have.
     pub tree_type: Option<Small>,
-    /// Whether the Merk may hold a record that its tree does not reach.
-    /// The mark says "may": it stays set where the last such record
-    /// went, and whoever makes the record of the host anew from what
-    /// the Merk holds can take it away on finding none.
-    pub unreached: bool,
 }
 
 /// The Merks that the element of a node hosts.

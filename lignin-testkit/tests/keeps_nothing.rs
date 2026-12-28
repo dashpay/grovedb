@@ -3755,6 +3755,110 @@ fn a_record_over_the_root_under_an_element_of_the_pages_is_stated_in_part() {
     }
 }
 
+/// A clear, on grove versions 1 to 3, of a tree that keeps flat
+/// records and whose keyed children the pages hold: the writer was
+/// opened over a store that today's engine wrote. The clear removes
+/// the children by their keys and puts no key of the tree's element,
+/// so its batch is the first to mark the Merk and no put of the host
+/// comes with it. The clear, the reads in its transaction, its commit
+/// and the reads after it answer and are charged as on RocksDB, and
+/// the layer says that the Merk has no root. The node of the tree's
+/// element is held by the pages alone and names no Merk for a group:
+/// the group of the commit says that it is stated in part.
+#[test]
+fn a_clear_of_a_tree_of_flat_records_whose_children_the_pages_hold_commits_as_on_rocksdb() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use grovedb::operations::delete::ClearOptions;
+
+    for (number, version) in (grovedb_version::version::GROVE_VERSIONS.iter().enumerate()).take(3) {
+        let named = format!("grove version {}", number + 1);
+        let scratch = tempfile::tempdir().expect("a directory");
+        let (rocks, unkept) = rocksdb_and_unkept(scratch.path(), |db| {
+            db.tree(&[], b"h", grovedb::Element::empty_tree(), version);
+            db.tree(
+                ROOTED_TOP,
+                b"f",
+                grovedb::Element::empty_mmr_tree(),
+                version,
+            );
+            db.item(ROOTED_IN_F, b"a", version);
+            db.item(ROOTED_IN_F, b"b", version);
+        });
+        // A call on both engines: the same answer and the same cost.
+        macro_rules! alike {
+            ($what:expr, $rocks:expr, $unkept:expr) => {{
+                let (wanted, got) = ($rocks, $unkept);
+                assert_eq!(
+                    format!("{:?}", wanted.value),
+                    format!("{:?}", got.value),
+                    "{named}: {}",
+                    $what
+                );
+                assert_eq!(wanted.cost, got.cost, "{named}: the cost of {}", $what);
+                assert!(
+                    wanted.value.is_ok(),
+                    "{named}: {}: {:?}",
+                    $what,
+                    wanted.value
+                );
+            }};
+        }
+        macro_rules! looks {
+            ($when:expr, $rocks_in:expr, $unkept_in:expr) => {{
+                for key in [&b"a"[..], b"b"] {
+                    alike!(
+                        format!("{}: has_raw f/{}", $when, key[0] as char),
+                        rocks.has_raw(ROOTED_IN_F, key, $rocks_in, version),
+                        unkept.has_raw(ROOTED_IN_F, key, $unkept_in, version)
+                    );
+                }
+                alike!(
+                    format!("{}: get f", $when),
+                    rocks.get(ROOTED_TOP, b"f", $rocks_in, version),
+                    unkept.get(ROOTED_TOP, b"f", $unkept_in, version)
+                );
+            }};
+        }
+        let (rocks_in, unkept_in) = (rocks.start_transaction(), unkept.start_transaction());
+        looks!("before the clear", Some(&rocks_in), Some(&unkept_in));
+        let options = || {
+            Some(ClearOptions {
+                check_for_subtrees: false,
+                allow_deleting_subtrees: true,
+                trying_to_clear_with_subtrees_returns_error: false,
+                ..Default::default()
+            })
+        };
+        let wanted = rocks.clear_subtree(ROOTED_IN_F, options(), Some(&rocks_in), version);
+        let got = unkept.clear_subtree(ROOTED_IN_F, options(), Some(&unkept_in), version);
+        assert_eq!(format!("{wanted:?}"), format!("{got:?}"), "{named}");
+        assert!(matches!(wanted, Ok(true)), "{named}: {wanted:?}");
+        looks!("after the clear", Some(&rocks_in), Some(&unkept_in));
+        let said = said_of(&unkept, ROOTED_IN_F, Some(&unkept_in)).expect("a Merk under the tree");
+        assert_eq!(said.stated, Some(None), "{named}: {said:?}");
+        assert!(said.marked, "{named}: {said:?}");
+        (rocks.commit_transaction(rocks_in).unwrap()).expect("a commit on RocksDB");
+        let committed = unkept.commit_transaction(unkept_in).unwrap();
+        assert!(committed.is_ok(), "{named}: the commit: {committed:?}");
+        looks!("after the commit", None, None);
+        alike!(
+            "the root hash",
+            rocks.root_hash(None, version),
+            unkept.root_hash(None, version)
+        );
+        let said = said_of(&unkept, ROOTED_IN_F, None).expect("a Merk under the tree");
+        assert_eq!(said.stated, Some(None), "{named}: {said:?}");
+        let (group, in_part) = unkept.engine().unkept_group_named().expect("the writer");
+        let group = group.unwrap_or_else(|fault| panic!("{named}: the group: {fault}"));
+        assert!(in_part, "{named}: {group:?}");
+        let counts = unkept.engine().unkept_counts().expect("the writer");
+        assert_eq!(counts.groups_without_hosts.load(Relaxed), 1, "{named}");
+        assert_eq!(counts.hosts_brought.load(Relaxed), 0, "{named}");
+        unkept.engine().database().unchecked_at_close();
+    }
+}
+
 /// What is put at the key of a child tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PutOver {

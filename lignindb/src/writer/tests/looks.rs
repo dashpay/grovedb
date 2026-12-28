@@ -792,20 +792,141 @@ fn what_a_clear_left_of_a_found_subtree_stands_by_itself_once_the_subtree_is_dro
     assert!(!entered(&reader, &pages, Y));
 }
 
-/// The mark of a Merk under an element is said by the record of the
-/// element's node. A batch that is not tight and writes into such a
-/// Merk without a put of that node is the first to mark the Merk and
-/// cannot say so: it is taken, and its mark is unsaid. No commit is
-/// taken while it is, by name, and the transaction is as it was. A
-/// later batch that puts the node says the mark, and the commit is
-/// taken. A rewind takes back the put that said the mark, and with it
-/// the saying; and it takes back the batch that left the mark unsaid,
-/// and with it the mark. A session whose caller leaves hosts behind is
-/// held to none of it.
+/// The mark of a Merk under an element is the word of the Merk's
+/// generation: the record of the element's node names the Merk and no
+/// mark. The log has the mark of a hosted Merk in the whole record of
+/// its host, so a commit that is the first to mark such a Merk states
+/// that record whole, with the mark. A batch that is not tight and
+/// writes into the Merk without a put of that node is the first to
+/// mark it: it is taken, and so is the commit. Where the transaction
+/// holds no entry of the node, the commit brings it into its group as
+/// it is committed, and nothing of the node is written; where it holds
+/// one that states less than the whole record, the group states the
+/// whole one. A host that the pages alone hold names no Merk for the
+/// group, which says that it is in part. A rewind takes back the
+/// batch, and its mark with it.
 #[test]
-fn a_first_mark_of_a_merk_under_an_element_is_said_by_a_later_put_of_its_host() {
+fn a_first_mark_of_a_merk_under_an_element_is_stated_by_its_commit() {
+    let loose = |txn: &Txn<'_>, pages: &Pages, merks: &[MerkWrite<'_>]| {
+        let batch = Batch {
+            merks,
+            ..Batch::default()
+        };
+        let staged = Staged {
+            tight: false,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, pages).map(drop)
+    };
+    let more = [put(b"r", &[6; 32], ValuePut::Value(b"v"), None)];
+    // The marks that the group of the last commit states of the Merks
+    // it names under a host, how many nodes it states whole and in
+    // part, and whether it is in part.
+    let stated = |session: &Session| {
+        let group = session.group_named().expect("a group of the log");
+        let marks: Vec<bool> = group.hosted.iter().map(|(.., mark)| *mark).collect();
+        let [whole, changed, _] = group.nodes;
+        (marks, [whole, changed], session.group_leaves_rows_out())
+    };
+
+    // The transaction holds no entry of the host: the commit brings
+    // it. With the host left out, the group does not make the
+    // published view of the one before.
+    let brought = |fault: Option<Fault>| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        hosted_in_the_layer(&session, &pages);
+        let txn = session.begin();
+        loose(&txn, &pages, &[merk(Z, &more, &[])]).expect("the batch is taken");
+        assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+        let before = session.view();
+        plant(fault);
+        let ended = txn.commit();
+        plant(None);
+        assert_eq!(ended, Ok(Committed::Published(2)));
+        let after = session.view();
+        let held = super::group::holds(&session, &before, &after, &|_| None);
+        let brought = session.counts().hosts_brought.load(Ordering::Relaxed);
+        (brought, stated(&session), held.map(|_| ()))
+    };
+    assert_eq!(brought(None), (1, (vec![true], [2, 0], false), Ok(())));
+    let (count, (marks, ..), held) = brought(Some(Fault::HostNotBrought));
+    assert_eq!((count, marks), (0, Vec::new()));
+    let fault = held.expect_err("a group with no word of the host");
+    assert!(fault.contains("the published view has"), "{fault}");
+
+    // The transaction holds an entry of the host that states less than
+    // the whole record: a put that keeps the value of the node. The
+    // group states the record whole all the same. With that taken out
+    // the group has no word of the mark.
+    let in_part = |fault: Option<Fault>| {
+        let session = Session::over(3).unwrap();
+        let pages = pages();
+        hosted_in_the_layer(&session, &pages);
+        let txn = session.begin();
+        let above = [put(b"h", &[5; 32], ValuePut::Keep, Some(cell(1)))];
+        apply(&txn, &pages, &[], &[merk(X, &above, &[])], &[]).expect("a put of the host");
+        loose(&txn, &pages, &[merk(Z, &more, &[])]).expect("the batch is taken");
+        let before = session.view();
+        plant(fault);
+        let ended = txn.commit();
+        plant(None);
+        assert_eq!(ended, Ok(Committed::Published(2)));
+        let after = session.view();
+        let held = super::group::holds(&session, &before, &after, &|_| None);
+        (stated(&session), held.map(|_| ()))
+    };
+    assert_eq!(in_part(None), ((vec![true], [2, 0], false), Ok(())));
+    let ((marks, nodes, _), held) = in_part(Some(Fault::MarkLeavesTheHostInPart));
+    assert_eq!((marks, nodes), (Vec::new(), [1, 1]));
+    let fault = held.expect_err("a group with no word of the mark");
+    assert!(fault.contains("the published view has"), "{fault}");
+
+    // A put of the host beside the batch: its record is stated whole
+    // as it is, with the mark.
+    let session = Session::over(3).unwrap();
     let pages = pages();
-    let loose = |txn: &Txn<'_>, merks: &[MerkWrite<'_>]| {
+    let txn = session.begin();
+    let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
+    loose(&txn, &pages, &[merk(X, &above, &[]), merk(Z, &more, &[])])
+        .expect("with the put of the host");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    let (marks, _, in_part) = stated(&session);
+    assert_eq!((marks, in_part), (vec![true], false));
+
+    // A host that the pages alone hold names no Merk for the group.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
+    loose(&txn, &pages, &[merk(Z, &more, &[])]).expect("the batch is taken");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(None));
+    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    assert!(session.group_leaves_rows_out());
+    let in_part = session
+        .counts()
+        .groups_without_hosts
+        .load(Ordering::Relaxed);
+    assert_eq!(in_part, 1);
+
+    // A rewind takes the batch back, and its mark with it.
+    let session = Session::over(3).unwrap();
+    let txn = session.begin();
+    txn.set_savepoint().unwrap();
+    loose(&txn, &pages, &[merk(Z, &more, &[])]).expect("the batch is taken");
+    txn.rollback_to_savepoint().unwrap();
+    assert_eq!(txn.commit(), Ok(Committed::Empty));
+}
+
+/// A change set that neither puts nor removes a node leaves no record
+/// behind: a batch that is not tight and has such a change set of a
+/// Merk does not mark the Merk. One that puts a node does.
+#[test]
+fn a_change_set_that_writes_no_node_marks_nothing() {
+    let session = Session::over(3).unwrap();
+    let pages = pages();
+    hosted_in_the_layer(&session, &pages);
+    let txn = session.begin();
+    let loose = |merks: &[MerkWrite<'_>]| {
         let batch = Batch {
             merks,
             ..Batch::default()
@@ -816,63 +937,23 @@ fn a_first_mark_of_a_merk_under_an_element_is_said_by_a_later_put_of_its_host() 
         };
         txn.apply(&batch, &staged, &pages).map(drop)
     };
-    let unsaid = |txn: &Txn<'_>| {
-        let refused = txn.commit();
-        assert!(
-            matches!(refused, Err(WriterError::NotYet(_))),
-            "{refused:?}"
-        );
-        assert!(!txn.is_empty(), "the transaction is as it was");
-    };
+    loose(&[merk(Z, &[], &[])]).expect("a change set with no node");
+    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(false)));
     let more = [put(b"r", &[6; 32], ValuePut::Value(b"v"), None)];
-    let above = [put(b"h", &[9; 32], ValuePut::Value(b"tree"), Some(cell(1)))];
-
-    // The put of the host in a later batch says the mark.
-    let session = Session::over(3).unwrap();
-    let txn = session.begin();
-    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken, and its mark is unsaid");
-    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(None));
-    unsaid(&txn);
-    // A rewind takes the saying back.
-    txn.set_savepoint().unwrap();
-    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
+    loose(&[merk(Z, &more, &[])]).expect("a change set with a node");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
-    txn.rollback_to_savepoint().unwrap();
-    unsaid(&txn);
-    loose(&txn, &[merk(X, &above, &[])]).expect("the put of the host");
-    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
-    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
-
-    // The put of the host beside the batch says it at once.
-    let session = Session::over(3).unwrap();
-    let txn = session.begin();
-    loose(&txn, &[merk(X, &above, &[]), merk(Z, &more, &[])]).expect("with the put of the host");
-    assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
-    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
-
-    // A rewind takes the batch back, and its mark with it.
-    let session = Session::over(3).unwrap();
-    let txn = session.begin();
-    txn.set_savepoint().unwrap();
-    loose(&txn, &[merk(Z, &more, &[])]).expect("the batch is taken");
-    txn.rollback_to_savepoint().unwrap();
-    assert_eq!(txn.commit(), Ok(Committed::Empty));
-
-    let session = Session::over(3).unwrap().with_hosts_left_behind();
-    let txn = session.begin();
-    loose(&txn, &[merk(Z, &more, &[])]).expect("a caller that leaves hosts behind");
-    assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 }
 
-/// The record of a host says whether the Merk under its node may hold
-/// a record that its tree does not reach. A batch that is tight and
-/// applied as its handles read leaves the Merk unmarked. A batch that
-/// is not tight marks it, and the put of the host in that batch, which
-/// says nothing of what its node hosts, states the Merk with the mark.
-/// The commit holds, and a later transaction reads the mark from the
-/// record.
+/// Whether the Merk under the node of a host may hold a record that
+/// its tree does not reach is read by the Merk's generation, by the
+/// transaction that marked it and by a later one, and the group of the
+/// commit states it with the Merk. A batch that is tight and applied as
+/// its handles read leaves the Merk unmarked. A batch that is not
+/// tight marks it, and the put of the host in that batch, which says
+/// nothing of what its node hosts, is stated with the Merk and its
+/// mark.
 #[test]
-fn the_record_of_a_host_carries_the_mark_of_the_merk_under_its_node() {
+fn the_group_of_a_commit_states_the_mark_of_the_merk_under_a_host() {
     let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
@@ -906,6 +987,8 @@ fn the_record_of_a_host_carries_the_mark_of_the_merk_under_its_node() {
         .expect("a batch that is not tight");
     assert_eq!(txn.hosted_mark(X, b"h", Z), Ok(Some(true)));
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
+    let stated = session.group_named().expect("a group of the log");
+    assert!(matches!(stated.hosted[..], [(_, true, true)]), "{stated:?}");
     let later = session.begin();
     assert_eq!(later.hosted_mark(X, b"h", Z), Ok(Some(true)));
 }
@@ -1361,7 +1444,7 @@ fn a_merk_goes_to_the_prefix_of_one_that_leaves_with_another_move_of_the_batch()
             position: 0,
         })
     };
-    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
     // `Y` under a new node `k` of `X`, and a subtree under the node `n`
@@ -1474,7 +1557,7 @@ fn a_merk_goes_to_the_prefix_of_one_that_leaves_with_another_move_of_the_batch()
 /// say of a Merk with nodes that it has none.
 #[test]
 fn a_moved_merk_has_its_root_under_its_new_prefix_before_the_commit() {
-    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let session = Session::over(3).unwrap();
     let pages = pages();
     let root_under = |txn: &Txn<'_>, subtree| match txn.entry(&Asked(&pages), subtree).unwrap() {
         Entered::This { root_key, .. } => root_key,
@@ -1927,7 +2010,7 @@ fn a_host_that_is_written_after_the_root_of_its_merk_moved_names_that_root() {
     );
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 
-    let session = Session::over(3).unwrap().with_hosts_left_behind();
+    let session = Session::over(3).unwrap();
     let txn = session.begin();
     rooted_alone(&txn, &pages);
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));

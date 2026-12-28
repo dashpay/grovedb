@@ -2349,7 +2349,6 @@ fn run(
         let world = World::new();
         // The map's writes of `Y` leave its host as it was.
         let session = Session::over(2).map_err(|error| error.to_string())?;
-        let session = session.with_hosts_left_behind();
         let mut case = Case::new(&world, &session);
         case.check_all()?;
         for (at, step) in steps.iter().enumerate() {
@@ -2870,7 +2869,6 @@ fn a_write_over_a_committed_record_of_another_length_is_in_the_list_of_a_cursor_
         plant(fault);
         let world = World::new();
         let session = Session::over(2).map_err(|error| error.to_string())?;
-        let session = session.with_hosts_left_behind();
         let mut case = Case::new(&world, &session);
         let before = case.txns[1].pin();
         for step in [Step::Put(0, y, 2), Step::Commit(0), Step::Put(1, y, 3)] {

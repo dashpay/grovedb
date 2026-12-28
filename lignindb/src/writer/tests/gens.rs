@@ -1596,7 +1596,7 @@ fn the_sequences_of_generations_read_as_the_map_by_prefix_and_key_does() {
     for (title, steps) in sequences() {
         let under = Under::new();
         // A put under a prefix leaves the node of H that hosts it.
-        let session = Session::over(2).unwrap().with_hosts_left_behind();
+        let session = Session::over(2).unwrap();
         let mut case = Case::new(&under, &session);
         case.check(title);
         for (at, step) in steps.iter().enumerate() {
@@ -1617,7 +1617,7 @@ fn taking_runs(hosted: bool, steps: &[Step], fault: Option<Fault>) -> Result<(),
     plant(fault);
     let ran = catch_unwind(AssertUnwindSafe(|| {
         let under = Under::new();
-        let session = Session::over(2).unwrap().with_hosts_left_behind();
+        let session = Session::over(2).unwrap();
         let mut case = Case::new(&under, &session);
         case.hosted = hosted;
         for step in steps {
@@ -1769,7 +1769,7 @@ fn a_batch_that_takes_a_subtree_out_is_applied_by_handle_into_the_merks_that_sta
 fn counted_beside_a_drop(fault: Option<Fault>) -> (u64, u64) {
     plant(fault);
     let under = Under::new();
-    let session = Session::over(2).unwrap().with_hosts_left_behind();
+    let session = Session::over(2).unwrap();
     let mut case = Case::new(&under, &session);
     let counts = session.counts();
     let by_key = counts.by_key_applications.load(Relaxed);
@@ -2279,7 +2279,6 @@ fn history(seed: u64, steps: usize, fault: Option<Fault>, tally: &mut Tally) -> 
     let ran = (|| {
         let under = Under::new();
         let session = Session::over(2).map_err(|error| error.to_string())?;
-        let session = session.with_hosts_left_behind();
         // Every other history is of a session that was given the
         // namespaces of its pages and is told the nodes of H under
         // which A, B and C hang: what the pages hold under a prefix is

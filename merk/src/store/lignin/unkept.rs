@@ -102,7 +102,6 @@ fn not_yet(what: &str) -> Error {
 
 fn fault(error: WriterError) -> Error {
     match error {
-        WriterError::NotYet(what) => not_yet(what),
         // A batch that is refused as the engine's transaction refuses
         // it is told as that refusal is, a conflict among them.
         WriterError::Batch(error) => engine_fault(TxnError::Batch(error)),

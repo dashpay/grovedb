@@ -273,10 +273,11 @@ fn side_of(link: &Link) -> Result<Side, String> {
     })
 }
 
-/// The node that `record` states, with the root of each Merk it hosts
-/// as `view` has it: the record names a Merk by its generation, and the
-/// root is the statement of that generation, by the node that the view
-/// notes under its key or kept of the pages.
+/// The node that `record` states, with the root and the mark of each
+/// Merk it hosts as `view` has them: the record names a Merk by its
+/// generation, the root is the statement of that generation, by the
+/// node that the view notes under its key or kept of the pages, and
+/// the mark is the word of that generation.
 fn node_of(view: &View, record: &Record) -> Result<Node, String> {
     let hosts = match &record.hosts {
         Hosts::Cell => Vec::new(),
@@ -299,7 +300,7 @@ fn node_of(view: &View, record: &Record) -> Result<Node, String> {
                         .unwrap_or(0),
                     merk.generation,
                     root,
-                    merk.unreached,
+                    view.subtrees.unreached.get(&bytes).is_some(),
                 )
             })
             .collect(),

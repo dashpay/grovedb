@@ -999,7 +999,6 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         subtree: *Z.as_bytes(),
         generation: session.generation(Z).unwrap(),
         tree_type: None,
-        unreached: false,
     };
     let (true, Hosts::These(stated)) = hosts() else {
         panic!("the host states what it hosts");
@@ -1008,7 +1007,6 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
         subtree: *Y.as_bytes(),
         generation: stated[1].generation,
         tree_type: Some(Small::new(&[5])),
-        unreached: false,
     };
     assert_ne!(entered.generation, session.generation(Y).unwrap());
     let these = |of_y: &HostedMerk| Hosts::these(vec![of_pages.clone(), of_y.clone()]);
