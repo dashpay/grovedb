@@ -93,8 +93,12 @@ use grovedb::{
     Element,
 };
 use grovedb_merk::{
-    element::decode::ElementDecodeExtensions,
+    element::{
+        costs::ElementCostExtensions, decode::ElementDecodeExtensions,
+        tree_type::ElementTreeTypeExtensions,
+    },
     store::{NodeChangeSet, NodeStore},
+    tree::TreeNode,
 };
 use grovedb_path::SubtreePath;
 use grovedb_storage::{
@@ -680,22 +684,6 @@ pub fn nodes_held<'db, E: StreamEngine>(
     Ok(held)
 }
 
-/// Those of the node records `keys` that are stored as `transaction`
-/// sees `db` ([`nodes_held`] counts them).
-pub fn held_of<'k, 'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    keys: &[&'k NodeKey],
-) -> Result<Vec<&'k NodeKey>, String> {
-    let mut held = Vec::new();
-    for key in keys.iter().copied() {
-        if nodes_held(db, transaction, &[key])? == 1 {
-            held.push(key);
-        }
-    }
-    Ok(held)
-}
-
 /// Removes the node records `keys` from `db` inside `transaction`, each
 /// at once through the engine's own handle of its subtree, with no
 /// element or Merk told of it. It is for a copy of a database that is
@@ -756,6 +744,226 @@ pub fn node_records_below<'db, E: StreamEngine>(
     let records = walked_below(db, transaction, path, most, grove_version)?;
     let keeps_a_merk = |(key, below): (NodeKey, Below)| (key, below.keeps_a_merk);
     Ok(records.map(|records| records.into_iter().map(keeps_a_merk).collect()))
+}
+
+/// A node that an element leads to: the path of its subtree, the tag
+/// under which its rows are stored where it is a row of a secondary of
+/// an indexed tree, and its key.
+pub type LedTo = (Vec<Vec<u8>>, Option<u8>, Vec<u8>);
+
+/// How [`nodes_led_to_below`] begins what it says where it could not
+/// follow the links.
+pub const NOT_FOLLOWED: &str = "what an element leads to could not be followed: ";
+
+/// The nodes at and below `path` that an element leads to as
+/// `transaction` sees `db`: the nodes that the links of a Merk name
+/// from its root key, in every Merk that an element hosts there. The
+/// walk goes from the root tree down to the subtree at `path` by the
+/// element under each segment, and from there into the Merk under
+/// every node whose record is the element of a tree that keeps a Merk,
+/// and into each secondary of an indexed tree, by the root key that the
+/// element names for it. A record that is stored under one of those
+/// prefixes and that no link names is none of them: one that a plain
+/// delete, or an element written over a tree, left there. None at all
+/// where no element leads to the subtree at `path`.
+///
+/// It does not go below a tree that keeps flat records, and neither
+/// does the list of what a block holds below a tree
+/// ([`node_keys_below`]).
+///
+/// An error, which begins with [`NOT_FOLLOWED`], where a link cannot
+/// be followed: it names a key under which no record is stored, the
+/// record does not read as a node, a node that holds elements does not
+/// read as one, two links name one node, or the subtree at `path` is,
+/// or lies below, a tree that keeps flat records. Nothing can then be
+/// said of the records that were not reached.
+pub fn nodes_led_to_below<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    grove_version: &GroveVersion,
+) -> Result<BTreeSet<LedTo>, String> {
+    let followed = led_to_below(db, transaction, path, grove_version);
+    followed.map_err(|why| format!("{NOT_FOLLOWED}{why}"))
+}
+
+/// The walk of [`nodes_led_to_below`], with an error that says only
+/// why.
+fn led_to_below<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    grove_version: &GroveVersion,
+) -> Result<BTreeSet<LedTo>, String> {
+    let at_the_root: Vec<Vec<u8>> = Vec::new();
+    let handle = db
+        .engine()
+        .subtree(SubtreePath::from(at_the_root.as_slice()), None, transaction)
+        .unwrap();
+    let root = NodeStore::root_key(&handle)
+        .unwrap()
+        .map_err(|error| format!("reading the root key: {error}"))?;
+    drop(handle);
+    let primary = |path: &[Vec<u8>]| Place {
+        path: path.to_vec(),
+        secondary: None,
+        data: Keyspace::Nodes,
+    };
+    let shown = |path: &[Vec<u8>]| {
+        let segments: Vec<String> = path.iter().map(hex::encode).collect();
+        format!("/{}", segments.join("/"))
+    };
+    let flat = |path: &[Vec<u8>]| format!("{} is a tree that keeps flat records", shown(path));
+    let mut hosted = Hosted {
+        root,
+        secondaries: Vec::new(),
+    };
+    let mut at = at_the_root;
+    for segment in path {
+        let mut nodes = linked(
+            db,
+            transaction,
+            &primary(&at),
+            hosted.root,
+            true,
+            grove_version,
+        )?;
+        at.push(segment.clone());
+        hosted = match nodes.remove(segment).flatten().as_ref().map(hosts) {
+            None | Some(Hosts::Nothing) => return Ok(BTreeSet::new()),
+            Some(Hosts::FlatRecords) => return Err(flat(&at)),
+            Some(Hosts::Merks(hosted)) => hosted,
+        };
+    }
+    let mut led_to = BTreeSet::new();
+    let mut merks = vec![(at, hosted)];
+    while let Some((at, hosted)) = merks.pop() {
+        for (tag, root) in hosted.secondaries {
+            let rows = Place {
+                path: at.clone(),
+                secondary: Some(tag),
+                data: Keyspace::Nodes,
+            };
+            for key in linked(db, transaction, &rows, root, false, grove_version)?.into_keys() {
+                led_to.insert((at.clone(), Some(tag), key));
+            }
+        }
+        let nodes = linked(
+            db,
+            transaction,
+            &primary(&at),
+            hosted.root,
+            true,
+            grove_version,
+        )?;
+        for (key, element) in nodes {
+            if let Some(Hosts::Merks(hosted)) = element.as_ref().map(hosts) {
+                let mut below = at.clone();
+                below.push(key.clone());
+                merks.push((below, hosted));
+            }
+            led_to.insert((at.clone(), None, key));
+        }
+    }
+    Ok(led_to)
+}
+
+/// The Merks that the element of a tree hosts: the key of the root of
+/// its own Merk, and for an indexed tree the key of the root of each
+/// secondary by the tag under which its rows are stored. A Merk with no
+/// node has no root key.
+struct Hosted {
+    root: Option<Vec<u8>>,
+    secondaries: Vec<(u8, Option<Vec<u8>>)>,
+}
+
+/// What an element hosts.
+enum Hosts {
+    /// No subtree: the element is no tree.
+    Nothing,
+    /// The records of a tree that keeps flat records.
+    FlatRecords,
+    /// Merks.
+    Merks(Hosted),
+}
+
+/// What `element` hosts, by what the element itself names.
+fn hosts(element: &Element) -> Hosts {
+    if !element.is_any_tree() {
+        return Hosts::Nothing;
+    }
+    if element.uses_non_merk_data_storage() {
+        return Hosts::FlatRecords;
+    }
+    let root = element.root_key_and_tree_type();
+    let root = root.and_then(|(root, _)| root.clone());
+    // The rows of the big sum axis are stored under the tag of the sum
+    // axis.
+    let stored_under = |tag: u8| match tag == IndexAxis::BigSum.tag() {
+        true => IndexAxis::Sum.tag(),
+        false => tag,
+    };
+    let one =
+        |axis: IndexAxis, root: &Option<Vec<u8>>| vec![(stored_under(axis.tag()), root.clone())];
+    let secondaries = match element.underlying() {
+        Element::ProvableCountIndexedTree(_, secondary, ..) => one(IndexAxis::Count, secondary),
+        Element::ProvableSumIndexedTree(_, secondary, ..) => one(IndexAxis::Sum, secondary),
+        Element::ProvableBigSumIndexedTree(_, secondary, ..) => one(IndexAxis::BigSum, secondary),
+        Element::ProvableCountProvableSumIndexedTree(_, _, _, axes, _)
+        | Element::ProvableCountProvableBigSumIndexedTree(_, _, _, axes, _) => {
+            let stored = |(tag, root): &(u8, Option<Vec<u8>>)| (stored_under(*tag), root.clone());
+            axes.iter().map(stored).collect()
+        }
+        _ => Vec::new(),
+    };
+    Hosts::Merks(Hosted { root, secondaries })
+}
+
+/// The nodes of the Merk at `place` that its links name from the root
+/// key `root`, as `transaction` sees `db`: each by its key, with the
+/// element that its value reads as. With `of_elements` a value that
+/// reads as no element is an error; without it, as for the rows of a
+/// secondary, which host nothing, it is none.
+fn linked<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    place: &Place,
+    root: Option<Vec<u8>>,
+    of_elements: bool,
+    grove_version: &GroveVersion,
+) -> Result<BTreeMap<Vec<u8>, Option<Element>>, String> {
+    let mut records = Vec::new();
+    list(db.engine(), transaction, place, true, &mut records)?;
+    let stored: BTreeMap<Vec<u8>, Vec<u8>> = nodes_of(&records).into_iter().collect();
+    let mut reached = BTreeMap::new();
+    let mut named: Vec<Vec<u8>> = root.into_iter().collect();
+    while let Some(key) = named.pop() {
+        let shown = || {
+            let path: Vec<String> = place.path.iter().map(hex::encode).collect();
+            let rows = place
+                .secondary
+                .map(|tag| format!(" (the rows under the tag {tag})"));
+            let (key, rows) = (hex::encode(&key), rows.unwrap_or_default());
+            format!("the key {key} in /{}{rows}", path.join("/"))
+        };
+        let Some(bytes) = stored.get(&key) else {
+            return Err(format!("a link names {}, where no node is", shown()));
+        };
+        let cost = Some(Element::value_defined_cost_for_serialized_value);
+        let node = TreeNode::decode_raw(bytes, key.clone(), cost, grove_version)
+            .map_err(|error| format!("the record under {} reads as no node: {error}", shown()))?;
+        for left in [true, false] {
+            named.extend(node.link(left).map(|link| link.key().to_vec()));
+        }
+        let element = Element::deserialize(node.value_as_slice(), grove_version);
+        if of_elements && element.is_err() {
+            return Err(format!("the node under {} reads as no element", shown()));
+        }
+        if reached.insert(key.clone(), element.ok()).is_some() {
+            return Err(format!("two links name {}", shown()));
+        }
+    }
+    Ok(reached)
 }
 
 /// Whether the walk of [`node_records_below`] from `path` came to its
@@ -1664,5 +1872,250 @@ mod tests {
         let tags: BTreeSet<u8> = AXES.iter().map(|axis| axis.tag()).collect();
         assert_eq!(tags.len(), AXES.len());
         assert_eq!(listed(IndexAxis::BigSum), AXES.len() - 1);
+    }
+
+    /// What elements lead to at and below a tree is every node that the
+    /// links of a Merk name there, in every Merk that an element hosts:
+    /// the tree's own, the Merk of a tree in it, the Merk and the
+    /// secondary of an indexed tree, and the Merk under an entry of the
+    /// indexed tree. Once a plain delete has removed the tree no element
+    /// leads to anything there, while RocksDB still holds every record;
+    /// where the tree is made again, the records written since are led
+    /// to and the ones that the delete left are not.
+    #[test]
+    fn what_elements_lead_to_is_told_from_what_a_delete_left() {
+        let (_dir, db) = open::<RocksDbEngine>();
+        let version = GroveVersion::latest();
+        let item = |byte: u8| Element::new_item(vec![byte]);
+        let at = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+            segments.iter().map(|segment| segment.to_vec()).collect()
+        };
+        let (pt, ptu) = (at(&[b"p", b"t"]), at(&[b"p", b"t", b"u"]));
+        let ranks = at(&[b"p", b"t", b"ranks"]);
+        let entry = at(&[b"p", b"t", b"ranks", b"entry"]);
+        applied(
+            &db,
+            &[
+                insert(&[], b"p", Element::empty_tree()),
+                insert(&[b"p"], b"t", Element::empty_tree()),
+                insert(&[b"p", b"t"], b"a", item(1)),
+                insert(&[b"p", b"t"], b"u", Element::empty_tree()),
+                insert(&[b"p", b"t", b"u"], b"x", item(2)),
+                insert(
+                    &[b"p", b"t"],
+                    b"ranks",
+                    Element::empty_provable_count_indexed_tree(),
+                ),
+                Op::Write(Write::IndexedInsert {
+                    path: ranks.clone(),
+                    key: b"entry".to_vec(),
+                    element: Element::empty_count_tree(),
+                    tree: IndexedTree::Count,
+                }),
+                insert(&[b"p", b"t", b"ranks", b"entry"], b"i", item(3)),
+            ],
+        );
+        let seen = || {
+            let transaction = db.start_transaction();
+            let held = node_keys_below(&db, &transaction, &pt, usize::MAX, version)
+                .expect("a walk")
+                .expect("every record");
+            let led_to = nodes_led_to_below(&db, &transaction, &pt, version).expect("followed");
+            (held, led_to)
+        };
+        let node =
+            |path: &Vec<Vec<u8>>, key: &[u8]| -> LedTo { (path.clone(), None, key.to_vec()) };
+        let whole: BTreeSet<LedTo> = [
+            node(&pt, b"a"),
+            node(&pt, b"u"),
+            node(&ptu, b"x"),
+            node(&pt, b"ranks"),
+            node(&ranks, b"entry"),
+            node(&entry, b"i"),
+        ]
+        .into();
+        let (held, led_to) = seen();
+        let (rows, nodes): (BTreeSet<LedTo>, BTreeSet<LedTo>) =
+            led_to.into_iter().partition(|(_, rows, _)| rows.is_some());
+        assert_eq!(nodes, whole);
+        // Every node record that the block holds there is one of them.
+        let of_the_block = |held: &BTreeSet<NodeKey>| -> BTreeSet<LedTo> {
+            let held = held.iter();
+            held.map(|(path, key)| (path.clone(), None, key.clone()))
+                .collect()
+        };
+        assert_eq!(of_the_block(&held), whole);
+        // The row of the entry, in the secondary of the count axis.
+        let rows: Vec<LedTo> = rows.into_iter().collect();
+        let [(path, tag, key)] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((path, *tag), (&ranks, Some(IndexAxis::Count.tag())));
+        assert!(key.ends_with(b"entry"), "{key:?}");
+
+        applied(
+            &db,
+            &[Op::Batch(vec![BatchOp::Delete {
+                path: at(&[b"p"]),
+                key: b"t".to_vec(),
+            }])],
+        );
+        let (held, led_to) = seen();
+        assert_eq!(of_the_block(&held), whole);
+        assert_eq!(led_to, BTreeSet::new());
+
+        applied(
+            &db,
+            &[
+                insert(&[b"p"], b"t", Element::empty_tree()),
+                insert(&[b"p", b"t"], b"k", item(4)),
+                insert(&[b"p", b"t"], b"u", Element::empty_tree()),
+                insert(&[b"p", b"t", b"u"], b"y", item(5)),
+            ],
+        );
+        let (held, led_to) = seen();
+        let written_since: BTreeSet<LedTo> =
+            [node(&pt, b"k"), node(&pt, b"u"), node(&ptu, b"y")].into();
+        assert_eq!(led_to, written_since);
+        let mut both = whole.clone();
+        both.extend(written_since);
+        assert_eq!(of_the_block(&held), both);
+    }
+
+    /// Where a link cannot be followed the walk says nothing of what
+    /// elements lead to, and says why under one name: a record that a
+    /// link names is not stored, in the subtree or on the way down to
+    /// it; a record reads as no node; the subtree is a tree that keeps
+    /// flat records, or lies below one. Where no element leads to the
+    /// subtree, nothing is led to and nothing is wrong.
+    #[test]
+    fn where_a_link_cannot_be_followed_nothing_is_said_of_what_elements_lead_to() {
+        use grovedb_storage::StorageContext;
+
+        let version = GroveVersion::latest();
+        let item = |byte: u8| Element::new_item(vec![byte]);
+        let at = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+            segments.iter().map(|segment| segment.to_vec()).collect()
+        };
+        let pt = at(&[b"p", b"t"]);
+        // `k` is the root of the Merk at `p/t` and `m` its child; `p` is
+        // the root of the root tree and `z` its child.
+        let grown = || {
+            let (dir, db) = open::<RocksDbEngine>();
+            applied(
+                &db,
+                &[
+                    insert(&[], b"p", Element::empty_tree()),
+                    insert(&[], b"z", item(9)),
+                    insert(&[b"p"], b"t", Element::empty_tree()),
+                    insert(&[b"p", b"t"], b"k", item(1)),
+                    insert(&[b"p", b"t"], b"m", item(2)),
+                    insert(&[b"p"], b"log", Element::empty_mmr_tree()),
+                ],
+            );
+            (dir, db)
+        };
+        let not_followed = |said: Result<BTreeSet<LedTo>, String>, why: &str| {
+            let said = said.expect_err("a link that cannot be followed");
+            assert!(said.starts_with(NOT_FOLLOWED), "{said}");
+            assert!(said.contains(why), "{said}");
+        };
+
+        let (_dir, db) = grown();
+        let transaction = db.start_transaction();
+        let led_to = nodes_led_to_below(&db, &transaction, &pt, version).expect("followed");
+        let whole: BTreeSet<LedTo> = [
+            (pt.clone(), None, b"k".to_vec()),
+            (pt.clone(), None, b"m".to_vec()),
+        ]
+        .into();
+        assert_eq!(led_to, whole);
+        // No element leads there: a key that holds nothing, and below an
+        // item.
+        for nowhere in [at(&[b"p", b"none"]), at(&[b"p", b"t", b"k", b"below"])] {
+            let led_to = nodes_led_to_below(&db, &transaction, &nowhere, version);
+            assert_eq!(led_to, Ok(BTreeSet::new()), "{nowhere:?}");
+        }
+        // A tree that keeps flat records, and what lies below it.
+        for flat in [at(&[b"p", b"log"]), at(&[b"p", b"log", b"child"])] {
+            let led_to = nodes_led_to_below(&db, &transaction, &flat, version);
+            not_followed(led_to, "is a tree that keeps flat records");
+        }
+        drop(transaction);
+
+        // A record that a link names is not stored: in the subtree, and
+        // in the root tree on the way down.
+        for (gone, why) in [
+            (
+                (pt.clone(), b"m".to_vec()),
+                "a link names the key 6d in /70/74, where no node is",
+            ),
+            (
+                (Vec::new(), b"z".to_vec()),
+                "a link names the key 7a in /, where no node is",
+            ),
+        ] {
+            let (_dir, db) = grown();
+            let transaction = db.start_transaction();
+            take_away(&db, &transaction, &[&gone]).expect("taken away");
+            not_followed(nodes_led_to_below(&db, &transaction, &pt, version), why);
+        }
+
+        // A record that reads as no node.
+        let (_dir, db) = grown();
+        let transaction = db.start_transaction();
+        let segments: Vec<&[u8]> = pt.iter().map(Vec::as_slice).collect();
+        let handle = db
+            .engine()
+            .immediate_subtree(SubtreePath::from(segments.as_slice()), &transaction)
+            .unwrap();
+        StorageContext::put(&handle, b"m", &[0xff; 5], None, None)
+            .unwrap()
+            .expect("a record");
+        let led_to = nodes_led_to_below(&db, &transaction, &pt, version);
+        not_followed(
+            led_to,
+            "the record under the key 6d in /70/74 reads as no node",
+        );
+    }
+
+    /// The secondaries of an indexed tree are followed under the tag
+    /// that their rows are stored under, by the root key that the
+    /// element names for each: the big sum axis under the tag of the sum
+    /// axis. An item hosts nothing, and a tree that keeps flat records
+    /// no Merk that is followed.
+    #[test]
+    fn the_secondaries_that_an_element_names_are_followed_where_their_rows_are_stored() {
+        let root = |byte: u8| Some(vec![byte]);
+        let secondaries = |element: Element| match hosts(&element) {
+            Hosts::Merks(hosted) => hosted.secondaries,
+            _ => panic!("{element:?} hosts no Merk"),
+        };
+        let (count, sum) = (IndexAxis::Count.tag(), IndexAxis::Sum.tag());
+        let (avg, big) = (IndexAxis::Avg.tag(), IndexAxis::BigSum.tag());
+        assert_eq!(
+            secondaries(Element::ProvableCountIndexedTree(None, root(1), 0, None)),
+            [(count, root(1))]
+        );
+        assert_eq!(
+            secondaries(Element::ProvableSumIndexedTree(None, root(2), 0, None)),
+            [(sum, root(2))]
+        );
+        assert_eq!(
+            secondaries(Element::ProvableBigSumIndexedTree(None, root(3), 0, None)),
+            [(sum, root(3))]
+        );
+        let axes = vec![(count, root(4)), (sum, None), (avg, root(5))];
+        let element = Element::ProvableCountProvableSumIndexedTree(None, 0, 0, axes.clone(), None);
+        assert_eq!(secondaries(element), axes);
+        let axes = vec![(count, None), (big, root(6))];
+        let element = Element::ProvableCountProvableBigSumIndexedTree(None, 0, 0, axes, None);
+        assert_eq!(secondaries(element), [(count, None), (sum, root(6))]);
+        assert_eq!(secondaries(Element::empty_tree()), []);
+        assert!(matches!(hosts(&Element::new_item(vec![1])), Hosts::Nothing));
+        assert!(matches!(
+            hosts(&Element::empty_mmr_tree()),
+            Hosts::FlatRecords
+        ));
     }
 }
