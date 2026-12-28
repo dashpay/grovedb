@@ -814,13 +814,57 @@ only where it must.
   once, since the group is followed from its roots through its entries
   and an entry that is reached a second time is refused
   (`GroupFault::ReachedTwice`). The records of a subtree in a page are
-  taken once each (M41). The relayout makes no more pages than it is
+  taken once each (M41, M84). The relayout makes no more pages than it is
   given (M69), each of no more records than a page has slots. Where the
   nearest record beside a key is asked again from the key that was
   found (M46, M49), each ask is for a lower key than the one before, or
   each for a higher one. The pages of a Merk's own are followed from a
   page to its next for 2^24 steps, and the step after them ends the
   layout with `MakeError::Broken`.
+- **M84. A page that is cut is looked at record by record, a fixed
+  number of times a cut.** What the records of a page take at and under
+  each of them (M41) is summed in one pass over the page, from the
+  records that name none in the page upwards: a record is summed when
+  every record that it names in the page is. Of the subtrees that may
+  leave, those that make the room are put in order and tried; the
+  others are looked at only for the one nearest to half of the page.
+  A subtree that makes the room holds all but a page or less of what
+  the page's records take, so a page that holds much more than it may
+  has few of them. Each subtree that is tried is walked, with a mark for
+  each record that the walk met, and the subtree that leaves is walked
+  when it leaves, a second time where it was tried; its records leave
+  the page in one pass over the page's records, which keep their order.
+  The pages near a subtree are listed once each, and a list of more
+  than 32 keeps a set beside it. A page that is joined to another (M42)
+  holds less than half of what a page may, and each of its subtrees
+  leaves it so, one after the other. So where one group makes a long
+  layer, a Merk of many thousands of nodes, the layout looks at each
+  record a few times for each
+  halving of a page: every record of such a Merk begins in the page of
+  the record that names the first of them, and that page is cut in
+  halves until none holds more than it may. The layout counts the looks
+  (`MakeReport::looked`): each record of a page whose subtrees are
+  summed, each record that a walk meets, and each record of a page that
+  a subtree leaves.
+
+  The sums are those of a walk from each record where the records of
+  the page hang from one another as trees: each is named by one record
+  of the page at most, once, and none names itself through others. A
+  group states nothing else, since an entry that is reached a second
+  time is refused (`GroupFault::ReachedTwice`), and the pages that a
+  layout makes hold nothing else. Where a page that was read is damaged
+  so that they do not, each record of the page is walked from, and a
+  walk takes each record once (M41): the pages are what the walks give,
+  at the cost of the walks. A build that checks holds the sums of every
+  page of up to 1,020 records to the walks.
+
+  A pass of the relayout in the same layout takes this away where it
+  meets the long layer. It takes the records at the top of the new Merk
+  out of the page that the layout then cuts (M67), and what the page
+  keeps hangs from them as many small trees. A cut then moves a subtree
+  that makes the room to a page near it that takes it, and otherwise
+  the one nearest to half of the page, a small one, to a new page; and
+  it looks at the page's records again (section 10).
 
 ### 9.9 The calls, for whoever gives the maker its groups
 
@@ -1361,6 +1405,91 @@ sampled as above, 0.25 ms apart.
   0.93 in memory,** with one write in flight over 20,000 steps: the
   difference is the kernel's, in the store's write-back.
 
+### One group that makes a long layer
+
+A root Merk with one node that hosts a Merk, written back; then nodes
+that come into the hosted Merk in one group, in the order of their keys
+or in an order that goes through them by a stride, and are written back
+by one layout into a store in memory (the run
+`a_long_layer_as_the_variable_asks_is_written_back` of the tests of the
+forest, in a release build of one codegen unit). A key has four bytes
+and a value twenty, in its record. The instructions are those of user
+space of the whole process (`perf stat -e instructions:u`), a run that
+puts the nodes and writes them back less a run that only puts them: the
+group, its layout, the images, the store in memory and the forest's
+taking of the places. One run each, Linux on x86-64; the figures are
+counts. "Before" is the maker without M84, at the commit before it,
+with the same run.
+
+| nodes in the group | 1,000 | 4,000 | 16,000 | 65,536 |
+| --- | --- | --- | --- | --- |
+| spine pages made, key order; shuffled | 32; 37 | 125; 148 | 500; 505 | 2,048; 2,160 |
+| million instructions, key order: before; with M84 | 37.4; 12.4 | 361.9; 56.1 | 4,520.8; 255.1 | 63,328.2; 1,182.7 |
+| shuffled: before; with M84 | 38.1; 12.8 | 363.4; 59.2 | 4,251.1; 260.2 | 64,222.6; 1,172.7 |
+| thousand instructions a node with M84, key order; shuffled | 12.4; 12.8 | 14.0; 14.8 | 15.9; 16.3 | 18.0; 17.9 |
+| records looked at, key order; a node | 18,322; 18.3 | 100,101; 25.0 | 512,353; 32.0 | 2,584,953; 39.4 |
+
+- **With M84 a node of a long layer costs 12.4 to 18.0 thousand
+  instructions, and 1.5 to 2.1 more for each time the layer is four
+  times as long.** Before, the cost grew with the square of the nodes:
+  37.4 thousand instructions a node at 1,000 nodes and 966 at 65,536,
+  where the whole group took 63.3 thousand million.
+- **The pages are the same.** Every write-back of the maker's tests,
+  4,109 of 46 tests with the random groups of the model test among
+  them, was written with a digest of everything it states,
+  by the maker before M84 and with it, in a build that checks and in a
+  release build: the same digests, line by line. So were the
+  write-backs of the grown and aged runs below. The digests were
+  written by a change of the stores of the tests and of the example
+  that is not kept. They find a layout that differs: with the subtrees
+  that make the room tried in the order of the page's records (the
+  sixth line of "The cut of a page, taken out" in section 11), which
+  one test fails, 3,167 of the 4,109 digests are not the old maker's,
+  in 10 tests.
+- **Nodes that host Merks with no node, and values outside the
+  records.** 65,536 nodes that each host a Merk with no node, in one
+  group: 1,323.7 and 1,304.2 million instructions in key order and
+  shuffled, where the maker before took 63.5 and 64.3 thousand
+  million. 16,000 nodes with a value of 441 bytes each, which the
+  layout gives value pages of the Merk's own (M83): 325.7 and 336.2
+  million, before 4,591.1 and 4,333.6.
+- **A pass of the relayout in the group that brings the long layer
+  costs the cuts times the page's records, and leaves more pages.**
+  The pass takes the records at the top of the new Merk out of the one
+  page, 26 for each page it makes. What the page keeps hangs from them
+  as many small trees. While the page holds much more than it may none
+  of them makes the room, so a cut moves the one nearest to half of the
+  page, a small one, to a new page, and the page's records are looked
+  at again for the next. With a pass of 200 pages the group of 65,536
+  nodes is looked at 112.8 million times and makes about three times
+  the pages. The table below has the same group with a pass that begins
+  with it.
+
+| nodes in the group; pages of the pass | key order: million instructions before; with M84; spine pages made | shuffled |
+| --- | --- | --- |
+| 16,000; 20 | 4,027; 1,267; 669 | 3,568; 1,125; 689 |
+| 65,536; 20 | 32,732; 5,482; 2,068 | 25,561; 3,877; 2,214 |
+| 16,000; 200 | 4,059; 2,141; 1,911 | 3,218; 1,658; 1,620 |
+| 65,536; 200 | 74,119; 26,509; 6,059 | 73,894; 25,835; 5,531 |
+
+The groups of the runs above, with and without M84, by the example
+`v2_age` in a release build of one codegen unit on a virtual machine,
+Linux on x86-64: million instructions of user space of the whole
+process, one run each and two of the aging.
+
+| | before | with M84 |
+| --- | --- | --- |
+| mainnet's state grown in key order, 977 write-backs | 127,056 | 111,603 |
+| grown in a random order, 977 write-backs | 152,931 | 146,670 |
+| 20,000 steps of the aging run on the one-property store as the bulk builder made it, 100 write-backs | 58,937 | 58,930 |
+| the same again | 58,937 | 58,930 |
+
+The kernel's instructions are left out: in the aging runs they are
+8.2 to 8.8 thousand million a run and move from run to run by more
+than the two makers differ. Every write-back of the three runs has the
+same digest before and with M84 (977, 977 and 100 of them), and the
+files of the aged store are the same byte for byte.
+
 ## 11. Code and tests
 
 The tests are in `lignin-tree/src/maker/tests` unless a file is named.
@@ -1429,6 +1558,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M81 | `make/spare.rs` | `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` |
 | M82 | `Layout::{seek, beside, deeper}` (`make/outside.rs`), `Layout::fchild` (`make/rows.rs`), `check::DEEPEST`, `MakeError::{TooDeep, FlatLevel}` | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`, `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more` and `a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name`, in a build that checks and in a release build: the first two lay a group out over pages with a round of two records and of three and then over the pages as a builder made them, the third over a Merk with a way of 257 records and one of 258, with no round, and the fourth over a tree with a branch where a leaf has to lie, over one with a round of two pages, and over the tree as a builder makes it; `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused` holds the walk to the same count |
 | M83 | `Layout::{whole, enter_whole, together, own_pages}` (`make/outside.rs`) | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole`, `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group`, `a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page`, `a_merk_with_pages_of_its_own_that_gets_many_nodes_in_one_group_keeps_them_in_its_pages`, `a_merk_of_more_nodes_than_are_read_whole_that_was_there_gets_no_page_of_its_own`; `a_forest_that_groups_change_reads_back_after_every_write_back` (the first group of a run makes Merks of more than 64 nodes: what the rule lays out reads back) |
+| M84 | `Layout::{under_each, walked_each, in_page, move_subtree, split, near, read_near}`, `make/fast.rs` (`Met`, `Once`), `MakeReport::looked` | `a_group_that_makes_a_long_layer_looks_at_a_record_a_few_times_for_each_halving_of_its_page` (`tests/forest.rs`), `a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record`, `the_records_that_a_walk_met_are_those_of_its_list`, `values_that_come_again_are_taken_once_in_the_order_they_first_came`; `a_forest_that_groups_change_reads_back_after_every_write_back` lays every group out a second time with the sums made by walks and holds the two write-backs to one another byte for byte; every test of the maker of one group, in a build that checks: the sums of a page that is cut are held to the walks |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
@@ -1634,3 +1764,24 @@ makes a test fail, in both builds alike.
 | M55, M83 | of a Merk of more than 64 nodes that is read whole it is not asked anew whether every value lies in pages of its own | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole` |
 | M83 | several values that wait do not go into the one shared page that holds the Merk's values | `a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page` |
 | M83 | of several values that go into a shared page together only the first is named to its record | the same test: the layout ends with `MakeError::Broken`, a value that got no page |
+
+### The cut of a page, taken out
+
+Each line is one change of the code of M84, made alone, with the
+maker's tests run over it in a build that checks and in a release
+build. Every one makes a test fail in both builds. "The count" is
+`a_group_that_makes_a_long_layer_looks_at_a_record_a_few_times_for_each_halving_of_its_page`.
+
+| Rule | What was taken out | What fails |
+| --- | --- | --- |
+| M84 | what lies under each record of a page that is cut is summed by a walk from each record | the count, `a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record` |
+| M84 | each record of a subtree that leaves is taken out of the page by a pass of its own over the page's records | the count |
+| M84 | a walk looks each record that it meets up in the list of those it met, and counts them | the count |
+| M84 | the records of a subtree come into their new page in the reverse of the order in which the walk met them | `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`, `a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_once` |
+| M41 | a subtree makes the room only where it takes more than what the page holds too much | `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given`, `a_pass_puts_every_record_into_its_pages_level_by_level_and_the_next_begins_once` |
+| M41 | the subtrees that make the room are tried in the order of the page's records | `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given` |
+| M84 | the sum of a record does not hold the count of the records under it | 23 tests in a build that checks, where the sums are held to the walks; in a release build the count, `a_forest_that_groups_change_reads_back_after_every_write_back` and `a_pass_fills_its_pages_to_nine_tenths_and_makes_as_many_as_it_is_given` |
+| M84 | the sum of a record does not hold the bytes of the records under it | 23 tests in a build that checks; in a release build the count, `a_forest_that_groups_change_reads_back_after_every_write_back` and `a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record`, and three tests of the relayout do not end within five minutes |
+| M84 | a walk that begins keeps the marks of the walk before it | 24 tests in both builds, `the_records_that_a_walk_met_are_those_of_its_list` among them |
+| M84 | a list that keeps a set takes a value again that it holds | `values_that_come_again_are_taken_once_in_the_order_they_first_came` |
+| M84 | a list that begins to keep a set leaves the values that it holds out of the set | `values_that_come_again_are_taken_once_in_the_order_they_first_came` |
