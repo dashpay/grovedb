@@ -10,7 +10,7 @@ use lignin_format::v2::{
 };
 use lignin_store::v2::Pages;
 
-use super::forest::{Bench, Way};
+use super::forest::{pages_named, Bench, Way};
 use crate::maker::{group::Group, lay_out_relaying, mem::MemStore, Made, MakeReport, Pass};
 
 /// The bytes that the records of the spine page `page` take with their
@@ -32,24 +32,10 @@ fn mean(ways: &[Way]) -> f64 {
     ways.iter().map(|way| f64::from(way.pages)).sum::<f64>() / ways.len() as f64
 }
 
-/// What a write-back names, to hold two of them to one another.
+/// What a write-back names and what its layout counted, to hold two
+/// of them to one another.
 fn named(made: &Made) -> impl PartialEq + std::fmt::Debug {
-    let back = made.back();
-    let images: Vec<_> = (back.images())
-        .map(|((page, place), image)| (page, place, image[..].to_vec()))
-        .collect();
-    let moved: Vec<_> = (back.moved_nodes().iter())
-        .map(|moved| (moved.identity, moved.place))
-        .collect();
-    (
-        images,
-        moved,
-        back.given_up().to_vec(),
-        back.top_pages().to_vec(),
-        back.flat_root(),
-        made.roots().to_vec(),
-        made.report(),
-    )
+    (pages_named(made), made.report())
 }
 
 #[test]

@@ -589,11 +589,13 @@ fn ended<T: Target>(name: &str, run: &mut Run<T>, options: &Options, began: Inst
     reads(name, run, options);
     let totals = run.totals;
     println!(
-        "{name} ended: steps={} commits={} write_backs={} images={} seconds={:.1}",
+        "{name} ended: steps={} commits={} write_backs={} images={} \
+         relayout_stood_still={} seconds={:.1}",
         totals.steps,
         totals.commits,
         totals.groups,
         totals.images,
+        totals.report.relay_stood,
         began.elapsed().as_secs_f64(),
     );
     times(name, &totals);

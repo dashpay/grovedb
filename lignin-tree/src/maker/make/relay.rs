@@ -54,6 +54,23 @@
 //! pages after it may go into. What then is under half goes to a page
 //! near it by the rule of every layout.
 //!
+//! # Where a pass stands still
+//!
+//! A group that makes a long layer puts every record of it into one
+//! page, which the layout cuts once the pass has made its pages. A
+//! record that the pass took out of that page would leave what hangs
+//! from it there as trees of their own, and the page may then be cut
+//! tree by tree, with a look at all its records for each cut. So a
+//! pass takes no record out of a page that holds more than [`LONG`]
+//! records. When the record that it would take next lies in such a
+//! page, it ends the page that it fills and makes no further page in
+//! this layout
+//! ([`MakeReport::relay_stood`](super::MakeReport::relay_stood)), and
+//! a pass that would begin with a root in such a page does not begin.
+//! The layout then cuts every page that holds too much, as it does
+//! after any pass, and the layout after it asks the same again of
+//! the pages that wait.
+//!
 //! # What a pass does not reach
 //!
 //! A Merk that no element hosts, and a subtree that was dropped: no
@@ -87,6 +104,15 @@ const FILL: usize = 90;
 /// The pages that lost records to the relayout and stayed, which a page
 /// that lost records after them may go into: the last of them.
 const OPEN: usize = 16;
+/// The most records of a page that a pass takes one out of: eight
+/// times what a page may hold. Only a page that a group filled and
+/// the layout has not cut yet holds more. The number is above what
+/// the measured runs of the maker's document meet. The fullest page
+/// that a pass took a record out of held 854 records in a state
+/// grown in key order by 800 nodes a write-back, 818 in the state
+/// grown in a random order, 42 in an aging run, and 48 in the tests
+/// of the maker that were there before this bound.
+const LONG: usize = 8 * Slot::PER_PAGE;
 
 /// Where a relayout stands: the pages that the pass made, and those of
 /// them whose records may still name records that wait.
@@ -125,6 +151,12 @@ impl Pass {
     /// The pages of the pass whose records may name records that wait.
     pub fn waiting(&self) -> usize {
         self.queue.len()
+    }
+
+    /// The pages that wait, the one at the front first.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> Vec<PageNumber> {
+        self.queue.iter().copied().collect()
     }
 
     /// The pages that the pass made and that are still there.
@@ -313,8 +345,16 @@ impl Layout {
         Ok(doing.wait.get(doing.waited).copied())
     }
 
+    /// Whether the record lies in a page that holds more records than
+    /// a pass takes one out of.
+    fn in_long_page(&self, index: usize) -> bool {
+        self.pages[self.recs[index].page].recs.len() > LONG
+    }
+
     /// Makes the next `count` pages of the pass `pass`, and puts the
-    /// pages that lost records to them into one another.
+    /// pages that lost records to them into one another. It makes no
+    /// further page once the pass stands still before a page that
+    /// holds more than [`LONG`] records.
     pub(super) fn relay<P: Pages>(
         &mut self,
         pages: &P,
@@ -329,6 +369,9 @@ impl Layout {
         let mut root: Option<usize> = None;
         let mut front: Option<Scan> = None;
         let mut owed = count;
+        // The record that would be taken next lies in a page that holds
+        // more than `LONG` records: the pass stands still.
+        let mut stood = false;
         while owed > 0 {
             // The page that is filled, once it has a record: the scan
             // of it for what waits under its own records.
@@ -364,6 +407,10 @@ impl Layout {
                 let Some((below, above)) = next else {
                     break;
                 };
+                if self.in_long_page(below) {
+                    stood = true;
+                    break;
+                }
                 let page = match local {
                     Some(Scan { page, .. }) => {
                         let near = above.is_some_and(|above| self.recs[above].page == page);
@@ -390,13 +437,21 @@ impl Layout {
                 self.take_for_pass(below, above, page, &mut lost);
             }
             let Some(mut local) = local else {
+                if stood {
+                    break;
+                }
                 // Nothing waits: the pass is at its end, and the next
-                // begins with the root Merk's root, where it has one.
+                // begins with the root Merk's root, where it has one
+                // and a pass takes it out of its page.
                 root = (self.roots.iter())
                     .find(|rooted| rooted.kind == RootKind::Base)
                     .and_then(|rooted| rooted.to)
                     .and_then(|to| self.rec_of(to));
                 if doing.began || root.is_none() {
+                    break;
+                }
+                if root.is_some_and(|root| self.in_long_page(root)) {
+                    stood = true;
                     break;
                 }
                 doing.began = true;
@@ -415,7 +470,11 @@ impl Layout {
             if self.waits_under(&mut local, pass, &doing).is_some() {
                 doing.wait.push(local.page);
             }
+            if stood {
+                break;
+            }
         }
+        self.report.relay_stood += u64::from(stood);
         self.join_lost(lost, room);
         self.doing = Some(doing);
         Ok(())
