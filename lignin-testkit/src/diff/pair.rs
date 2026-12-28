@@ -675,6 +675,113 @@ struct Differing<'a> {
     /// Whether each engine has the root hash it had before the
     /// operation.
     unchanged: bool,
+    /// Whether the blocks of the two engines had one root hash before
+    /// the operation and the candidate's has it still.
+    alone: bool,
+    /// The root hash of the reference's block before the operation.
+    root_before: Option<[u8; 32]>,
+    /// The subtrees that the last walk of the stored records handed
+    /// on.
+    places: &'a BTreeSet<Place>,
+}
+
+/// What two copies of the reference showed of a write that the
+/// reference alone took ([`asked_of_two_copies`]).
+struct Twice {
+    /// What the first copy answered the write as it is, or why it
+    /// answered nothing.
+    as_it_is: Result<Observed, String>,
+    /// What the first copy stores after the write, as a walk lists it,
+    /// or why it could not be listed.
+    stored: Result<Listing, String>,
+    /// The root hash of the second copy's block before the write, or
+    /// why it could not be read.
+    root: Result<[u8; 32], String>,
+    /// How many records were taken away from the second copy's block
+    /// before it was asked, or why they could not be.
+    taken: Result<usize, String>,
+    /// What the second copy answered the write without them, or why it
+    /// answered nothing.
+    without: Result<Observed, String>,
+}
+
+/// What a question to two copies of the reference came to, about a
+/// write that the reference alone took. The first copy has to be as the
+/// reference is with the write in it: it answers the write as the
+/// reference did, in every part of the step and in its remarks, and
+/// stores what the reference's block stores, `listed`, record for
+/// record. The second has to have had the root hash `root_before`, which
+/// the reference's block had before the write. Where a copy is not so,
+/// or could not be made, listed or asked, the instrument is broken.
+/// Only then is the second copy judged by its answer without the
+/// records: the candidate's step and its remarks, or another. A second
+/// copy from which there was nothing to take away would take the write
+/// as the reference did: another answer than the candidate's.
+fn judged_twice(
+    answers: (&Observed, &Observed),
+    root_before: [u8; 32],
+    listed: &Listing,
+    twice: Result<Twice, String>,
+) -> AskedAgain {
+    let broken = |why: String| AskedAgain::Broken(why);
+    let twice = match twice {
+        Ok(twice) => twice,
+        Err(why) => return broken(why),
+    };
+    match twice.as_it_is {
+        Ok(as_it_is) if as_it_is == *answers.0 => {}
+        Ok(_) => {
+            return broken("the copy of the reference answers the step otherwise than it".into())
+        }
+        Err(why) => {
+            return broken(format!(
+                "the step could not be asked of the copy of the reference: {why}"
+            ))
+        }
+    }
+    match twice.stored {
+        Ok(stored) if stored == *listed => {}
+        Ok(_) => {
+            return broken(
+                "the copy of the reference stores other records than it after the step".into(),
+            )
+        }
+        Err(why) => {
+            return broken(format!(
+                "what the copy of the reference stores could not be listed: {why}"
+            ))
+        }
+    }
+    match twice.root {
+        Ok(root) if root == root_before => {}
+        Ok(_) => {
+            return broken(
+                "the copy of the reference has another root hash than it had before the step"
+                    .into(),
+            )
+        }
+        Err(why) => {
+            return broken(format!(
+                "the root hash of the copy of the reference could not be read: {why}"
+            ))
+        }
+    }
+    match twice.taken {
+        Ok(0) => return AskedAgain::Otherwise,
+        Ok(_) => {}
+        Err(why) => {
+            return broken(format!(
+                "the records could not be taken away from the copy of the reference: {why}"
+            ))
+        }
+    }
+    match twice.without {
+        Ok(without) if without == *answers.1 => AskedAgain::AsTheCandidate,
+        Ok(_) => AskedAgain::Otherwise,
+        Err(why) => broken(format!(
+            "the step could not be asked without the records: {why}"
+        )),
+    }
 }
 
 /// What a copy of the reference showed of a read ([`asked_of_a_copy`]).
@@ -857,8 +964,10 @@ fn before_asking(
 
 /// Asks the reference's engine the operation of `read` without the
 /// records that a plain delete left, where the answers to it differ as
-/// a copy can judge ([`Known::judged_by_a_copy`]: a read past the last
-/// key, or a write that both engines refuse), and says with it how
+/// a copy can judge ([`Known::shown_by_copies`]: a read past the last
+/// key, a write that both engines refuse, or a write that the reference
+/// alone took, which is asked of two copies:
+/// [`asked_where_the_reference_alone_took`]), and says with it how
 /// many operations were made again for the question.
 ///
 /// The question goes to a copy of the reference and never to the
@@ -904,9 +1013,21 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
         parts,
         answers,
         unchanged,
+        alone,
+        ..
     } = read;
     let not_asked = (AskedAgain::NotAsked, 0);
     let steps = (&answers.0.step, &answers.1.step);
+    if Known::differs_as_a_taken_write(op, steps.0, steps.1, alone) {
+        return asked_where_the_reference_alone_took(
+            known,
+            read,
+            reference,
+            candidate,
+            fresh,
+            grove_version,
+        );
+    }
     if Known::judged_by_a_copy(op, parts, steps.0, steps.1, unchanged).is_none() {
         return not_asked;
     }
@@ -944,7 +1065,6 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
     let shown = Without {
         one_root: true,
         kept: kept.len(),
-        beside: 0,
         without: without.map_or(steps.0, |without| &without.step),
     };
     let of_the_family = Known::family_by_a_copy(op, parts, steps, unchanged, &shown);
@@ -959,6 +1079,167 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
         asked => asked,
     };
     (asked, made_again)
+}
+
+/// Asks the reference's engine a write of elements that the reference
+/// alone took ([`Known::differs_as_a_taken_write`]) without the records
+/// that a plain delete left, and says with it how many operations were
+/// made again.
+///
+/// The reference has taken the write, and so would a copy that is
+/// asked it as it is. So two copies of the reference are made, each a
+/// fresh database on which everything that the reference was given
+/// before the write is made again in its order. The first is asked the
+/// write as it is: it has to answer as the reference did and to store
+/// after it what the reference's block stores, record for record as a
+/// walk lists them ([`stored`]), which shows that a copy so made is as
+/// the reference was. From the block of the second, the records that
+/// it holds at and below the trees that a plain delete removed, that
+/// none of its elements leads to and that the candidate's block does
+/// not hold are taken away ([`Known::left_below_plain_deletes`]), and
+/// it is asked the write once: it answers as the reference would have,
+/// had it never kept them ([`judged_twice`]).
+///
+/// Nothing is asked where no plain delete of the case has removed a
+/// tree, or where the reference's block had no root hash before the
+/// write. What the reference's block holds now, with the write in it,
+/// decides nothing: a write can remove records that a delete left, and
+/// the question is of the block before it. Which records count is read
+/// from the second copy, as the reference was before the write.
+fn asked_where_the_reference_alone_took<'db, A: StreamEngine, B: StreamEngine>(
+    known: &Known,
+    write: Differing<'_>,
+    reference: (&'db GroveDb<A>, &Runner<'db, A>),
+    candidate: (&'db GroveDb<B>, &Runner<'db, B>),
+    fresh: &Fresh<'_, A>,
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> (AskedAgain, u64) {
+    let Differing {
+        before,
+        op,
+        answers,
+        root_before,
+        places,
+        ..
+    } = write;
+    let Some(root_before) = root_before else {
+        return (AskedAgain::NotAsked, 0);
+    };
+    if !known.has_removed_a_tree() {
+        return (AskedAgain::NotAsked, 0);
+    }
+    let (reference_db, reference_runner) = reference;
+    let (candidate_db, candidate_runner) = candidate;
+    fn flat<T>(seen: Result<Result<T, String>, String>) -> Result<T, String> {
+        seen.map_err(|panic| format!("{PANICKED}{panic}"))
+            .and_then(|seen| seen)
+    }
+    let of_the_reference = flat(catching(|| {
+        let is = reference_runner.transactions().block();
+        stored(reference_db, is, grove_version, places)
+    }));
+    let of_the_candidate = flat(catching(|| {
+        let is = candidate_runner.transactions().block();
+        known.held_below_plain_deletes(candidate_db, is, grove_version)
+    }));
+    let (listed, beside) = match (of_the_reference, of_the_candidate) {
+        (Err(why), _) => {
+            let why = format!("the reference's block could not be read before the question: {why}");
+            return (AskedAgain::Broken(why), 0);
+        }
+        (Ok(_), Err(why)) => return (AskedAgain::Unread(why), 0),
+        (Ok(listed), Ok(beside)) => (listed, beside),
+    };
+    let (twice, made_again) =
+        asked_of_two_copies(known, before, op, (&beside, places), fresh, grove_version);
+    let asked = judged_twice(answers, root_before, &listed, twice);
+    (asked, made_again)
+}
+
+/// Makes two copies of the reference at the write `op` of a case, which
+/// was given `before` it: each a fresh database of the reference's
+/// engine (`fresh`) on which what the reference was given is made
+/// again. The first is asked the write as it is and what it stores
+/// then is listed, with the subtrees `places` that an earlier walk
+/// handed on. Of the second: the root hash of its block; then the
+/// records that its block holds at and below the trees that a plain
+/// delete removed, with no element leading to them, and that are not
+/// among `beside`, the records that the candidate holds there, are
+/// removed from its block, and it is asked the write. The copies and
+/// their directories are gone when this returns. An error is why a
+/// copy could not be opened or made; the number is of the operations
+/// that were made again.
+fn asked_of_two_copies<A: StreamEngine>(
+    known: &Known,
+    before: &Given<'_>,
+    op: &Op,
+    (beside, places): (&BTreeSet<NodeKey>, &BTreeSet<Place>),
+    fresh: &Fresh<'_, A>,
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> (Result<Twice, String>, u64) {
+    let opened = || match catching(fresh) {
+        Ok(Ok(opened)) => Ok(opened),
+        Ok(Err(why)) => Err(format!("no copy of the reference could be opened: {why}")),
+        Err(panic) => Err(format!(
+            "no copy of the reference could be opened: {PANICKED}{panic}"
+        )),
+    };
+    let not_made = |why: String| format!("no copy of the reference could be made: {why}");
+    fn flat<T>(seen: Result<Result<T, String>, String>) -> Result<T, String> {
+        seen.and_then(|done| done)
+    }
+    let mut made = 0;
+    // The directory of a copy outlives its database, and the database
+    // its runner.
+    let (as_it_is, listed) = {
+        let (_directory, copy) = match opened() {
+            Ok(opened) => opened,
+            Err(why) => return (Err(why), made),
+        };
+        let mut runner = match made_again(&copy, before, grove_version, &mut made) {
+            Ok(runner) => runner,
+            Err(why) => return (Err(not_made(why)), made),
+        };
+        let as_it_is = asked_of(&mut runner, op);
+        let listed = flat(catching(|| {
+            stored(&copy, runner.transactions().block(), grove_version, places)
+        }));
+        (as_it_is, listed)
+    };
+    let (_directory, copy) = match opened() {
+        Ok(opened) => opened,
+        Err(why) => return (Err(why), made),
+    };
+    let mut runner = match made_again(&copy, before, grove_version, &mut made) {
+        Ok(runner) => runner,
+        Err(why) => return (Err(not_made(why)), made),
+    };
+    let root = flat(catching(|| {
+        let block = runner.transactions().block();
+        let root = copy.root_hash(Some(block), grove_version).unwrap();
+        root.map_err(|error| error.to_string())
+    }));
+    let kept = flat(catching(|| {
+        let block = runner.transactions().block();
+        known.left_below_plain_deletes(&copy, block, grove_version)
+    }));
+    let taken = kept.and_then(|left| {
+        let kept: Vec<&NodeKey> = left.difference(beside).collect();
+        let taken = catching(|| take_away(&copy, runner.transactions().block(), &kept));
+        flat(taken).map(|()| kept.len())
+    });
+    let without = match &taken {
+        Ok(_) => asked_of(&mut runner, op),
+        Err(why) => Err(why.clone()),
+    };
+    let twice = Twice {
+        as_it_is,
+        stored: listed,
+        root,
+        taken,
+        without,
+    };
+    (Ok(twice), made)
 }
 
 /// Makes a copy of the reference at the operation `op` of a case, which
@@ -1371,7 +1652,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             plain_deletes,
             root_delete,
             looked,
-            no_element,
             below_plain_deletes,
             below_over,
             under_a_dedicated_insert,
@@ -1380,8 +1660,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let block = reference_runner.transactions().block();
             let candidate = (candidate_db, candidate_runner.transactions().block());
             let looked = known.looked_through((db, block), candidate, op, version);
-            let no_element =
-                known.named_by_a_kept_record_alone((db, block), candidate, op, version);
             let plain_deletes = Known::trees_under_a_plain_delete(db, block, op, version);
             let below_plain_deletes = Known::records_below(db, block, &plain_deletes, version);
             let over = Known::trees_under(db, block, op, version);
@@ -1395,7 +1673,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 plain_deletes,
                 Known::trees_under_a_root_delete(db, block, op, version),
                 looked,
-                no_element,
                 below_plain_deletes,
                 below_over,
                 under_a_dedicated_insert,
@@ -1585,17 +1862,14 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             // Whether each engine has the root hash it had before.
             let unchanged =
                 roots.0.is_some() && was.step.root_hash == roots.0 && is.step.root_hash == roots.1;
+            // Whether the blocks had one root hash before, and the
+            // candidate's has it still.
+            let alone = roots.0.is_some() && roots.0 == roots.1 && is.step.root_hash == roots.1;
             let cost = || {
                 // Where both refused the batch, each has the root hash
                 // it had.
                 let (was, is) = (&was.step, &is.step);
                 Known::family_of_cost(looked.as_ref(), was, is, &parts, unchanged)
-            };
-            // The reference took a write into a subtree that it opened by
-            // a record it kept.
-            let taken_write = || {
-                let said = &is.remarks;
-                Known::family_of_taken_write(op, &no_element, reference, candidate, said)
             };
             // The reference refused an append over records that a
             // batch's plain delete left under a tree made again, which
@@ -1647,7 +1921,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let family = refusal
                 .or_else(root_key)
                 .or_else(cost)
-                .or_else(taken_write)
                 .or_else(appended_over)
                 .or_else(as_a_fresh_tree)
                 .or_else(of_an_answer)
@@ -1701,11 +1974,13 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             });
             // A read whose cursor stepped back from past the last key of
             // a subtree, where the reference alone had a record behind
-            // it, or a write that both engines refuse: of its family
-            // where a copy of the reference, asked the operation
-            // without the records that a plain delete left, answers as
-            // the candidate did. It is asked last, of an answer that no
-            // other rule takes: a question costs a copy.
+            // it, a write that both engines refuse, or a write that the
+            // reference alone took: of its family where a copy of the
+            // reference, asked the operation without the records that a
+            // plain delete left, answers as the candidate did. It is
+            // asked last, of an answer that no other rule takes: a
+            // question costs a copy, and of a write that the reference
+            // took, two.
             let family = match family {
                 Some(family) => Some(family),
                 None => {
@@ -1715,6 +1990,9 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         parts: &parts,
                         answers: (&*was, &*is),
                         unchanged,
+                        alone,
+                        root_before: roots.0,
+                        places: &places,
                     };
                     let reference = (reference_db, &reference_runner);
                     let candidate = (candidate_db, &candidate_runner);
@@ -1729,7 +2007,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     match asked {
                         AskedAgain::AsTheCandidate => {
                             let (was, is) = (&was.step, &is.step);
-                            Known::judged_by_a_copy(op, &parts, was, is, unchanged)
+                            Known::shown_by_copies(op, &parts, (was, is), (unchanged, alone))
                         }
                         AskedAgain::NotAsked | AskedAgain::Otherwise => None,
                         AskedAgain::Broken(why) => return broken(tally, step, why),
@@ -3039,6 +3317,119 @@ mod tests {
         broken(
             Ok(unanswered),
             "could not be asked without the records: gone",
+        );
+    }
+
+    /// A question to two copies about a write that the reference alone
+    /// took is judged by the second copy's answer without the records
+    /// only where the first copy answered the write as the reference
+    /// did and stores what the reference stores, and the second had the
+    /// root hash that the reference had before the write. Whatever else
+    /// came of it breaks the instrument, also where the second copy's
+    /// answer is the candidate's. A second copy from which nothing was
+    /// taken away is not asked: it is another answer than the
+    /// candidate's.
+    #[test]
+    fn a_question_to_two_copies_is_judged_only_where_the_copies_were_as_the_reference() {
+        use crate::diff::state::Keyspace;
+
+        let (reference, candidate) = (loaded(971), loaded(288));
+        let listed = Listing::default();
+        let twice = || Twice {
+            as_it_is: Ok(reference.clone()),
+            stored: Ok(Listing::default()),
+            root: Ok([7; 32]),
+            taken: Ok(2),
+            without: Ok(candidate.clone()),
+        };
+        let judged_of = |twice: Result<Twice, String>| {
+            judged_twice((&reference, &candidate), [7; 32], &listed, twice)
+        };
+        assert_eq!(judged_of(Ok(twice())), AskedAgain::AsTheCandidate);
+        for bytes in [287, 289, 971] {
+            let otherwise = Twice {
+                without: Ok(loaded(bytes)),
+                ..twice()
+            };
+            assert_eq!(judged_of(Ok(otherwise)), AskedAgain::Otherwise, "{bytes}");
+        }
+        let nothing_taken = Twice {
+            taken: Ok(0),
+            ..twice()
+        };
+        assert_eq!(judged_of(Ok(nothing_taken)), AskedAgain::Otherwise);
+        let broken = |twice: Result<Twice, String>, why: &str| match judged_of(twice) {
+            AskedAgain::Broken(said) => assert!(said.contains(why), "{said}: expected {why}"),
+            other => panic!("{other:?}: expected {why}"),
+        };
+        broken(Err("no copy: no directory".into()), "no directory");
+        for another in [candidate.clone(), loaded(970)] {
+            let unlike = Twice {
+                as_it_is: Ok(another),
+                ..twice()
+            };
+            broken(Ok(unlike), "answers the step otherwise than it");
+        }
+        let unasked = Twice {
+            as_it_is: Err("gone".into()),
+            ..twice()
+        };
+        broken(
+            Ok(unasked),
+            "could not be asked of the copy of the reference: gone",
+        );
+        let a_record_more = Listing {
+            records: vec![Record {
+                path: Vec::new(),
+                secondary: None,
+                keyspace: Keyspace::Nodes,
+                key: vec![1],
+                value: vec![2],
+                left_behind: false,
+            }],
+            ..Listing::default()
+        };
+        let stores_more = Twice {
+            stored: Ok(a_record_more),
+            ..twice()
+        };
+        broken(
+            Ok(stores_more),
+            "stores other records than it after the step",
+        );
+        let unlisted = Twice {
+            stored: Err("an error of its store".into()),
+            ..twice()
+        };
+        broken(Ok(unlisted), "could not be listed: an error of its store");
+        let another_root = Twice {
+            root: Ok([8; 32]),
+            ..twice()
+        };
+        broken(
+            Ok(another_root),
+            "has another root hash than it had before the step",
+        );
+        let no_root = Twice {
+            root: Err("gone".into()),
+            ..twice()
+        };
+        broken(Ok(no_root), "could not be read: gone");
+        let kept_them = Twice {
+            taken: Err("no handle".into()),
+            ..twice()
+        };
+        broken(
+            Ok(kept_them),
+            "could not be taken away from the copy of the reference: no handle",
+        );
+        let silent = Twice {
+            without: Err("panicked: at a node".into()),
+            ..twice()
+        };
+        broken(
+            Ok(silent),
+            "could not be asked without the records: panicked: at a node",
         );
     }
 

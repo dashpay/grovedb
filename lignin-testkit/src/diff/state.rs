@@ -966,29 +966,6 @@ fn linked<'db, E: StreamEngine>(
     Ok(reached)
 }
 
-/// Whether the walk of [`node_records_below`] from `path` came to its
-/// end and met no element that takes part in backward references, on
-/// either side of one (`Element::supports_backward_references`: an item
-/// that keeps them, or a bidirectional reference). It is the walk by
-/// which GroveDB finds such elements in a tree before a batch removes
-/// it, so the records that an engine kept under the prefixes are in it.
-/// Not so where the walk fails, where there are more than `most`
-/// records, or where a record is no element that can be read.
-pub fn none_takes_part_below<'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    path: &[Vec<u8>],
-    most: usize,
-    grove_version: &GroveVersion,
-) -> bool {
-    let walked = walked_below(db, transaction, path, most, grove_version);
-    let none = |records: BTreeMap<NodeKey, Below>| {
-        let mut records = records.into_values();
-        records.all(|below| below.takes_part == Some(false))
-    };
-    walked.ok().flatten().is_some_and(none)
-}
-
 /// What the walk of [`node_records_below`] reads of a node record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Below {
