@@ -99,6 +99,7 @@
 //! - Whether the answers are right. Both engines can be wrong together:
 //!   that is what the corpus, with its pinned engine, is for.
 
+pub mod batch_reads;
 pub mod case;
 pub mod cli;
 pub mod close;

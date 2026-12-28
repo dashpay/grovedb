@@ -3582,22 +3582,27 @@ fn a_planted_fault_in_a_batch_that_removes_a_full_tree_below_a_kept_record_ends_
     }
 }
 
-/// A shape of the cost of a refused batch that no rule holds
-/// (`docs/lignindb/test-engines.md`, "Shapes of these differences that
-/// no rule holds"), in the ten operations listed there. An insert of an item that keeps backward references is refused
-/// by both engines, for a path that does not stand; a tree with a sum
-/// tree under `01` is removed by a batch's plain delete and made again
-/// with an item in it; and a batch then removes that tree and deletes
-/// below a tree that was never made. Both engines refuse the batch in
-/// the same words and keep their root hashes, and on grove versions 4
-/// and 5 RocksDB, which looked through the removed tree over the record
-/// it kept, is charged more seeks, bytes loaded and hash calls. With no
-/// element that takes part in backward references met, the cost is
-/// passed over for its family; with one met, whatever it was answered,
-/// it is of none and ends the run. On grove versions 1 to 3 no batch
-/// looks, and the engines are charged alike.
+/// The cost of a batch over a kept record, and the shape of it that no
+/// rule holds (`docs/lignindb/test-engines.md`, "Shapes of these
+/// differences that no rule holds"). A tree with a sum tree under `01`
+/// is removed by a batch's plain delete and made again with an item in
+/// it; and a batch then removes that tree and deletes below a tree that
+/// was never made. Both engines refuse the batch in the same words and
+/// keep their root hashes, and on grove versions 4 and 5 RocksDB, which
+/// looked through the removed tree over the record it kept, is charged
+/// more seeks, bytes loaded and hash calls: the cost is passed over for
+/// its family. So it is in a case that has met an element which takes
+/// part in backward references (an insert of such an item, refused by
+/// both engines for a path that does not stand), and where the batch
+/// itself lists a put of such an item, before the removal or as the
+/// operation whose subtree cannot be opened: the look ends at that
+/// subtree, and the batch never plans for the item. Where nothing ends
+/// the look, the batch plans for it, which the rule does not state: the
+/// cost is of no family and ends the run. On grove versions 1 to 3 no
+/// batch looks, and the engines are charged alike.
 #[test]
-fn the_cost_of_a_refused_batch_over_a_kept_record_ends_the_run_after_backward_references() {
+fn the_cost_of_a_batch_over_a_kept_record_is_of_no_family_where_the_batch_plans_for_backward_references(
+) {
     use lignin_testkit::{
         diff::Case,
         workload::{BatchOp, Op, Write},
@@ -3628,11 +3633,33 @@ fn the_cost_of_a_refused_batch_over_a_kept_record_ends_the_run_after_backward_re
     let tree = || grovedb::Element::empty_tree_with_flags(flags());
     let [top, l1, l2, never_made] = KEPT_RECORD_PATH;
     let beside: &[u8] = &[0, 2];
+    let taking_part = || grovedb::Element::new_item_allowing_bidirectional_references(vec![7; 32]);
     let met = insert(
         &[b"references", b"bidirectional", b"chain-5"],
         b"item",
-        grovedb::Element::new_item_allowing_bidirectional_references(vec![7; 32]),
+        taking_part(),
     );
+    // The last batch with a put of such an item: listed first, before
+    // the operation that the batch is refused at; as that operation;
+    // and with no operation that it is refused at.
+    let puts_one = |at: &[&[u8]]| BatchOp::InsertOrReplace {
+        path: path(at),
+        key: b"j".to_vec(),
+        element: taking_part(),
+    };
+    let before_its_refusal = Op::Batch(vec![
+        puts_one(&[top, l1, l2]),
+        delete(&[top, l1, l2], beside),
+        delete(&[top, l1, l2, never_made, &[1]], &[0xee; 32]),
+    ]);
+    let at_its_refusal = Op::Batch(vec![
+        delete(&[top, l1, l2], beside),
+        puts_one(&[top, l1, l2, never_made, &[1]]),
+    ]);
+    let planned = Op::Batch(vec![
+        puts_one(&[top, l1, l2]),
+        delete(&[top, l1, l2], beside),
+    ]);
     let rest = vec![
         insert(&[], top, grovedb::Element::empty_tree()),
         insert(&[top], l1, grovedb::Element::empty_tree()),
@@ -3657,20 +3684,29 @@ fn the_cost_of_a_refused_batch_over_a_kept_record_ends_the_run_after_backward_re
     ];
     for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
         let number = number + 1;
-        for with_backward_references in [false, true] {
-            let what = format!(
-                "backward references met: {with_backward_references}, on grove version {number}"
-            );
+        for met_by in [
+            "nothing",
+            "the case",
+            "the batch before its refusal",
+            "the batch at its refusal",
+            "the batch",
+        ] {
+            let what = format!("backward references met by {met_by}, on grove version {number}");
             let mut ops = rest.clone();
-            if with_backward_references {
-                ops.insert(0, met.clone());
+            let last = ops.len() - 1;
+            match met_by {
+                "the case" => ops.insert(0, met.clone()),
+                "the batch before its refusal" => ops[last] = before_its_refusal.clone(),
+                "the batch at its refusal" => ops[last] = at_its_refusal.clone(),
+                "the batch" => ops[last] = planned.clone(),
+                _ => {}
             }
             let refused = ops.len() - 1;
             let case = Case::of(0x49bd_b21b_5399_93b2, grove_version, ops);
             let run = ran(&case);
             assert_eq!(run.ended_at, None, "{what}");
             let looked = number >= 4;
-            let differing = match (&run.divergence, looked && with_backward_references) {
+            let differing = match (&run.divergence, looked && met_by == "the batch") {
                 (Some(divergence), true) => divergence,
                 (None, false) => {
                     assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
@@ -3684,17 +3720,18 @@ fn the_cost_of_a_refused_batch_over_a_kept_record_ends_the_run_after_backward_re
             };
             assert_eq!(differing.step, refused, "{what}: {differing:?}");
             assert_eq!(differing.parts, [Part::Cost], "{what}: {differing:?}");
-            let failed = |lines: &[String]| {
-                let mut failed = lines.iter().filter(|line| line.contains("failed"));
-                let (name, words) = (failed.next().cloned(), failed.next().cloned());
-                (name.expect("a failure"), words.expect("its words"))
+            // The lines of a refusal, where the batch was refused.
+            let failed = |lines: &[String]| -> Vec<String> {
+                let failed = lines.iter().filter(|line| line.contains("failed"));
+                failed.take(2).cloned().collect()
             };
             let (reference, candidate) = (&differing.reference, &differing.candidate);
             assert_eq!(failed(reference), failed(candidate), "{what}");
             let apart = fields_apart(cost_of(reference), cost_of(candidate));
+            let answered = failed(reference).first().cloned();
             println!(
                 "{what}: {} / RocksDB {} / LigninDB {}",
-                failed(reference).0,
+                answered.unwrap_or_else(|| "taken".to_string()),
                 cost_of(reference),
                 cost_of(candidate)
             );

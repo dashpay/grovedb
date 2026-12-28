@@ -537,6 +537,33 @@ pub fn a_record_is_under<'db, E: StreamEngine>(
     Ok(!records.is_empty())
 }
 
+/// The bytes of the node record under `key` in the subtree at `path` as
+/// `transaction` sees `db`, whether or not an element leads to it, and
+/// whether they read as the element of a tree. None where no record is
+/// under the key.
+pub fn node_under<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    key: &[u8],
+    grove_version: &GroveVersion,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let place = Place {
+        path: path.to_vec(),
+        secondary: None,
+        data: Keyspace::Nodes,
+    };
+    let mut records = Vec::new();
+    list(db.engine(), transaction, &place, true, &mut records)?;
+    let mut nodes = (records.into_iter()).filter(|record| record.keyspace == Keyspace::Nodes);
+    let node = nodes.find(|record| record.key == key);
+    Ok(node.map(|record| {
+        let element = Element::raw_decode(&record.value, grove_version);
+        let a_tree = element.is_ok_and(|element| element.is_any_tree());
+        (record.value, a_tree)
+    }))
+}
+
 /// Whether a node record is stored under `key` in the subtree at `path`
 /// as `transaction` sees `db`, whether or not an element leads to it.
 pub fn a_node_is_under<'db, E: StreamEngine>(
@@ -828,16 +855,22 @@ pub fn none_takes_part_below<'db, E: StreamEngine>(
 }
 
 /// What the walk of [`node_records_below`] reads of a node record.
-struct Below {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Below {
+    /// The length of the bytes stored under the key.
+    pub stored: usize,
     /// Whether the record is the element of a tree that keeps a Merk.
-    keeps_a_merk: bool,
+    pub keeps_a_merk: bool,
     /// Whether the record is an element that takes part in backward
     /// references, where it is an element that can be read.
-    takes_part: Option<bool>,
+    pub takes_part: Option<bool>,
 }
 
-/// The walk of [`node_records_below`], with what it read of each record.
-fn walked_below<'db, E: StreamEngine>(
+/// The walk of [`node_records_below`], with what it read of each
+/// record: the subtree at `path` and the subtree under every record
+/// that is the element of a tree which keeps a Merk, as the walk of
+/// GroveDB below a tree that a batch removes goes.
+pub fn walked_below<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
     path: &[Vec<u8>],
@@ -868,6 +901,7 @@ fn walked_below<'db, E: StreamEngine>(
                 queue.push(below);
             }
             let below = Below {
+                stored: record.value.len(),
                 keeps_a_merk,
                 takes_part: element.map(|element| element.supports_backward_references()),
             };
