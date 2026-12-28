@@ -1248,6 +1248,17 @@ impl State {
     /// How many names the file at `path` has now. It is no operation:
     /// nothing is counted for it, and no fault falls on it.
     pub(super) fn links(&self, path: &Path) -> io::Result<u64> {
+        self.links_of(self.named(path)?)
+    }
+
+    /// The number of the file at `path` now, which is no operation
+    /// either.
+    pub(super) fn file_number(&self, path: &Path) -> io::Result<u64> {
+        Ok(self.named(path)?.0)
+    }
+
+    /// The file that `path` names now.
+    fn named(&self, path: &Path) -> io::Result<FileId> {
         if self.powered_off {
             return Err(SimError::PowerLoss.into());
         }
@@ -1255,7 +1266,7 @@ impl State {
         let shown = canonical(path);
         let (dir, name) = self.parent(path, &shown, ErrorKind::IsADirectory)?;
         match self.now(dir, &name) {
-            Some(Node::File(file)) => self.links_of(file),
+            Some(Node::File(file)) => Ok(file),
             Some(Node::Dir(_)) => Err(refuse(ErrorKind::IsADirectory, &shown, "is a directory")),
             None => Err(refuse(ErrorKind::NotFound, &shown, "does not exist")),
         }

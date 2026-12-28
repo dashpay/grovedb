@@ -896,6 +896,50 @@ fn shared_guards_and_the_count_of_names_are_no_part_of_a_crash_state() {
     check(&fs);
 }
 
+/// The number of a file says which names are one file: it is the same
+/// under every name, another file has another, and asking for it is no
+/// operation.
+#[test]
+fn a_file_has_one_number_under_every_name_it_has() {
+    let fs = sim(34);
+    drop(create_durable(&fs, "/a", b"one"));
+    drop(create_durable(&fs, "/b", b"two"));
+    fs.create_dir(p("/dir")).unwrap();
+    fs.hard_link(p("/a"), p("/dir/a")).unwrap();
+    let (ops, changes) = (fs.stats().ops, fs.stats().changes);
+    let a = fs.file_number(p("/a")).unwrap();
+    let b = fs.file_number(p("/b")).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(fs.file_number(p("/dir/a")).unwrap(), a);
+    assert_eq!(kind(fs.file_number(p("/missing"))), ErrorKind::NotFound);
+    assert_eq!(kind(fs.file_number(p("/dir"))), ErrorKind::IsADirectory);
+    assert_eq!((fs.stats().ops, fs.stats().changes), (ops, changes));
+
+    // A name that is given to another file names that file, and the
+    // file that had it keeps its number under the name it has left.
+    fs.rename(p("/b"), p("/a")).unwrap();
+    assert_eq!(fs.file_number(p("/a")).unwrap(), b);
+    assert_eq!(fs.file_number(p("/dir/a")).unwrap(), a);
+    // A file that is made later has a number that none had.
+    drop(create(&fs, "/c", b""));
+    let c = fs.file_number(p("/c")).unwrap();
+    assert!(c != a && c != b);
+    // What a crash leaves has its names on one file as before, whatever
+    // the numbers are there.
+    fs.sync_dir(p("/")).unwrap();
+    fs.sync_dir(p("/dir")).unwrap();
+    fs.hard_link(p("/dir/a"), p("/dir/again")).unwrap();
+    fs.sync_dir(p("/dir")).unwrap();
+    let image = fs.crash_image();
+    let left = recover(&image, &image.lose_all());
+    let one = left.file_number(p("/dir/a")).unwrap();
+    assert_eq!(left.file_number(p("/dir/again")).unwrap(), one);
+    assert_ne!(left.file_number(p("/a")).unwrap(), one);
+    fs.power_off();
+    power_loss(fs.file_number(p("/a")));
+    check(&left);
+}
+
 /// What a guard's file wrote is a write as any other: a crash may lose it
 /// until it is synced and keeps it from then on. And the names of a file
 /// are counted as they are now: a name whose removal a crash does not

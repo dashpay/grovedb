@@ -564,6 +564,21 @@ impl SimVfs {
         self.shared.state().fingerprint()
     }
 
+    /// The number of the file that `path` names now. A file has one
+    /// number under every name it has, and no other file of this file
+    /// system ever has it: a test tells by it which names are one file,
+    /// as it would by the number of an inode. What a crash leaves is
+    /// another file system, whose files have numbers of their own.
+    ///
+    /// Fails as [`Vfs::links`] does: with
+    /// [`NotFound`](io::ErrorKind::NotFound) if `path` names nothing and
+    /// with [`IsADirectory`](io::ErrorKind::IsADirectory) if it names a
+    /// directory. It is no operation: nothing is counted for it, and no
+    /// fault falls on it.
+    pub fn file_number(&self, path: &Path) -> io::Result<u64> {
+        self.shared.state().file_number(path)
+    }
+
     /// Freezes what a crash at this moment would have to work with. The file
     /// system itself goes on unchanged.
     pub fn crash_image(&self) -> CrashImage {
