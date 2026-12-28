@@ -3557,3 +3557,158 @@ fn the_end_of_a_load_that_finds_the_turn_taken_names_no_page_file_and_takes_noth
     (store.commit(&group(MADE_AT + 1, &adopted), Some(&load))).expect("a commit");
     assert_eq!(manifest_of(&vfs).files.len(), before.files.len() + 1);
 }
+
+#[test]
+fn the_groups_that_an_open_read_are_given_out_once_and_are_what_its_log_begins_with() {
+    let vfs = sim(151);
+    let store = made(&vfs, in_order());
+    // A store that was made has read no group.
+    assert_eq!(store.take_replayed(), Some(Vec::new()));
+    assert_eq!(store.take_replayed(), None);
+
+    // Three commits, of which the second adopts pages, and a write-back
+    // that covers the first. No commit of a session is given out by it.
+    let first = group(MADE_AT + 1, &[]);
+    store.commit(&first, None).expect("a commit");
+    let (load, adopted) = loaded(&store, 2, 5);
+    let second = group(MADE_AT + 2, &adopted);
+    store.commit(&second, Some(&load)).expect("a commit");
+    drop(load);
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2], 0, &[], 1).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    let third = group(MADE_AT + 3, &[]);
+    store.commit(&third, None).expect("a commit");
+    store.sync_log().expect("a sync");
+    assert_eq!(store.take_replayed(), None);
+    drop(store);
+
+    // The log ends with a group that is not whole: the half of the
+    // fourth commit's.
+    let fourth = group(MADE_AT + 4, &[]);
+    tail(
+        &vfs,
+        LOG_DIR,
+        "log",
+        log_file(&vfs),
+        &fourth[..fourth.len() / 2],
+    );
+
+    // The open reads the groups above the covered commit, the second and
+    // the third, and not the one that is not whole. They are given out
+    // as they were committed, one behind the other, once.
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(store.versions().0, version(MADE_AT + 3));
+    assert_eq!(store.view().table().head().covers, version(MADE_AT + 1));
+    let groups = [second.as_slice(), third.as_slice()].concat();
+    let replayed = store.take_replayed().expect("the first call");
+    assert_eq!(replayed, groups);
+    // They are what the file of the log of this session begins with, and
+    // all that it holds.
+    let first_item = lignin_format::v2::log::FIRST_ITEM_OFFSET;
+    let in_file = |vfs: &SimVfs| {
+        let id = lignin_format::FileId::new(log_file(vfs)).expect("an id");
+        let path = dir().join(LOG_DIR).join(numbered_name(id, "log"));
+        let file = vfs.open(&path, OpenMode::Read).expect("the file");
+        let mut bytes = vec![0; (file.len().expect("a length") - first_item) as usize];
+        (file.read_exact_at(&mut bytes, first_item)).expect("its groups");
+        bytes
+    };
+    assert_eq!(in_file(&vfs), groups);
+    // A commit of this session is in the file and is not given out.
+    (store.commit(&fourth, None)).expect("a commit");
+    assert_eq!(
+        in_file(&vfs),
+        [groups.as_slice(), fourth.as_slice()].concat()
+    );
+    assert_eq!(store.take_replayed(), None);
+
+    // An open behind a write-back that covers every commit reads no
+    // group, and says so with no byte.
+    let (made, _) = write_back(&store, MADE_AT + 4, &[3], 0, &[], 2).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(store.take_replayed(), Some(Vec::new()));
+    assert_eq!(store.take_replayed(), None);
+}
+
+#[test]
+fn the_figures_of_a_base_are_the_bytes_of_the_journal_behind_it_and_the_pages_it_lies_in() {
+    let vfs = sim(157);
+    let store = made(&vfs, in_order());
+    // The bytes of the records in the file of the journal that the
+    // manifest names, as the file has them.
+    let in_file = |vfs: &SimVfs| {
+        let files = journal_files(vfs);
+        assert_eq!(files.len(), 1);
+        let id = lignin_format::FileId::new(files[0]).expect("an id");
+        let path = dir().join(JOURNAL_DIR).join(numbered_name(id, "jnl"));
+        let len = (vfs.open(&path, OpenMode::Read).expect("the file"))
+            .len()
+            .expect("a length");
+        len - lignin_format::v2::file::FileHeader::ENCODED_LEN as u64
+    };
+    // The places that are taken and that the newest state does not name:
+    // with no pin they are the pages of the base.
+    let beside_the_state = |store: &Store| {
+        let taken = (store.state().ledger.space())
+            .places(crate::v2::space::PlaceState::Taken)
+            .count();
+        (taken - store.view().numbers().count()) as u64
+    };
+
+    // A store that was made: the journal holds nothing, and the base is
+    // a page of the table, one of the directory and one of the free map.
+    let made_at = store.base_figures();
+    assert_eq!((made_at.journal_bytes, in_file(&vfs)), (0, 0));
+    assert_eq!(made_at.base_pages, 3);
+    assert_eq!(made_at.base_pages, beside_the_state(&store));
+
+    // A write-back is a record behind the base, which stays the base.
+    (store.commit(&group(MADE_AT + 1, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
+    let recorded = store.base_figures();
+    assert!(recorded.journal_bytes > 0);
+    assert_eq!(recorded.journal_bytes, in_file(&vfs));
+    drop(made.hand_over().expect("a hand-over"));
+    assert_eq!(store.base_figures(), recorded);
+    assert_eq!(recorded.base_pages, made_at.base_pages);
+    assert_eq!(recorded.base_pages, beside_the_state(&store));
+
+    // A pin and its release are records too.
+    let pin = store.pin_epoch(&store.view()).expect("a pin");
+    let pinned = store.base_figures();
+    assert!(pinned.journal_bytes > recorded.journal_bytes);
+    assert_eq!(pinned.journal_bytes, in_file(&vfs));
+    store.release_pin(pin.id).expect("a release");
+    let released = store.base_figures();
+    assert!(released.journal_bytes > pinned.journal_bytes);
+    assert_eq!(released.journal_bytes, in_file(&vfs));
+    assert_eq!(released.base_pages, made_at.base_pages);
+
+    // An open writes the records that no base holds into the file of
+    // its session: they are behind the base as before.
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    let opened = store.base_figures();
+    assert!(opened.journal_bytes > 0);
+    assert_eq!(opened.journal_bytes, in_file(&vfs));
+    assert_eq!(opened.base_pages, made_at.base_pages);
+
+    // A base begins the journal anew, and the pages are its own.
+    store.base().expect("a base");
+    let based = store.base_figures();
+    assert_eq!((based.journal_bytes, in_file(&vfs)), (0, 0));
+    assert_eq!(based.base_pages, beside_the_state(&store));
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&store, MADE_AT + 2, &[3], 0, &[], 2).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    let after = store.base_figures();
+    assert_eq!(after.journal_bytes, in_file(&vfs));
+    assert!(after.journal_bytes > 0 && after.journal_bytes < released.journal_bytes);
+    assert_eq!(after.base_pages, based.base_pages);
+    // An open behind the base finds the same figures.
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(store.base_figures(), after);
+}

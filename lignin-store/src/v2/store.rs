@@ -150,6 +150,20 @@ pub struct StoreStats {
     pub pool: PoolStats,
 }
 
+/// What a rule for the next base weighs: how much the journal holds
+/// behind the base in force, and how large that base is
+/// ([`Store::base_figures`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BaseFigures {
+    /// The bytes of the records of the journal behind the base in force:
+    /// what an open reads and applies to the base. The records of
+    /// write-backs, of pins and of their releases are among them.
+    pub journal_bytes: u64,
+    /// The pages that the base in force lies in: those of its table, of
+    /// its directory and of its free map.
+    pub base_pages: u64,
+}
+
 /// Where the count of a kind of page stands among the counts by kind, for
 /// the first byte of an image, which is the kind's code: the place of the
 /// kind among the format's kinds ([`PageKind::ALL`]). The codes are not
@@ -519,6 +533,11 @@ pub struct Store {
     /// One sync of the log at a time: this turn is held over the sync,
     /// and a second waits for the one that covers what it asked for.
     pub(super) sync_turn: Mutex<()>,
+    /// The groups that the open read, until they are taken.
+    replayed: Mutex<Option<Vec<u8>>>,
+    /// The bytes of the records behind the base in force, as the journal
+    /// counts them.
+    journal_behind: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -730,6 +749,7 @@ impl Store {
             }
         }
         let journal = Journal::new(Arc::clone(&core.vfs), dir, journal_file);
+        let journal_behind = journal.behind();
         let ledger = (Ledger::new(
             options.rules,
             recovered.space,
@@ -756,6 +776,8 @@ impl Store {
             journal: Mutex::new(journal),
             turn: Mutex::new(()),
             sync_turn: Mutex::new(()),
+            replayed: Mutex::new(Some(recovered.log.groups)),
+            journal_behind,
         })
     }
 
@@ -829,6 +851,43 @@ impl Store {
             log_turns: self.log().turns(),
             holes: self.core.holes.load(Ordering::Relaxed),
             pool: self.core.pool.stats(),
+        }
+    }
+
+    /// The groups that the open of this session read: the bytes of the
+    /// groups of the commits above the one that the pages cover, one
+    /// behind the other in the order of the commits, as the open took
+    /// them from the log (L6) and wrote them as the beginning of the log
+    /// of this session (L2). They are all of them, and a group that the
+    /// open did not take, the first that was not whole and whatever lay
+    /// behind it, is not among them. No commit of this session is.
+    ///
+    /// The first call answers them, with no byte where the open read no
+    /// group, and every later call answers `None`: the store keeps the
+    /// bytes until they are taken or it is closed.
+    pub fn take_replayed(&self) -> Option<Vec<u8>> {
+        let mut replayed = (self.replayed.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        replayed.take()
+    }
+
+    /// The two figures that a rule for the next base weighs: the bytes
+    /// of the records of the journal behind the base in force, and the
+    /// pages that the base lies in.
+    ///
+    /// It makes no call of the file layer and waits for no sync: the
+    /// journal counts its bytes as it appends a record and as a base
+    /// begins its next file, and the pages are read under the lock over
+    /// what the store knows of itself. The two figures are read one
+    /// after the other and are no pair of one moment: beside a thread
+    /// that appends a record or makes a base, each is what it was when
+    /// it was read. While a base is put in force, the bytes are those
+    /// behind the new base a moment before the pages are its pages.
+    pub fn base_figures(&self) -> BaseFigures {
+        let journal_bytes = self.journal_behind.load(Ordering::Relaxed);
+        let base_pages = self.state().lies.places().count() as u64;
+        BaseFigures {
+            journal_bytes,
+            base_pages,
         }
     }
 
