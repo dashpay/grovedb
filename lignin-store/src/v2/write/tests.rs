@@ -730,6 +730,56 @@ fn made_pages() -> Expected {
 }
 
 #[test]
+fn a_write_back_keeps_the_images_of_its_top_from_what_it_was_given() {
+    let vfs = sim(19);
+    let store = made(&vfs, in_order());
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    // The page 1 is in the pool: the write-back names it in its top and
+    // writes no image of it.
+    (store.view().page(page(1))).expect("a page");
+
+    // A write-back of four pages, two of them of its top, which it names
+    // in another order than that of their numbers.
+    let mut session = store.write_back().expect("a session");
+    let counter = Counter::at(Identity::new(COUNTER + MADE_AT + 1).expect("an identity"));
+    let mut value = WriteBack::new(version(MADE_AT + 1), counter);
+    let mut places = Vec::new();
+    for number in [2, 3, 5, 7] {
+        let place = session.place().expect("a place");
+        let image = long_page(page(number), &payload(number, 1), place).expect("a page");
+        value.image(page(number), place, image);
+        places.push((number, place));
+    }
+    for (number, level) in [(7, 2), (1, 1), (3, 2)] {
+        value.top(page(number), level);
+    }
+    let made = session.carry_out(&value).expect("a write-back");
+
+    // The hand-over keeps the top with no read: the images of the pages
+    // 3 and 7 are those that the write-back was given. The pool has
+    // their frames, and none of the pages that are not of the top.
+    let before = store.stats().brought_in;
+    let view = made.hand_over().expect("a hand-over");
+    assert_eq!(store.stats().brought_in, before);
+    for (number, place) in &places {
+        let of_the_top = [3, 7].contains(number);
+        assert_eq!(store.core.pool.holds(*place), of_the_top, "page {number}");
+    }
+    for number in [1, 3, 7] {
+        (view.page(page(number))).expect("a page of the top");
+    }
+    assert_eq!(store.stats().brought_in, before);
+    // A page that is not of the top is read from its file.
+    (view.page(page(5))).expect("a page");
+    assert_eq!(store.stats().brought_in, before + 1);
+    let mut all = made_pages();
+    all.extend([(2, 1), (3, 1), (5, 1), (7, 1)]);
+    assert_eq!(reads(&store, &expected(&all)), Ok(()));
+}
+
+#[test]
 fn a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it() {
     let vfs = sim(11);
     let store = made(&vfs, in_order());

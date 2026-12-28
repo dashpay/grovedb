@@ -150,6 +150,9 @@ struct Entry {
     frame: Arc<Frame>,
     /// Whether the frame was asked for since the hand last came by.
     asked: AtomicBool,
+    /// Where the ring has the frame's place: a frame that leaves the pool
+    /// is taken out of the ring with no search for it.
+    at: usize,
 }
 
 #[derive(Default)]
@@ -303,11 +306,34 @@ impl Pool {
     pub(crate) fn forget(&self, place: Place) {
         let key = key(place);
         let mut shard = write(self.shard(key));
-        if shard.frames.remove(&key).is_some()
-            && let Some(at) = shard.ring.iter().position(|there| *there == key)
+        let Some(entry) = shard.frames.remove(&key) else {
+            return;
+        };
+        debug_assert_eq!(shard.ring.get(entry.at), Some(&key));
+        // The last place of the ring takes the place of the one that
+        // leaves, and its entry is told so.
+        shard.ring.swap_remove(entry.at);
+        if let Some(moved) = shard.ring.get(entry.at).copied()
+            && let Some(there) = shard.frames.get_mut(&moved)
         {
-            shard.ring.swap_remove(at);
+            there.at = entry.at;
         }
+    }
+
+    /// The places of the frames in the order the hand goes round them,
+    /// shard by shard, each entry held to the place the ring has it at.
+    #[cfg(test)]
+    pub(crate) fn rings(&self) -> Vec<Vec<u32>> {
+        (self.shards.iter())
+            .map(|shard| {
+                let shard = read(shard);
+                assert_eq!(shard.ring.len(), shard.frames.len());
+                for (at, key) in shard.ring.iter().enumerate() {
+                    assert_eq!(shard.frames.get(key).map(|entry| entry.at), Some(at));
+                }
+                shard.ring.clone()
+            })
+            .collect()
     }
 
     /// Says that the frame of `place` need not stay: the hand takes it the
@@ -321,9 +347,12 @@ impl Pool {
     }
 
     fn put(&self, shard: &mut Shard, key: u32, frame: Arc<Frame>) {
-        let entry = Entry {
+        // The frame comes in at the end of the ring, unless it takes the
+        // place of one that is evicted.
+        let mut entry = Entry {
             frame,
             asked: AtomicBool::new(true),
+            at: shard.ring.len(),
         };
         self.inserted.fetch_add(1, Ordering::Relaxed);
         if shard.frames.len() < self.room {
@@ -344,6 +373,7 @@ impl Pool {
                 shard.frames.remove(&candidate);
                 self.evicted.fetch_add(1, Ordering::Relaxed);
                 shard.ring[at] = key;
+                entry.at = at;
                 shard.frames.insert(key, entry);
                 return;
             }

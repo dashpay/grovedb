@@ -1754,8 +1754,12 @@ impl<'s> WriteSession<'s> {
         // The pages of the top that it wrote are kept from what it was
         // given, with no read.
         let top = value.top_pages().to_vec();
+        // The numbers of the top's pages in order: an image is looked up
+        // among them, and the top is not searched for each image.
+        let mut kept: Vec<PageNumber> = top.iter().map(|(page, _)| *page).collect();
+        kept.sort_unstable();
         let frames = (images.iter())
-            .filter(|(_, page, _)| top.iter().any(|(kept, _)| kept == page))
+            .filter(|(_, page, _)| kept.binary_search(page).is_ok())
             .map(|(place, page, image)| Frame::of(image, *page, *place))
             .collect();
         Ok(Made { store, top, frames })
