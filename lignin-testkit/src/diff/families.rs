@@ -131,7 +131,12 @@
 //!   for it refused at the record it kept. At the next walk
 //!   every stored record outside the family's places is compared; what
 //!   is in no hash and inside a place is not
-//!   ([`Known::family_of_refused_write`]).
+//!   ([`Known::family_of_refused_write`]). A write that both engines
+//!   refuse so, and that neither of the two takes, is of the family
+//!   where the reference itself shows the cause: a copy of the
+//!   reference without the records that a plain delete left refuses it
+//!   as the candidate did, in its words and to the byte of its cost
+//!   ([`Known::judged_by_a_copy`]).
 //! - [`Family::TakenBelowPlainDelete`]: a tree is made again at such a
 //!   path and a key under which the old tree held a tree is not written
 //!   again. GroveDB reads an element by its key under the prefix of its
@@ -398,7 +403,9 @@ pub enum Family {
     KeptRecordsCost,
     /// A write of elements at or below the path of a tree that a batch's
     /// plain delete removed while it held elements, which both engines
-    /// refuse: the cost and the error of the refusal.
+    /// refuse: the cost and the error of the refusal. Without the
+    /// records that the reference kept it refuses the write as the
+    /// candidate does.
     RefusedBelowPlainDelete,
     /// A write of elements into a subtree at or below such a path that
     /// only a record RocksDB kept leads to, which RocksDB takes and the
@@ -3234,10 +3241,10 @@ pub fn read_through_the_block(op: &Op) -> Option<&Read> {
     (!matches!(read, Read::Prove(_))).then_some(read)
 }
 
-/// What a run shows of a read at its step where a copy of the reference
-/// was asked it while the records that a plain delete left were taken
-/// away from the copy's block: what [`Known::family_past_the_last_key`]
-/// judges.
+/// What a run shows of an operation at its step where a copy of the
+/// reference was asked it while the records that a plain delete left
+/// were taken away from the copy's block: what
+/// [`Known::family_by_a_copy`] judges.
 #[derive(Clone, Copy, Debug)]
 pub struct Without<'a> {
     /// Whether the blocks of the two engines have the same root hash.
@@ -3248,8 +3255,8 @@ pub struct Without<'a> {
     pub kept: usize,
     /// How many of them the candidate holds.
     pub beside: usize,
-    /// The step of the same read of a copy of the reference that held
-    /// none of them.
+    /// The step of the same operation on a copy of the reference that
+    /// held none of them.
     pub without: &'a Step,
 }
 
@@ -3305,6 +3312,81 @@ impl Known {
         let nothing_but_left = shown.kept > 0 && shown.beside == 0;
         (differs && nothing_but_left && shown.one_root && shown.without == candidate)
             .then_some(Family::PastTheLastKey)
+    }
+
+    /// Whether the engines differ at a write as they can where both
+    /// refuse it below a plain delete: `op` is a write of elements,
+    /// both refused it, they differ in the cost or the error and in no
+    /// other part, and `unchanged` says that each engine has the root
+    /// hash it had before the write.
+    pub fn differs_as_a_refused_write(
+        op: &Op,
+        parts: &[Part],
+        reference: &Step,
+        candidate: &Step,
+        unchanged: bool,
+    ) -> bool {
+        let of_the_refusal = |part: &Part| matches!(part, Part::Cost | Part::Error);
+        let refused = |step: &Step| matches!(step.outcome, Outcome::Failed(_));
+        writes_elements(op)
+            && unchanged
+            && !parts.is_empty()
+            && parts.iter().all(of_the_refusal)
+            && refused(reference)
+            && refused(candidate)
+    }
+
+    /// The family whose statement a copy of the reference can show for
+    /// a differing answer to `op`: the engines differ only by the
+    /// records that the reference kept. It is that of a read past the
+    /// last key for a read through the block's transaction that differs
+    /// so ([`Known::differs_as_a_read_back`]), that of a write refused
+    /// below a plain delete for a write that both engines refuse
+    /// ([`Known::differs_as_a_refused_write`]), and none for any other
+    /// step: no copy is asked about it.
+    pub fn judged_by_a_copy(
+        op: &Op,
+        parts: &[Part],
+        reference: &Step,
+        candidate: &Step,
+        unchanged: bool,
+    ) -> Option<Family> {
+        let read_back = read_through_the_block(op).is_some()
+            && Self::differs_as_a_read_back(parts, reference, candidate);
+        let refused = Self::differs_as_a_refused_write(op, parts, reference, candidate, unchanged);
+        match (read_back, refused) {
+            (true, _) => Some(Family::PastTheLastKey),
+            (false, true) => Some(Family::RefusedBelowPlainDelete),
+            (false, false) => None,
+        }
+    }
+
+    /// The family of a differing answer to `op` that a copy of the
+    /// reference was asked about ([`Known::judged_by_a_copy`]): the
+    /// family of the step's form, only where the reference shows the
+    /// cause itself. The blocks of the two engines have the same root
+    /// hash; the reference holds left records of the model that a plain
+    /// delete left, and the candidate holds none of them; and the copy,
+    /// asked the same operation while those records are taken away from
+    /// its block, answered with the candidate's step. What the engines
+    /// say in words of a refusal is no part of a step: whoever asked
+    /// the copy compares it as well.
+    pub fn family_by_a_copy(
+        op: &Op,
+        parts: &[Part],
+        (reference, candidate): (&Step, &Step),
+        unchanged: bool,
+        shown: &Without<'_>,
+    ) -> Option<Family> {
+        match Self::judged_by_a_copy(op, parts, reference, candidate, unchanged)? {
+            Family::PastTheLastKey => {
+                Self::family_past_the_last_key(parts, reference, candidate, shown)
+            }
+            family => {
+                let nothing_but_left = shown.kept > 0 && shown.beside == 0;
+                (nothing_but_left && shown.one_root && shown.without == candidate).then_some(family)
+            }
+        }
     }
 }
 
@@ -7661,6 +7743,92 @@ mod tests {
             None
         );
         assert_eq!(family(&both, &shown(&reference)), None);
+    }
+
+    /// A write that both engines refuse and that differs in the cost or
+    /// the error alone is one that a copy of the reference is asked
+    /// about, and it is of the family of a write refused below a plain
+    /// delete where the copy without the left records answers with the
+    /// candidate's step: a batch of either kind and a direct write
+    /// alike. A write that one engine takes, one that differs in another
+    /// part, one after which a root hash moved, and a write of an aux
+    /// record are not asked about.
+    #[test]
+    fn a_write_that_both_refuse_is_judged_by_a_copy_of_the_reference() {
+        let refused = |bytes: u64| {
+            let cost = OperationCost {
+                seek_count: 1,
+                storage_loaded_bytes: bytes,
+                ..Default::default()
+            };
+            charged(Outcome::Failed("InvalidPath".to_string()), cost)
+        };
+        let deletes = || {
+            vec![BatchOp::Delete {
+                path: path(&[b"a", b"k", b"x"]),
+                key: b"y".to_vec(),
+            }]
+        };
+        let batch = Op::Batch(deletes());
+        let (reference, candidate) = (refused(88), refused(0));
+        let cost = [Part::Cost];
+        let judged = |op: &Op, parts: &[Part], candidate: &Step, unchanged: bool| {
+            Known::judged_by_a_copy(op, parts, &reference, candidate, unchanged)
+        };
+        let of_the_family = Some(Family::RefusedBelowPlainDelete);
+        assert_eq!(judged(&batch, &cost, &candidate, true), of_the_family);
+        assert_eq!(
+            judged(&batch, &[Part::Cost, Part::Error], &candidate, true),
+            of_the_family
+        );
+        // A root hash moved, another part differs, no part differs, the
+        // candidate took the write, or the operation writes no element.
+        assert_eq!(judged(&batch, &cost, &candidate, false), None);
+        assert_eq!(
+            judged(&batch, &[Part::Cost, Part::RootHash], &candidate, true),
+            None
+        );
+        assert_eq!(judged(&batch, &[], &candidate, true), None);
+        let taken = charged(Outcome::Returned(Value::Nothing), OperationCost::default());
+        assert_eq!(judged(&batch, &[Part::Result], &taken, true), None);
+        assert_eq!(judged(&Op::Commit, &cost, &candidate, true), None);
+        // A batch with flags and a direct write are writes of elements
+        // as well; a write of an aux record is none.
+        let with_flags = Op::FlagsBatch(deletes());
+        assert_eq!(judged(&with_flags, &cost, &candidate, true), of_the_family);
+        let direct = Op::Write(Write::Delete {
+            path: path(&[b"a", b"k", b"x"]),
+            key: b"y".to_vec(),
+        });
+        assert_eq!(judged(&direct, &cost, &candidate, true), of_the_family);
+        let aux = Op::Write(Write::DeleteAux { key: b"y".to_vec() });
+        assert_eq!(judged(&aux, &cost, &candidate, true), None);
+        // The copy without the left records: the candidate's step, or
+        // one byte more.
+        fn shown(without: &Step) -> Without<'_> {
+            Without {
+                one_root: true,
+                kept: 2,
+                beside: 0,
+                without,
+            }
+        }
+        let by_a_copy = |shown: &Without<'_>| {
+            Known::family_by_a_copy(&batch, &cost, (&reference, &candidate), true, shown)
+        };
+        assert_eq!(by_a_copy(&shown(&candidate)), of_the_family);
+        assert_eq!(by_a_copy(&shown(&refused(1))), None);
+        assert_eq!(by_a_copy(&shown(&reference)), None);
+        let held_by_both = Without {
+            beside: 1,
+            ..shown(&candidate)
+        };
+        assert_eq!(by_a_copy(&held_by_both), None);
+        let two_roots = Without {
+            one_root: false,
+            ..shown(&candidate)
+        };
+        assert_eq!(by_a_copy(&two_roots), None);
     }
 
     /// A read through the transaction of the block is a read, or a read

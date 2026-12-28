@@ -295,9 +295,10 @@ fn left_out_line(tally: &Tally, shape: &Shape) -> Option<String> {
     }
 }
 
-/// What a report says of the reads past the last key that a copy of the
-/// reference was asked without the records that a plain delete left
-/// (`Family::PastTheLastKey`): how many, what making the copies took,
+/// What a report says of the steps that a copy of the reference was
+/// asked without the records that a plain delete left (a read past the
+/// last key, a write that both engines refuse): how many, what making
+/// the copies took,
 /// how the copies answered, and how many cases ended because a question
 /// could not be put. Nothing where none was asked.
 fn asked_again_line(tally: &Tally) -> Option<String> {
@@ -306,7 +307,7 @@ fn asked_again_line(tally: &Tally) -> Option<String> {
     let as_the_candidate = asked.saturating_sub(otherwise + tally.broken);
     (asked + tally.broken > 0).then(|| {
         format!(
-            "reads asked of a copy of the reference without the records that a plain delete \
+            "steps asked of a copy of the reference without the records that a plain delete \
              left: {asked} ({} operations made again for the copies), of which it answered \
              {as_the_candidate} as the candidate had and {otherwise} otherwise; {} cases broken \
              in the instrument",
@@ -1121,7 +1122,7 @@ mod tests {
         assert_eq!(
             asked_again_line(&asked).as_deref(),
             Some(
-                "reads asked of a copy of the reference without the records that a plain delete \
+                "steps asked of a copy of the reference without the records that a plain delete \
                  left: 7 (4100 operations made again for the copies), of which it answered 4 as \
                  the candidate had and 2 otherwise; 1 cases broken in the instrument"
             )

@@ -31,10 +31,7 @@ use super::flat_scene::{self, Touch, Watch};
 use super::{
     case::Case,
     close::{self, Closes},
-    families::{
-        breaks_the_put_contract, read_through_the_block, Answer, AtALeftRecord, Counts, Family,
-        Known, Without,
-    },
+    families::{breaks_the_put_contract, Answer, AtALeftRecord, Counts, Family, Known, Without},
     state::{
         first_difference, held_of, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
         take_away, Listing, NodeKey, Place, Record,
@@ -367,11 +364,13 @@ pub struct Tally {
     /// ([`Family::TakenBelowPlainDelete`]): how often it found nothing,
     /// reported places, and failed.
     pub reference_checks: [u64; 3],
-    /// The reads that a copy of the reference was asked without the
-    /// records that a plain delete left ([`Family::PastTheLastKey`]).
+    /// The steps that a copy of the reference was asked without the
+    /// records that a plain delete left: reads past the last key
+    /// ([`Family::PastTheLastKey`]) and writes that both engines
+    /// refused ([`Family::RefusedBelowPlainDelete`]).
     pub asked_again: u64,
     /// Those of them that the copy then answered otherwise than the
-    /// candidate had: reads of no family.
+    /// candidate had: steps of no family.
     pub asked_again_otherwise: u64,
     /// The operations that were made again for those copies.
     pub made_again: u64,
@@ -639,17 +638,21 @@ type Fresh<'a, E> = dyn Fn() -> Result<(tempfile::TempDir, GroveDb<E>), String> 
 /// given to neither engine and is not among them.
 type Given<'a> = [Cow<'a, Op>];
 
-/// A read at its step of a case, with the answers that differ.
+/// An operation at its step of a case, with the answers that differ.
 #[derive(Clone, Copy)]
 struct Differing<'a> {
     /// What the reference was given before the read.
     before: &'a Given<'a>,
-    /// The read.
+    /// The operation.
     op: &'a Op,
     /// The parts in which the answers differ.
     parts: &'a [Part],
-    /// The reference's and the candidate's step of the read.
-    answers: (&'a Step, &'a Step),
+    /// What the reference and the candidate were observed to answer:
+    /// the step of each, and its remarks.
+    answers: (&'a Observed, &'a Observed),
+    /// Whether each engine has the root hash it had before the
+    /// operation.
+    unchanged: bool,
 }
 
 /// What a copy of the reference showed of a read ([`asked_of_a_copy`]).
@@ -659,19 +662,21 @@ struct Copied {
     held: Result<usize, String>,
     /// The root hash of the copy's block, or why it could not be read.
     root: Result<[u8; 32], String>,
-    /// The copy's step of the read as it is, or why there is none.
-    as_it_is: Result<Step, String>,
+    /// What the copy answered the operation as it is, or why it
+    /// answered nothing.
+    as_it_is: Result<Observed, String>,
     /// What taking the records away from the copy came to.
     taken: Result<(), String>,
-    /// The copy's step of the read without them, or why there is none.
-    without: Result<Step, String>,
+    /// What the copy answered the operation without them, or why it
+    /// answered nothing.
+    without: Result<Observed, String>,
 }
 
 /// What the runner saw of its question to a copy of the reference
 /// ([`asked_without_the_left_records`]), for [`judged`].
 struct Question<'a> {
-    /// The reference's and the candidate's step of the read.
-    answers: (&'a Step, &'a Step),
+    /// What the reference and the candidate answered the operation.
+    answers: (&'a Observed, &'a Observed),
     /// How many of the records the reference holds.
     kept: usize,
     /// The root hash of the reference's block.
@@ -683,14 +688,16 @@ struct Question<'a> {
 /// What a question to a copy of the reference came to. The copy has to
 /// be as the reference is: it holds every record that is to be taken
 /// away, its block has the root hash of the reference's block, and it
-/// answers the read as the reference did, in every part. The root hash
+/// answers the operation as the reference did, in every part of the
+/// step and in its remarks. The root hash
 /// is asked beside the answer because RocksDB can answer a read alike
 /// from records that it kept under an element of another kind.
 /// Where there was no copy or it was not so, where the records could
-/// not be taken away from it, or where it could not be asked the read,
-/// the instrument is broken, and what the copy answered says nothing
-/// of an engine. Only a copy that was as the reference is judged by
-/// its answer.
+/// not be taken away from it, or where it could not be asked the
+/// operation, the instrument is broken, and what the copy answered
+/// says nothing of an engine. Only a copy that was as the reference is
+/// judged by its answer: the candidate's step and its remarks, or
+/// another.
 fn judged(question: Question<'_>) -> AskedAgain {
     let Question {
         answers,
@@ -728,11 +735,11 @@ fn judged(question: Question<'_>) -> AskedAgain {
     match copied.as_it_is {
         Ok(as_it_is) if as_it_is == *answers.0 => {}
         Ok(_) => {
-            return broken("the copy of the reference answers the read otherwise than it".into())
+            return broken("the copy of the reference answers the step otherwise than it".into())
         }
         Err(why) => {
             return broken(format!(
-                "the read could not be asked of the copy of the reference: {why}"
+                "the step could not be asked of the copy of the reference: {why}"
             ))
         }
     }
@@ -745,15 +752,16 @@ fn judged(question: Question<'_>) -> AskedAgain {
         Ok(without) if without == *answers.1 => AskedAgain::AsTheCandidate,
         Ok(_) => AskedAgain::Otherwise,
         Err(why) => broken(format!(
-            "the read could not be asked without the records: {why}"
+            "the step could not be asked without the records: {why}"
         )),
     }
 }
 
-/// The step of `op` as `runner` observes it, or why there is none.
-fn asked_of<E: StreamEngine>(runner: &mut Runner<'_, E>, op: &Op) -> Result<Step, String> {
+/// What `runner` observes of `op`, its step and its remarks, or why it
+/// observes nothing.
+fn asked_of<E: StreamEngine>(runner: &mut Runner<'_, E>, op: &Op) -> Result<Observed, String> {
     match catching(|| runner.step(op)) {
-        Ok(Ok(observed)) => Ok(observed.step),
+        Ok(Ok(observed)) => Ok(observed),
         Ok(Err(error)) => Err(error.to_string()),
         Err(panic) => Err(format!("{PANICKED}{panic}")),
     }
@@ -816,27 +824,28 @@ fn before_asking(
     }
 }
 
-/// Asks the reference's engine the read of `read` without the records
-/// that a plain delete left, where the answers to it differ as a read
-/// past the last key does ([`Known::family_past_the_last_key`]), and
-/// says with it how many operations were made again for the question.
+/// Asks the reference's engine the operation of `read` without the
+/// records that a plain delete left, where the answers to it differ as
+/// a copy can judge ([`Known::judged_by_a_copy`]: a read past the last
+/// key, or a write that both engines refuse), and says with it how
+/// many operations were made again for the question.
 ///
 /// The question goes to a copy of the reference and never to the
 /// reference: a fresh database of its engine (`fresh`) on which
-/// everything that the reference was given before the read is made
-/// again in its order ([`Given`]). The copy has to hold the records, to
-/// have the root hash of the reference's block and to answer the read
-/// as the reference did ([`judged`]). Then the left records of
-/// the model that the reference holds are removed from the block of the
-/// copy, and the copy is asked the read once more: it answers without
-/// those records as the reference would had it never kept them. The
-/// reference's own block is only read here. No savepoint is set on it
-/// and nothing is written through it, so what it tracks for its commit
-/// is what the case made it track, with an undo scope open or none: a
-/// savepoint that is set inside an open undo scope poisons a
-/// transaction of the RocksDB engine.
+/// everything that the reference was given before the operation is
+/// made again in its order ([`Given`]). The copy has to hold the
+/// records, to have the root hash of the reference's block and to
+/// answer the operation as the reference did ([`judged`]). Then the
+/// left records of the model that the reference holds are removed from
+/// the block of the copy, and the copy is asked the operation once
+/// more: it answers without those records as the reference would had
+/// it never kept them. The reference's own block is only read here. No
+/// savepoint is set on it and nothing is written through it, so what
+/// it tracks for its commit is what the case made it track, with an
+/// undo scope open or none: a savepoint that is set inside an open undo
+/// scope poisons a transaction of the RocksDB engine.
 ///
-/// Nothing is asked where the read is none of that form, the case
+/// Nothing is asked where the step is none of those forms, the case
 /// remembers no such record, the reference holds none or the candidate
 /// holds one, or the blocks have two root hashes ([`before_asking`]).
 /// Where the candidate's block cannot be read for that and the
@@ -855,11 +864,11 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
         op,
         parts,
         answers,
+        unchanged,
     } = read;
     let not_asked = (AskedAgain::NotAsked, 0);
-    if read_through_the_block(op).is_none()
-        || !Known::differs_as_a_read_back(parts, answers.0, answers.1)
-    {
+    let steps = (&answers.0.step, &answers.1.step);
+    if Known::judged_by_a_copy(op, parts, steps.0, steps.1, unchanged).is_none() {
         return not_asked;
     }
     let (reference_db, reference_runner) = reference;
@@ -901,9 +910,9 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
         one_root: true,
         kept: kept.len(),
         beside: 0,
-        without: without.unwrap_or(answers.0),
+        without: without.map_or(steps.0, |without| &without.step),
     };
-    let of_the_family = Known::family_past_the_last_key(parts, answers.0, answers.1, &shown);
+    let of_the_family = Known::family_by_a_copy(op, parts, steps, unchanged, &shown);
     let question = Question {
         answers,
         kept: kept.len(),
@@ -917,8 +926,9 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
     (asked, made_again)
 }
 
-/// Makes a copy of the reference at the read `op` of a case, which was
-/// given `before` it, and asks the copy the read as it is and without
+/// Makes a copy of the reference at the operation `op` of a case, which
+/// was given `before` it, and asks the copy the operation as it is and
+/// without
 /// the node records `kept`: a fresh database of the reference's engine
 /// (`fresh`), what the reference was given made again on it, how many
 /// of the records its block holds, the root hash of its block, the
@@ -1671,10 +1681,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             });
             // A read whose cursor stepped back from past the last key of
             // a subtree, where the reference alone had a record behind
-            // it: of its family where a copy of the reference, asked
-            // the read without the records that a plain delete left,
-            // answers as the candidate did. It is asked last, of an
-            // answer that no other rule takes: a question costs a copy.
+            // it, or a write that both engines refuse: of its family
+            // where a copy of the reference, asked the operation
+            // without the records that a plain delete left, answers as
+            // the candidate did. It is asked last, of an answer that no
+            // other rule takes: a question costs a copy.
             let family = match family {
                 Some(family) => Some(family),
                 None => {
@@ -1682,7 +1693,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         before: &given[..given_before],
                         op,
                         parts: &parts,
-                        answers: (&was.step, &is.step),
+                        answers: (&*was, &*is),
+                        unchanged,
                     };
                     let reference = (reference_db, &reference_runner);
                     let candidate = (candidate_db, &candidate_runner);
@@ -1695,7 +1707,10 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     tally.asked_again += u64::from(put);
                     tally.asked_again_otherwise += u64::from(asked == AskedAgain::Otherwise);
                     match asked {
-                        AskedAgain::AsTheCandidate => Some(Family::PastTheLastKey),
+                        AskedAgain::AsTheCandidate => {
+                            let (was, is) = (&was.step, &is.step);
+                            Known::judged_by_a_copy(op, &parts, was, is, unchanged)
+                        }
                         AskedAgain::NotAsked | AskedAgain::Otherwise => None,
                         AskedAgain::Broken(why) => return broken(tally, step, why),
                         // The candidate could not read its own block: a
@@ -2800,7 +2815,7 @@ mod tests {
             let mut runner =
                 made_again(&db, &given(ops), grove_version, &mut made).expect("a copy");
             assert_eq!(made as usize, ops.len());
-            match asked_of(&mut runner, read).expect("the read").outcome {
+            match asked_of(&mut runner, read).expect("the read").step.outcome {
                 Outcome::Returned(Value::Rows(rows)) => rows.len(),
                 other => panic!("{other:?}"),
             }
@@ -2872,9 +2887,9 @@ mod tests {
         assert!(!said.contains(BROKEN_IN_THE_INSTRUMENT));
     }
 
-    /// The step of a read that loaded so many bytes.
-    fn loaded(bytes: u64) -> Step {
-        Step {
+    /// What a read that loaded so many bytes is observed to answer.
+    fn loaded(bytes: u64) -> Observed {
+        let step = Step {
             cost: OperationCost {
                 storage_loaded_bytes: bytes,
                 ..Default::default()
@@ -2882,6 +2897,10 @@ mod tests {
             outcome: Outcome::Returned(Value::Nothing),
             root_hash: None,
             proof: None,
+        };
+        Observed {
+            step,
+            remarks: Vec::new(),
         }
     }
 
@@ -2947,12 +2966,22 @@ mod tests {
             Ok(no_root),
             "the root hash of the copy of the reference could not be read: gone",
         );
+        // The candidate's step with other words is another answer.
+        let other_words = Observed {
+            remarks: vec!["failed: at another path".to_string()],
+            ..candidate.clone()
+        };
+        let in_other_words = Copied {
+            without: Ok(other_words),
+            ..copied()
+        };
+        assert_eq!(judged_of(Ok(in_other_words)), AskedAgain::Otherwise);
         for another in [candidate.clone(), loaded(970)] {
             let unlike = Copied {
                 as_it_is: Ok(another),
                 ..copied()
             };
-            broken(Ok(unlike), "answers the read otherwise");
+            broken(Ok(unlike), "answers the step otherwise");
         }
         let unasked = Copied {
             as_it_is: Err("it panicked".into()),
@@ -3143,7 +3172,7 @@ mod tests {
         after: &[Op],
         key: &NodeKey,
         read: &Op,
-    ) -> (Step, Step) {
+    ) -> (Observed, Observed) {
         for op in after {
             asked_of(runner, op).expect("an operation after the read");
         }
@@ -3262,7 +3291,11 @@ mod tests {
                     &read,
                 );
                 assert_eq!(of_the_asked, of_the_other, "{what}");
-                assert!(!of_the_asked.0.failed(), "{what}: {:?}", of_the_asked.0);
+                assert!(
+                    !of_the_asked.0.step.failed(),
+                    "{what}: {:?}",
+                    of_the_asked.0
+                );
             }
         }
         assert!(asked.iter().all(|asked| *asked > 0), "{asked:?}");
