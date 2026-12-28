@@ -896,6 +896,11 @@ directory is removed.
   written no page of its own, the store of a checkpoint among them,
   writes the table of the pin into a file that the pin is the first to
   name.
+- **The store of a checkpoint has a pool of 32 MiB unless it is told
+  otherwise** (`Options::checkpoint_pool_bytes`). It is the room of
+  every store that stands on a pin, in place of `Options::pool_bytes`,
+  and a checkpoint of a checkpoint has it too. No pool is shared between
+  stores (`write`: `the_store_of_a_checkpoint_has_a_pool_of_its_own_size`).
 - **A hole is no durable knowledge** (H2). The free map of a base says
   which places are free and not which of them are holes, so the first
   calls behind an open punch what was punched before. The store makes

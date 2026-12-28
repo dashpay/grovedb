@@ -473,6 +473,53 @@ fn a_checkpoint_that_has_written_no_page_is_made_a_checkpoint_of() {
 }
 
 #[test]
+fn the_store_of_a_checkpoint_has_a_pool_of_its_own_size() {
+    // A pool of one image for a store that stands on a pin, and one with
+    // room for every page for a store that stands on none.
+    let options = Options {
+        pool_bytes: 64 * lignin_format::v2::PAGE_SIZE,
+        checkpoint_pool_bytes: lignin_format::v2::PAGE_SIZE,
+        ..in_order()
+    };
+    assert_eq!(Options::default().checkpoint_pool_bytes, 32 << 20);
+    assert_eq!(Options::default().pool_bytes, 256 << 20);
+    let vfs = sim(89);
+    let (store, pages) = covered_store(&vfs, options);
+    let checkpoint = store.checkpoint(&checkpoint_dir()).expect("a checkpoint");
+    drop(checkpoint);
+    let open_with = |dir: &Path| Store::open(Arc::new(vfs.clone()), dir, options).expect("it");
+    drop(store);
+
+    // Both read every page of the state twice. The store keeps each
+    // image and reads none again; the checkpoint has room for one, and
+    // reads each from its file both times.
+    let store = open_with(&dir());
+    let checkpoint = open_with(&checkpoint_dir());
+    for of in [&store, &checkpoint] {
+        assert_eq!(reads_pages(of, &pages), Ok(()));
+        assert_eq!(reads_pages(of, &pages), Ok(()));
+    }
+    let (own, shared) = (store.stats(), checkpoint.stats());
+    assert_eq!(own.pool.evicted, 0, "{own:?}");
+    assert!(own.pool.frames >= pages.len() as u64, "{own:?}");
+    assert!(shared.pool.evicted >= pages.len() as u64, "{shared:?}");
+    assert!(
+        shared.pool.frames <= 1 + shared.pool.overflowed,
+        "{shared:?}"
+    );
+    assert!(shared.brought_in > own.brought_in, "{shared:?} {own:?}");
+
+    // A checkpoint of the checkpoint stands on pins too, and so does a
+    // store that is opened with the defaults.
+    let nested = PathBuf::from("/nested");
+    drop(checkpoint.checkpoint(&nested).expect("a checkpoint of it"));
+    let inner = open_with(&nested);
+    assert_eq!(reads_pages(&inner, &pages), Ok(()));
+    assert_eq!(reads_pages(&inner, &pages), Ok(()));
+    assert!(inner.stats().pool.evicted >= pages.len() as u64);
+}
+
+#[test]
 fn the_sixty_fourth_page_file_is_refused_by_name() {
     // Page files of four places: the store fills 63 of them.
     let options = Options {

@@ -72,6 +72,11 @@ use super::{
 pub struct Options {
     /// The room of the pool, in bytes of images.
     pub pool_bytes: usize,
+    /// The room of the pool of a store that stands on a pin, the store
+    /// of a checkpoint, in bytes of images: such a store has this room
+    /// in place of [`Self::pool_bytes`], whoever opens it. Each store
+    /// has a pool of its own, and no two share one.
+    pub checkpoint_pool_bytes: usize,
     /// The highest index a place of a page file may have: a file that has
     /// it is followed by the next.
     pub file_places: u32,
@@ -103,6 +108,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             pool_bytes: 256 << 20,
+            checkpoint_pool_bytes: 32 << 20,
             file_places: Place::MAX_INDEX,
             log_file_bytes: 1 << 20,
             writes_in_flight: 1,
@@ -669,7 +675,10 @@ impl Store {
             dir: dir.to_path_buf(),
             options,
             files: slots,
-            pool: Pool::new(options.pool_bytes / PAGE_SIZE),
+            pool: Pool::new(match stands.pins.is_empty() {
+                true => options.pool_bytes / PAGE_SIZE,
+                false => options.checkpoint_pool_bytes / PAGE_SIZE,
+            }),
             brought_in: AtomicU64::new(0),
             no_file_ready: AtomicU64::new(0),
             brought_in_kinds: std::array::from_fn(|_| AtomicU64::new(0)),

@@ -943,8 +943,11 @@ fn options_of(seed: u64, planted: Option<Planted>, writes: usize) -> Options {
         Some(Planted::Rule(rule)) => Rules::ALL.without(rule),
         _ => Rules::ALL,
     };
+    let pool_bytes = (8 + rng.below(40) as usize) * lignin_store::v2::PAGE_SIZE;
     Options {
-        pool_bytes: (8 + rng.below(40) as usize) * lignin_store::v2::PAGE_SIZE,
+        pool_bytes,
+        // The store of a checkpoint has as small a pool as the store.
+        checkpoint_pool_bytes: pool_bytes,
         file_places: [31, 63, 255][rng.below(3) as usize],
         log_file_bytes: [1, 3_000, 1 << 20][rng.below(3) as usize],
         // With one write at a time a seed gives one order of the
