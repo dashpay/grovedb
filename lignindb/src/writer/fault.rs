@@ -268,6 +268,11 @@ pub(super) enum Fault {
     /// which keeps such a node as a flat record, is refused for a
     /// record that would host a Merk.
     LeftHostTaken,
+    /// A batch that leaves a node which hosts a Merk with no link to it
+    /// is refused where it is read, whatever a commit outside wrote
+    /// since: a transaction that such a commit has met is told of a
+    /// host and not of the conflict.
+    LeftHostBeforeAConflict,
     /// A commit that states a node of a Merk and nothing of the node
     /// that hosts the Merk keeps nothing of it for the hand-over: the
     /// group reaches the root of the Merk through no entry, and is

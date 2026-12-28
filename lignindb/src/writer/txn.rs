@@ -5893,8 +5893,8 @@ impl<'s> Txn<'s> {
         // wrote since it was read, does not commit, and is answered as
         // a conflict there.
         if let Some(subtree) = planned.left_host
-            && state.met == 0
-            && planned.taken.is_empty()
+            && ((state.met == 0 && planned.taken.is_empty())
+                || planted(Fault::LeftHostBeforeAConflict))
         {
             return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
         }

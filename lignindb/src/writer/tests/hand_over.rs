@@ -19,7 +19,7 @@ use crate::{
     writer::{
         fault::{plant, Fault},
         over::{row_key, Epoch},
-        Base, Made, MemPages, PagesHosted, Session, Staged, Txn, WriterError,
+        Base, Kept, Made, MemPages, PagesHosted, Session, Staged, Txn, WriterError,
     },
 };
 
@@ -1256,6 +1256,98 @@ fn a_change_set_that_leaves_a_node_which_hosts_a_merk_is_refused_before_its_comm
         fails_without_its_rule(Fault::LeftHostTaken, let_go),
         "a host that the node over it lets go of"
     );
+}
+
+/// The refusal of a batch that leaves a host does not stand before a
+/// conflict. A batch that was worked out before a commit outside wrote
+/// the node over the host states that node as it read it, with its
+/// value kept by that read and with no link to the host: the batch is
+/// taken, and the commit of its transaction is the conflict. So it is
+/// for a batch of a transaction that a commit outside had met before.
+#[test]
+fn a_change_set_that_leaves_a_host_behind_a_commit_outside_is_answered_as_a_conflict() {
+    for met_before in [false, true] {
+        let scenario = || {
+            let store = Store::new();
+            let enter = [SubtreeWrite::Enter {
+                subtree: UNDER,
+                tree_type: &[0],
+                host: Some(HOST),
+            }];
+            let host = Store::host(&ONE, &[UNDER]);
+            let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+            over.left = link(b"h", &ONE);
+            let above = [host, over];
+            let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+            let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+            let below = merk(
+                UNDER,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"m")),
+            );
+            store.commit(&[above, below], &enter).expect("a commit");
+            store.hand_over();
+            let (txn, pages) = store.begin();
+            let opened = txn.stamp();
+            let found = Base::find(&*pages, ROOT, b"k").expect("a read");
+            let (identity, record) = found.expect("the node over the host");
+            let read = Handle {
+                identity,
+                place: record.cell,
+            };
+            // A commit outside writes the node over the host, with its
+            // link.
+            let mut outside = put(b"k", &TWO, ValuePut::Value(b"written since"), None);
+            outside.left = link(b"h", &ONE);
+            let write = merk(ROOT, std::slice::from_ref(&outside), &[], RootPut::Keep);
+            store.commit(&[write], &[]).expect("a commit outside");
+            // What was worked out before it keeps the value of the node
+            // as it was read, under the stamp of that read.
+            let kept = |_: Subtree, _: &[u8]| {
+                Some(Kept {
+                    bytes: b"over the host",
+                    read: None,
+                    stamp: None,
+                })
+            };
+            let staged = Staged {
+                stamp: Some(opened),
+                oldest: None,
+                kept: &kept,
+                made: &|_, _| false,
+                tight: true,
+            };
+            let mut over = put(b"k", &TWO, ValuePut::Keep, Some(read));
+            if met_before {
+                // With the link, it leaves no host: the commit outside
+                // meets the transaction, and the batch that lets go of
+                // the host comes after it.
+                over.left = link(b"h", &ONE);
+            }
+            let write = merk(ROOT, std::slice::from_ref(&over), &[], RootPut::Keep);
+            let batch = Batch {
+                merks: &[write],
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &staged, &*pages).map(|_| ());
+            assert_eq!(applied, Ok(()), "the batch from before the commit");
+            if met_before {
+                let over = put(b"k", &TWO, ValuePut::Value(b"over nothing"), None);
+                let write = merk(ROOT, std::slice::from_ref(&over), &[], RootPut::Keep);
+                let applied = Store::apply(&txn, &pages, &[write], &[]);
+                assert_eq!(applied, Ok(()), "the batch of a transaction that is met");
+            }
+            assert_eq!(txn.commit().map(|_| ()), Err(WriterError::Conflict));
+            // The commit outside stands, and is handed over.
+            store.hand_over();
+            assert!(store.in_pages(ROOT, b"h") && store.in_pages(UNDER, b"m"));
+        };
+        assert!(
+            fails_without_its_rule(Fault::LeftHostBeforeAConflict, scenario),
+            "a transaction that was met before its batch: {met_before}"
+        );
+    }
 }
 
 /// Over pages, the tree type of a Merk is in the record of its host,
