@@ -5106,3 +5106,346 @@ fn a_read_past_the_last_key_is_judged_as_its_transaction_sees_the_grove() {
         assert_eq!(answered, expected, "{what}:\n{report}");
     }
 }
+
+/// The operations of a case that reads a tree `s` from right to left
+/// past its last key beside a tree that a batch's plain delete removed,
+/// up to that delete: `s` holds three items and the tree `beside` it
+/// one, both committed.
+fn a_tree_beside_one_to_remove(beside: &[u8]) -> Vec<lignin_testkit::workload::Op> {
+    use lignin_testkit::workload::{Op, Write};
+
+    let insert = |at: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at.iter().map(|segment| segment.to_vec()).collect(),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let mut ops = vec![insert(&[], b"s", grovedb::Element::empty_tree())];
+    for key in 1..=3u8 {
+        ops.push(insert(
+            &[b"s"],
+            &[key],
+            grovedb::Element::new_item(vec![key]),
+        ));
+    }
+    ops.extend([
+        insert(&[], beside, grovedb::Element::empty_tree()),
+        insert(&[beside], b"x", grovedb::Element::new_item(vec![9])),
+        Op::Commit,
+    ]);
+    ops
+}
+
+/// The two reads of `s` from right to left past its last key: a range
+/// of `s` itself, and rows of the root with a subquery that reads `s`
+/// by a range.
+fn reads_past_the_last_key() -> [lignin_testkit::workload::Op; 2] {
+    use lignin_testkit::workload::{Op, Query, QueryItem, Read};
+
+    let range = Op::Read(Read::Query(Query {
+        path: vec![b"s".to_vec()],
+        items: vec![QueryItem::RangeTo(vec![9])],
+        subquery_path: None,
+        subquery_all: false,
+        limit: None,
+        left_to_right: false,
+        raw: true,
+    }));
+    let mut below = grovedb::Query::new_with_direction(false);
+    below.insert_range(vec![0]..vec![9]);
+    let mut at_the_root = grovedb::Query::new_single_key(b"s".to_vec());
+    at_the_root.set_subquery(below);
+    let rows = Op::Read(Read::Rows {
+        query: Box::new(grovedb::PathQuery::new_unsized(Vec::new(), at_the_root)),
+        raw: true,
+    });
+    [range, rows]
+}
+
+/// A read from right to left past the last key of a tree is asked of a
+/// copy of RocksDB, and RocksDB's block goes on as it was, also where
+/// an undo scope is open on the block at the read. A tree `s` holds
+/// three items, and a tree with an item, under a name whose prefix
+/// comes behind `s`, is removed by a batch's plain delete inside an
+/// undo scope of the block. `s` is read past its last key with the
+/// scope open, by a range of its own and through a subquery; the scope
+/// is finished or rolled back; the block commits; and `s` is read
+/// again.
+///
+/// Where the engines differ at the first read it is passed over and
+/// counted: one question to a copy, with every operation before the
+/// read made again. Both engines take the commit. After a scope that
+/// was finished the second read is passed over as well, by a second
+/// copy; after one that was rolled back the tree is there again and
+/// the engines answer alike. No run ends and none is cut short, on
+/// every grove version.
+#[test]
+fn a_read_past_the_last_key_inside_an_undo_scope_is_asked_of_a_copy_and_the_block_commits() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op, TransactionOp},
+    };
+
+    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+        let number = number + 1;
+        for (form, read) in reads_past_the_last_key().into_iter().enumerate() {
+            for rolled_back in [false, true] {
+                let mut differ = 0;
+                for name in 0..12 {
+                    let a = format!("a{name}").into_bytes();
+                    let close = match rolled_back {
+                        true => TransactionOp::RollbackUndoScope,
+                        false => TransactionOp::FinishUndoScope,
+                    };
+                    let mut ops = a_tree_beside_one_to_remove(&a);
+                    ops.extend([
+                        Op::Transaction(TransactionOp::BeginUndoScope),
+                        Op::Batch(vec![BatchOp::Delete {
+                            path: Vec::new(),
+                            key: a.clone(),
+                        }]),
+                        read.clone(),
+                        Op::Transaction(close),
+                        Op::Commit,
+                        read.clone(),
+                    ]);
+                    let (first, second) = (ops.len() - 4, ops.len() - 1);
+                    let case = Case::of(54, grove_version, ops);
+                    let run = ran(&case);
+                    let what = format!(
+                        "a{name}, read {form}, rolled back {rolled_back}, grove version {number}"
+                    );
+                    assert!(run.divergence.is_none(), "{what}: {:?}", run.divergence);
+                    assert_eq!(run.cut_short, None, "{what}");
+                    assert_eq!(run.ended_at, None, "{what}");
+                    assert!(
+                        run.failed_steps.is_empty(),
+                        "{what}: {:?}",
+                        run.failed_steps
+                    );
+                    assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
+                    let passed = run.passed_past_the_last_key.as_slice();
+                    let steps: Vec<usize> = passed.iter().map(|passed| passed.step).collect();
+                    let tally = &run.tally;
+                    assert_eq!(tally.asked_again as usize, steps.len(), "{what}");
+                    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+                    assert_eq!(tally.broken, 0, "{what}");
+                    assert_eq!(
+                        tally.made_again as usize,
+                        steps.iter().sum::<usize>(),
+                        "{what}"
+                    );
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    differ += 1;
+                    let expected = match rolled_back {
+                        true => vec![first],
+                        false => vec![first, second],
+                    };
+                    assert_eq!(steps, expected, "{what}");
+                    let family = Some(Family::PastTheLastKey);
+                    assert!(
+                        passed.iter().all(|passed| passed.family == family),
+                        "{what}"
+                    );
+                }
+                assert!(
+                    differ > 0,
+                    "read {form}, rolled back {rolled_back}, grove version {number}"
+                );
+            }
+        }
+    }
+}
+
+/// A question about a read past the last key that cannot be put ends
+/// its case as broken in the instrument, by that name, and as no
+/// finding against an engine. The reference here opens one database and
+/// no more, so no copy of it can be opened. Where the engines differ at
+/// the read the case is cut short there, counted as broken, with no
+/// divergence and nothing passed over; where they answer alike nothing
+/// is asked and the case goes to its end.
+#[test]
+#[expect(
+    clippy::result_large_err,
+    reason = "a database is opened with GroveDB's own error, whatever its size"
+)]
+fn a_question_that_cannot_be_put_ends_its_case_as_broken_in_the_instrument() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use lignin_testkit::{
+        diff::{run, Case, Stored, BROKEN_IN_THE_INSTRUMENT},
+        golden::run::STACK_BYTES,
+        workload::{BatchOp, Op},
+    };
+
+    let [read, _] = reads_past_the_last_key();
+    let mut broken = 0;
+    for name in 0..12 {
+        let a = format!("a{name}").into_bytes();
+        let mut ops = a_tree_beside_one_to_remove(&a);
+        ops.extend([
+            Op::Batch(vec![BatchOp::Delete {
+                path: Vec::new(),
+                key: a.clone(),
+            }]),
+            Op::Commit,
+            read.clone(),
+        ]);
+        let latest = GROVE_VERSIONS.last().expect("a grove version");
+        let case = Case::of(55, latest, ops);
+        let opened = AtomicU64::new(0);
+        let worn_out = Side::<Reference>::opened_by("RocksDB", move |dir| {
+            if opened.fetch_add(1, Ordering::Relaxed) >= 1 {
+                return Err(grovedb::Error::InvalidInput("no database any more"));
+            }
+            grovedb::GroveDb::open_with_engine(dir)
+        });
+        let scratch = scratch();
+        let ran = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    run(
+                        &case,
+                        &worn_out,
+                        &Side::<Candidate>::of("LigninDB"),
+                        scratch.path(),
+                        Stored::Every(1),
+                        &|| false,
+                    )
+                })
+                .expect("a thread")
+                .join()
+                .expect("the case runs")
+        })
+        .expect("the run");
+        let what = format!("a{name}");
+        assert!(ran.divergence.is_none(), "{what}: {:?}", ran.divergence);
+        assert!(ran.passed_past_the_last_key.is_empty(), "{what}");
+        let Some(why) = &ran.cut_short else {
+            assert_eq!(ran.tally.broken, 0, "{what}");
+            assert_eq!(ran.tally.asked_again, 0, "{what}");
+            continue;
+        };
+        broken += 1;
+        let at = case.ops.len() - 1;
+        let begins = format!(
+            "at step {at}, {BROKEN_IN_THE_INSTRUMENT}no copy of the reference could be opened: "
+        );
+        assert!(why.starts_with(&begins), "{what}: {why}");
+        assert!(why.contains("no database any more"), "{what}: {why}");
+        assert_eq!(ran.cut_short_at, Some(at), "{what}");
+        assert_eq!(ran.tally.broken, 1, "{what}");
+        assert_eq!(ran.tally.cut_short, 1, "{what}");
+        assert_eq!(ran.tally.asked_again, 1, "{what}");
+        assert_eq!(ran.tally.asked_again_otherwise, 0, "{what}");
+    }
+    assert!(broken > 0);
+}
+
+/// A case as a run generated it, on grove version 4, with a read of
+/// rows whose subquery reads a tree from right to left by a range that
+/// ends past its last key, behind which RocksDB alone holds the records
+/// that a plain delete left. The engines differ in the cost of that
+/// read and in the rows that its offset skips: RocksDB steps back from
+/// a kept record onto a key of the tree, and LigninDB stands on no
+/// record. A copy of RocksDB without those records answers as LigninDB
+/// does, in the rows it skips and in the cost to the byte: the read is
+/// passed over and counted, and the case goes on to its end.
+#[test]
+fn a_generated_read_through_a_subquery_past_the_last_key_is_passed_over_by_a_copy() {
+    use lignin_testkit::diff::Family;
+
+    let seed = 0x6220_e71d_a09d_13dd_u64;
+    let shape = Shape::default()
+        .for_grove_version(4)
+        .expect("a grove version");
+    let (case, ran) = generated_of_and_run(seed, 4, &shape);
+    let what = format!("{seed:#x} on grove version 4");
+    let at = 893;
+    let passed = ran
+        .passed_past_the_last_key
+        .iter()
+        .find(|passed| passed.step == at)
+        .unwrap_or_else(|| panic!("{what}: the read at step {at} is not passed over"));
+    let report = passed.report(&case, "RocksDB", "LigninDB").join("\n");
+    assert_eq!(
+        passed.parts,
+        [Part::Cost, Part::Result],
+        "{what}:\n{report}"
+    );
+    assert_eq!(
+        passed.family,
+        Some(Family::PastTheLastKey),
+        "{what}:\n{report}"
+    );
+    let tally = &ran.tally;
+    assert!(tally.asked_again >= 1, "{what}");
+    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+    assert_eq!(tally.broken, 0, "{what}");
+    assert!(tally.made_again >= at as u64, "{what}");
+    println!(
+        "{what}: {} reads asked of a copy, {} operations made again, {} steps\n{report}",
+        tally.asked_again, tally.made_again, tally.steps
+    );
+}
+
+/// A copy of RocksDB is given what RocksDB was given and no more. A
+/// case that keeps the contract of a put leaves out an operation that
+/// would break it, on both engines: here a batch that puts an item
+/// over the tree `s`, which holds items, between the plain delete and
+/// the read of `s` past its last key. GroveDB takes such a batch. The
+/// copy is not given it either: it holds `s` as RocksDB does and
+/// answers the read as RocksDB did, and the read is passed over where
+/// the engines differ. A copy that was given the batch would hold an
+/// item at `s` and answer the read otherwise, and the case would end as
+/// broken in the instrument.
+#[test]
+fn a_copy_is_not_given_an_operation_that_the_case_left_out() {
+    use lignin_testkit::{
+        diff::{Case, Family},
+        workload::{BatchOp, Op},
+    };
+
+    let [read, _] = reads_past_the_last_key();
+    let latest = GROVE_VERSIONS.last().expect("a grove version");
+    let mut differ = 0;
+    for name in 0..12 {
+        let a = format!("a{name}").into_bytes();
+        let mut ops = a_tree_beside_one_to_remove(&a);
+        ops.extend([
+            Op::Batch(vec![BatchOp::Delete {
+                path: Vec::new(),
+                key: a.clone(),
+            }]),
+            Op::Batch(vec![BatchOp::InsertOrReplace {
+                path: Vec::new(),
+                key: b"s".to_vec(),
+                element: grovedb::Element::new_item(vec![7]),
+            }]),
+            read.clone(),
+        ]);
+        let case = Case::of(56, latest, ops).keeping_the_put_contract(true);
+        let run = ran(&case);
+        let what = format!("a{name}");
+        assert!(run.divergence.is_none(), "{what}: {:?}", run.divergence);
+        assert_eq!(run.cut_short, None, "{what}");
+        assert_eq!(run.tally.left_out, 1, "{what}");
+        assert_eq!(run.tally.broken, 0, "{what}");
+        let passed = run.passed_past_the_last_key.as_slice();
+        assert_eq!(run.tally.asked_again as usize, passed.len(), "{what}");
+        let [passed] = passed else {
+            assert!(passed.is_empty(), "{what}");
+            continue;
+        };
+        differ += 1;
+        assert_eq!(passed.step, case.ops.len() - 1, "{what}");
+        assert_eq!(passed.family, Some(Family::PastTheLastKey), "{what}");
+        // Every operation before the read but the one that was left out.
+        assert_eq!(run.tally.made_again as usize, case.ops.len() - 2, "{what}");
+    }
+    assert!(differ > 0);
+}
