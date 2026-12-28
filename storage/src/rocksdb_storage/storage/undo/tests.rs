@@ -610,3 +610,120 @@ fn cache_collisions_and_oversized_reads_fall_back_to_exact_lookup() {
     tx.rollback_undo_scope().unwrap();
     assert_eq!(dump(&tx), before);
 }
+
+fn written(tx: &Tx) -> usize {
+    tx.undo.borrow().written.as_ref().unwrap().values.len()
+}
+
+#[test]
+fn pending_values_outlive_their_scope_and_hide_other_commits() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.begin_undo_scope().unwrap();
+    tx.put(b"kept", b"scoped").unwrap();
+    tx.put_cf(cf_aux(&store.db), b"kept", b"aux").unwrap();
+    tx.finish_undo_scope().unwrap();
+    tx.delete(b"gone").unwrap();
+    let mut batch = WriteBatchWithTransaction::default();
+    batch.put(b"batched", b"unscoped");
+    tx.rebuild_from_writebatch(&batch).unwrap();
+    assert_eq!(written(&tx), 3);
+
+    store.db.put(b"kept", b"foreign").unwrap();
+    store.db.put(b"gone", b"foreign").unwrap();
+    store.db.put(b"unwritten", b"foreign").unwrap();
+    for _ in 0..2 {
+        assert_eq!(tx.get(b"kept").unwrap().unwrap(), b"scoped");
+        assert_eq!(tx.get(b"gone").unwrap(), None);
+        assert_eq!(tx.get(b"batched").unwrap().unwrap(), b"unscoped");
+        assert_eq!(tx.get(b"unwritten").unwrap().unwrap(), b"foreign");
+        let cf = cf_aux(&store.db);
+        assert_eq!(tx.get_cf(cf, b"kept").unwrap().unwrap(), b"aux");
+        tx.begin_undo_scope().unwrap();
+    }
+}
+
+#[test]
+fn native_rewinds_and_unaccountable_batches_forget_pending_values() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.begin_undo_scope().unwrap();
+    tx.put(b"k", b"old").unwrap();
+    tx.finish_undo_scope().unwrap();
+    tx.set_savepoint();
+    tx.put(b"k", b"new").unwrap();
+    tx.rollback_to_savepoint().unwrap();
+    assert_eq!(written(&tx), 0);
+    assert_eq!(tx.get(b"k").unwrap().unwrap(), b"old");
+
+    tx.put(b"k", b"noted").unwrap();
+    let mut batch = WriteBatchWithTransaction::default();
+    batch.put(b"k", b"last");
+    batch.single_delete(b"other");
+    tx.rebuild_from_writebatch(&batch).unwrap();
+    assert_eq!(written(&tx), 0);
+    assert_eq!(tx.get(b"k").unwrap().unwrap(), b"last");
+
+    tx.rollback().unwrap();
+    assert!(tx.undo.borrow().written.is_none());
+    assert_eq!(tx.get(b"k").unwrap(), None);
+}
+
+#[test]
+fn pending_values_stay_exact_when_not_retained() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.begin_undo_scope().unwrap();
+    let large = vec![5; MAX_SAMPLE_BYTES];
+    tx.put(b"grows", b"small").unwrap();
+    tx.put(b"grows", &large).unwrap();
+    assert_eq!(written(&tx), 0);
+    assert_eq!(tx.undo.borrow().written.as_ref().unwrap().bytes, 0);
+    assert_eq!(tx.get(b"grows").unwrap().unwrap(), large);
+
+    let value = vec![6; MAX_SAMPLE_BYTES - 8];
+    let fitting = MAX_WRITTEN_BYTES / (WRITTEN_ENTRY_OVERHEAD + MAX_SAMPLE_BYTES);
+    for i in 0..fitting as u64 {
+        tx.put(i.to_be_bytes(), &value).unwrap();
+    }
+    // A full record still replaces a value it holds without starting over.
+    tx.put(0u64.to_be_bytes(), &value).unwrap();
+    assert_eq!(written(&tx), fitting);
+    tx.put((fitting as u64).to_be_bytes(), &value).unwrap();
+    assert_eq!(written(&tx), 1);
+    for i in [0, fitting as u64] {
+        assert_eq!(tx.get(i.to_be_bytes()).unwrap().unwrap(), value);
+    }
+    tx.rollback_undo_scope().unwrap();
+    assert!(dump(&tx).is_empty());
+}
+
+#[test]
+fn small_pending_values_are_charged_for_their_bookkeeping() {
+    let mut written = Written::default();
+    let most = MAX_WRITTEN_BYTES / WRITTEN_ENTRY_OVERHEAD;
+    for i in 0..=most as u32 {
+        written.set(&i.to_be_bytes(), None);
+        assert!(written.values.len() * WRITTEN_ENTRY_OVERHEAD < MAX_WRITTEN_BYTES);
+    }
+    assert!(written.values.len() < most);
+}
+
+#[test]
+fn failed_batch_capture_does_not_publish_unapplied_values() {
+    let store = TempStorage::new();
+    let tx = store.start_transaction();
+    tx.put(b"first", b"before").unwrap();
+    let before = dump(&tx);
+    tx.begin_undo_scope().unwrap();
+    tx.undo.borrow_mut().fail_on_key = Some(b"second".to_vec());
+    let mut batch = WriteBatchWithTransaction::default();
+    batch.put(b"first", b"after");
+    batch.put(b"second", b"after");
+    assert!(tx.rebuild_from_writebatch(&batch).is_err());
+    assert_eq!(tx.get(b"first").unwrap().unwrap(), b"before");
+    assert_eq!(dump(&tx), before);
+    tx.undo.borrow_mut().fail_on_key = None;
+    tx.rollback_undo_scope().unwrap();
+    assert_eq!(dump(&tx), before);
+}
