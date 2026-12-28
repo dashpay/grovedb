@@ -72,7 +72,7 @@ mod spare;
 
 pub use relay::Pass;
 
-use fast::{Lowest, Map as HashMap, Set as HashSet};
+use fast::{Lowest, Map as HashMap, Met, Once, Set as HashSet};
 
 use outside::{Mrk, Next, Vb, Vop, Vp};
 use rows::{Fe, Fk, Fp, Fref};
@@ -465,6 +465,41 @@ fn not_found() -> [Cell<u32>; NAMES] {
     [const { Cell::new(NO_REC) }; NAMES]
 }
 
+/// What a page's record has at and under it in its page, while the
+/// page's records are summed ([`Layout::under_each`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Sum {
+    /// The sum that it is of: one sum of a page's records has one number.
+    stamp: u32,
+    bytes: usize,
+    count: u32,
+    /// The records of the page that it names and that are not summed.
+    open: u32,
+    /// The record of the page that names it, or [`NO_REC`].
+    namer: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test asked for the walks ([`by_walks`]).
+    static BY_WALKS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does `what` with every layout of this thread summing the records of
+/// a page that it cuts by a walk from each of them, as it sums those of
+/// a damaged page: for a test that holds the two ways to one another.
+#[cfg(test)]
+pub(super) fn by_walks<T>(what: impl FnOnce() -> T) -> T {
+    BY_WALKS.with(|asked| asked.set(true));
+    let done = what();
+    BY_WALKS.with(|asked| asked.set(false));
+    done
+}
+
+/// The most records of a page whose sums a build that checks holds to
+/// a walk from each of them.
+const HELD_TO_WALKS: usize = 4 * Slot::PER_PAGE;
+
 /// One page in memory.
 #[derive(Debug, Default)]
 struct Pg {
@@ -558,6 +593,12 @@ pub struct MakeReport {
     pub joined: u64,
     /// The records that were given another place than they had.
     pub moved: u64,
+    /// The records that the layout looked at where it took subtrees out
+    /// of pages and joined pages: each record of a page whose subtrees
+    /// were summed, each record of a subtree that was walked, and each
+    /// record of a page that a subtree left. A record that is looked at
+    /// twice is counted twice.
+    pub looked: u64,
     /// The subtrees that stayed in their page because the record that
     /// names their top, though in memory, was not at hand: it lies in
     /// another page and the group did not change it.
@@ -614,6 +655,7 @@ impl MakeReport {
             split,
             joined,
             moved,
+            looked,
             held_back,
             parents_outside,
             relaid,
@@ -650,6 +692,7 @@ impl MakeReport {
         self.split += split;
         self.joined += joined;
         self.moved += moved;
+        self.looked += looked;
         self.held_back += held_back;
         self.parents_outside += parents_outside;
         self.relaid += relaid;
@@ -705,6 +748,13 @@ pub struct Layout {
     /// are looked at. Each is looked at lowest first.
     suspect: Lowest,
     sparse: Lowest,
+    /// What a look at the subtrees of a page keeps for the next look:
+    /// the records that a walk met, and the sums of a page's records
+    /// with the number of the last sum. Both are as long as the records
+    /// are many, so that neither is made anew for each page.
+    met: Met,
+    sums: Vec<Sum>,
+    summed: u32,
     /// The roots of the group, as it named them.
     roots: Vec<Rooted>,
     /// The flat pages in memory, those that were read by their number,
@@ -1115,18 +1165,134 @@ impl Layout {
 
     /// The records of `page` at and under `top` that the page holds, and
     /// the bytes they take there.
-    fn in_page(&self, top: usize, page: usize, members: &mut Vec<usize>) -> usize {
+    fn in_page(&self, top: usize, page: usize, members: &mut Met) -> usize {
         members.push(top);
         let mut bytes = self.size(top);
         for position in 0..NAMES {
             if let Some(below) = self.below(top, position) {
                 let other = &self.recs[below];
-                if !other.gone && other.page == page && !members.contains(&below) {
+                if !other.gone && other.page == page && !members.has(below) {
                     bytes += self.in_page(below, page, members);
                 }
             }
         }
         bytes
+    }
+
+    /// What [`Self::in_page`] gives from each record of `page`: the
+    /// bytes and the count of the records of the page at and under it,
+    /// in the order of the page's records. A walk from each.
+    fn walked_each(&self, page: usize, members: &mut Met) -> Vec<(usize, usize)> {
+        (self.pages[page].recs.iter())
+            .map(|&top| {
+                members.clear();
+                let bytes = self.in_page(top, page, members);
+                (bytes, members.list.len())
+            })
+            .collect()
+    }
+
+    /// The same as [`Self::walked_each`], with each record of the page
+    /// looked at once where the records of the page hang from one
+    /// another as trees: what lies under a record is then the sum of
+    /// what lies under the records that it names. They do unless the
+    /// pages that were read are damaged, so that a record of the page is
+    /// named twice in it or records name one another in a round; then
+    /// each record is walked from. It gives the records it looked at.
+    fn under_each(&mut self, page: usize, members: &mut Met) -> (Vec<(usize, usize)>, u64) {
+        let mut sums = std::mem::take(&mut self.sums);
+        if sums.len() < self.recs.len() {
+            sums.resize(self.recs.len(), Sum::default());
+        }
+        // A number that no sum before it had: the sums of other pages
+        // that lie here are told from this page's by it.
+        self.summed = self.summed.wrapping_add(1);
+        if self.summed == 0 {
+            sums.fill(Sum::default());
+            self.summed = 1;
+        }
+        let stamp = self.summed;
+        let recs = &self.pages[page].recs;
+        for &index in recs {
+            sums[index] = Sum {
+                stamp,
+                bytes: self.size(index),
+                count: 1,
+                open: 0,
+                namer: NO_REC,
+            };
+        }
+        // Each record is told which record of the page names it. One
+        // that is named twice, or that the page does not hold though it
+        // says so, is of no tree.
+        #[cfg(test)]
+        let mut trees = !BY_WALKS.with(Cell::get);
+        #[cfg(not(test))]
+        let mut trees = true;
+        for &index in recs {
+            for position in 0..NAMES {
+                let Some(below) = self.below(index, position) else {
+                    continue;
+                };
+                let other = &self.recs[below];
+                if other.gone || other.page != page {
+                    continue;
+                }
+                if sums[below].stamp != stamp || sums[below].namer != NO_REC {
+                    trees = false;
+                    continue;
+                }
+                sums[below].namer = index as u32;
+                sums[index].open += 1;
+            }
+        }
+        // From the records that name none in the page upwards: a record
+        // is summed when every record that it names is. Records in a
+        // round are never summed.
+        let mut summed = 0;
+        if trees {
+            let mut ready: Vec<usize> = (recs.iter().copied())
+                .filter(|&index| sums[index].open == 0)
+                .collect();
+            while let Some(index) = ready.pop() {
+                summed += 1;
+                let Sum {
+                    bytes,
+                    count,
+                    namer,
+                    ..
+                } = sums[index];
+                if namer != NO_REC {
+                    let above = &mut sums[namer as usize];
+                    above.bytes += bytes;
+                    above.count += count;
+                    above.open -= 1;
+                    if above.open == 0 {
+                        ready.push(namer as usize);
+                    }
+                }
+            }
+        }
+        let each = match trees && summed == recs.len() {
+            true => {
+                let each: Vec<(usize, usize)> = (recs.iter())
+                    .map(|&index| (sums[index].bytes, sums[index].count as usize))
+                    .collect();
+                // A build that checks holds them to the walks, whose
+                // records are not counted.
+                if cfg!(debug_assertions) && recs.len() <= HELD_TO_WALKS {
+                    assert_eq!(each, self.walked_each(page, members), "page {page}");
+                    members.looked();
+                }
+                (each, recs.len() as u64)
+            }
+            false => {
+                let each = self.walked_each(page, members);
+                (each, members.looked())
+            }
+        };
+        self.sums = sums;
+        each
     }
 
     /// Whether the subtree under `top` may leave its page: the record
@@ -1161,8 +1327,8 @@ impl Layout {
     /// records of that first page name.
     fn near(&self, top: usize, members: &[usize]) -> Vec<Result<usize, PageNumber>> {
         let own = self.recs[top].page;
-        let mut near: Vec<Result<usize, PageNumber>> = Vec::new();
-        let add = |rec: usize, position: usize, near: &mut Vec<Result<usize, PageNumber>>| {
+        let mut near: Once<Result<usize, PageNumber>> = Once::new();
+        let add = |rec: usize, position: usize, near: &mut Once<Result<usize, PageNumber>>| {
             let Some(to) = self.recs[rec].names[position] else {
                 return;
             };
@@ -1175,8 +1341,8 @@ impl Layout {
                 Err(number) => self.by_number.get(&number).copied().ok_or(number),
                 read => read,
             };
-            if page != Ok(own) && !near.contains(&page) {
-                near.push(page);
+            if page != Ok(own) {
+                near.add(page);
             }
         };
         for &member in members {
@@ -1186,8 +1352,8 @@ impl Layout {
         }
         if let Some(above) = self.recs[top].above.filter(|&above| !self.recs[above].gone) {
             let upper = self.recs[above].page;
-            if upper != own && !near.contains(&Ok(upper)) {
-                near.push(Ok(upper));
+            if upper != own {
+                near.add(Ok(upper));
             }
             for &beside in &self.pages[upper].recs {
                 for position in 0..NAMES {
@@ -1195,7 +1361,7 @@ impl Layout {
                 }
             }
         }
-        near
+        near.list
     }
 
     /// Reads the pages of `near` that were not read, and gives the index
@@ -1205,27 +1371,39 @@ impl Layout {
         pages: &P,
         near: Vec<Result<usize, PageNumber>>,
     ) -> Result<Vec<usize>, MakeError> {
-        let mut read = Vec::with_capacity(near.len());
+        let mut read = Once::new();
         for page in near {
             let index = match page {
                 Ok(index) => index,
                 Err(number) => self.load(pages, number)?,
             };
-            if !read.contains(&index) {
-                read.push(index);
-            }
+            read.add(index);
         }
-        Ok(read)
+        Ok(read.list)
     }
 
     /// Puts the records of `page` at and under `top` into `to`.
     fn move_subtree(&mut self, top: usize, page: usize, to: usize) {
-        let mut members = Vec::new();
+        let mut members = std::mem::take(&mut self.met);
+        members.clear();
         self.in_page(top, page, &mut members);
-        for &member in &members {
-            self.take(member);
+        self.report.looked += members.looked();
+        // They leave the page in one pass over its records, as
+        // [`Self::take`] takes one: the others keep their order.
+        debug_assert!(members
+            .list
+            .iter()
+            .all(|&member| self.recs[member].page == page));
+        let held = &mut self.pages[page];
+        self.report.looked += held.recs.len() as u64;
+        held.recs.retain(|&other| !members.has(other));
+        held.dirty = true;
+        held.summed.set(0);
+        self.sparse.insert(page);
+        for &member in &members.list {
             self.put(to, member);
         }
+        self.met = members;
         if let Some(above) = self.recs[top].above {
             let upper = self.recs[above].page;
             self.report.parents_outside += u64::from(!self.pages[upper].dirty);
@@ -1242,13 +1420,14 @@ impl Layout {
         let used = self.used(page);
         let (target, excess) = (used / 2, used.saturating_sub(CAP));
         let mut subtrees: Vec<(usize, usize, usize)> = Vec::new();
-        let mut members = Vec::new();
-        for top in self.pages[page].recs.clone() {
-            members.clear();
-            let bytes = self.in_page(top, page, &mut members);
-            if members.len() < count && self.movable(top) {
-                subtrees.push((bytes, members.len(), top));
-            } else if members.len() < count && self.held_back(top) {
+        let mut members = std::mem::take(&mut self.met);
+        let (each, looked) = self.under_each(page, &mut members);
+        self.report.looked += looked;
+        for (at, (bytes, records)) in each.into_iter().enumerate() {
+            let top = self.pages[page].recs[at];
+            if records < count && self.movable(top) {
+                subtrees.push((bytes, records, top));
+            } else if records < count && self.held_back(top) {
                 self.report.held_back += 1;
             }
         }
@@ -1257,24 +1436,28 @@ impl Layout {
                 "a page holds too much and nothing of it may leave",
             ));
         }
-        subtrees.sort_unstable();
-        for &(bytes, records, top) in &subtrees {
-            if bytes < excess {
-                continue;
-            }
+        // Those that make the room, the smallest first.
+        let mut enough: Vec<(usize, usize, usize)> = (subtrees.iter().copied())
+            .filter(|&(bytes, _, _)| bytes >= excess)
+            .collect();
+        enough.sort_unstable();
+        for (bytes, records, top) in enough {
             members.clear();
             self.in_page(top, page, &mut members);
-            let near = self.near(top, &members);
+            self.report.looked += members.looked();
+            let near = self.near(top, &members.list);
             let near = self.read_near(pages, near)?;
             let fullest = (near.into_iter())
                 .filter(|&to| self.takes(to, bytes, records, CAP))
                 .max_by_key(|&to| (self.used(to), std::cmp::Reverse(to)));
             if let Some(to) = fullest {
+                self.met = members;
                 self.move_subtree(top, page, to);
                 self.report.shared += 1;
                 return Ok(());
             }
         }
+        self.met = members;
         let nearest =
             (subtrees.iter()).min_by_key(|(bytes, _, top)| (bytes.abs_diff(target), *top));
         let &(_, _, top) = nearest.ok_or(MakeError::Broken("no subtree of a page"))?;
@@ -1309,11 +1492,12 @@ impl Layout {
         let count = held.recs.len();
         let within = CAP * 19 / 20;
         let mut chosen: Option<(usize, usize)> = None;
-        let mut members = Vec::new();
+        let mut members = std::mem::take(&mut self.met);
         for &top in &tops {
             members.clear();
             self.in_page(top, page, &mut members);
-            let near = self.near(top, &members);
+            self.report.looked += members.looked();
+            let near = self.near(top, &members.list);
             for to in self.read_near(pages, near)? {
                 let there = self.used(to);
                 let better = chosen.is_none_or(|(most, at)| {
@@ -1324,6 +1508,7 @@ impl Layout {
                 }
             }
         }
+        self.met = members;
         let Some((_, to)) = chosen else {
             return Ok(());
         };
@@ -1440,6 +1625,9 @@ fn lay_out_with<P: Pages, G: Group>(
         by_number: HashMap::default(),
         suspect: Lowest::default(),
         sparse: Lowest::default(),
+        met: Met::default(),
+        sums: Vec::new(),
+        summed: 0,
         roots: Vec::new(),
         merks: Vec::new(),
         by_generation: HashMap::default(),
