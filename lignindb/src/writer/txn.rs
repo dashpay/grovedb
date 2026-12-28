@@ -1850,7 +1850,6 @@ impl State {
             let Some(dated) = self.keys.get_mut(&unit) else {
                 continue;
             };
-            let mut flat = Vec::new();
             for (key, dated) in dated.iter_mut() {
                 match dated.newest {
                     Held::Node { .. } => {
@@ -1859,10 +1858,16 @@ impl State {
                             self.undo.push(Undo::Held(unit, key.clone(), before));
                         }
                     }
-                    Held::Flat => flat.push(key.clone()),
-                    Held::Removed | Held::Before => {}
+                    Held::Flat | Held::Removed | Held::Before => {}
                 }
             }
+            // Its flat records are those it holds under the unit,
+            // whatever their keys are dated as: a record that took a
+            // node is dated as the removal of that node.
+            let first = (unit, Box::<[u8]>::default());
+            let held = (self.flat.range(first..)).take_while(|((of, _), _)| *of == unit);
+            let held = held.filter(|(_, record)| record.is_some());
+            let flat: Vec<_> = held.map(|((_, key), _)| key.clone()).collect();
             for key in flat {
                 self.put_flat(unit, &key, None);
             }
@@ -5658,6 +5663,12 @@ impl<'s> Txn<'s> {
                 !(state.met > 0 && held && !Self::wrote_as(state, subtree, key, *identity))
             });
             let Some((identity, page)) = found else {
+                // No node is under the key. Where a write of the
+                // transaction took it before, the key stays dated as
+                // the removal of that node.
+                if state.newest(unit, key) == Some(Held::Removed) {
+                    over_nodes.push((unit, Key::new(key)));
+                }
                 continue;
             };
             let cell = match page {
@@ -5774,6 +5785,8 @@ impl<'s> Txn<'s> {
             // Where the record took a node, the transaction's newest
             // write of the key is the removal of that node for whoever
             // asks for a node: the flat record is read as it is put.
+            // So it is where a write before took the node, and this
+            // record finds none.
             let took_a_node =
                 (over_nodes.iter()).any(|(of, taken)| *of == unit && taken.as_slice() == key);
             let newest = match took_a_node {
@@ -8052,15 +8065,31 @@ impl<'s> Txn<'s> {
     /// key, for the transaction: its own newest write of the key, else
     /// what the layer notes under it, else the pages, which were asked
     /// when the subtree `entered` was entered.
+    ///
+    /// Where the transaction's newest write of the key is the removal
+    /// of the node and it holds a flat record write under the key, put
+    /// or removed, the key is answered as one that has the node: a
+    /// flat record that is written under the key of a node takes the
+    /// node, a key of the data column holds one record, and the
+    /// subtree stays entered with what it holds. The date of a key
+    /// does not say which write took the node, nor which of the two
+    /// came first: a node that a change set of the transaction
+    /// removed is answered so as well where the transaction wrote a
+    /// flat record under the key, before the node was put or after it
+    /// was removed. A node that a change set removed, under a key
+    /// that the transaction wrote no flat record under, is not there.
     fn host_stands(
         &self,
         state: &State,
         entered: &Standing,
         host: &HostName,
     ) -> Result<bool, WriterError> {
-        match state.newest(Unit::data(host.subtree), &host.key) {
+        let unit = Unit::data(host.subtree);
+        match state.newest(unit, &host.key) {
             Some(Held::Node { .. }) => return Ok(true),
-            Some(Held::Removed) => return Ok(false),
+            Some(Held::Removed) => {
+                return Ok(state.flat.contains_key(&(unit, host.key.clone())));
+            }
             Some(Held::Flat | Held::Before) | None => {}
         }
         let Some(under) = state.under(self.session, host.subtree)? else {
