@@ -39,7 +39,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use lignin_format::{
@@ -222,6 +225,11 @@ impl JournalFile {
         &*self.file
     }
 
+    /// The bytes of the records that are in the file.
+    fn records_len(&self) -> u64 {
+        (self.len).saturating_sub(FileHeader::ENCODED_LEN as u64)
+    }
+
     /// Where the journal goes on in the file: behind its last record.
     pub(crate) fn position(&self) -> Position {
         Position {
@@ -253,6 +261,11 @@ pub(crate) struct Journal {
     last_id: FileId,
     /// How many pins this session was given an id for.
     pins_made: u32,
+    /// The bytes of the records in the file that takes records, for
+    /// whoever asks without the journal's lock: a base begins a file with
+    /// none, and an open begins its file with the records that no base
+    /// holds, so they are the records behind the base in force.
+    behind: Arc<AtomicU64>,
 }
 
 impl Journal {
@@ -266,8 +279,15 @@ impl Journal {
             ended: None,
             last_id: active.id,
             pins_made: 0,
+            behind: Arc::new(AtomicU64::new(active.records_len())),
             active,
         }
+    }
+
+    /// The count of the bytes of the records behind the base in force,
+    /// which the journal keeps as it appends and begins files.
+    pub(crate) fn behind(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.behind)
     }
 
     /// An id for a pin that this session makes: the id of the file that
@@ -335,6 +355,7 @@ impl Journal {
             return Err(NotRecorded::Unsettled(error));
         }
         self.active.len = before + record.len() as u64;
+        (self.behind).store(self.active.records_len(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -397,6 +418,7 @@ impl Journal {
     /// file that cannot be removed stays, and is no file of the store.
     pub(crate) fn began(&mut self, next: JournalFile) {
         let before = std::mem::replace(&mut self.active, next);
+        (self.behind).store(self.active.records_len(), Ordering::Relaxed);
         self.needs_file = false;
         let path = (self.dir.join(JOURNAL_DIR)).join(numbered_name(before.id, "jnl"));
         drop(before);
