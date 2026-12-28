@@ -347,25 +347,29 @@ impl Space {
             .sum()
     }
 
-    /// The free places that a hole can be made of, in ascending order, at
-    /// most `most` of them: those of the files the store writes that lie
-    /// at or below the extent of their file and are no holes.
+    /// The free places that a hole can be made of, the highest and at
+    /// most `most` of them, in ascending order: those of the files the
+    /// store writes that lie at or below the extent of their file and
+    /// are no holes. The highest are those that are given out last
+    /// ([`Self::lowest_free`]).
     pub fn unpunched(&self, most: usize) -> Vec<Place> {
         let mut found = Vec::new();
-        for file in self.own_files() {
+        let files: Vec<u8> = self.own_files().collect();
+        'files: for file in files.into_iter().rev() {
             let space = &self.files[usize::from(file)];
-            for word in 0..=space.extent as usize / 64 {
+            for word in (0..=space.extent as usize / 64).rev() {
                 let mut free = space.unpunched(word);
                 while free != 0 {
                     if found.len() >= most {
-                        return found;
+                        break 'files;
                     }
-                    let index = word as u32 * 64 + free.trailing_zeros();
-                    free &= free - 1;
-                    found.extend(Place::new(file, index));
+                    let bit = 63 - free.leading_zeros();
+                    free &= !(1 << bit);
+                    found.extend(Place::new(file, word as u32 * 64 + bit));
                 }
             }
         }
+        found.reverse();
         found
     }
 
@@ -493,7 +497,9 @@ mod tests {
         assert_eq!(space.files().collect::<Vec<_>>(), [(1, true), (2, false)]);
         let free = [place(1, 3), place(1, 64), place(1, 65), place(1, 130)];
         assert_eq!(space.unpunched(usize::MAX), free);
-        assert_eq!(space.unpunched(2), free[..2]);
+        // The highest are answered where not all are asked for.
+        assert_eq!(space.unpunched(2), free[2..]);
+        assert_eq!(space.unpunched(3), free[1..]);
         assert_eq!(space.count_unpunched(), 4);
 
         // Only a free place is a hole.
@@ -525,6 +531,13 @@ mod tests {
         space.hole(place(1, 500)).expect("a free place");
         assert!(!space.is_hole(place(1, 500)));
         assert_eq!(space.count_unpunched(), 3);
+        // The places of the file that is given out last are the highest.
+        space
+            .change(place(3, 2), Free, Taken)
+            .expect("a free place");
+        space.change(place(3, 2), Taken, Free).expect("taken");
+        assert_eq!(space.unpunched(2), [place(3, 1), place(3, 2)]);
+        assert_eq!(space.unpunched(3), [place(1, 65), place(3, 1), place(3, 2)]);
     }
 
     #[test]

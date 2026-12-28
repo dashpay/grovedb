@@ -188,6 +188,32 @@
 //!   of each. An open knows of no hole.
 //! - **H3. A file layer that makes no holes is asked once,** and nothing
 //!   is changed.
+//! - **H4. The highest free places are punched first.** The free places
+//!   that a call is to punch are punched from the highest range of them
+//!   down, a call of the file layer a range, and where one is refused
+//!   none is made for the ranges of them below it. The places of the
+//!   range that was refused count as no holes, whatever part of them the
+//!   file layer made zeros of. A session is given the lowest free places
+//!   first (S3): one that begins behind the call is given the places
+//!   that the call left before those that it punched.
+//! - **H5. What the store has to spare is what its next write-backs do
+//!   not take** ([`Store::give_back_spare`]). Counted are the places
+//!   that the write-backs and the tables of the pins of this session
+//!   took. While no checkpoint stands on a pin of the store, as many
+//!   free places stay unpunched as the last write-back took. While one
+//!   stands, as many stay as were taken between the makings of the two
+//!   newest checkpoints of this session, or since the newest where that
+//!   is more, and at least a write-back's; a session that has not made
+//!   two knows no such count and punches nothing. A making that is
+//!   answered with an error is none for this count, whatever it left in
+//!   its directory, and one that made copies is none (`make`, MK8):
+//!   what was taken since the newest making runs on, and the rule keeps
+//!   no less for it. So where one cycle of
+//!   checkpoints is like the next, nothing is punched that the next
+//!   cycle takes: what the release of a pin frees is what the
+//!   write-backs behind it are given. What a cycle took more than those
+//!   that follow it, and what pins that are gone held, goes back. The
+//!   rule is about cost alone: whatever is punched, H1 and H2 hold.
 //! - **CK1. The store of a checkpoint stands on a pin of the store it is
 //!   made of, and its manifest names the pin** ([`Store::checkpoint`];
 //!   `make`, MK7). The call makes the pin, of the newest state, and the
@@ -1242,8 +1268,8 @@ pub struct GivenBack {
 impl Store {
     /// Gives free places back to the file system: up to `most` places of
     /// the store's own files that are free, were given out once and are
-    /// no holes yet are punched out of their files. The lowest are taken
-    /// first. Before anything is punched, the store looks at the markers
+    /// no holes yet are punched out of their files. The highest are taken
+    /// first (H4). Before anything is punched, the store looks at the markers
     /// of its pins and releases those whose checkpoint is gone (`mark`,
     /// MR4), so that what they held can be given back too; what goes
     /// wrong there is answered, and nothing was punched. A place that
@@ -1268,9 +1294,29 @@ impl Store {
     /// Where the file layer answers that it makes no holes, or the file
     /// system keeps none, nothing is changed, `holes` says so, and the
     /// file layer is not asked again. Any other failure of a punch is
-    /// answered as it is: the places that were not punched are free as
-    /// they were.
+    /// answered as it is. The free places that the call was to punch are
+    /// punched from the highest down (H4): no call of the file layer was
+    /// made for those below the range that was refused, which are as
+    /// they were, and the places of that range are free and count as no
+    /// holes, whatever part of them reads as zeros now.
     pub fn give_back(&self, most: usize) -> Result<GivenBack, Error> {
+        self.give_back_of(Some(most))
+    }
+
+    /// Gives back the free places that the store has to spare: as
+    /// [`Self::give_back`], with the count that the rule gives (H5) in
+    /// place of a count of the caller's. `left` then holds the places
+    /// that the rule left unpunched with those that a punch failed for.
+    ///
+    /// It is the call for whoever has no count of its own, behind each
+    /// hand-over: it is cheap where nothing is to spare, since the look
+    /// at the markers reads their names' counts and no file.
+    pub fn give_back_spare(&self) -> Result<GivenBack, Error> {
+        self.give_back_of(None)
+    }
+
+    /// [`Self::give_back`] of `most` places, or of what the rule spares.
+    fn give_back_of(&self, most: Option<usize>) -> Result<GivenBack, Error> {
         if let Some(why) = self.ended() {
             return Err(Error::Ended { why });
         }
@@ -1287,23 +1333,42 @@ impl Store {
                 ..GivenBack::default()
             });
         }
-        let (reserved, others) = self.state().ledger.reserve_holes(most)?;
+        let (reserved, others) = {
+            let mut state = self.state();
+            let most = match most {
+                Some(most) => most,
+                None => {
+                    let stands = !state.marked.is_empty();
+                    match state.ledger.kept_unpunched(stands) {
+                        Some(kept) => state.ledger.unpunched()?.saturating_sub(kept) as usize,
+                        None => 0,
+                    }
+                }
+            };
+            state.ledger.reserve_holes(most)?
+        };
         let mut given = GivenBack {
             holes: true,
             ..GivenBack::default()
         };
-        // The places that follow one another in a file are one call.
+        // The reserved places that follow one another in a file are one
+        // call, and the calls for them go from the highest down (H4):
+        // where one is refused, none is made for those below it.
         let mut failed = None;
         let mut made = 0;
-        let mut at = 0;
-        while at < reserved.len() && failed.is_none() {
-            let first = reserved[at];
+        let mut end = reserved.len();
+        while end > 0 && failed.is_none() {
+            let last = reserved[end - 1];
             let mut count = 1;
-            while (reserved.get(at + count as usize)).is_some_and(|next| {
-                next.file() == first.file() && next.index() == first.index() + count
-            }) {
+            while (end.checked_sub(1 + count as usize))
+                .map(|at| reserved[at])
+                .is_some_and(|before| {
+                    before.file() == last.file() && before.index() + count == last.index()
+                })
+            {
                 count += 1;
             }
+            let first = reserved[end - count as usize];
             // A file that the store does not have was never written: its
             // places need no hole, and no call is made for them.
             let punched = match self.core.own_there(first.file()) {
@@ -1318,9 +1383,10 @@ impl Store {
                 }
                 Err(error) => failed = Some(error),
             }
-            at += count as usize;
+            end -= count as usize;
         }
-        // The planted defect: places that are held for another.
+        // The planted defect: places that are held for another, whatever
+        // the calls above answered.
         for place in &others {
             if let Some(file) = self.core.own_there(place.file()) {
                 let _ = file.punch(*place, 1);
@@ -1768,8 +1834,9 @@ impl Store {
                     store.versions().0 == sample.last()
                         || !self.options().rules.holds(Rule::GroupsCopied)
                 );
-                if store.core.stands_on.is_empty() {
-                    self.look_in_passing();
+                match store.core.stands_on.is_empty() {
+                    true => self.look_in_passing(),
+                    false => self.state().ledger.checkpoint_made(),
                 }
             }
             Err(_) => self.look_in_passing(),

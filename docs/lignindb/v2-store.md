@@ -69,7 +69,8 @@ system as holes.
 | `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
-| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::give_back_spare` | As `Store::give_back`, with the count that the store's rule gives (H5) in place of a count of the caller's: it punches the free places that the next write-backs are not expected to take, the highest first, and leaves the rest. It is the call for whoever gives space back behind each hand-over and has no count of its own. |
 | `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). Where the file system makes no link from the store to that directory, the store of the checkpoint is made of copies of the pages of the state and stands on no pin (MK8); the pin of the call is then released by a look that the call makes before it answers, where the turn is free at that moment, and by the store's next look where it is not. |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::take_replayed` | The groups that the open of the session read, as bytes: the groups of the commits above the one that the pages cover, one behind the other, all that the open took and none that it did not. They are what the log of the session begins with. The first call answers them, with no byte where there is none, and every later call `None`. |
@@ -233,6 +234,8 @@ for. A life that fails is shrunk to the steps that still fail.
 | H1 | A hole is made of a place only while the place is free, and the place is given to nobody while the punch works on it. | `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_place_of_a_file_that_was_never_made_is_no_hole_that_a_call_made`, `a_place_that_a_held_state_names_is_no_hole_until_the_state_is_let_go_of`; `ledger`: `no_place_is_both_free_and_named_and_none_is_lost`, `the_lack_of_each_rule_fails_a_sequence_of_its_own`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; the campaign: `punch-free`, and with a hole made wherever a place is free, `held-tables` and `free-places` |
 | H2 | A hole is a free place like any other: nothing durable knows of it, and a crash at any moment of a punch leaves what it would leave without it. | `write`: `a_crash_at_any_moment_of_holes_leaves_the_state_of_the_records_that_are_durable`, `a_punch_that_fails_leaves_the_places_free_and_the_session_going`; the campaign punches in its sessions and behind a recovery |
 | H3 | A file layer that makes no holes is asked once, and nothing is changed. | `write`: `a_file_layer_that_makes_no_holes_is_asked_once_and_nothing_changes` |
+| H4 | The highest free places are punched first. The free places that a call is to punch are punched from the highest range of them down, a call of the file layer a range, and where one is refused none is made for the ranges of them below it; the places of the range that was refused count as no holes, whatever part of them the file layer made zeros of. A session is given the lowest free places first (S3): one that begins behind the call is given the places that the call left before those that it punched. | `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_punch_that_is_refused_has_made_holes_of_the_highest_places_first`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back` |
+| H5 | What the store has to spare is what its next write-backs do not take (`Store::give_back_spare`). Counted are the places that the write-backs and the tables of the pins of this session took. While no checkpoint stands on a pin of the store, as many free places stay unpunched as the last write-back took. While one stands, as many stay as were taken between the makings of the two newest checkpoints of this session, or since the newest where that is more, and at least a write-back's; a session that has not made two knows no such count and punches nothing. A making that is answered with an error is none for this count, whatever it left in its directory, and one that made copies is none (MK8): what was taken since the newest making runs on, and the rule keeps no less for it. The rule is about cost alone: whatever is punched, H1 and H2 hold. | `write`: `over_cycles_that_are_alike_nothing_is_punched_that_the_next_cycle_takes`, `the_room_of_a_cycle_that_was_heavier_than_those_behind_it_goes_back`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back`, `a_session_that_has_not_made_two_checkpoints_punches_nothing_while_one_stands`, `a_making_that_fails_with_its_names_in_the_checkpoint_is_no_making_for_the_count`; the campaign punches by the rule in its sessions |
 
 ### 3.10 The store of a checkpoint, and inherited files (`write`, `make`, `files`, `space`, `base`)
 
@@ -991,6 +994,26 @@ directory is removed.
   (direct I/O, a page cache under pressure, a device whose syncs are
   slow). There the writes of a write-back that are in flight together
   can shorten it, and that is what the setting is kept for.
+- **What stays unpunched is counted by what was taken, and nothing
+  that is durable holds the count.** The rule of `give_back_spare` (H5)
+  keeps as many free places as the write-backs and the pins' tables took
+  between the makings of the two newest checkpoints of the session, or
+  since the newest. The makings count whether or not the older
+  checkpoint still stands, so that a store that keeps one checkpoint is
+  served as one that keeps three. Every place a cycle takes is counted,
+  also one that the same cycle frees again, so the count is at least what
+  the free places fall by over a cycle and usually more: the rule errs
+  toward keeping. An open begins the count at nothing and knows of no
+  hole; while a checkpoint stands it punches nothing until the session
+  has made two.
+- **Behind a punch of what a heavier cycle left, the pages move down.**
+  A write-back is given the lowest free place (S3), whether or not it is
+  a hole. Where room has gone back and places are freed above the holes
+  afterwards, the next write-backs are given holes while free places
+  that are none lie higher, and the rule then punches those: each hole is
+  given out once. S3 is not changed for it: a session that took the
+  places that are no holes first could find none above the last place it
+  was given and would then grow the file.
 
 ## 11. What a held state and a pin cost
 
@@ -1024,6 +1047,13 @@ also costs:
 
 A pin of an older state takes its places back and keeps them taken, so
 they are counted with what the store holds on disk until the release.
+
+**A store that makes checkpoints and no base grows by its journal.** The
+records of the pins and of their releases stay in the journal like those
+of the write-backs, until a base begins the next file of it: the page
+files of such a store grow with its state and with nothing else, and the
+journal grows without end. Whoever calls the store makes a base by a rule
+of its own over `Store::base_figures`.
 
 ## 12. What a checkpoint costs, beside RocksDB's
 

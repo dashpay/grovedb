@@ -27,6 +27,7 @@ mod holes;
 mod inherit;
 mod marks;
 mod pins;
+mod spare;
 
 use flight::{Flight, Meeting};
 use held::{Gate, Holding};
