@@ -44,7 +44,7 @@ use crate::{
         trace::{one_line, shortened},
         Error,
     },
-    workload::{Op, Read, StreamEngine, TransactionOp, Write},
+    workload::{Op, Read, StreamEngine, TransactionOp, Tx, Write},
 };
 
 /// The longest line of a report. A proof of a hundred documents is a
@@ -58,6 +58,11 @@ type Open<E> = dyn Fn(&Path) -> Result<GroveDb<E>, grovedb::Error> + Send + Sync
 /// its last step.
 type Shown<E> = dyn Fn(&GroveDb<E>) + Send + Sync;
 
+/// What a test does to the block of one engine before an operation of
+/// a case: it is given the database, the transaction of its block and
+/// the operation's step.
+type Planted<E> = dyn for<'db> Fn(&'db GroveDb<E>, &Tx<'db, E>, usize) + Send + Sync;
+
 /// One of the two engines of a comparison: its name in a report, and how a
 /// fresh database of it is opened.
 pub struct Side<E: StreamEngine> {
@@ -66,6 +71,7 @@ pub struct Side<E: StreamEngine> {
     keeps_nothing: bool,
     both_cursors: bool,
     seen: Option<Box<Shown<E>>>,
+    planted: Option<Box<Planted<E>>>,
 }
 
 impl<E: StreamEngine> Side<E> {
@@ -85,6 +91,7 @@ impl<E: StreamEngine> Side<E> {
             keeps_nothing: false,
             both_cursors: false,
             seen: None,
+            planted: None,
         }
     }
 
@@ -120,6 +127,21 @@ impl<E: StreamEngine> Side<E> {
         seen: impl Fn(&GroveDb<E>) + Send + Sync + 'static,
     ) -> Self {
         self.seen = Some(Box::new(seen));
+        self
+    }
+
+    /// The side, with `planted` given its database and the transaction
+    /// of its block before each operation of a case, with the
+    /// operation's step. It is for a test that plants a fault which the
+    /// engine does not have: the test takes a record away from the
+    /// block there, as an engine that lost it would hold the block, and
+    /// holds what the run makes of it.
+    #[must_use]
+    pub fn planted_by(
+        mut self,
+        planted: impl for<'db> Fn(&'db GroveDb<E>, &Tx<'db, E>, usize) + Send + Sync + 'static,
+    ) -> Self {
+        self.planted = Some(Box::new(planted));
         self
     }
 
@@ -788,9 +810,12 @@ fn made_again<'c, E: StreamEngine>(
     Ok(runner)
 }
 
-/// What a block showed before a question: the node records that it
-/// holds at and below the trees that a plain delete removed
-/// ([`Known::held_below_plain_deletes`]), and its root hash.
+/// What a block showed before a question: node records at and below
+/// the trees that a plain delete removed, and its root hash. Of the
+/// reference they are the records that it holds there and that none of
+/// its elements leads to ([`Known::left_below_plain_deletes`]), of the
+/// candidate every record that it holds there
+/// ([`Known::held_below_plain_deletes`]).
 type Held = (BTreeSet<NodeKey>, [u8; 32]);
 
 /// The records to take away from a copy, and the root hash of the
@@ -800,12 +825,15 @@ type Kept = (Vec<NodeKey>, [u8; 32]);
 /// What a look at the blocks of the two engines before a question
 /// leads to: the records to take away from a copy with the root hash
 /// of the reference's block, or what came of the question without it
-/// being put. The records are those that the reference's block holds
-/// and the candidate's does not, at and below the trees that a plain
-/// delete removed. Nothing is asked where there is none, or the blocks
-/// have two root hashes. A block of the reference that could not be
-/// read breaks the instrument, whether or not the candidate's could
-/// be: the read then cannot be said to be of no family. A block of the
+/// being put. The records are those, at and below the trees that a
+/// plain delete removed, that the reference's block holds with no
+/// element leading to them and that the candidate's block does not
+/// hold. Nothing is asked where there is none, or the blocks have two
+/// root hashes. A block of the reference that could not be read, or in
+/// which a link could not be followed to what its elements lead to,
+/// breaks the instrument, whether or not the candidate's could be
+/// read: the step then cannot be said to be of no family, and nothing
+/// that was not reached is taken away. A block of the
 /// candidate that could not be read where the reference's could is the
 /// candidate's own failure.
 fn before_asking(
@@ -840,11 +868,17 @@ fn before_asking(
 /// records, to have the root hash of the reference's block and to
 /// answer the operation as the reference did ([`judged`]). Then the
 /// records that the reference alone holds at and below the trees that
-/// a plain delete removed are taken away from the block of the copy,
-/// and the copy is asked the operation once more: it answers without
-/// those records as the reference would had it never kept them. They
-/// are read from the two blocks here, and not taken from what the case
-/// remembers ([`Known::held_below_plain_deletes`]). The reference's own block is only read here. No
+/// a plain delete removed, and that none of its elements leads to, are
+/// taken away from the block of the copy, and the copy is asked the
+/// operation once more: it answers without those records as the
+/// reference would had it never kept them. A record that an element of
+/// the reference leads to is part of a tree that was made again there:
+/// it stays in the copy whether or not the candidate holds it, so
+/// where the candidate has lost one, the copy answers as the reference
+/// did and the step is of no family. The records are read from the two
+/// blocks here, and not taken from what the case remembers
+/// ([`Known::left_below_plain_deletes`]). The reference's own block is
+/// only read here. No
 /// savepoint is set on it and nothing is written through it, so what
 /// it tracks for its commit is what the case made it track, with an
 /// undo scope open or none: a savepoint that is set inside an open undo
@@ -887,7 +921,7 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
     }
     let of_the_reference = flat(catching(|| -> Result<Held, String> {
         let was = reference_runner.transactions().block();
-        let held = known.held_below_plain_deletes(reference_db, was, grove_version)?;
+        let held = known.left_below_plain_deletes(reference_db, was, grove_version)?;
         let root = looked(reference_db.root_hash(Some(was), grove_version).unwrap())?;
         Ok((held, root))
     }));
@@ -1115,8 +1149,8 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     };
     let mut run = compared(
         case,
-        (&reference_db, &fresh),
-        &candidate_db,
+        (&reference_db, &fresh, reference.planted.as_deref()),
+        (&candidate_db, candidate.planted.as_deref()),
         stored_check,
         interrupted,
         candidate.keeps_nothing,
@@ -1164,14 +1198,15 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
-    reference: (&'db GroveDb<A>, &Fresh<'_, A>),
-    candidate_db: &'db GroveDb<B>,
+    reference: (&'db GroveDb<A>, &Fresh<'_, A>, Option<&Planted<A>>),
+    candidate: (&'db GroveDb<B>, Option<&Planted<B>>),
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
     keeps_nothing: bool,
     by_both_cursors: bool,
 ) -> Result<Run, Error> {
-    let (reference_db, fresh) = reference;
+    let (reference_db, fresh, planted_in_the_reference) = reference;
+    let (candidate_db, planted) = candidate;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
 
@@ -1291,6 +1326,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         tally.families = known.counts();
         if interrupted() {
             return ended(tally, None, None, true);
+        }
+        if let Some(planted) = planted_in_the_reference {
+            planted(reference_db, reference_runner.transactions().block(), step);
+        }
+        if let Some(planted) = planted {
+            planted(candidate_db, candidate_runner.transactions().block(), step);
         }
         // An operation that would break the contract of a put that the
         // case keeps is left out on both engines, as the reference's

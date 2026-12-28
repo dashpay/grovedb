@@ -107,7 +107,8 @@
 //!   write, the blocks have one root hash, and the reference itself
 //!   shows the cause: a copy of the reference, without the node
 //!   records that the reference alone holds at and below the trees
-//!   that a plain delete removed, refuses the write as the candidate
+//!   that a plain delete removed and that none of its elements leads
+//!   to, refuses the write as the candidate
 //!   did, in its words and to the byte of its cost
 //!   ([`Known::judged_by_a_copy`]). One rule comes before the copy: a
 //!   checked batch that both refuse and that differs in its cost
@@ -270,8 +271,8 @@
 //!   [`Known::family_past_the_last_key`]): the engines differ in the
 //!   result and the cost alone and both returned a value; the blocks
 //!   have one root hash; the reference's block holds node records, at
-//!   or below a tree that a plain delete removed, that the candidate's
-//!   does not hold; and
+//!   or below a tree that a plain delete removed, that none of its
+//!   elements leads to and that the candidate's does not hold; and
 //!   a copy of the reference, asked the same read while those records
 //!   are taken away from its block, answers as the candidate did, in
 //!   every part and to the byte of the cost. The read is counted and
@@ -340,7 +341,8 @@ use super::pair::Part;
 use super::state::Record;
 use super::state::{
     a_node_is_under, a_record_is_under, a_secondary_holds_a_row, node_keys_below, node_keys_under,
-    node_under, nodes_held, none_takes_part_below, walked_below, Below, Keyspace, NodeKey,
+    node_under, nodes_held, nodes_led_to_below, none_takes_part_below, walked_below, Below,
+    Keyspace, NodeKey, NOT_FOLLOWED,
 };
 use crate::golden::step::{Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
@@ -2991,10 +2993,11 @@ pub fn read_through_the_block(op: &Op) -> Option<&Read> {
 pub struct Without<'a> {
     /// Whether the blocks of the two engines have the same root hash.
     pub one_root: bool,
-    /// How many node records the reference's block holds, and the
-    /// candidate's does not, at and below the trees that a plain delete
-    /// removed ([`Known::held_below_plain_deletes`]): the records that
-    /// were taken away.
+    /// How many node records the reference's block holds with no
+    /// element leading to them, and the candidate's does not hold, at
+    /// and below the trees that a plain delete removed
+    /// ([`Known::left_below_plain_deletes`]): the records that were
+    /// taken away.
     pub kept: usize,
     /// How many of them the candidate holds: none of what is read so.
     pub beside: usize,
@@ -3025,6 +3028,44 @@ impl Known {
         Ok(held)
     }
 
+    /// The node records that were left in `db` at and below the trees
+    /// that a batch's plain delete removed in this case, as
+    /// `transaction` sees them now: those that the block holds there
+    /// ([`Known::held_below_plain_deletes`]) and that no element leads
+    /// to ([`nodes_led_to_below`]). A record that an element leads to
+    /// is part of a tree that was made again there, written since:
+    /// both engines have to hold it, and it is none that a copy may
+    /// lose.
+    ///
+    /// An error where the walk of what the elements lead to cannot
+    /// follow a link, and on a grove version after the last whose
+    /// writes carry to the root as they are made, where the element
+    /// that hosts a Merk may be behind it: nothing is then said of the
+    /// records that were not reached.
+    pub fn left_below_plain_deletes<'db, E: StreamEngine>(
+        &self,
+        db: &'db Db<E>,
+        transaction: &Tx<'db, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<BTreeSet<NodeKey>, String> {
+        let mut left = self.held_below_plain_deletes(db, transaction, grove_version)?;
+        if left.is_empty() {
+            return Ok(left);
+        }
+        if grove_version.protocol_version > LAST_VERSION_THAT_CARRIES_AT_THE_WRITE {
+            let why = "on this grove version an element may be behind the Merk that it hosts";
+            return Err(format!("{NOT_FOLLOWED}{why}"));
+        }
+        for tree in &self.plain_deletes {
+            for (path, rows, key) in nodes_led_to_below(db, transaction, tree, grove_version)? {
+                if rows.is_none() {
+                    left.remove(&(path, key));
+                }
+            }
+        }
+        Ok(left)
+    }
+
     /// Whether the engines differ at a read as they can where a cursor
     /// steps back from past the last key of its subtree: in the result
     /// or the cost and in no other part, and both returned a value.
@@ -3048,8 +3089,8 @@ impl Known {
     /// - The blocks of the two engines have the same root hash.
     /// - A batch's plain delete of a tree that held something came
     ///   before the read: the reference's block holds node records, at
-    ///   or below the tree it removed, that the candidate's does not
-    ///   hold.
+    ///   or below the tree it removed, that none of its elements leads
+    ///   to and that the candidate's does not hold.
     /// - A copy of the reference, asked the same read while those
     ///   records are taken away from its block, answered as the
     ///   candidate did: the same step, in the result, in the cost to
@@ -3059,7 +3100,9 @@ impl Known {
     /// another kind that the reference alone holds behind a subtree,
     /// one under an element that was put over a tree among them, leaves
     /// the reference's answer different from the candidate's, and the
-    /// read is of no family.
+    /// read is of no family. So does a record that an element of the
+    /// reference leads to and that the candidate has lost: it is not
+    /// taken away.
     pub fn family_past_the_last_key(
         parts: &[Part],
         reference: &Step,
@@ -3124,8 +3167,8 @@ impl Known {
     /// family of the step's form, only where the reference shows the
     /// cause itself. The blocks of the two engines have the same root
     /// hash; the reference's block holds node records, at or below a
-    /// tree that a plain delete removed, that the candidate's does not
-    /// hold; and the copy,
+    /// tree that a plain delete removed, that none of its elements
+    /// leads to and that the candidate's does not hold; and the copy,
     /// asked the same operation while those records are taken away from
     /// its block, answered with the candidate's step. What the engines
     /// say in words of a refusal is no part of a step: whoever asked
