@@ -215,7 +215,18 @@ pub(super) struct Core {
     /// Whether the directory of the store's own markers has a name that
     /// this session made durable.
     pub(super) pins_named: AtomicBool,
+    /// How many parts the passes over the tables of pins were made in,
+    /// and what a test has run between two of them.
+    #[cfg(test)]
+    pub(super) parts: AtomicU64,
+    #[cfg(test)]
+    pub(super) between: Mutex<Option<Between>>,
 }
+
+/// What a test runs between two parts of a pass, with no lock of the
+/// store held but the turn of whoever makes the pass.
+#[cfg(test)]
+pub(super) type Between = Box<dyn FnMut(&Store) + Send>;
 
 impl Core {
     /// The highest index a place of a page file may have.
@@ -669,6 +680,10 @@ impl Store {
             stands_on: stands.pins,
             _stands: stands.guards,
             pins_named: AtomicBool::new(false),
+            #[cfg(test)]
+            parts: AtomicU64::new(0),
+            #[cfg(test)]
+            between: Mutex::new(None),
         });
         let vfs = &*core.vfs;
         let pages = PageFiles {

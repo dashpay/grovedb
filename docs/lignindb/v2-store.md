@@ -199,6 +199,7 @@ that finds it.
 | W12 | Several writes of a write-back can be in flight at once, one where the options do not say (section 10); the first that is refused is the answer, and no run is taken up after it. | `the_writes_of_a_write_back_are_in_flight_together_up_to_the_limit`, `a_write_in_flight_that_is_refused_is_the_answer_and_the_write_back_is_made_again` |
 | W13 | A replacement of the manifest that did not end is settled, and ends no session; until then nothing is written that only one of the two manifests would bring back, and every call that replaces the manifest settles it first. | `a_base_that_is_left_in_doubt_is_settled_by_the_next_call_and_ends_no_session`, `a_turn_of_the_log_that_is_left_in_doubt_is_settled_before_the_next_commit_is_appended`, `page_files_whose_naming_is_left_in_doubt_are_named_before_a_load_ends`, `a_call_that_comes_while_a_doubt_is_settled_takes_nothing`, `a_doubt_whose_manifest_cannot_be_read_stays_and_one_that_does_not_read_ends_the_session`, `a_doubt_whose_manifest_is_neither_of_the_two_ends_the_session`, `a_crash_while_a_base_is_in_doubt_or_is_settled_leaves_a_base_that_reads`; `files`: `a_manifest_is_replaced_whole`, `a_replacement_that_fails_says_how_far_it_got`; the campaign: `manifest-sync`, `dir-sync` |
 | W14 | No commit waits for a turn. A commit turns the log itself, by the one append and with a file that is ready: behind its group where that fills the file, and before it where the file takes no group any more. With no file ready, a file that is full goes on taking groups past its size. Where the file takes none any more and no file is ready, the commit is refused by an error of its own, `Error::NoFileReady`, and is counted; it has changed nothing, and it is taken behind the next cut, in the same session. | `a_commit_turns_the_log_itself_where_a_file_is_ready_and_says_so_where_none_is`, `a_full_file_goes_on_taking_groups_while_no_file_is_ready`, `a_commit_that_failed_has_not_happened_and_the_next_is_taken_after_a_turn`, `a_commit_that_comes_while_the_log_is_rolled_is_taken_and_none_is_lost`, `a_turn_is_counted_where_the_commit_behind_it_fails`, `a_crash_at_any_moment_of_a_turn_of_the_log_leaves_a_log_that_reads` |
+| W15 | A pass over the table of a pin is made a part at a time: the making of a pin, the plan of a release and the release itself look at every place that the pin's state names, in parts of at most 4,096 places, with the lock over what the store knows of itself held for one part and let go of between two; the images of a pin's table are made with no lock held. A commit, which publishes under that lock, waits for one part and never for a table. | `write`: `a_commit_is_taken_between_two_parts_of_the_passes_of_a_pin_and_of_its_release`, `a_commit_that_is_made_while_a_checkpoint_is_made_is_no_part_of_it` (a commit that adopts a page is made between every two parts, and is taken); the tests of this crate take a part of five places, so every pass of theirs over a pin's table is made in several: `ledger`: `no_place_is_both_free_and_named_and_none_is_lost`; `write`: `a_crash_at_any_moment_of_a_pin_and_its_release_leaves_the_pin_whole_or_none`; `base`: `no_place_is_left_for_a_base_in_a_store_that_is_full` (the places of a pin's table are taken all or none, and its pages are made at them) |
 | F1 | The last page number of every directory range of 1,042,441 numbers is the store's own. | `ledger`: `a_table_whose_lower_range_has_no_page_is_given_its_filler_by_the_next_write_back`; `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it` |
 | F2 | Every directory range below the one with the highest page has a filler, and no other has one. | `a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it`, `a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it`, `a_crash_while_a_write_back_crosses_a_directory_range_leaves_no_range_without_a_page`, `a_making_whose_pages_lie_beyond_a_border_writes_the_filler_below_them`; `base`: `a_table_with_a_gap_of_a_whole_directory_page_is_not_laid_out` |
 
@@ -672,9 +673,9 @@ log's lock, like the append of a group. Everything that replaces the
 manifest or appends a record to the journal has the other turn, which is
 only ever tried, never waited for: a call that finds it taken answers
 `Error::NotReady`. That is a write-back, a base, a cut of the log, the
-end of a load that has a page file named, a pin and its release; the
-call that makes holes takes it too, so that it meets no replacement of
-the manifest in doubt. Its holder keeps it over the syncs it makes, and
+end of a load that has a page file named, a pin and its release, and
+the pin of a checkpoint; the call that makes holes takes it too, so
+that it meets no replacement of the manifest in doubt. Its holder keeps it over the syncs it makes, and
 alone takes the journal's lock. So a reader goes on whatever is in a
 sync, and a commit waits for no sync of a write-back, of a base or of a
 cut of the log (W14), with one exception: a commit whose append was
@@ -683,6 +684,20 @@ waits its turn for that sync. While a replacement in doubt is settled, a
 commit takes nothing and says so. The tests of W6 show it by holding
 each sync of those calls in turn and making a commit and a read from
 another thread meanwhile.
+
+What a commit waits for under the lock over what the store knows of
+itself is short by its construction but for one thing: a pin, its
+release and the pin of a checkpoint look at every place that a state of
+the table names, which is every page of the store. Those passes are
+made a part at a time (W15): 4,096 places in one hold of the lock, the
+lock let go of between two parts, and the 4 KiB pages of the pin's
+table made with no lock held. Whoever makes a pass has the turn, so no
+record is made beside it, and holds the state, so a place that the
+state names keeps the state it is in from one part to the next. A
+commit takes the log's lock and then that lock, and the call that
+makes a checkpoint takes its state and the end of the log in the same
+order, under the log's lock, and holds neither over a call of the file
+layer.
 
 The syncs a call makes, as
 `a_commit_makes_no_sync_and_every_other_call_as_many_as_its_order_asks_for`

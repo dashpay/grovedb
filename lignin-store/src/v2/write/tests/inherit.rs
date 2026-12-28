@@ -391,6 +391,41 @@ fn a_checkpoint_is_at_the_last_commit_with_the_groups_that_no_record_covers() {
 }
 
 #[test]
+fn a_commit_that_is_made_while_a_checkpoint_is_made_is_no_part_of_it() {
+    let vfs = sim(69);
+    let (store, pages, last) = store_with_commits(&vfs, in_order());
+    // Between every two parts of the passes of the checkpoint's pin a
+    // commit adopts a page.
+    let (committed, adopted) = super::pins::commit_between_parts(&store, last);
+    let checkpoint = store.checkpoint(&checkpoint_dir()).expect("a checkpoint");
+    super::pins::nothing_between_parts(&store);
+    let meanwhile = committed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(meanwhile >= 5, "{meanwhile} commits");
+    assert_eq!(store.versions().0, version(last + meanwhile));
+
+    // The checkpoint is at the commit that was the last when the call
+    // took the state, and has the pages of that state: none of the
+    // commits that were made meanwhile, whole or in part.
+    assert_eq!(checkpoint.versions().0, version(last));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    drop(checkpoint);
+    let checkpoint = open_at(&vfs, &checkpoint_dir()).expect("the checkpoint");
+    assert_eq!(checkpoint.versions().0, version(last));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+
+    // The store has them all.
+    let mut all = pages.clone();
+    all.extend(
+        adopted
+            .lock()
+            .expect("the pages")
+            .iter()
+            .map(|page| (*page, 9)),
+    );
+    assert_eq!(reads_pages(&store, &all), Ok(()));
+}
+
+#[test]
 fn a_checkpoint_that_has_written_no_page_is_made_a_checkpoint_of() {
     let vfs = sim(97);
     let (store, pages) = covered_store(&vfs, in_order());

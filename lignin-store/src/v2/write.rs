@@ -112,6 +112,16 @@
 //!   nothing; a call of [`Store::cut_log`] makes the file and turns to
 //!   it, and the commit is taken when it is made again, in the same
 //!   session.
+//! - **W15. A pass over the table of a pin is made a part at a time.**
+//!   The making of a pin looks at every place that its state names, and
+//!   so do the plan of a release and the release itself. Each is made in
+//!   parts of at most 4,096 places, with the lock over what the store
+//!   knows of itself held for one part and let go of between two, and
+//!   the images of a pin's table are made with no lock held. So a
+//!   commit, which publishes under that lock, waits for one part and
+//!   never for a table. Whoever makes the pass has the turn, so nothing
+//!   is recorded beside it, and no place that the table names changes
+//!   its state between two parts.
 //! - **F1. The last page number of every directory range is the store's
 //!   own.** A directory page of the table stands for 1,042,441 page
 //!   numbers, and the format writes none that has no page while a higher
@@ -226,7 +236,7 @@ use super::{
     files::{install_manifest, io, read_manifest, Install, JOURNAL_DIR, LOCK, LOG_DIR, PAGES_DIR},
     image::held,
     journal::{Entry, NotRecorded, PinRecorded, Recorded},
-    ledger::SessionId,
+    ledger::{self, Ledger, SessionId},
     log::{group_facts, LogFile, NotAppended},
     make::{Making, StandsOn},
     mark::{self, Mark},
@@ -1446,7 +1456,7 @@ impl Store {
             self.sync_log()?;
         }
         let table = Arc::clone(view.table());
-        let plan = self.state().ledger.lay_out_pin(&table)?;
+        let plan = ledger::lay_out_pin(&table, &mut |part| self.part(part))?;
         let not_made = |store: &Self, error: Error| {
             let _ = store.state().ledger.pin_not_made(&plan);
             error
@@ -1530,7 +1540,7 @@ impl Store {
     /// Releases the pin `id` as [`Self::release_pin`] does, for a caller
     /// that has the turn and has settled what was in doubt.
     pub(super) fn release_with_turn(&self, id: u64) -> Result<(), Error> {
-        let freed = self.state().ledger.release_plan(id)?;
+        let freed = ledger::release_plan(id, &mut |part| self.part(part))?;
         let entry = Entry::PinReleased {
             id,
             freed: freed.clone(),
@@ -1539,7 +1549,33 @@ impl Store {
         // made durable, and the places are free all the same.
         let durable = self.options().rules.holds(Rule::ReleaseDurable);
         (self.record_entry(&entry, durable)).map_err(|(error, _)| error)?;
-        self.state().ledger.pin_released(id, &freed)
+        ledger::pin_released(id, &freed, &mut |part| self.part(part))
+    }
+
+    /// One part of a pass over the table of a pin (W15): the lock over
+    /// what the store knows of itself is held for this part, and let go
+    /// of before the next.
+    fn part(&self, part: &mut dyn FnMut(&mut Ledger) -> Result<(), Error>) -> Result<(), Error> {
+        let done = part(&mut self.state().ledger);
+        #[cfg(test)]
+        self.between_parts();
+        done
+    }
+
+    /// Counts a part of a pass, and runs what a test has put between two
+    /// parts, with no lock of the store held.
+    #[cfg(test)]
+    fn between_parts(&self) {
+        self.core.parts.fetch_add(1, Ordering::Relaxed);
+        let taken = (self.core.between.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut between) = taken {
+            between(self);
+            (self.core.between.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(between);
+        }
     }
 
     /// Makes the store of a checkpoint in `dir`, which holds nothing or

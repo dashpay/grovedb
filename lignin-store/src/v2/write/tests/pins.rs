@@ -1,6 +1,11 @@
 //! Pins: a state of the table that the store keeps whole across a crash
 //! until the pin is released.
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+
 use lignin_format::v2::{manifest::ManifestPin, Image, PAGE_SIZE};
 
 use super::*;
@@ -25,6 +30,124 @@ fn long_at(store: &Store, number: u32, place: Place) -> Result<Vec<u8>, String> 
 
 fn state_of(store: &Store, place: Place) -> PlaceState {
     store.state().ledger.space().state(place)
+}
+
+/// How many parts the passes over the tables of pins were made in.
+pub(super) fn parts(store: &Store) -> u64 {
+    store.core.parts.load(Ordering::Relaxed)
+}
+
+/// From here on a commit is made between every two parts of a pass of
+/// `store`, each of which adopts one page of a load. Answered are the
+/// count of those commits, which begin behind the commit `last`, and the
+/// pages they adopted.
+pub(super) fn commit_between_parts(
+    store: &Store,
+    last: u64,
+) -> (Arc<AtomicU64>, Arc<Mutex<Vec<u32>>>) {
+    let committed = Arc::new(AtomicU64::new(0));
+    let adopted_pages = Arc::new(Mutex::new(Vec::new()));
+    let (count, pages) = (Arc::clone(&committed), Arc::clone(&adopted_pages));
+    let between = move |store: &Store| {
+        let at = last + 1 + count.load(Ordering::Relaxed);
+        let (load, adopted) = loaded(store, 1, 9);
+        (store.commit(&group(at, &adopted), Some(&load))).expect("a commit between two parts");
+        count.fetch_add(1, Ordering::Relaxed);
+        pages.lock().expect("the pages").push(adopted[0].page.get());
+    };
+    *store.core.between.lock().expect("the hook") = Some(Box::new(between));
+    (committed, adopted_pages)
+}
+
+/// No commit is made between two parts any more.
+pub(super) fn nothing_between_parts(store: &Store) {
+    *store.core.between.lock().expect("the hook") = None;
+}
+
+#[test]
+fn a_commit_is_taken_between_two_parts_of_the_passes_of_a_pin_and_of_its_release() {
+    let vfs = sim(47);
+    let store = made(&vfs, in_order());
+    (store.commit(&group(MADE_AT + 1, &[]), None)).expect("a commit");
+    let (made, new) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
+    let view = made.hand_over().expect("a hand-over");
+    let mut state = made_pages();
+    state.remove(&7);
+    state.extend([(2, 1), (5, 1), (new[0], 1)]);
+    // The table of the state names more places than a part of a pass
+    // looks at.
+    assert!(state.len() > 2 * crate::v2::ledger::PASS);
+
+    // The making of a pin. Between every two parts a commit adopts a
+    // page: each is taken, so no lock of the store is held from one part
+    // to the next.
+    let (committed, adopted) = commit_between_parts(&store, MADE_AT + 1);
+    let before = parts(&store);
+    let pin = store.pin_epoch(&view).expect("a pin");
+    let in_the_making = committed.load(Ordering::Relaxed);
+    assert_eq!(parts(&store) - before, in_the_making);
+    assert!(in_the_making >= 5, "{in_the_making} parts");
+    // The pin is of the state it was asked for, with none of the pages
+    // that were adopted while it was made.
+    let pinned = store.pinned_pages(pin.id).expect("its pages");
+    let numbers: Vec<u32> = pinned.numbers().map(PageNumber::get).collect();
+    assert_eq!(numbers, state.keys().copied().collect::<Vec<u32>>());
+    assert_eq!(pin.epoch, view.epoch());
+    drop(pinned);
+    let mut all = state.clone();
+    let so_far = |all: &mut Expected| {
+        all.extend(
+            adopted
+                .lock()
+                .expect("the pages")
+                .iter()
+                .map(|page| (*page, 9)),
+        );
+    };
+    so_far(&mut all);
+    assert_eq!(reads(&store, &expected(&all)), Ok(()));
+
+    // A write-back covers those commits and writes three pages of the
+    // pin's state again: the pin alone holds their places from here on.
+    nothing_between_parts(&store);
+    let last = MADE_AT + 1 + in_the_making;
+    let (made, _) = write_back(&store, last, &[2, 3, 5], 0, &[], 3).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    drop(view);
+    all.extend([(2, 3), (3, 3), (5, 3)]);
+    let taken = |store: &Store| store.state().ledger.space().count(PlaceState::Taken);
+    let with_pin = taken(&store);
+
+    // The release: its plan and the release itself are passes, and a
+    // commit is taken between every two parts of both.
+    let (committed, adopted) = commit_between_parts(&store, last);
+    let before = parts(&store);
+    store.release_pin(pin.id).expect("a release");
+    let in_the_release = committed.load(Ordering::Relaxed);
+    assert_eq!(parts(&store) - before, in_the_release);
+    assert!(in_the_release >= 8, "{in_the_release} parts");
+    nothing_between_parts(&store);
+    assert!(store.epoch_pins().is_empty());
+    // What the pin alone held is free: the three places, and the pages
+    // of its table.
+    assert_eq!(taken(&store) + 5, with_pin);
+    so_far(&mut all);
+    all.extend(
+        adopted
+            .lock()
+            .expect("the pages")
+            .iter()
+            .map(|page| (*page, 9)),
+    );
+    assert_eq!(reads(&store, &expected(&all)), Ok(()));
+
+    // An open finds the store as it is: no pin, and every commit.
+    store.sync_log().expect("a sync");
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert!(store.epoch_pins().is_empty());
+    assert_eq!(store.versions().0, version(last + in_the_release));
+    assert_eq!(reads(&store, &expected(&all)), Ok(()));
 }
 
 #[test]

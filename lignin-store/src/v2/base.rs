@@ -199,24 +199,67 @@ fn base_pages(
     Ok((lies, pages))
 }
 
-/// Lays the table of `table` out as pages, with no free map: gives each
-/// of its table pages and of their directory pages a place, which `space`
-/// has as taken from here on, and makes the images. A table page of
-/// `shared` whose part did not change is not written again, and stays
-/// where it lies. A layout that fails takes no place: `space` is as it
-/// was.
-pub(crate) fn lay_out_table(
-    table: &Table,
-    space: &mut Space,
-    shared: Option<(&Table, &Lies)>,
-) -> Result<(Lies, Vec<OwnPage>), Error> {
+/// How many pages the table of `table` is written as where none of them
+/// is shared with another table: its table pages and their directory
+/// pages. It is what a pin writes.
+pub(crate) fn table_page_count(table: &Table) -> usize {
+    let parts = table.parts();
+    parts.iter().flatten().count() + parts.len().div_ceil(TABLE_ENTRIES)
+}
+
+/// Takes `count` places for the pages of a table, the lowest that are
+/// free, which `space` has as taken from here on. All of them or none:
+/// where one is not found, `space` is as it was.
+pub(crate) fn take_places(space: &mut Space, count: usize) -> Result<Vec<Place>, Error> {
     all_or_none(space, |space, taken| {
-        table_pages(table, space, shared, taken)
+        for _ in 0..count {
+            take(space, taken)?;
+        }
+        Ok(taken.clone())
     })
 }
 
-/// The layout of [`lay_out_table`], which notes each place it takes in
-/// `taken`.
+/// Makes the pages of the table of `table`, with no free map and none of
+/// them shared, at `places`: as many as [`table_page_count`] says, in
+/// the order of a layout, the table pages by their indexes and then
+/// their directory pages. No account of places is read or changed.
+pub(crate) fn table_pages_at(
+    table: &Table,
+    places: &[Place],
+) -> Result<(Lies, Vec<OwnPage>), Error> {
+    let mut left = places.iter().copied();
+    let mut next = || left.next().ok_or(Error::NoPlace);
+    let mut lies = Lies::default();
+    let mut pages = Vec::with_capacity(places.len());
+    for (index, part) in table.parts().iter().enumerate() {
+        let Some(part) = part else {
+            lies.table.push(None);
+            continue;
+        };
+        let place = next()?;
+        let number = u32::try_from(index).map_err(|_| Error::NoNumber)?;
+        let image = table_page(number, part.written(), place).map_err(format)?;
+        pages.push(OwnPage { place, image });
+        lies.table.push(Some(place));
+    }
+    for (index, entries) in lies.table.chunks(TABLE_ENTRIES).enumerate() {
+        let last = (entries.iter())
+            .rposition(Option::is_some)
+            .ok_or(Error::Damaged {
+                what: "the table has a gap of a whole directory page, which its format does not \
+                       write",
+            })?;
+        let place = next()?;
+        let image = table_directory_page(index as u32, &entries[..=last], place).map_err(format)?;
+        pages.push(OwnPage { place, image });
+        lies.directory.push(place);
+    }
+    Ok((lies, pages))
+}
+
+/// The layout of the pages of a table for a base, which notes each place
+/// it takes in `taken`. A table page of `shared` whose part did not
+/// change is not written again, and stays where it lies.
 fn table_pages(
     table: &Table,
     space: &mut Space,
