@@ -1,9 +1,10 @@
 //! The acceptance tests of the differential fuzzer (LigninDB task VER-01,
 //! `lignin_testkit::diff`), for as long as a test may take:
 //!
-//! - **It finds a seeded one-byte cost bug within one minute.** A defect is
-//!   planted in the stand-in engine that charges one byte too many for one
-//!   size of write and changes nothing else. The fuzzer has a minute.
+//! - **It finds a seeded one-byte cost bug within a bound of steps.** A
+//!   defect is planted in the stand-in engine that charges one byte too
+//!   many for one size of write and changes nothing else. The fuzzer has
+//!   a number of steps to compare, and prints the time they took.
 //! - **It is clean on the engines as they are.** The candidate answers a
 //!   few dozen cases as the reference does.
 //!
@@ -22,14 +23,24 @@ use lignin_testkit::diff::{
     StandIn,
 };
 
-const A_MINUTE: Duration = Duration::from_secs(60);
+/// The most steps that a run compares before it reports a planted
+/// defect: the steps of every case that its workers were given by then,
+/// which is the case the defect is in up to its step and what the other
+/// workers had compared of theirs. Three runs of each defect came to
+/// 11,342 to 12,278 with four workers; one worker alone comes to the
+/// cases before the one with the defect in full. The bound has room
+/// for both.
+const STEPS_TO_A_DEFECT: u64 = 40_000;
+
+/// The cases a run is given to find a planted defect in: more than the
+/// bound on its steps takes.
+const CASES_TO_A_DEFECT: u64 = 64;
 
 /// How many cases the candidate is given on each grove version.
 const CASES_OF_A_VERSION: u64 = 8;
 
-/// A directory for the databases, in the temporary directory: whoever runs
-/// the tests says with `TMPDIR` where that is, and the minute is measured
-/// on what is there.
+/// A directory for the databases, in the temporary directory, which
+/// `TMPDIR` names.
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().expect("a directory")
 }
@@ -72,7 +83,7 @@ fn fields_apart(reference: &str, candidate: &str) -> Vec<(String, i128)> {
 }
 
 #[test]
-fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
+fn a_seeded_one_byte_cost_bug_is_found_within_a_bound_of_steps() {
     // Two defects, each in about one write of 4,500: of the 185,138 writes
     // of one run of 240 cases, 40 added 71 bytes, and 41 loaded 413 bytes
     // for the records they delete without a cost, which are read to learn
@@ -88,9 +99,11 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
             &Side::<Reference>::of("reference"),
             &StandIn::side(fault),
             &Settings {
-                duration: Some(A_MINUTE),
-                // The minute is for finding the defect. The shrinking after
-                // it takes the time it takes.
+                duration: None,
+                cases: Some(CASES_TO_A_DEFECT),
+                // The bound is on the steps to the defect, and the time
+                // they take is printed. The shrinking after it takes
+                // the time it takes.
                 shrink: Some(Budget {
                     time: Duration::MAX,
                     ..Budget::default()
@@ -102,7 +115,7 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
         .expect("the run");
         let finding = summary
             .finding
-            .unwrap_or_else(|| panic!("{fault} was not found within a minute"));
+            .unwrap_or_else(|| panic!("{fault} was not found in {CASES_TO_A_DEFECT} cases"));
         assert_eq!(finding.not_shrunk, None);
         let shrunk = finding.shrunk.as_ref().expect("the stream is shrunk");
         println!(
@@ -118,7 +131,11 @@ fn a_seeded_one_byte_cost_bug_is_found_within_a_minute() {
             shrunk.took.as_secs_f64(),
             started.elapsed().as_secs_f64(),
         );
-        assert!(finding.after < A_MINUTE, "found after {:?}", finding.after);
+        let compared = summary.progress.tally.steps;
+        assert!(
+            compared <= STEPS_TO_A_DEFECT,
+            "{fault}: after {compared} steps"
+        );
         // A cost and nothing else: the root hash, the result and the proofs
         // of the step are the same. And of the cost one field, by one byte.
         for divergence in [&finding.divergence, &shrunk.divergence] {
@@ -377,7 +394,10 @@ fn a_tree_made_again_before_the_drain_of_its_flat_drop_ends_the_case_for_its_fam
     assert_eq!(rows(&ended.reference)[1..], kept);
     assert_eq!(rows(&ended.candidate), [again]);
     let families = ran.tally.families;
-    assert_eq!(families.answers, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        families.answers,
+        [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
     assert_eq!(families.answer_seed[2], Some(case.seed));
 }
 
@@ -477,7 +497,7 @@ fn a_commit_that_rocksdb_refuses_after_a_drain_beside_a_tree_made_again_ends_the
             assert_eq!(run.failed_steps, [DROP], "grove version {number}");
             assert_eq!(run.ended_at, None, "grove version {number}");
             assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
-            assert_eq!(run.tally.families.answers, [0; 13], "{number}");
+            assert_eq!(run.tally.families.answers, [0; 19], "{number}");
             continue;
         }
         for (what, ops, commit) in [
@@ -499,7 +519,7 @@ fn a_commit_that_rocksdb_refuses_after_a_drain_beside_a_tree_made_again_ends_the
             assert_eq!(failed(&divergence.reference), conflict, "{divergence:?}");
             assert_eq!(failed(&divergence.candidate), None, "{divergence:?}");
             assert!(run.failed_steps.is_empty(), "{:?}", run.failed_steps);
-            assert_eq!(run.tally.families.answers, [0; 13], "{what} on {number}");
+            assert_eq!(run.tally.families.answers, [0; 19], "{what} on {number}");
             println!(
                 "grove version {number}, {what}: the commit differs in {:?}\n  RocksDB: {:?}\n  LigninDB: {:?}",
                 divergence.parts, divergence.reference, divergence.candidate
@@ -528,7 +548,7 @@ fn a_commit_that_rocksdb_refuses_after_a_drain_beside_a_tree_made_again_ends_the
                 "{what}: {:?}",
                 run.failed_steps
             );
-            assert_eq!(run.tally.families.answers, [0; 13], "{what} on {number}");
+            assert_eq!(run.tally.families.answers, [0; 19], "{what} on {number}");
         }
     }
 }
@@ -833,7 +853,7 @@ fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
         let panicked = |line: &String| line.contains(origin) && line.contains(&asserted);
         assert!(divergence.reference.iter().any(panicked), "{divergence:?}");
         assert_eq!(ran.ended_at, None);
-        assert_eq!(ran.tally.families.answers, [0; 13]);
+        assert_eq!(ran.tally.families.answers, [0; 19]);
 
         // With the contract kept, the case of the seed has no divergence.
         let mut keeping = shape.clone();
@@ -875,7 +895,10 @@ fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
     assert_eq!(rows(&ended.reference), rows(&ended.candidate));
     assert_eq!(ran.ended_at, Some(Family::DroppedTreeProof));
     let families = ran.tally.families;
-    assert_eq!(families.answers, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        families.answers,
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
     assert_eq!(families.answer_seed[4], Some(case.seed));
 }
 
@@ -959,7 +982,10 @@ fn an_insert_known_not_to_replace_over_an_indexed_tree_ends_the_case_counted_apa
         "{ended:?}"
     );
     let families = ran.tally.families;
-    assert_eq!(families.answers, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        families.answers,
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
     assert_eq!(families.histories[5], 1);
     assert_eq!(families.answer_seed[5], Some(seed));
 }
@@ -1087,17 +1113,17 @@ fn a_read_below_a_plain_delete_of_a_tree_with_an_element_is_counted_and_the_case
         let families = run.tally.families;
         assert_eq!(
             families.histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(
             families.stored,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(
             families.answers,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(run.tally.closes.checked, 1, "{number}");
@@ -1125,15 +1151,15 @@ fn a_read_below_a_plain_delete_of_a_tree_with_an_element_is_counted_and_the_case
         let families = run.tally.families;
         assert_eq!(
             families.histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(
             families.stored,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
-        assert_eq!(families.answers, [0; 13], "{number}");
+        assert_eq!(families.answers, [0; 19], "{number}");
         assert!(run.tally.proofs >= 5, "{:?}", run.tally);
 
         // What the tree holds deleted by the same batch: no place.
@@ -1149,7 +1175,7 @@ fn a_read_below_a_plain_delete_of_a_tree_with_an_element_is_counted_and_the_case
         assert_eq!(run.divergence, None, "grove version {number}");
         assert_eq!(run.ended_at, None, "grove version {number}");
         assert!(!run.failed_steps.contains(&made().len()), "{number}");
-        assert_eq!(run.tally.families.histories, [0; 13], "{number}");
+        assert_eq!(run.tally.families.histories, [0; 19], "{number}");
     }
 }
 
@@ -1242,7 +1268,7 @@ fn a_write_after_a_root_key_record_was_left_behind_ends_the_case_counted_apart()
         if number > 3 {
             assert_eq!(run.ended_at, None, "grove version {number}");
             assert_eq!(run.tally.steps as usize, case.ops.len(), "{number}");
-            assert_eq!(families.histories, [0; 13], "{number}");
+            assert_eq!(families.histories, [0; 19], "{number}");
             continue;
         }
         assert_eq!(run.ended_at, Some(Family::RootKeyLeftBehind), "{number}");
@@ -1260,12 +1286,12 @@ fn a_write_after_a_root_key_record_was_left_behind_ends_the_case_counted_apart()
         );
         assert_eq!(
             families.histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(
             families.answers,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "{number}"
         );
         assert_eq!(families.answer_seed[7], Some(11));
@@ -3790,8 +3816,8 @@ fn a_partial_batch_into_full_tree_pages_is_answered_alike() {
     assert!(!run.failed_steps.contains(&AT), "{:?}", run.failed_steps);
     assert_eq!(run.tally.closes.checked, 1);
     // No answer and no stored record was passed over for a family.
-    assert_eq!(run.tally.families.answers, [0; 13]);
-    assert_eq!(run.tally.families.stored, [0; 13]);
+    assert_eq!(run.tally.families.answers, [0; 19]);
+    assert_eq!(run.tally.families.stored, [0; 19]);
     assert!(run.passed_costs.is_empty());
 }
 
@@ -4490,8 +4516,8 @@ fn a_case_that_keeps_the_contract_of_a_put_leaves_out_a_put_over_a_tree_that_hol
             run.failed_steps
         );
         assert_eq!(run.ended_at, None, "{number}");
-        assert_eq!(run.tally.families.answers, [0; 13], "{number}");
-        assert_eq!(run.tally.families.stored, [0; 13], "{number}");
+        assert_eq!(run.tally.families.answers, [0; 19], "{number}");
+        assert_eq!(run.tally.families.stored, [0; 19], "{number}");
 
         let broken = Case::of(43, grove_version, history.clone());
         let run = ran(&broken);

@@ -41,7 +41,10 @@ use std::fmt;
 
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
-use super::scenes::{Placing, Scene};
+use super::{
+    flat_scene,
+    scenes::{Placing, Scene},
+};
 use crate::workload::{
     scopes::scoped, BatchOp, Features, Op, Path, Rng, StreamDigest, TransactionOp, Workload, Write,
 };
@@ -96,6 +99,14 @@ pub struct Shape {
     /// See [`Shape::scoped_out_of`]. With none, a case is the case its
     /// seed gave before there were undo scopes.
     pub scoped: u64,
+    /// Out of this many cases, [`Shape::flat_scenes`] take the scene of
+    /// trees that keep flat records and have keyed children
+    /// ([`flat_scene`]).
+    pub flat_scenes_out_of: u64,
+    /// See [`Shape::flat_scenes_out_of`]. None by default: a case is
+    /// then the case its seed gave before there was the scene. With as
+    /// many as [`Shape::flat_scenes_out_of`], every case takes it.
+    pub flat_scenes: u64,
 }
 
 impl Default for Shape {
@@ -114,6 +125,8 @@ impl Default for Shape {
             scene_kinds: Scene::ALL.to_vec(),
             scoped_out_of: 2,
             scoped: 1,
+            flat_scenes_out_of: 4,
+            flat_scenes: 0,
         }
     }
 }
@@ -341,6 +354,10 @@ pub struct Case {
     /// The scene the case took, and where its stream went. It is the
     /// last of [`Case::sources`].
     pub scene: Option<(Scene, Placing)>,
+    /// Where the stream of the scene of trees that keep flat records
+    /// went, in a case that took it ([`flat_scene`]). Its source is the
+    /// last of [`Case::sources`], after that of [`Case::scene`].
+    pub flat_scene: Option<Placing>,
     /// How many undo scopes were put into the stream ([`scoped`]).
     pub scopes: usize,
     /// Whether the case keeps the contract that a caller of GroveDB keeps
@@ -399,6 +416,27 @@ impl Case {
                 }
             }
         }
+        // Drawn apart from everything above, so that a case that does
+        // not take the scene is the case its seed gave before there was
+        // one.
+        let flat = flat_scene::draw(seed, shape.flat_scenes, shape.flat_scenes_out_of);
+        if let Some((placing, flat_seed)) = flat {
+            let features = Features::for_grove_version(grove_version);
+            let ops = flat_scene::stream(flat_seed, &features, placing == Placing::Last);
+            sources.push(Source {
+                workload: flat_scene::NAME,
+                seed: flat_seed,
+                ops: ops.len(),
+            });
+            match placing {
+                Placing::First => first.extend(ops),
+                Placing::Last => last.extend(ops),
+                Placing::Dealt => {
+                    streams.push(ops);
+                    arrangement = Arrangement::Interleaved;
+                }
+            }
+        }
         let dealt: Vec<Op> = match arrangement {
             Arrangement::Sequential => streams.into_iter().flatten().collect(),
             Arrangement::Interleaved => interleave(streams, &mut rng),
@@ -427,6 +465,7 @@ impl Case {
             arrangement,
             mutations,
             scene: scene.map(|(scene, placing, _)| (scene, placing)),
+            flat_scene: flat.map(|(placing, _)| placing),
             scopes,
             keeps_the_put_contract: shape.keeps_the_put_contract,
         }
@@ -444,6 +483,7 @@ impl Case {
             arrangement: Arrangement::Sequential,
             mutations: Vec::new(),
             scene: None,
+            flat_scene: None,
             scopes: 0,
             keeps_the_put_contract: false,
         }
@@ -465,6 +505,7 @@ impl Case {
             arrangement: self.arrangement,
             mutations: self.mutations.clone(),
             scene: self.scene,
+            flat_scene: self.flat_scene,
             scopes: self.scopes,
             keeps_the_put_contract: self.keeps_the_put_contract,
         }
@@ -496,8 +537,10 @@ impl Case {
                 source.workload, source.seed, source.ops
             ));
         }
-        let workloads = self.sources.len() - usize::from(self.scene.is_some());
-        let dealt = matches!(self.scene, Some((_, Placing::Dealt)));
+        let scenes = usize::from(self.scene.is_some()) + usize::from(self.flat_scene.is_some());
+        let workloads = self.sources.len() - scenes;
+        let dealt = matches!(self.scene, Some((_, Placing::Dealt)))
+            || self.flat_scene == Some(Placing::Dealt);
         if workloads > 1 || dealt {
             lines.push(
                 match self.arrangement {
@@ -515,6 +558,15 @@ impl Case {
                 lines.push(format!("the stream of {} comes last", scene.name()));
             }
             Some((_, Placing::Dealt)) | None => {}
+        }
+        match self.flat_scene {
+            Some(Placing::First) => {
+                lines.push(format!("the stream of {} comes first", flat_scene::NAME));
+            }
+            Some(Placing::Last) => {
+                lines.push(format!("the stream of {} comes last", flat_scene::NAME));
+            }
+            Some(Placing::Dealt) | None => {}
         }
         lines.extend(self.mutations.iter().map(Mutation::to_string));
         if self.scopes > 0 {
@@ -584,7 +636,8 @@ fn write_path(write: &Write) -> Option<&Path> {
         | Write::CommitmentInsert { path, .. }
         | Write::SectionalDelete { path, .. }
         | Write::SectionalDeleteUpTree { path, .. }
-        | Write::ConvertToBigSumTree { path, .. } => Some(path),
+        | Write::ConvertToBigSumTree { path, .. }
+        | Write::LoadSubtree { path, .. } => Some(path),
         Write::PutAux { .. } | Write::DeleteAux { .. } => None,
     }
 }

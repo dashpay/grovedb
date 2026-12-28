@@ -21,7 +21,7 @@ use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
 
 use super::{
     build::{self, batch, child, path},
-    op::{AppendEntry, BatchOp, Op, Path, QueryItem},
+    op::{AppendEntry, BatchOp, Op, Path, QueryItem, TreeRead},
     rng::Rng,
     Features, Prepared, Stream,
 };
@@ -253,8 +253,9 @@ enum Fill {
     ItemsWithSums,
 }
 
+/// A kind of append-only tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppendKind {
+pub(crate) enum AppendKind {
     Mmr,
     Bulk,
     Dense,
@@ -578,38 +579,7 @@ impl Zoo {
 
     /// Every append-only tree type as an empty element.
     fn append_trees(&self) -> Vec<(&'static str, Element, AppendKind)> {
-        let mut trees = vec![
-            ("mmr", Element::empty_mmr_tree(), AppendKind::Mmr),
-            (
-                "bulk",
-                Element::empty_bulk_append_tree(BULK_CHUNK_POWER)
-                    .expect("the chunk power is in range"),
-                AppendKind::Bulk,
-            ),
-            (
-                "dense",
-                Element::empty_dense_tree(DENSE_HEIGHT),
-                AppendKind::Dense,
-            ),
-            (
-                "commitment",
-                Element::empty_commitment_tree(BULK_CHUNK_POWER)
-                    .expect("the chunk power is in range"),
-                AppendKind::Commitment,
-            ),
-        ];
-        if self.features.private_document_store {
-            trees.push((
-                "private-documents",
-                Element::empty_private_document_store(
-                    PRIVATE_DOCUMENT_ENTRY_SIZE,
-                    PRIVATE_DOCUMENT_CHUNK_POWER,
-                )
-                .expect("the store configuration is in range"),
-                AppendKind::PrivateDocument,
-            ));
-        }
-        trees
+        append_tree_kinds(self.features.private_document_store)
     }
 
     /// Fills a freshly stored child tree: elements under a Merk tree,
@@ -685,15 +655,7 @@ impl Zoo {
     }
 
     fn append_entry(&mut self, kind: AppendKind) -> AppendEntry {
-        match kind {
-            AppendKind::Mmr => AppendEntry::Mmr(self.value(1, 120)),
-            AppendKind::Bulk => AppendEntry::Bulk(self.value(1, 120)),
-            AppendKind::Dense => AppendEntry::Dense(self.value(1, 60)),
-            AppendKind::PrivateDocument => {
-                AppendEntry::PrivateDocument(self.rng.bytes(PRIVATE_DOCUMENT_ENTRY_SIZE))
-            }
-            AppendKind::Commitment => commitment_entry(&mut self.rng),
-        }
+        append_entry(kind, &mut self.rng)
     }
 
     /// The second pass over one parent: replace, refresh, append and delete.
@@ -867,6 +829,104 @@ impl Zoo {
 
 fn target_key(index: u64) -> Vec<u8> {
     format!("target-{index}").into_bytes()
+}
+
+/// Every append-only tree type as an empty element, with the store of
+/// private documents where a grove version has it.
+pub(crate) fn append_tree_kinds(
+    private_document_store: bool,
+) -> Vec<(&'static str, Element, AppendKind)> {
+    let mut trees = vec![
+        ("mmr", Element::empty_mmr_tree(), AppendKind::Mmr),
+        (
+            "bulk",
+            Element::empty_bulk_append_tree(BULK_CHUNK_POWER).expect("the chunk power is in range"),
+            AppendKind::Bulk,
+        ),
+        (
+            "dense",
+            Element::empty_dense_tree(DENSE_HEIGHT),
+            AppendKind::Dense,
+        ),
+        (
+            "commitment",
+            Element::empty_commitment_tree(BULK_CHUNK_POWER).expect("the chunk power is in range"),
+            AppendKind::Commitment,
+        ),
+    ];
+    if private_document_store {
+        trees.push((
+            "private-documents",
+            Element::empty_private_document_store(
+                PRIVATE_DOCUMENT_ENTRY_SIZE,
+                PRIVATE_DOCUMENT_CHUNK_POWER,
+            )
+            .expect("the store configuration is in range"),
+            AppendKind::PrivateDocument,
+        ));
+    }
+    trees
+}
+
+/// An entry for an append-only tree of `kind`, drawn from `rng`.
+pub(crate) fn append_entry(kind: AppendKind, rng: &mut Rng) -> AppendEntry {
+    match kind {
+        AppendKind::Mmr => AppendEntry::Mmr(build::value(rng, 1, 120)),
+        AppendKind::Bulk => AppendEntry::Bulk(build::value(rng, 1, 120)),
+        AppendKind::Dense => AppendEntry::Dense(build::value(rng, 1, 60)),
+        AppendKind::PrivateDocument => {
+            AppendEntry::PrivateDocument(rng.bytes(PRIVATE_DOCUMENT_ENTRY_SIZE))
+        }
+        AppendKind::Commitment => commitment_entry(rng),
+    }
+}
+
+/// Whether an append-only tree of `kind` takes an entry by a batch
+/// alone.
+pub(crate) fn appends_by_a_batch_alone(kind: AppendKind) -> bool {
+    kind == AppendKind::Commitment
+}
+
+/// The typed reads of an append-only tree of `kind` at `tree`: what it
+/// counts and gives of itself, its first entries by their positions,
+/// and a range of them where the kind has one.
+pub(crate) fn append_reads(kind: AppendKind, tree: &Path) -> Vec<Op> {
+    let (start, limit) = (0, 8u16);
+    let reads = match kind {
+        AppendKind::Mmr => vec![
+            TreeRead::MmrLeafCount,
+            TreeRead::MmrRootHash,
+            TreeRead::MmrValue(0),
+            TreeRead::MmrValue(2),
+        ],
+        AppendKind::Bulk => vec![
+            TreeRead::BulkCount,
+            TreeRead::BulkChunkCount,
+            TreeRead::BulkBuffer,
+            TreeRead::BulkValue(0),
+            TreeRead::BulkRange { start, limit },
+            TreeRead::BulkChunk(0),
+        ],
+        AppendKind::Dense => vec![
+            TreeRead::DenseCount,
+            TreeRead::DenseRootHash,
+            TreeRead::DenseValue(0),
+            TreeRead::DenseValue(2),
+        ],
+        AppendKind::Commitment => vec![
+            TreeRead::CommitmentCount,
+            TreeRead::CommitmentAnchor,
+            TreeRead::CommitmentValue(0),
+            TreeRead::CommitmentRange { start, limit },
+        ],
+        AppendKind::PrivateDocument => vec![
+            TreeRead::PrivateDocumentCount,
+            TreeRead::PrivateDocumentValue(0),
+            TreeRead::PrivateDocumentRange { start, limit },
+        ],
+    };
+    let read = |read| build::tree_read(tree, read);
+    reads.into_iter().map(read).collect()
 }
 
 /// A note for a `CommitmentTree`. The commitment has its two top bits

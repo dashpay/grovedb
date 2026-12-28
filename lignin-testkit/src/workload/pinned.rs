@@ -67,7 +67,11 @@ pub(super) enum UndoStep {
 
 #[cfg(grovedb_engine_seam)]
 mod engine {
-    use grovedb::{Engine, Error, GroveDb, Transaction, TransactionArg};
+    use grovedb::{
+        operations::dump_load::DumpLoadError, Engine, Error, GroveDb, Transaction, TransactionArg,
+    };
+    use grovedb_costs::{CostResult, CostsExt, OperationCost};
+    use grovedb_version::version::GroveVersion;
 
     use super::UndoStep;
 
@@ -90,6 +94,71 @@ mod engine {
             engine.undo_scope_depth(transaction),
             engine.is_poisoned(transaction),
         ))
+    }
+
+    /// The stream of a dump of the subtree under `key` in `path`
+    /// (`GroveDb::dump_subtree`), read through `transaction`. A refusal
+    /// of the dump is an error of the grove in the dump's words.
+    #[allow(clippy::result_large_err)]
+    pub(in super::super) fn dumped<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        path: &[Vec<u8>],
+        key: &[u8],
+        transaction: TxArg<'db, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<Vec<u8>, Error> {
+        let mut stream = Vec::new();
+        db.dump_subtree(path, key, &mut stream, transaction, grove_version)
+            .map_err(of_the_hatch)?;
+        Ok(stream)
+    }
+
+    /// The three calls of an apply (`GroveDb::load_subtree`,
+    /// `subtree_root_as`, `replace_subtree_root`) of the dump `stream`
+    /// to the subtree under `to` in `path`, in `transaction`.
+    pub(in super::super) fn loaded<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        path: &[Vec<u8>],
+        to: &[u8],
+        stream: &[u8],
+        transaction: TxArg<'db, '_, E>,
+        grove_version: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        let free = OperationCost::default();
+        let loaded = match db.load_subtree(path, to, stream, transaction, grove_version) {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(of_the_hatch(error)).wrap_with_cost(free),
+        };
+        let element = &loaded.element;
+        let root = match db.subtree_root_as(path, to, element, transaction, grove_version) {
+            Ok(root) => root,
+            Err(error) => return Err(error).wrap_with_cost(free),
+        };
+        if root != loaded.root {
+            let why = "the records that were loaded do not give the root the dump states";
+            return Err(Error::CorruptedData(why.to_owned())).wrap_with_cost(free);
+        }
+        db.replace_subtree_root(
+            path,
+            to,
+            loaded.element,
+            loaded.root,
+            transaction,
+            grove_version,
+        )
+    }
+
+    /// The error of a dump or a load as an error of the grove: the
+    /// grove's own, or one that carries the words of the refusal.
+    fn of_the_hatch(error: DumpLoadError) -> Error {
+        match error {
+            DumpLoadError::Grove(error) => error,
+            DumpLoadError::Refused(why) => Error::NotSupported(format!("refused: {why}")),
+            DumpLoadError::Malformed(what) => {
+                Error::CorruptedData(format!("malformed dump: {what}"))
+            }
+            DumpLoadError::Io(error) => Error::CorruptedData(format!("i/o: {error}")),
+        }
     }
 
     /// The engine of a database that names none.
@@ -121,6 +190,8 @@ mod engine {
 #[cfg(not(grovedb_engine_seam))]
 mod engine {
     use grovedb::{Error, GroveDb, Transaction};
+    use grovedb_costs::{CostResult, CostsExt, OperationCost};
+    use grovedb_version::version::GroveVersion;
 
     use super::UndoStep;
 
@@ -135,6 +206,37 @@ mod engine {
         Err(Error::InvalidInput(
             "the engine the corpus is pinned to has no undo scopes",
         ))
+    }
+
+    /// The engine the corpus is pinned to has no dump of a subtree, and
+    /// no stream of the corpus asks for one.
+    #[allow(clippy::result_large_err)]
+    pub(in super::super) fn dumped<'db>(
+        _: &'db Db<Upstream>,
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: TxArg<'db, '_, Upstream>,
+        _: &GroveVersion,
+    ) -> Result<Vec<u8>, Error> {
+        Err(Error::InvalidInput(
+            "the engine the corpus is pinned to has no dump of a subtree",
+        ))
+    }
+
+    /// The engine the corpus is pinned to has no load of a subtree, and
+    /// no stream of the corpus asks for one.
+    pub(in super::super) fn loaded<'db>(
+        _: &'db Db<Upstream>,
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: &[u8],
+        _: TxArg<'db, '_, Upstream>,
+        _: &GroveVersion,
+    ) -> CostResult<(), Error> {
+        Err(Error::InvalidInput(
+            "the engine the corpus is pinned to has no load of a subtree",
+        ))
+        .wrap_with_cost(OperationCost::default())
     }
 
     /// What stands for an engine where `GroveDb` has none to name: the

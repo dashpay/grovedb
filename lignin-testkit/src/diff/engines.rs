@@ -69,6 +69,7 @@ pub fn keeping_nothing() -> Side<Candidate> {
         let opened = LigninEngine::open_keeping_nothing(dir, &options)?;
         Ok(GroveDb::from_engine(opened))
     })
+    .keeping_nothing()
 }
 
 /// A defect planted in a [`StandIn`].

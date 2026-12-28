@@ -651,7 +651,7 @@ impl Coverage {
             Op::FlagsHandoverBatch(_) => self.produced(Operation::FlagsHandoverBatch),
             Op::FlushPendingDrops => self.produced(Operation::PendingDropsFlush),
             Op::Batch(_) => self.produced(Operation::Batch),
-            Op::Write(write) => self.produced(write_operation(write)),
+            Op::Write(write) => self.operations.extend(write_operation(write)),
             Op::Read(read) => self.operations.extend(read_operations(read)),
             Op::Commit => {
                 self.produced(Operation::Commit);
@@ -971,9 +971,12 @@ fn conversion_of(tree_type: TreeType) -> Option<Operation> {
     })
 }
 
-/// The operation a direct write is.
-fn write_operation(write: &Write) -> Operation {
-    match write {
+/// The operation a direct write is. None for the load of a subtree,
+/// which is no operation of the plan's list (`surface`): no workload
+/// produces it.
+fn write_operation(write: &Write) -> Option<Operation> {
+    Some(match write {
+        Write::LoadSubtree { .. } => return None,
         Write::Insert { .. } => Operation::Insert,
         Write::Delete { .. } => Operation::Delete,
         Write::ClearSubtree { .. } => Operation::ClearSubtree,
@@ -1033,7 +1036,7 @@ fn write_operation(write: &Write) -> Operation {
         Write::CommitmentInsert { .. } => Operation::CommitmentInsert,
         Write::SectionalDelete { .. } => Operation::SectionalDelete,
         Write::SectionalDeleteUpTree { .. } => Operation::SectionalDeleteUpTree,
-    }
+    })
 }
 
 /// The operations a read stands for when it runs through a snapshot or
@@ -1117,6 +1120,9 @@ fn read_operations(read: &Read) -> Vec<Operation> {
                 ChunkIds::Merk(_) => Operation::MerkChunk,
             },
         }],
+        // The dump of a subtree is no operation of the plan's list
+        // (`surface`): no workload produces it.
+        Read::DumpSubtree { .. } => Vec::new(),
     }
 }
 

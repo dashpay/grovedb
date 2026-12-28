@@ -380,7 +380,8 @@ use super::pair::Part;
 use super::state::Record;
 use super::state::{
     a_node_is_under, a_record_is_under, a_secondary_holds_a_row, comes_behind, node_keys_below,
-    node_records_below, none_takes_part_below, Keyspace, NodeKey, Place,
+    node_keys_under, node_records_below, nodes_held, none_takes_part_below, Keyspace, NodeKey,
+    Place,
 };
 use crate::golden::step::{Field, Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
@@ -443,6 +444,38 @@ pub enum Family {
     /// answers the rows, and the candidate, which holds no record there,
     /// answers none.
     PastTheLastKey,
+    /// A batch that moves a tree that keeps flat records and has a
+    /// keyed child, which the reference takes and the candidate refuses
+    /// for the host that the moved subtree would have.
+    MovedFlatHost,
+    /// A dump of a tree that keeps flat records and has a keyed child.
+    /// Where the tree has a record of its own, the reference dumps the
+    /// nodes of the children among the records of the tree, and the
+    /// candidate refuses the dump through the transaction that wrote
+    /// such a node, or dumps the records without the nodes. Where it
+    /// has none, the reference refuses the dump for an element that
+    /// names no record over the nodes it finds, and the candidate dumps
+    /// a stream with no record of the tree's data.
+    DumpedBesideNodes,
+    /// Such a dump that is loaded into a tree beside it: the two engines
+    /// store other records from there on.
+    LoadedBesideNodes,
+    /// An append into a tree that keeps flat records, made again where
+    /// a batch's plain delete removed a tree with records of its own:
+    /// the reference, which kept those records, refuses the append for
+    /// a store that does not fit the element of the tree, and the
+    /// candidate, which holds none, takes it.
+    AppendedOverKeptRecords,
+    /// What is below a tree that keeps flat records and was cleared
+    /// while a child tree of it held an element: the reference keeps
+    /// the subtree of the child tree, and the candidate drops it with
+    /// the node.
+    BelowAClear,
+    /// A direct insert of a child under a tree that keeps flat records,
+    /// one of whose child trees holds an element, which the reference
+    /// takes and the candidate refuses for a node that hosts a Merk and
+    /// that its tree would not reach.
+    ChildBesideAChildTree,
 }
 
 /// How many families there are.
@@ -612,7 +645,7 @@ const LAST_VERSION_THAT_LEAVES_THE_OLD_ROWS: u32 = 3;
 
 impl Family {
     /// Every family.
-    pub const ALL: [Family; 13] = [
+    pub const ALL: [Family; 19] = [
         Family::WrittenOver,
         Family::BelowFlatDrop,
         Family::DroppedTree,
@@ -626,6 +659,12 @@ impl Family {
         Family::TakenBelowPlainDelete,
         Family::SweptByARefusedInsert,
         Family::PastTheLastKey,
+        Family::MovedFlatHost,
+        Family::DumpedBesideNodes,
+        Family::LoadedBesideNodes,
+        Family::AppendedOverKeptRecords,
+        Family::BelowAClear,
+        Family::ChildBesideAChildTree,
     ];
 
     /// What a report calls the family.
@@ -671,6 +710,32 @@ impl Family {
                 "a read from right to left past the last key of its subtree, with nothing behind \
                  the subtree but records that a batch's plain delete left"
             }
+            Family::MovedFlatHost => {
+                "a move of a tree that keeps flat records and has a keyed child, which RocksDB \
+                 takes and LigninDB refuses"
+            }
+            Family::DumpedBesideNodes => {
+                "a dump of a tree that keeps flat records and has a keyed child, whose nodes \
+                 RocksDB dumps among the records of the tree, or refuses the dump over, and \
+                 LigninDB does not"
+            }
+            Family::LoadedBesideNodes => {
+                "a dump of a tree that keeps flat records and has a keyed child that is loaded \
+                 into a tree beside it"
+            }
+            Family::AppendedOverKeptRecords => {
+                "an append into a tree that keeps flat records, made again where a batch's plain \
+                 delete removed one with records, which RocksDB refuses over the records it kept \
+                 and LigninDB takes"
+            }
+            Family::BelowAClear => {
+                "below a tree that keeps flat records, cleared while a child tree of it held an \
+                 element"
+            }
+            Family::ChildBesideAChildTree => {
+                "a child put under a tree that keeps flat records beside a child tree that holds \
+                 an element, which RocksDB takes and LigninDB refuses"
+            }
         }
     }
 
@@ -687,6 +752,7 @@ impl Family {
                 | Family::KeptRecordsCost
                 | Family::RefusedBelowPlainDelete
                 | Family::PastTheLastKey
+                | Family::DumpedBesideNodes
         )
     }
 
@@ -705,6 +771,12 @@ impl Family {
             Family::TakenBelowPlainDelete => 10,
             Family::SweptByARefusedInsert => 11,
             Family::PastTheLastKey => 12,
+            Family::MovedFlatHost => 13,
+            Family::DumpedBesideNodes => 14,
+            Family::LoadedBesideNodes => 15,
+            Family::AppendedOverKeptRecords => 16,
+            Family::BelowAClear => 17,
+            Family::ChildBesideAChildTree => 18,
         }
     }
 }
@@ -778,6 +850,11 @@ impl Counts {
         self.answers.iter().sum()
     }
 
+    /// The cases with stored records of `family` that differ.
+    pub fn stored_of(&self, family: Family) -> u64 {
+        self.stored[family.index()]
+    }
+
     /// The cases with an answer of `family`.
     pub fn answers_of(&self, family: Family) -> u64 {
         self.answers[family.index()]
@@ -811,14 +888,21 @@ impl Counts {
                     Family::BelowPlainDelete => "with a read that differs passed over",
                     Family::KeptRecordsCost => "with such a cost passed over",
                     Family::RefusedBelowPlainDelete => "with such a refusal passed over",
-                    Family::SweptByARefusedInsert => "ended there",
+                    Family::SweptByARefusedInsert
+                    | Family::LoadedBesideNodes
+                    | Family::AppendedOverKeptRecords
+                    | Family::ChildBesideAChildTree => "ended there",
                     Family::PastTheLastKey => "with such a read passed over",
+                    Family::DumpedBesideNodes => "with such a dump passed over",
                     _ => "ended at an answer that differs",
                 };
                 // How many reads were passed over, where the family is of
                 // reads past the last key.
                 let reads = match family {
                     Family::PastTheLastKey => format!(", {} such reads in all", self.passed[at]),
+                    Family::DumpedBesideNodes => {
+                        format!(", {} such dumps in all", self.passed[at])
+                    }
                     _ => String::new(),
                 };
                 format!(
@@ -1063,6 +1147,9 @@ impl Answer {
 #[derive(Clone, Debug, Default)]
 pub struct Known {
     over: Vec<Path>,
+    /// The trees that keep flat records and were cleared while a child
+    /// tree of them held an element ([`Known::cleared`]).
+    cleared: Vec<Path>,
     /// The trees that a batch's plain delete removed while they held
     /// elements, a record of which the reference kept.
     plain_deletes: Vec<Path>,
@@ -1247,6 +1334,63 @@ fn plain_deletes(op: &Op) -> Vec<Path> {
     deletes
 }
 
+/// The trees a batch `op` removes by a delete of a tree, as the families
+/// count them for an operation the reference takes ([`counted`],
+/// [`named_once`]).
+fn tree_deletes(op: &Op) -> Vec<Path> {
+    let mut deletes = Vec::new();
+    for batch_op in counted(op, true) {
+        if let BatchOp::DeleteTree { path, key, .. } = batch_op {
+            deletes.push(joined(path, key));
+        }
+    }
+    deletes.retain(|place| named_once(op, place));
+    deletes
+}
+
+/// Whether `transaction` reads in `db` a tree that keeps flat records
+/// at `place`.
+fn keeps_flat_records<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    place: &Path,
+    grove_version: &GroveVersion,
+) -> bool {
+    let Some((key, above)) = place.split_last() else {
+        return false;
+    };
+    let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+    let element = db
+        .get_raw(
+            above.as_slice().into(),
+            key,
+            Some(transaction),
+            grove_version,
+        )
+        .value;
+    element.is_ok_and(|element| element.uses_non_merk_data_storage())
+}
+
+/// Whether `transaction` reads in `db`, at `place`, a keyed child of a
+/// tree that keeps flat records under whose own path a record is
+/// stored: a child tree that holds something. GroveDB reads no element
+/// under such a tree, so the records say it: a node under the child's
+/// key in the subtree of the tree, and a record under the child's own
+/// path ([`a_node_is_under`], [`a_record_is_under`]).
+fn holds_records_as_a_keyed_child<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    place: &Path,
+    grove_version: &GroveVersion,
+) -> bool {
+    let Some((key, above)) = place.split_last() else {
+        return false;
+    };
+    keeps_flat_records(db, transaction, &above.to_vec(), grove_version)
+        && a_node_is_under(db, transaction, above, key).unwrap_or(false)
+        && a_record_is_under(db, transaction, place).unwrap_or(false)
+}
+
 /// Whether `transaction` reads in `db` a tree at `place` as empty, and
 /// nothing where it cannot ask: where no tree is there, or the read
 /// fails.
@@ -1262,7 +1406,9 @@ fn reads_empty<'db, E: StreamEngine>(
 }
 
 /// Whether `transaction` reads in `db` a tree at `place` that holds an
-/// element.
+/// element. A tree that keeps flat records has no Merk that says so:
+/// it holds one where a node is under its prefix, which a keyed child
+/// puts there ([`node_keys_under`]), as the reference shows it.
 fn holds_elements<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
@@ -1281,13 +1427,22 @@ fn holds_elements<'db, E: StreamEngine>(
             grove_version,
         )
         .value;
-    if !element.is_ok_and(|element| element.is_any_tree()) {
+    let Ok(element) = element else {
+        return false;
+    };
+    if !element.is_any_tree() {
         return false;
     }
-    let place: Vec<&[u8]> = place.iter().map(Vec::as_slice).collect();
-    db.is_empty_tree(place.as_slice(), Some(transaction), grove_version)
+    let segments: Vec<&[u8]> = place.iter().map(Vec::as_slice).collect();
+    let holds = db
+        .is_empty_tree(segments.as_slice(), Some(transaction), grove_version)
         .value
-        .is_ok_and(|empty| !empty)
+        .is_ok_and(|empty| !empty);
+    let a_keyed_child = || {
+        let nodes = node_keys_under(db, transaction, place, grove_version);
+        nodes.is_ok_and(|nodes| !nodes.is_empty())
+    };
+    holds || (element.uses_non_merk_data_storage() && a_keyed_child())
 }
 
 /// The subtrees `op` writes elements into: of a direct write the subtree
@@ -1314,7 +1469,8 @@ fn written_subtrees(op: &Op, taken: bool) -> Vec<Path> {
             | Write::CommitmentInsert { path, .. }
             | Write::SectionalDelete { path, .. }
             | Write::SectionalDeleteUpTree { path, .. }
-            | Write::ConvertToBigSumTree { path, .. } => subtrees.push(path.clone()),
+            | Write::ConvertToBigSumTree { path, .. }
+            | Write::LoadSubtree { path, .. } => subtrees.push(path.clone()),
             Write::PutAux { .. } | Write::DeleteAux { .. } => {}
         }
     }
@@ -1351,7 +1507,10 @@ fn names_a_root_in_a_merk<'db, E: StreamEngine>(
 
 fn read_places(read: &Read, places: &mut Vec<Path>) {
     match read {
-        Read::Get { path, key } | Read::HasRaw { path, key } | Read::Fetch { path, key, .. } => {
+        Read::Get { path, key }
+        | Read::HasRaw { path, key }
+        | Read::Fetch { path, key, .. }
+        | Read::DumpSubtree { path, key } => {
             places.push(path.clone());
             places.push(joined(path, key));
         }
@@ -1402,6 +1561,7 @@ fn queries(read: &Read) -> Vec<grovedb::PathQuery> {
         | Read::IsEmptyTree { .. }
         | Read::Tree { .. }
         | Read::Prove(_)
+        | Read::DumpSubtree { .. }
         | Read::GetAux { .. }
         | Read::AuxByPrefix { .. } => Vec::new(),
     }
@@ -1521,6 +1681,12 @@ fn places(op: &Op, taken: bool) -> Vec<Path> {
             | Write::ReconcileIndexed { path }
             | Write::CommitmentInsert { path, .. },
         ) => places.push(path.clone()),
+        // The tree that is dumped and the tree that takes the dump.
+        Op::Write(Write::LoadSubtree { path, key, to }) => {
+            places.push(path.clone());
+            places.push(joined(path, key));
+            places.push(joined(path, to));
+        }
         Op::Write(Write::PutAux { .. } | Write::DeleteAux { .. })
         | Op::Commit
         | Op::FlushPendingDrops
@@ -1542,7 +1708,9 @@ impl Known {
     /// The trees that hold elements, as `transaction` reads `db`, among
     /// the places at which `op` puts an element: asked before the
     /// operation is applied, and handed to [`Known::took`] once both
-    /// engines took it.
+    /// engines took it. A child tree of a tree that keeps flat records
+    /// is one where a record is stored under its own path
+    /// ([`holds_records_as_a_keyed_child`]).
     pub fn trees_under<'db, E: StreamEngine>(
         db: &'db Db<E>,
         transaction: &Tx<'db, E>,
@@ -1550,13 +1718,20 @@ impl Known {
         grove_version: &GroveVersion,
     ) -> Vec<Path> {
         let mut trees = puts(op);
-        trees.retain(|place| holds_elements(db, transaction, place, grove_version));
+        trees.retain(|place| {
+            holds_elements(db, transaction, place, grove_version)
+                || holds_records_as_a_keyed_child(db, transaction, place, grove_version)
+        });
         trees
     }
 
     /// The trees that hold elements, as `transaction` reads `db`, among
-    /// those that a batch `op` removes by a plain delete: asked before
-    /// the operation is applied.
+    /// those that a batch `op` removes by a plain delete, and by a
+    /// delete of a tree where the tree keeps flat records: asked before
+    /// the operation is applied. A delete of such a tree removes the
+    /// records under the tree's own path and nothing below a child tree
+    /// of it, whose element names no root to walk from. A delete of a
+    /// tree that keeps a Merk is none.
     pub fn trees_under_a_plain_delete<'db, E: StreamEngine>(
         db: &'db Db<E>,
         transaction: &Tx<'db, E>,
@@ -1564,7 +1739,36 @@ impl Known {
         grove_version: &GroveVersion,
     ) -> Vec<Path> {
         let mut trees = plain_deletes(op);
+        let flat = |place: &Path| keeps_flat_records(db, transaction, place, grove_version);
+        trees.extend(tree_deletes(op).into_iter().filter(flat));
         trees.retain(|place| holds_elements(db, transaction, place, grove_version));
+        trees
+    }
+
+    /// Those of `trees` that the batch `op` removes by a delete of the
+    /// tree and at or below whose path `transaction` still reads in `db`
+    /// one of `records`, the node records that it read there before the
+    /// batch ([`Known::records_below`]): asked of the reference once the
+    /// batch is applied, beside [`Known::left_a_record`], and handed to
+    /// [`Known::took`] with its trees. A delete of a tree that keeps
+    /// flat records leaves no record under the tree's own path, and
+    /// leaves what a child tree of it held. Where the reference cannot
+    /// be read, none.
+    pub fn left_a_record_below<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        transaction: &Tx<'db, E>,
+        op: &Op,
+        mut trees: Vec<Path>,
+        records: &[NodeKey],
+    ) -> Vec<Path> {
+        let removed = tree_deletes(op);
+        trees.retain(|tree| {
+            let below = records
+                .iter()
+                .filter(|(subtree, _)| subtree.starts_with(tree));
+            let below: Vec<&NodeKey> = below.collect();
+            removed.contains(tree) && nodes_held(db, transaction, &below).is_ok_and(|held| held > 0)
+        });
         trees
     }
 
@@ -2399,6 +2603,18 @@ impl Known {
         (taken && refused && !over.is_empty()).then_some(Family::IndexedOverIndexed)
     }
 
+    /// Both engines took a clear of `tree`, a tree that keeps flat
+    /// records, while a child tree of it held an element on the
+    /// reference: what is below the tree is a place of
+    /// [`Family::BelowAClear`] from here on. The tree's own subtree is
+    /// none.
+    pub fn cleared(&mut self, tree: Option<Path>) {
+        if let Some(tree) = tree {
+            self.counts.histories[Family::BelowAClear.index()] = 1;
+            self.cleared.push(tree);
+        }
+    }
+
     /// Both engines took `op` and answered it alike: its flat drops, the
     /// trees it put an element over ([`Known::trees_under`]) and the
     /// trees `plain_deletes` that it removed by a plain delete and left
@@ -2867,6 +3083,9 @@ impl Known {
         if self.flat_drops.iter().any(below) {
             return Some(Family::BelowFlatDrop);
         }
+        if self.cleared.iter().any(below) {
+            return Some(Family::BelowAClear);
+        }
         let removed = |tree: &Path| path.starts_with(tree);
         (self.plain_deletes.iter())
             .any(removed)
@@ -2890,6 +3109,9 @@ impl Known {
         // and goes on into one under it.
         if (self.flat_drops.iter()).any(|drop| read(drop) == Some(true)) {
             return Some(Family::BelowFlatDrop);
+        }
+        if (self.cleared.iter()).any(|tree| read(tree) == Some(true)) {
+            return Some(Family::BelowAClear);
         }
         (self.plain_deletes.iter())
             .any(|tree| read(tree).is_some())
@@ -2941,7 +3163,8 @@ impl Known {
                 ..
             }
             | Read::GetAux { .. }
-            | Read::AuxByPrefix { .. } => false,
+            | Read::AuxByPrefix { .. }
+            | Read::DumpSubtree { .. } => false,
             Read::Get { path, .. }
             | Read::HasRaw { path, .. }
             | Read::Fetch { path, .. }
@@ -3001,7 +3224,11 @@ impl Known {
             // no family, whatever path they name.
             let of_a_subtree = matches!(
                 record.keyspace,
-                Keyspace::Nodes | Keyspace::Flat | Keyspace::Aux | Keyspace::Meta
+                Keyspace::Nodes
+                    | Keyspace::Flat
+                    | Keyspace::FlatShown
+                    | Keyspace::Aux
+                    | Keyspace::Meta
             );
             match self.family(&record.path).filter(|_| of_a_subtree) {
                 Some(family) => of_family[family.index()].push(record.clone()),
@@ -3063,7 +3290,12 @@ impl Known {
     pub fn ended_at(&mut self, family: Family, seed: u64) {
         if matches!(
             family,
-            Family::DroppedTreeProof | Family::TakenBelowPlainDelete
+            Family::DroppedTreeProof
+                | Family::TakenBelowPlainDelete
+                | Family::MovedFlatHost
+                | Family::LoadedBesideNodes
+                | Family::AppendedOverKeptRecords
+                | Family::ChildBesideAChildTree
         ) {
             self.counts.histories[family.index()] = 1;
         }
@@ -3583,16 +3815,19 @@ mod tests {
         known.came_to_indexed_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         let differs = [record(&[b"t", b"indexed"], 1)];
         let (was, is) = known.passed_over(7, &differs, &[]);
         assert_eq!((was.len(), is.len()), (1, 0));
-        assert_eq!(known.counts().stored, [0; 13]);
+        assert_eq!(known.counts().stored, [0; 19]);
         known.ended_at(Family::IndexedOverIndexed, 11);
         let counts = known.counts();
-        assert_eq!(counts.answers, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts.answers,
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(counts.answer_seed[3], Some(11));
         assert_eq!(
             counts.lines(),
@@ -3789,13 +4024,13 @@ mod tests {
         known.came_to_insert_only_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         known.ended_at(Family::InsertOnlyOverIndexed, 13);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().answer_seed[5], Some(13));
     }
@@ -3849,7 +4084,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &differs, &differs[..1]);
             assert_eq!((was.len(), is.len()), (2, 1), "{elsewhere:?}");
         }
-        assert_eq!(known.counts().stored, [0; 13]);
+        assert_eq!(known.counts().stored, [0; 19]);
 
         // A stored difference in the dropped tree's own subtree is passed
         // over and counted, but not in the record of its drop.
@@ -3858,7 +4093,7 @@ mod tests {
         assert_eq!((was.len(), is.len()), (1, 1));
         assert_eq!(
             known.counts().stored,
-            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().stored_seed[..4], [None, None, Some(7), None]);
         let mut drop_record = record(&[b"a", b"dropped"], 1);
@@ -4197,8 +4432,14 @@ mod tests {
         // The case that ends there is counted for the kind alone.
         known.ended_at(Family::DroppedTreeProof, 5);
         let counts = known.counts();
-        assert_eq!(counts.answers, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(counts.histories, [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts.answers,
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            counts.histories,
+            [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(counts.answer_seed[4], Some(5));
     }
 
@@ -4333,11 +4574,17 @@ mod tests {
         let (was, is) = known.passed_over(7, &reference, &candidate);
         assert_eq!(was, is);
         let counts = known.counts();
-        assert_eq!(counts.stored, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts.stored,
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(counts.stored_seed[..4], [Some(7), Some(7), None, None]);
         assert_eq!(
             (counts.histories, counts.answers),
-            ([1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0; 13])
+            (
+                [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0; 19]
+            )
         );
         assert_eq!(counts.stored_differences(), 2);
         assert_eq!(counts.answer_differences(), 0);
@@ -4359,7 +4606,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &reference, &candidate);
             assert_eq!(was, vec![same.clone(), elsewhere]);
             assert_eq!(is, vec![same.clone()]);
-            assert_eq!(known.counts().stored, [0; 13]);
+            assert_eq!(known.counts().stored, [0; 19]);
         }
     }
 
@@ -4666,10 +4913,16 @@ mod tests {
         one.ended_at(Family::WrittenOver, 9);
         counts.add(&one.counts());
         counts.add(&one.counts());
-        assert_eq!(counts.answers, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts.answers,
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(counts.answer_seed[..4], [Some(9), None, None, None]);
         assert_eq!(counts.answer_differences(), 2);
-        assert_eq!(counts.histories, [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts.histories,
+            [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         let lines = counts.lines();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with(
@@ -4700,7 +4953,7 @@ mod tests {
         let family = Some(Family::BelowPlainDelete);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         let of_it: [&[&[u8]]; 2] = [&[b"p", b"t"], &[b"p", b"t", b"below"]];
         for of in of_it {
@@ -5087,6 +5340,183 @@ mod tests {
         }
     }
 
+    /// A delete of a tree by a batch makes a place as a plain delete
+    /// does where the tree keeps flat records, the reference read a
+    /// keyed child under it before the batch, and still holds a record
+    /// at or below the tree's path after it: the item of a child tree.
+    /// It makes none for such a tree whose keyed child is an item, of
+    /// which the reference keeps nothing, and none for a tree that
+    /// keeps a Merk, whatever the tree holds.
+    #[test]
+    fn a_delete_of_a_tree_makes_a_place_where_the_reference_kept_a_record_below_flat_records() {
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let put = |at: &[&[u8]], key: &[u8], element: Element| BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        };
+        let delete_tree = |key: &[u8], tree_type: grovedb::TreeType| BatchOp::DeleteTree {
+            path: path(&[b"p"]),
+            key: key.to_vec(),
+            tree_type,
+        };
+        // A batch below a tree that keeps flat records is taken on the
+        // first three grove versions.
+        for grove_version in GROVE_VERSIONS.iter().take(3) {
+            let dir = scratch();
+            let db: GroveDb<RocksDbEngine> =
+                GroveDb::open_with_engine(dir.path()).expect("a database");
+            let mut transactions = Transactions::new(&db);
+            let mut apply = |op: &Op| {
+                transactions
+                    .apply(op, grove_version)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            };
+            for op in [
+                insert(&[], b"p", Element::empty_tree()),
+                insert(&[b"p"], b"over a tree", Element::empty_mmr_tree()),
+                Op::Batch(vec![
+                    put(&[b"p", b"over a tree"], b"child", Element::empty_tree()),
+                    put(
+                        &[b"p", b"over a tree", b"child"],
+                        b"below",
+                        Element::new_item(vec![1]),
+                    ),
+                ]),
+                insert(&[b"p"], b"over an item", Element::empty_mmr_tree()),
+                insert(
+                    &[b"p", b"over an item"],
+                    b"child",
+                    Element::new_item(vec![2]),
+                ),
+                insert(&[b"p"], b"merk", Element::empty_tree()),
+                insert(&[b"p", b"merk"], b"child", Element::empty_tree()),
+                Op::Commit,
+            ] {
+                apply(&op);
+            }
+            let number = grove_version.protocol_version;
+            let block = transactions.block();
+            let merk = Op::Batch(vec![delete_tree(b"merk", grovedb::TreeType::NormalTree)]);
+            let none = Known::trees_under_a_plain_delete(&db, block, &merk, grove_version);
+            assert_eq!(none, Vec::<Path>::new(), "grove version {number}");
+
+            let batch = Op::Batch(vec![
+                delete_tree(b"over a tree", grovedb::TreeType::MmrTree),
+                delete_tree(b"over an item", grovedb::TreeType::MmrTree),
+            ]);
+            let before = Known::trees_under_a_plain_delete(&db, block, &batch, grove_version);
+            let held = vec![
+                path(&[b"p", b"over a tree"]),
+                path(&[b"p", b"over an item"]),
+            ];
+            assert_eq!(before, held, "grove version {number}");
+            let records = Known::records_below(&db, block, &before, grove_version);
+            transactions
+                .apply(&batch, grove_version)
+                .unwrap()
+                .unwrap_or_else(|error| panic!("the batch on {number}: {error}"));
+            let block = transactions.block();
+            let under = Known::left_a_record(&db, block, before.clone());
+            assert_eq!(under, Vec::<Path>::new(), "grove version {number}");
+            let below = Known::left_a_record_below(&db, block, &batch, before, &records);
+            assert_eq!(
+                below,
+                vec![path(&[b"p", b"over a tree"])],
+                "grove version {number}"
+            );
+            // A plain delete is no delete of a tree: its trees are those
+            // of the look under the tree's own path.
+            let plain = Op::Batch(vec![BatchOp::Delete {
+                path: path(&[b"p"]),
+                key: b"over a tree".to_vec(),
+            }]);
+            let none = Known::left_a_record_below(&db, block, &plain, held, &records);
+            assert_eq!(none, Vec::<Path>::new(), "grove version {number}");
+        }
+    }
+
+    /// An element put at the key of a child tree of a tree that keeps
+    /// flat records is put over a tree that holds elements where a
+    /// record is stored under the child tree's own path: the item below
+    /// it. It is not at the key of a child tree that holds nothing, of
+    /// a child that is an item, or of no child; and under a tree that
+    /// keeps a Merk a child tree is asked as it was.
+    #[test]
+    fn an_element_put_at_the_key_of_a_child_tree_under_flat_records_is_over_a_tree_that_holds_a_record(
+    ) {
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let put = |at: &[&[u8]], key: &[u8], element: Element| BatchOp::InsertOrReplace {
+            path: path(at),
+            key: key.to_vec(),
+            element,
+        };
+        let item = |n: u8| Element::new_item(vec![n]);
+        // A batch below a tree that keeps flat records is taken on the
+        // first three grove versions.
+        for grove_version in GROVE_VERSIONS.iter().take(3) {
+            let dir = scratch();
+            let db: GroveDb<RocksDbEngine> =
+                GroveDb::open_with_engine(dir.path()).expect("a database");
+            let mut transactions = Transactions::new(&db);
+            let mut apply = |op: &Op| {
+                transactions
+                    .apply(op, grove_version)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+            };
+            for op in [
+                insert(&[], b"p", Element::empty_tree()),
+                insert(&[b"p"], b"flat", Element::empty_mmr_tree()),
+                Op::Batch(vec![
+                    put(&[b"p", b"flat"], b"filled", Element::empty_tree()),
+                    put(&[b"p", b"flat", b"filled"], b"below", item(1)),
+                ]),
+                insert(&[b"p", b"flat"], b"empty", Element::empty_tree()),
+                insert(&[b"p", b"flat"], b"item", item(2)),
+                insert(&[b"p"], b"merk", Element::empty_tree()),
+                insert(&[b"p", b"merk"], b"filled", Element::empty_tree()),
+                insert(&[b"p", b"merk", b"filled"], b"below", item(3)),
+                insert(&[b"p", b"merk"], b"empty", Element::empty_tree()),
+                Op::Commit,
+            ] {
+                apply(&op);
+            }
+            let number = grove_version.protocol_version;
+            let block = transactions.block();
+            let over = |at: &[&[u8]], key: &[u8]| {
+                let direct = insert(at, key, item(9));
+                let by_a_batch = Op::Batch(vec![put(at, key, item(9))]);
+                let trees = Known::trees_under(&db, block, &direct, grove_version);
+                let batched = Known::trees_under(&db, block, &by_a_batch, grove_version);
+                assert_eq!(trees, batched, "{key:?} on grove version {number}");
+                trees
+            };
+            let none = Vec::<Path>::new();
+            let filled = vec![path(&[b"p", b"flat", b"filled"])];
+            assert_eq!(over(&[b"p", b"flat"], b"filled"), filled, "on {number}");
+            assert_eq!(over(&[b"p", b"flat"], b"empty"), none, "on {number}");
+            assert_eq!(over(&[b"p", b"flat"], b"item"), none, "on {number}");
+            assert_eq!(over(&[b"p", b"flat"], b"absent"), none, "on {number}");
+            let filled = vec![path(&[b"p", b"merk", b"filled"])];
+            assert_eq!(over(&[b"p", b"merk"], b"filled"), filled, "on {number}");
+            assert_eq!(over(&[b"p", b"merk"], b"empty"), none, "on {number}");
+        }
+    }
+
     /// The delete that can leave the root-key record behind is one by
     /// `GroveDb::delete` at the root path, on a grove version up to the
     /// third, of a tree that holds an element.
@@ -5216,7 +5646,7 @@ mod tests {
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
         assert_eq!(of(&known, &batch, &took, &refused, &words), family);
@@ -5274,7 +5704,7 @@ mod tests {
         assert_eq!(of(&known, &put, &took, &refused, &words), None);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
@@ -5283,7 +5713,7 @@ mod tests {
         known.ended_at(Family::RootKeyLeftBehind, 9);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -5512,20 +5942,20 @@ mod tests {
         known.passed_an_answer(Family::KeptRecordsCost, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.passed_an_answer(Family::BelowPlainDelete, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -5819,11 +6249,11 @@ mod tests {
         known.passed_an_answer(Family::RefusedBelowPlainDelete, 3);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert!(known.counts().passed_over());
     }
@@ -5920,11 +6350,11 @@ mod tests {
         known.ended_at(Family::TakenBelowPlainDelete, 4);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert!(!known.counts().passed_over());
     }

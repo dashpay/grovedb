@@ -42,7 +42,9 @@
 //! seed. A stream as generated applies without a failure. A damaged one
 //! asks for what an engine refuses, and both have to refuse it alike.
 //! Some cases take one stream more, of a history that no workload makes
-//! and a named open difference of the engines begins with ([`scenes`]).
+//! and a named open difference of the engines begins with ([`scenes`]),
+//! and some the stream of trees that keep flat records and have keyed
+//! children ([`flat_scene`]).
 //!
 //! # The engines
 //!
@@ -102,6 +104,7 @@ pub mod cli;
 pub mod close;
 pub mod engines;
 pub mod families;
+pub mod flat_scene;
 pub mod fuzz;
 pub mod history;
 pub mod pair;
@@ -113,7 +116,7 @@ pub use self::{
     case::{Case, Shape},
     engines::{Candidate, Fault, Reference, StandIn},
     families::{Counts, Family},
-    fuzz::{fuzz, Finding, Settings, Summary},
+    fuzz::{fuzz, CutShort, Finding, Settings, Summary},
     pair::{run, Divergence, Part, ReferenceCheck, Run, Side, Stored, Tally},
     scenes::{Placing, Scene},
     shrink::{shrink, Budget, Shrunk},

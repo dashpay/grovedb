@@ -121,6 +121,24 @@ pub struct Finding {
     pub not_shrunk: Option<String>,
 }
 
+/// A case that ended early without a divergence: both engines panicked,
+/// or neither could be observed.
+#[derive(Clone, Debug)]
+pub struct CutShort {
+    /// The number of the case in the run.
+    pub index: u64,
+    /// The case.
+    pub case: Case,
+    /// The step it ended at.
+    pub step: Option<usize>,
+    /// Why it ended there.
+    pub why: String,
+}
+
+/// How many of the cases that were cut short a run keeps: the first of
+/// them by their numbers.
+pub const CUT_SHORT_KEPT: usize = 16;
+
 /// What a run came to.
 #[derive(Clone, Debug)]
 pub struct Summary {
@@ -131,6 +149,9 @@ pub struct Summary {
     /// Why the first case that ended early without a divergence did: both
     /// engines panicked, or neither could be observed.
     pub first_cut_short: Option<String>,
+    /// The cases that ended so, in the order of their numbers: the first
+    /// [`CUT_SHORT_KEPT`] of them.
+    pub cut_short: Vec<CutShort>,
     /// Every case that ended at an answer of a named open difference,
     /// whatever its family ([`Family::ends_a_case`]), and every case that
     /// passed over an answer of a write that is counted apart
@@ -196,6 +217,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
     let found = Mutex::new(None::<(u64, Case, Divergence, Duration)>);
     let failure = Mutex::new(None);
     let first_cut_short = Mutex::new(None::<(u64, String)>);
+    let cut_short = Mutex::new(Vec::<CutShort>::new());
     let apart = Mutex::new(Vec::new());
 
     let work = || -> Result<(), Error> {
@@ -242,6 +264,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                 (Family::KeptRecordsCost, run.passed_costs.first()),
                 (Family::RefusedBelowPlainDelete, run.passed_refusals.first()),
                 (Family::PastTheLastKey, run.passed_past_the_last_key.first()),
+                (Family::DumpedBesideNodes, run.passed_dumps.first()),
             ];
             for (family, first) in passed {
                 if let (Some(first), true) = (first, whole) {
@@ -263,9 +286,23 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                 return Ok(());
             }
             if let Some(why) = run.cut_short {
-                let mut first = first_cut_short.lock().expect("no worker panics");
-                if first.as_ref().is_none_or(|(earlier, _)| index < *earlier) {
-                    *first = Some((index, why));
+                {
+                    let mut first = first_cut_short.lock().expect("no worker panics");
+                    if first.as_ref().is_none_or(|(earlier, _)| index < *earlier) {
+                        *first = Some((index, why.clone()));
+                    }
+                }
+                let mut kept = cut_short.lock().expect("no worker panics");
+                if kept.len() < CUT_SHORT_KEPT || kept.iter().any(|cut| cut.index > index) {
+                    let step = run.cut_short_at;
+                    kept.push(CutShort {
+                        index,
+                        case,
+                        step,
+                        why,
+                    });
+                    kept.sort_by_key(|cut| cut.index);
+                    kept.truncate(CUT_SHORT_KEPT);
                 }
             }
             cases.fetch_add(1, Ordering::Relaxed);
@@ -370,6 +407,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
             .into_inner()
             .expect("no worker panics")
             .map(|(_, why)| why),
+        cut_short: cut_short.into_inner().expect("no worker panics"),
         apart,
     })
 }
@@ -554,6 +592,24 @@ mod tests {
             why.starts_with("at step ") && why.contains(", both engines panicked: "),
             "{why}"
         );
+        // Each case that was cut short is kept with its number, its
+        // step and its operations, the first of them first.
+        let kept = &summary.cut_short;
+        let all = summary.progress.tally.cut_short.min(CUT_SHORT_KEPT as u64);
+        assert_eq!(kept.len() as u64, all);
+        assert_eq!(kept[0].why, why);
+        assert!(kept.windows(2).all(|pair| pair[0].index < pair[1].index));
+        for cut in kept {
+            let seed = settings(scratch.path()).seed;
+            assert_eq!(cut.case.seed, case_seed(seed, cut.index));
+            let step = cut.step.expect("the step the case ended at");
+            assert!(step < cut.case.ops.len(), "{step}");
+            assert!(
+                cut.why.starts_with(&format!("at step {step}, ")),
+                "{}",
+                cut.why
+            );
+        }
     }
 
     #[test]
