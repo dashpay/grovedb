@@ -10,6 +10,7 @@ mod looks;
 mod model;
 mod moves;
 mod named;
+mod one_key;
 mod outside;
 mod pending;
 mod refused;

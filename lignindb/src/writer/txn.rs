@@ -1850,7 +1850,6 @@ impl State {
             let Some(dated) = self.keys.get_mut(&unit) else {
                 continue;
             };
-            let mut flat = Vec::new();
             for (key, dated) in dated.iter_mut() {
                 match dated.newest {
                     Held::Node { .. } => {
@@ -1859,10 +1858,16 @@ impl State {
                             self.undo.push(Undo::Held(unit, key.clone(), before));
                         }
                     }
-                    Held::Flat => flat.push(key.clone()),
-                    Held::Removed | Held::Before => {}
+                    Held::Flat | Held::Removed | Held::Before => {}
                 }
             }
+            // Its flat records are those it holds under the unit,
+            // whatever their keys are dated as: a record that took a
+            // node is dated as the removal of that node.
+            let first = (unit, Box::<[u8]>::default());
+            let held = (self.flat.range(first..)).take_while(|((of, _), _)| *of == unit);
+            let held = held.filter(|(_, record)| record.is_some());
+            let flat: Vec<_> = held.map(|((_, key), _)| key.clone()).collect();
             for key in flat {
                 self.put_flat(unit, &key, None);
             }
