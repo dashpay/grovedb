@@ -1,8 +1,8 @@
 //! A transaction of the writer.
 
 use std::{
-    cell::{Cell, RefCell},
-    collections::{btree_map, BTreeMap, BTreeSet, HashMap},
+    cell::{Cell, OnceCell, RefCell},
+    collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound,
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -303,10 +303,11 @@ pub(super) struct State {
     /// newest write of each.
     keys: Keys,
     /// The records that reads of this transaction found in the pages, by
-    /// the identity of each node. The pages do not change while the
-    /// session lives, so each stands for the page's until the transaction
-    /// ends, and the application of a write asks it where it would read
-    /// the page.
+    /// the identity of each node. A transaction reads the pages of one
+    /// epoch until it goes onto a view over other pages, and gives
+    /// these records up there: so each stands for the page's while the
+    /// transaction holds it, and the application of a write asks it
+    /// where it would read the page.
     seen: IdMap<Arc<Record>>,
     /// How many marks its record keys have that fail its commit: of a
     /// commit outside the transaction that met a key, and of a kept
@@ -3324,7 +3325,9 @@ impl<'s> Txn<'s> {
     /// operation stays on the view of the operation before where the
     /// newest is read over other pages: the transaction goes over a
     /// hand-over where its caller takes the pages anew ([`Self::pin`]),
-    /// and at its commit, which reads no page of the caller's.
+    /// and at its commit, which reads no page of the caller's. A
+    /// rollback of the whole transaction ([`Self::rollback`]) sets it
+    /// on the newest view, with nothing held of any pages.
     fn begin(&self, state: &mut State) {
         self.begin_over(state, false);
     }
@@ -6652,15 +6655,28 @@ impl<'s> Txn<'s> {
         // record needs costs the looks of a marked Merk, and loses
         // nothing: the hand-over states as flat records only the nodes
         // that the root does not reach when it runs.
+        //
+        // Whether the change set links a key, by a node that it puts or
+        // as the root that it states, is asked for every node that it
+        // makes: the linked keys of a large change set are gathered
+        // once.
+        fn links_of<'n, 'k>(node: &'n NodePut<'k>) -> impl Iterator<Item = &'k [u8]> + 'n {
+            let below = [&node.left, &node.right].into_iter().flatten();
+            below.map(|link| link.key)
+        }
+        let gathered: OnceCell<HashSet<&[u8]>> = OnceCell::new();
+        let linked = |key: &[u8]| {
+            if merk.root == RootPut::Set(Some(key)) {
+                return true;
+            }
+            if merk.nodes.len() <= 16 {
+                return (merk.nodes.iter()).any(|node| links_of(node).any(|below| below == key));
+            }
+            let gathered = gathered.get_or_init(|| merk.nodes.iter().flat_map(links_of).collect());
+            gathered.contains(key)
+        };
         if told.tight && state.view.under.pages().is_some() && !planted(Fault::MadeUnlinkedUnmarked)
         {
-            let linked = |key: &[u8]| {
-                let links = |node: &NodePut<'_>| {
-                    let below = [&node.left, &node.right].into_iter().flatten();
-                    below.into_iter().any(|link| link.key == key)
-                };
-                merk.root == RootPut::Set(Some(key)) || merk.nodes.iter().any(links)
-            };
             let made = (merk.nodes.iter().zip(&nodes))
                 .filter(|(_, (_, old))| matches!(old, Old::None))
                 .map(|(node, _)| node.key);
@@ -6677,20 +6693,35 @@ impl<'s> Txn<'s> {
         // which hosts a Merk with no link to it is refused here, where
         // nothing of its batch is taken, as a batch over the store's
         // own pages is: the root that it leaves for another with no
-        // link to it, with what hangs under that root, and a node that
-        // it makes and links nowhere.
+        // link to it, a node that it makes and links nowhere, and a
+        // child that a node which it puts lets go of, each with what
+        // hangs under it.
         if state.view.under.pages().is_some() && !planted(Fault::LeftHostTaken) {
-            let linked = |key: &[u8]| {
-                let links = |node: &NodePut<'_>| {
-                    let below = [&node.left, &node.right].into_iter().flatten();
-                    below.into_iter().any(|link| link.key == key)
-                };
-                merk.root == RootPut::Set(Some(key)) || merk.nodes.iter().any(links)
-            };
             let made = (merk.nodes.iter().zip(&nodes))
                 .filter(|(_, (_, old))| matches!(old, Old::None))
                 .map(|(node, _)| node.key);
             let mut left: Vec<&[u8]> = made.filter(|key| !linked(key)).collect();
+            // A child that a node linked before and links no more is
+            // let go of where the change set neither removes it nor
+            // links it from another node.
+            for (node, (_, old)) in merk.nodes.iter().zip(&nodes) {
+                let Some(old) = old.record() else {
+                    continue;
+                };
+                for had in [&old.left, &old.right].into_iter().flatten() {
+                    let key: &[u8] = &had.key;
+                    if links_of(node).any(|below| below == key) || linked(key) {
+                        continue;
+                    }
+                    let goes = match removed_in_order {
+                        true => merk.removed.binary_search(&key).is_ok(),
+                        false => merk.removed.contains(&key),
+                    };
+                    if !goes {
+                        left.push(key);
+                    }
+                }
+            }
             let before = match merk.root {
                 RootPut::Set(_) => self.root_under(state, subtree, &under)?,
                 RootPut::Keep => None,

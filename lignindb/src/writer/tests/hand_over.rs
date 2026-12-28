@@ -1206,6 +1206,56 @@ fn a_change_set_that_leaves_a_node_which_hosts_a_merk_is_refused_before_its_comm
             "the host under the root that is left: {under_the_root}"
         );
     }
+    // A node that is put with a link less than it had lets go of the
+    // child: the root stays, and the host is neither removed nor
+    // linked by another node.
+    let let_go = || {
+        let store = Store::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let host = Store::host(&ONE, &[UNDER]);
+        let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &ONE);
+        let above = [host, over];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+        let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"m")),
+        );
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        let over = put(b"k", &TWO, ValuePut::Value(b"over nothing"), None);
+        let write = merk(ROOT, std::slice::from_ref(&over), &[], RootPut::Keep);
+        let (txn, pages) = store.begin();
+        let refused = Store::apply(&txn, &pages, &[write], &[]);
+        assert!(
+            matches!(
+                refused,
+                Err(WriterError::Batch(BatchError::HostUnlinked { subtree })) if subtree == ROOT
+            ),
+            "{refused:?}"
+        );
+        assert!(txn.is_empty());
+        // The same put is taken where the change set removes the host
+        // with the Merk under it, and where it keeps the link.
+        let removed: [&[u8]; 1] = [b"h"];
+        let over = put(b"k", &TWO, ValuePut::Value(b"over nothing"), None);
+        let write = merk(ROOT, std::slice::from_ref(&over), &removed, RootPut::Keep);
+        let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+        store.commit(&[write], &drop).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"k") && !store.in_pages(ROOT, b"h"));
+    };
+    assert!(
+        fails_without_its_rule(Fault::LeftHostTaken, let_go),
+        "a host that the node over it lets go of"
+    );
 }
 
 /// Over pages, the tree type of a Merk is in the record of its host,
@@ -1493,12 +1543,14 @@ fn a_host_in_a_merk_that_no_element_hosts_is_refused_where_the_hand_over_has_to_
     let top = put(b"m", &ONE, ValuePut::Value(b"top, told again"), None);
     let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
     store.commit(&[below], &[]).expect("a commit");
+    let pages_before = store.pages.len();
     let handed = store.pages.hand_over(&store.session);
     let said = format!("{:?}", handed.expect_err("the hand-over is refused"));
     assert!(
         said.contains("no element hosts it and it is not the base Merk"),
         "{said}"
     );
+    assert_eq!(store.pages.len(), pages_before);
     assert!(store.in_pages(ELSEWHERE, b"e") && store.in_pages(UNDER, b"m"));
 }
 
@@ -1544,9 +1596,11 @@ fn a_way_to_a_host_over_a_link_to_a_node_that_a_commit_removed_is_refused_by_nam
     let gone: [&[u8]; 1] = [b"k"];
     let above = merk(ROOT, &[], &gone, RootPut::Keep);
     store.commit(&[above], &[]).expect("a commit");
+    let pages_before = store.pages.len();
     let handed = store.pages.hand_over(&store.session);
     let said = format!("{:?}", handed.expect_err("the hand-over is refused"));
     assert!(said.contains("a node on it is removed"), "{said}");
+    assert_eq!(store.pages.len(), pages_before);
     assert!(store.in_pages(ROOT, b"k") && store.in_pages(UNDER, b"m"));
 }
 

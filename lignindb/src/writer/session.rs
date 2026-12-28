@@ -743,9 +743,10 @@ impl Session {
     /// reads it, sealed over the pages under the newest view, and
     /// answers the epoch of the pages that it made of the group over
     /// those. The newest view is then read over that epoch, with
-    /// nothing in its layer: every Merk that a commit made is one of
-    /// the pages from here on. A view that was taken before is read as
-    /// it was, over the pages it was taken with.
+    /// nothing in its layer: what the commits wrote is read from the
+    /// pages from here on. Of a Merk that stands and that no element
+    /// hosts any more, the pages hold nothing. A view that was taken
+    /// before is read as it was, over the pages it was taken with.
     ///
     /// No commit runs beside: the call holds the lock that a commit
     /// holds. Where the group cannot be sealed or `make` fails, nothing
