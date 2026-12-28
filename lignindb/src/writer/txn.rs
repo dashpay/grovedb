@@ -2546,6 +2546,10 @@ struct Planned<'a> {
     /// tight: each may hold a record that its tree does not reach from
     /// here on.
     unreached: Vec<Generation>,
+    /// The first subtree in whose Merk a change set of the batch would
+    /// leave a node that hosts a Merk with no link to it, over pages
+    /// ([`Txn::left_hosts`]).
+    left_host: Option<Subtree>,
     /// The nodes whose record states the Merks their element hosts:
     /// where each is among the puts, the Merks by position where the
     /// batch names them, and what the node's record said of them
@@ -4154,7 +4158,9 @@ impl<'s> Txn<'s> {
         self.lock().pending.contains(&(subtree, Key::new(key)))
     }
 
-    /// The version of the newest view.
+    /// The version of the view that the transaction is on: the newest,
+    /// but where the newest is read over other pages than the
+    /// transaction took last, the last one over its own.
     pub fn version(&self) -> u64 {
         let mut state = self.lock();
         self.begin(&mut state);
@@ -5878,6 +5884,20 @@ impl<'s> Txn<'s> {
             }
         }
         let mut ranged = ranged.into_iter();
+        // A batch that would leave a node which hosts a Merk with no
+        // link to it is refused: its commit could not be made into
+        // pages. The refusal does not stand before a conflict. A batch
+        // that was worked out before a commit changed what it writes
+        // can state such a node only for that; a transaction that a
+        // commit has met, or whose batch takes a value that a commit
+        // wrote since it was read, does not commit, and is answered as
+        // a conflict there.
+        if let Some(subtree) = planned.left_host
+            && state.met == 0
+            && planned.taken.is_empty()
+        {
+            return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
+        }
         // Everything was read: from here nothing fails.
         for (generation, identity, key, cell) in planned.removed {
             state.put(
@@ -6690,12 +6710,12 @@ impl<'s> Txn<'s> {
         }
         // Pages keep a node that no node links as a flat record, and a
         // flat record hosts nothing. A change set that leaves a node
-        // which hosts a Merk with no link to it is refused here, where
-        // nothing of its batch is taken, as a batch over the store's
-        // own pages is: the root that it leaves for another with no
-        // link to it, a node that it makes and links nowhere, and a
-        // child that a node which it puts lets go of, each with what
-        // hangs under it.
+        // which hosts a Merk with no link to it is found here, and its
+        // batch is refused with nothing of it taken, as a batch over
+        // the store's own pages is: the root that it leaves for
+        // another with no link to it, a node that it makes and links
+        // nowhere, and a child that a node which it puts lets go of,
+        // each with what hangs under it.
         if state.view.under.pages().is_some() && !planted(Fault::LeftHostTaken) {
             let made = (merk.nodes.iter().zip(&nodes))
                 .filter(|(_, (_, old))| matches!(old, Old::None))
@@ -6732,9 +6752,14 @@ impl<'s> Txn<'s> {
             {
                 left.push(before);
             }
+            // What the batch is refused for is told where all of it is
+            // read ([`Self::apply_rest`]).
             for key in left {
+                if planned.left_host.is_some() {
+                    break;
+                }
                 if self.left_hosts(state, base, (subtree, &under), merk, key)? {
-                    return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
+                    planned.left_host = Some(subtree);
                 }
             }
         }
