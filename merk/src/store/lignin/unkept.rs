@@ -1124,6 +1124,14 @@ impl Access for LigninUnkept<'_> {
             // record is under it, a node can be. Both are asked of one
             // view and its pages: a commit between the two can make the
             // node a flat record, and each half would then miss it.
+            //
+            // A commit between the two moves the transaction onto its
+            // view where that view is read over the same pages, and the
+            // read asks again from the start. A hand-over between the
+            // two does not move the transaction, which goes onto other
+            // pages only where it takes them anew: both halves are then
+            // of the view and the pages that the read began with, and
+            // it answers what that view holds.
             match held {
                 None if matches!(keyspace, Keyspace::Data) => {
                     let node = self.node_as_record(&pages, subtree, key)?;
@@ -1150,6 +1158,9 @@ impl Access for LigninUnkept<'_> {
                 Flat::Held(held) => held.map(|value| value.to_vec()),
                 Flat::Pages(prefix) => page_record(&*pages.0, keyspace, prefix.as_bytes(), key)?,
             };
+            // As in [`Self::record`]: both halves of one view and its
+            // pages, asked again where a commit moved the view between
+            // them.
             match held {
                 None if matches!(keyspace, Keyspace::Data) => {
                     let node = self.committed_node_as_record(&pages, subtree, key)?;
