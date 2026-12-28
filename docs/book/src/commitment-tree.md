@@ -781,6 +781,7 @@ grovedb-commitment-tree = { version = "4", features = ["sqlite"] }
 ```rust
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, 32, 4>,
+    memo: RefCell<RootMemo>, // node hashes computed so far
 }
 ```
 
@@ -815,11 +816,6 @@ commitment_tree_cap                   -- Tree cap (single-row, top of shard tree
 commitment_tree_checkpoints           -- Checkpoint metadata (position or empty)
 commitment_tree_checkpoint_marks_removed  -- Marks removed per checkpoint
 ```
-
-Queries add a fifth table, `commitment_tree_root_cache`, with the roots of complete
-shards and of the subtrees above them. Each root is stored with a digest of the shard
-bytes it came from, and is used only while that digest matches. The table can be
-dropped at any time.
 
 **Persistence example:**
 

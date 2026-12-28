@@ -20,6 +20,8 @@ mod client_memory_commitment_tree;
 pub use client_memory_commitment_tree::ClientMemoryCommitmentTree;
 
 #[cfg(feature = "sqlite")]
+mod root_memo;
+#[cfg(feature = "sqlite")]
 mod sqlite_store;
 #[cfg(feature = "sqlite")]
 pub use sqlite_store::{SqliteShardStore, SqliteShardStoreError};
@@ -31,8 +33,6 @@ pub use client_persistent_commitment_tree::ClientPersistentCommitmentTree;
 
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_client_tests;
-#[cfg(all(test, feature = "sqlite"))]
-mod sqlite_root_cache_tests;
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_store_tests;
 #[cfg(test)]

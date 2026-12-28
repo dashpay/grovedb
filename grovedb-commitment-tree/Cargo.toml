@@ -29,7 +29,6 @@ blake3 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 tempfile = { workspace = true }
 criterion = { workspace = true }
 rand = { workspace = true }

@@ -22,6 +22,7 @@
 //! ```
 
 use std::{
+    cell::RefCell,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -35,6 +36,7 @@ use rusqlite::Connection;
 use shardtree::{store::ShardStore, ShardTree};
 
 use super::{
+    root_memo::RootMemo,
     sqlite_store::{SqliteShardStore, SqliteShardStoreError},
     SHARD_HEIGHT,
 };
@@ -47,12 +49,11 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 /// but all state is persisted to a SQLite database. Drop and re-open from the
 /// same database to resume where you left off.
 ///
-/// [`witness`](Self::witness) and [`anchor`](Self::anchor) keep the subtree
-/// roots they compute in a separate table, unless they run inside a wallet
-/// transaction. A failure to write that table does not fail the query. The
-/// write counts in SQLite's `changes()` and `total_changes()`.
+/// [`witness`](Self::witness) and [`anchor`](Self::anchor) remember the hashes
+/// they compute until the tree is dropped, in 100 to 230 bytes per note.
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, { NOTE_COMMITMENT_TREE_DEPTH as u8 }, SHARD_HEIGHT>,
+    memo: RefCell<RootMemo>,
 }
 
 impl ClientPersistentCommitmentTree {
@@ -64,6 +65,7 @@ impl ClientPersistentCommitmentTree {
         let store = SqliteShardStore::new(conn)?;
         Ok(Self {
             inner: ShardTree::new(store, max_checkpoints),
+            memo: RefCell::default(),
         })
     }
 
@@ -72,8 +74,7 @@ impl ClientPersistentCommitmentTree {
     /// Use this when your application already holds an `Arc<Mutex<Connection>>`
     /// (e.g., a wallet database). The commitment tree tables are created if
     /// missing, and the mutex is locked only for the duration of each SQL
-    /// operation. [`witness`](Self::witness) and [`anchor`](Self::anchor) hold
-    /// it while they read every shard, but not while they hash.
+    /// operation.
     ///
     /// Mutating tree operations ([`append`](Self::append),
     /// [`checkpoint`](Self::checkpoint)) wrap their statements in a SQLite
@@ -91,6 +92,7 @@ impl ClientPersistentCommitmentTree {
         let store = SqliteShardStore::new_shared(conn)?;
         Ok(Self {
             inner: ShardTree::new(store, max_checkpoints),
+            memo: RefCell::default(),
         })
     }
 
@@ -197,12 +199,12 @@ impl ClientPersistentCommitmentTree {
         position: Position,
         checkpoint_depth: usize,
     ) -> Result<Option<MerklePath>, CommitmentTreeError> {
-        if let Some(path) = self
-            .inner
-            .store()
-            .cached_witness(position, checkpoint_depth)
-        {
-            return Ok(Some(MerklePath::from(path)));
+        let path = self
+            .memo
+            .borrow_mut()
+            .witness(self.inner.store(), position, checkpoint_depth);
+        if let Some(path) = path {
+            return Ok(Some(path.into()));
         }
         self.inner
             .witness_at_checkpoint_depth(position, checkpoint_depth)
@@ -214,7 +216,8 @@ impl ClientPersistentCommitmentTree {
     ///
     /// Returns the empty tree anchor if no leaves have been appended.
     pub fn anchor(&self) -> Result<Anchor, CommitmentTreeError> {
-        if let Some(root) = self.inner.store().cached_root() {
+        let root = self.memo.borrow_mut().root(self.inner.store());
+        if let Some(root) = root {
             return Ok(Anchor::from(root));
         }
         match self
@@ -302,5 +305,53 @@ impl ClientPersistentCommitmentTree {
             Some(p) => p + 1,
             None => Position::from(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::test_leaf;
+
+    /// The hashes of a rolled back history must not leak into the one that
+    /// replaces it, and a repeated query must not hash again.
+    #[test]
+    fn answers_match_shardtree_after_the_history_is_replaced() {
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let mut tree =
+            ClientPersistentCommitmentTree::open_on_shared_connection(conn.clone(), 3).unwrap();
+        for history in 0..2 {
+            conn.lock().unwrap().execute_batch("BEGIN").unwrap();
+            for i in 0..40u64 {
+                // `ShardTree` merges the unmarked pairs into one node.
+                let retention = if i % 8 < 2 {
+                    Retention::Ephemeral
+                } else {
+                    Retention::Marked
+                };
+                // Both histories share their first seven notes.
+                let leaf = if i < 7 { i } else { history * 100 + i };
+                tree.append(test_leaf(leaf), retention).unwrap();
+                if i % 6 != 5 {
+                    continue;
+                }
+                tree.checkpoint(i as u32).unwrap();
+                let root = tree.inner.root_at_checkpoint_depth(None).unwrap();
+                assert_eq!(tree.anchor().unwrap(), Anchor::from(root.unwrap()));
+                for (position, depth) in [(2, 0), (i, 0), (i / 2, 1), (i, 1)] {
+                    let position = Position::from(position);
+                    let path = tree.inner.witness_at_checkpoint_depth(position, depth);
+                    assert_eq!(
+                        format!("{:?}", tree.witness(position, depth).ok()),
+                        format!("{:?}", path.ok().map(|p| p.map(MerklePath::from)))
+                    );
+                }
+                let known = tree.memo.borrow().0.len();
+                assert!(known > i as usize / 2);
+                tree.anchor().unwrap();
+                assert_eq!(tree.memo.borrow().0.len(), known);
+            }
+            conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        }
     }
 }
