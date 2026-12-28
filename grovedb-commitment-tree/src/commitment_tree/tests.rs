@@ -881,6 +881,29 @@ mod storage_tests {
         assert_eq!(ct.total_count(), count_before + 1);
     }
 
+    /// Costs are fees: a note is charged for its root even when the caller
+    /// derives the root only once, after the last note.
+    #[test]
+    fn append_with_a_deferred_root_still_charges_the_root() {
+        for grove_version in grovedb_version::version::GROVE_VERSIONS {
+            let ctx = MockDataStorageContext::new();
+            let mut ct =
+                CommitmentTree::<_, DashMemo>::open(0, TEST_CHUNK_POWER, ctx, grove_version)
+                    .value
+                    .expect("open should succeed");
+            let payload = vec![0; ciphertext_payload_size::<DashMemo>()];
+            let result = ct.append_raw_deferred_anchor(
+                test_leaf(0),
+                test_rho(0),
+                test_cv_net(0),
+                &payload,
+                grove_version,
+            );
+            result.value.expect("append should succeed");
+            assert!(result.cost.sinsemilla_hash_calls >= 32);
+        }
+    }
+
     #[test]
     fn test_append_raw_rejects_wrong_payload_size() {
         let ctx = MockDataStorageContext::new();
