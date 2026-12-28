@@ -25,8 +25,11 @@
 //! links. Runs on these versions draw four kinds of step more: such a
 //! child, two of them in one batch, the delete of one, and the clear or
 //! the delete of the tree itself; after each of them the records under
-//! the tree are read on both engines and compared. The last tests take
-//! such a record its ways back, one by one.
+//! the tree are read on both engines and compared. The tests after the
+//! runs take such a record its ways back, one by one, and put a tree as
+//! such a child, with an element under it, and keyed children beside
+//! it: a put that would leave that tree as a record which no node links
+//! is refused by both engines, with one text.
 //!
 //! Runs on the later grove versions can draw six kinds of step of
 //! their own: an item that takes backward references, a reference to
@@ -1137,4 +1140,173 @@ fn a_record_that_no_node_links_goes_its_ways_back_as_on_the_engine_on_grove_vers
 #[test]
 fn a_record_that_no_node_links_goes_its_ways_back_as_on_the_engine_on_grove_version_3() {
     ways_back_on(3);
+}
+
+/// A tree that keeps flat records under a tree, and in it a tree as a
+/// keyed child, with `with_an_item` put with an item under it by one
+/// batch. Then keyed children beside it, one by one and two in a
+/// batch, the delete of the child tree, and a keyed child again: at
+/// every step a hand-over of the writer, and the same answers, records,
+/// reads and root hash on both engines.
+///
+/// The Merk of the children is opened with no root, so a keyed child
+/// that is put beside the tree would leave the tree as a record that no
+/// node links, and such a record hosts nothing: where the tree holds an
+/// item, both engines refuse the put, with one text.
+fn child_tree(number: usize, at: usize, bulk: bool, with_an_item: bool) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let dir = tempfile::tempdir().expect("a directory");
+    let (kept_at, unkept_at) = (dir.path().join("kept"), dir.path().join("unkept"));
+    std::fs::create_dir_all(&kept_at).expect("a directory");
+    let kept: Grove = GroveDb::open_with_engine(&kept_at).expect("a database");
+    let unkept = LigninEngine::open_keeping_nothing(&unkept_at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the writer over no pages"));
+    unkept.engine().unkept_hand_over_at(at);
+    let groves = [&kept, &unkept];
+    let said = format!(
+        "grove version {number}, handed over at {at}, bulk {bulk}, with an item {with_an_item}"
+    );
+    let (parent, tree, inner): (&[u8], &[u8], &[u8]) = (b"p", b"t", b"m");
+    let names: [&[u8]; 5] = [b"a", b"b", b"m", b"x", b"z"];
+    let alike = |what: &str| {
+        let path = [parent, tree];
+        let held = groves.map(|db| records(db, &path));
+        assert_eq!(held[0], held[1], "{said}: the records {what}");
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+        for name in names {
+            let got = groves.map(|db| {
+                let got = db.get(&path, name, None, version).unwrap();
+                got.map_err(|error| error.to_string())
+            });
+            assert_eq!(got[0], got[1], "{said}: the read of {name:?} {what}");
+        }
+        let below = [parent, tree, inner];
+        let got = groves.map(|db| {
+            let got = db.get(&below, b"y", None, version).unwrap();
+            got.map_err(|error| error.to_string())
+        });
+        assert_eq!(
+            got[0], got[1],
+            "{said}: the read under the child tree {what}"
+        );
+    };
+    let both = |what: &str, step: &dyn Fn(&Grove) -> Result<(), String>| {
+        let ended = groves.map(step);
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        alike(&format!("after {what}"));
+        let [ended, _] = ended;
+        ended
+    };
+    let flat = || match bulk {
+        true => Element::empty_bulk_append_tree(2).expect("a tree"),
+        false => Element::empty_mmr_tree(),
+    };
+    let path = || vec![parent.to_vec(), tree.to_vec()];
+    let children = |named: &[&[u8]]| {
+        let ops: Vec<QualifiedGroveDbOp> = (named.iter())
+            .map(|name| {
+                let element = Element::new_item(b"a keyed child".to_vec());
+                QualifiedGroveDbOp::insert_or_replace_op(path(), name.to_vec(), element)
+            })
+            .collect();
+        move |db: &Grove| {
+            let made = db.apply_batch(ops.clone(), None, None, version).unwrap();
+            made.map_err(|error| error.to_string())
+        }
+    };
+    let root: [&[u8]; 0] = [];
+    let under: &[&[u8]] = &[parent];
+    let taken = |ended: Result<(), String>, what: &str| {
+        ended.unwrap_or_else(|error| panic!("{said}: {what} is refused: {error}"));
+    };
+    let put = both("the tree over it", &|db| {
+        let put = db.insert(&root, parent, Element::empty_tree(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    taken(put, "the tree over it");
+    let put = both("the tree", &|db| {
+        let put = db.insert(under, tree, flat(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    taken(put, "the tree");
+    let put = both("the child tree", &|db| {
+        let mut ops = vec![QualifiedGroveDbOp::insert_or_replace_op(
+            path(),
+            inner.to_vec(),
+            Element::empty_tree(),
+        )];
+        if with_an_item {
+            let mut below = path();
+            below.push(inner.to_vec());
+            let item = Element::new_item(b"under the child tree".to_vec());
+            ops.push(QualifiedGroveDbOp::insert_or_replace_op(
+                below,
+                b"y".to_vec(),
+                item,
+            ));
+        }
+        let made = db.apply_batch(ops, None, None, version).unwrap();
+        made.map_err(|error| error.to_string())
+    });
+    taken(put, "the child tree");
+    let mut refused = 0;
+    for named in [&[&b"a"[..]][..], &[b"z"], &[b"b", b"x"], &[b"a"]] {
+        let what = format!("the keyed children {named:?} beside the child tree");
+        match both(&what, &children(named)) {
+            Ok(()) => {}
+            Err(error) => {
+                assert!(error.contains("hosts a Merk"), "{said}: {what}: {error}");
+                refused += 1;
+            }
+        }
+    }
+    if with_an_item {
+        assert_eq!(
+            refused, 4,
+            "{said}: the puts beside a tree that holds an item"
+        );
+    }
+    let delete = DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: false,
+        ..DeleteOptions::default()
+    };
+    let _ = both("the child tree deleted", &|db| {
+        let path = [parent, tree];
+        let gone = db.delete(&path, inner, Some(delete.clone()), None, version);
+        gone.unwrap().map_err(|error| error.to_string())
+    });
+    for named in [&[&b"a"[..]][..], &[b"x", b"z"]] {
+        let _ = both("keyed children at the end", &children(named));
+    }
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+}
+
+fn child_trees_on(number: usize) {
+    for at in SIZES {
+        for bulk in [false, true] {
+            for with_an_item in [true, false] {
+                child_tree(number, at, bulk, with_an_item);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_put_that_would_leave_a_child_tree_unlinked_is_answered_as_on_the_engine_on_grove_version_1() {
+    child_trees_on(1);
+}
+
+#[test]
+fn a_put_that_would_leave_a_child_tree_unlinked_is_answered_as_on_the_engine_on_grove_version_2() {
+    child_trees_on(2);
+}
+
+#[test]
+fn a_put_that_would_leave_a_child_tree_unlinked_is_answered_as_on_the_engine_on_grove_version_3() {
+    child_trees_on(3);
 }
