@@ -966,29 +966,6 @@ fn linked<'db, E: StreamEngine>(
     Ok(reached)
 }
 
-/// Whether the walk of [`node_records_below`] from `path` came to its
-/// end and met no element that takes part in backward references, on
-/// either side of one (`Element::supports_backward_references`: an item
-/// that keeps them, or a bidirectional reference). It is the walk by
-/// which GroveDB finds such elements in a tree before a batch removes
-/// it, so the records that an engine kept under the prefixes are in it.
-/// Not so where the walk fails, where there are more than `most`
-/// records, or where a record is no element that can be read.
-pub fn none_takes_part_below<'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    path: &[Vec<u8>],
-    most: usize,
-    grove_version: &GroveVersion,
-) -> bool {
-    let walked = walked_below(db, transaction, path, most, grove_version);
-    let none = |records: BTreeMap<NodeKey, Below>| {
-        let mut records = records.into_values();
-        records.all(|below| below.takes_part == Some(false))
-    };
-    walked.ok().flatten().is_some_and(none)
-}
-
 /// What the walk of [`node_records_below`] reads of a node record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Below {
@@ -2117,5 +2094,96 @@ mod tests {
             hosts(&Element::empty_mmr_tree()),
             Hosts::FlatRecords
         ));
+    }
+
+    /// On every grove version: the walk goes through a wrapped element,
+    /// a tree that the count tree above it does not count, and it says
+    /// of a removed tree below a removed tree what it says of one. Once
+    /// both are made again, what was written since is led to and what
+    /// the two deletes left is not, while the block holds both.
+    #[test]
+    fn what_elements_lead_to_goes_through_a_wrapped_tree_and_below_two_removed_trees() {
+        let item = |byte: u8| Element::new_item(vec![byte]);
+        let at = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+            segments.iter().map(|segment| segment.to_vec()).collect()
+        };
+        let wrapped = || Element::new_non_counted(Element::empty_tree()).expect("a wrapped tree");
+        let delete = |path: &[&[u8]], key: &[u8]| {
+            Op::Batch(vec![BatchOp::Delete {
+                path: at(path),
+                key: key.to_vec(),
+            }])
+        };
+        let (pt, ptw, ptu) = (
+            at(&[b"p", b"t"]),
+            at(&[b"p", b"t", b"w"]),
+            at(&[b"p", b"t", b"u"]),
+        );
+        let node =
+            |path: &Vec<Vec<u8>>, key: &[u8]| -> LedTo { (path.clone(), None, key.to_vec()) };
+        for version in grovedb_version::version::GROVE_VERSIONS {
+            let number = version.protocol_version;
+            let (_dir, db) = open::<RocksDbEngine>();
+            let applied = |ops: &[Op]| {
+                let mut transactions = Transactions::new(&db);
+                for op in ops.iter().chain([&Op::Commit]) {
+                    transactions
+                        .apply(op, version)
+                        .unwrap()
+                        .unwrap_or_else(|error| panic!("grove version {number}, {op:?}: {error}"));
+                }
+            };
+            let led_to = |path: &Vec<Vec<u8>>| {
+                let transaction = db.start_transaction();
+                nodes_led_to_below(&db, &transaction, path, version).expect("followed")
+            };
+            applied(&[
+                insert(&[], b"p", Element::empty_tree()),
+                insert(&[b"p"], b"t", Element::empty_count_tree()),
+                insert(&[b"p", b"t"], b"w", wrapped()),
+                insert(&[b"p", b"t", b"w"], b"a", item(1)),
+                insert(&[b"p", b"t"], b"u", Element::empty_tree()),
+                insert(&[b"p", b"t", b"u"], b"x", item(2)),
+            ]);
+            let whole: BTreeSet<LedTo> = [
+                node(&pt, b"w"),
+                node(&ptw, b"a"),
+                node(&pt, b"u"),
+                node(&ptu, b"x"),
+            ]
+            .into();
+            assert_eq!(led_to(&pt), whole, "grove version {number}");
+
+            // The tree below is removed, then the tree above it.
+            applied(&[delete(&[b"p", b"t"], b"u")]);
+            applied(&[delete(&[b"p"], b"t")]);
+            assert_eq!(led_to(&pt), BTreeSet::new(), "grove version {number}");
+            assert_eq!(led_to(&ptu), BTreeSet::new(), "grove version {number}");
+
+            applied(&[
+                insert(&[b"p"], b"t", Element::empty_count_tree()),
+                insert(&[b"p", b"t"], b"w", wrapped()),
+                insert(&[b"p", b"t", b"w"], b"b", item(3)),
+                insert(&[b"p", b"t"], b"u", Element::empty_tree()),
+                insert(&[b"p", b"t", b"u"], b"y", item(4)),
+            ]);
+            let written_since: BTreeSet<LedTo> = [
+                node(&pt, b"w"),
+                node(&ptw, b"b"),
+                node(&pt, b"u"),
+                node(&ptu, b"y"),
+            ]
+            .into();
+            assert_eq!(led_to(&pt), written_since, "grove version {number}");
+            let below: BTreeSet<LedTo> = [node(&ptu, b"y")].into();
+            assert_eq!(led_to(&ptu), below, "grove version {number}");
+            let transaction = db.start_transaction();
+            let held = node_keys_below(&db, &transaction, &pt, usize::MAX, version)
+                .expect("a walk")
+                .expect("every record");
+            for left in [(ptw.clone(), b"a".to_vec()), (ptu.clone(), b"x".to_vec())] {
+                assert!(held.contains(&left), "grove version {number}: {left:?}");
+            }
+        }
     }
 }
