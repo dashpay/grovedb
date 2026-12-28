@@ -5449,3 +5449,46 @@ fn a_copy_is_not_given_an_operation_that_the_case_left_out() {
     }
     assert!(differ > 0);
 }
+
+/// A case as a run generated it, on grove version 5: a batch of plain
+/// deletes below a tree that a batch's plain delete removed, which also
+/// deletes in a tree beside it, after the case has met an element that
+/// takes part in backward references. Both engines refuse the batch,
+/// one level apart: RocksDB opens a subtree by a record it kept and
+/// refuses at the tree above, LigninDB refuses at the subtree. Neither
+/// way of the rule for such a refusal takes it. A copy of RocksDB
+/// without the kept records refuses the batch in LigninDB's words and
+/// at LigninDB's cost: the refusal is passed over and counted, and the
+/// case goes on to its end.
+#[test]
+fn a_generated_batch_of_deletes_refused_one_level_apart_is_judged_by_a_copy() {
+    use lignin_testkit::diff::Family;
+
+    let seed = 0x6a1f_af61_5058_c7b0_u64;
+    let shape = Shape::default()
+        .for_grove_version(5)
+        .expect("a grove version");
+    let (case, ran) = generated_of_and_run(seed, 5, &shape);
+    let what = format!("{seed:#x} on grove version 5");
+    let at = 1937;
+    let passed = ran
+        .passed_refusals
+        .iter()
+        .find(|passed| passed.step == at)
+        .unwrap_or_else(|| panic!("{what}: the refusal at step {at} is not passed over"));
+    let report = passed.report(&case, "RocksDB", "LigninDB").join("\n");
+    assert_eq!(passed.parts, [Part::Cost], "{what}:\n{report}");
+    assert_eq!(
+        passed.family,
+        Some(Family::RefusedBelowPlainDelete),
+        "{what}:\n{report}"
+    );
+    let tally = &ran.tally;
+    assert!(tally.asked_again >= 1, "{what}");
+    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+    assert_eq!(tally.broken, 0, "{what}");
+    println!(
+        "{what}: {} steps asked of a copy, {} operations made again, {} steps\n{report}",
+        tally.asked_again, tally.made_again, tally.steps
+    );
+}
