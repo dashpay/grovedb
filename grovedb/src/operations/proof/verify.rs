@@ -24,7 +24,7 @@ use crate::operations::proof::util::{
 use crate::{
     operations::proof::{
         indexed_axis::AxisEntries,
-        util::{ProvedPathKeyOptionalValue, ProvedPathKeyValues},
+        util::{missing_path, ProvedPathKeyOptionalValue, ProvedPathKeyValues},
         AxisDescentProof, GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof,
         MerkOnlyLayerProof, ProofBytes, ProveOptions,
     },
@@ -746,14 +746,7 @@ impl GroveDb {
         };
         let internal_query_for_dir = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or(Error::CorruptedPath(format!(
-                "count-offset verify: path {} should be part of path_query",
-                current_path
-                    .iter()
-                    .map(hex::encode)
-                    .collect::<Vec<_>>()
-                    .join("/")
-            )))?;
+            .ok_or_else(|| missing_path("count-offset verify", current_path, hex::encode, query))?;
 
         // The validator rejects subqueries, so an honest count-offset
         // leaf proof always has empty `lower_layers`. A non-empty
@@ -1857,14 +1850,7 @@ impl GroveDb {
 
         let internal_query = query
             .query_items_at_path(current_path, grove_version)?
-            .ok_or(Error::CorruptedPath(format!(
-                "verify v1: path {} should be part of path_query",
-                current_path
-                    .iter()
-                    .map(hex::encode)
-                    .collect::<Vec<_>>()
-                    .join("/")
-            )))?;
+            .ok_or_else(|| missing_path("verify v1", current_path, hex::encode, query))?;
 
         // This frame's per-instance budget — fresh for this subtree,
         // bounded by every enclosing cap; `None` throughout on queries

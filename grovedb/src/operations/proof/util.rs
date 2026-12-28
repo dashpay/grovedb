@@ -6,7 +6,7 @@ use grovedb_merk::{
 };
 use grovedb_version::version::GroveVersion;
 
-use crate::Element;
+use crate::{Element, PathQuery};
 
 /// A collection of proved key-value pairs.
 #[cfg(any(feature = "minimal", feature = "verify"))]
@@ -208,6 +208,21 @@ pub fn hex_to_ascii(hex_value: &[u8]) -> String {
     }
 }
 
+/// The error for a layer whose path the query does not reach. It writes out the
+/// whole query, so build it only when it is needed, not once per layer.
+pub(super) fn missing_path<'a>(
+    step: &str,
+    path: &[&'a [u8]],
+    show: impl Fn(&'a [u8]) -> String,
+    query: &PathQuery,
+) -> crate::Error {
+    let path = path.iter().map(|key| show(key)).collect::<Vec<_>>();
+    crate::Error::CorruptedPath(format!(
+        "{step}: path {} should be part of path_query {query}",
+        path.join("/")
+    ))
+}
+
 /// Converts a path (vector of byte vectors) to a human-readable slash-separated string.
 pub fn path_hex_to_ascii(path: &Path) -> String {
     path.iter()
@@ -244,9 +259,20 @@ mod tests {
     use grovedb_version::version::GroveVersion;
 
     use crate::operations::proof::util::{
-        element_hex_to_ascii, optional_element_hex_to_ascii, ProvedPathKeyOptionalValue,
+        element_hex_to_ascii, missing_path, optional_element_hex_to_ascii,
+        ProvedPathKeyOptionalValue,
     };
-    use crate::Element;
+    use crate::{Element, PathQuery};
+
+    #[test]
+    fn missing_path_names_the_path_and_the_query() {
+        let query = PathQuery::new_single_key(vec![b"root".to_vec()], b"key".to_vec());
+        let error = missing_path("verify v1", &[b"a", b"b"], hex::encode, &query);
+        assert_eq!(
+            error.to_string(),
+            format!("corrupted path: verify v1: path 61/62 should be part of path_query {query}")
+        );
+    }
 
     #[test]
     fn test_proved_path_from_single_proved_key_value() {

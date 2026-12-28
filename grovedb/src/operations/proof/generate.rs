@@ -30,8 +30,9 @@ use grovedb_version::{
 use crate::query_result_type::QueryResultType;
 use crate::{
     operations::proof::{
-        util::hex_to_ascii, GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof,
-        MerkOnlyLayerProof, ProofBytes, ProveOptions,
+        util::{hex_to_ascii, missing_path},
+        GroveDBProof, GroveDBProofV0, GroveDBProofV1, LayerProof, MerkOnlyLayerProof, ProofBytes,
+        ProveOptions,
     },
     query::{
         validated::ValidatedPathQuery, AggregateKind, HasSubquery, PathQueryShape,
@@ -2111,13 +2112,9 @@ impl GroveDb {
             path_query
                 .query_items_at_path(path.as_slice(), grove_version)
                 .and_then(|query_items| {
-                    query_items.ok_or(Error::CorruptedPath(format!(
-                        "prove subqueries v1: path {} should be part of path_query",
-                        path.iter()
-                            .map(|a| hex_to_ascii(a))
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    )))
+                    query_items.ok_or_else(|| {
+                        missing_path("prove subqueries v1", &path, hex_to_ascii, path_query)
+                    })
                 })
         );
 
