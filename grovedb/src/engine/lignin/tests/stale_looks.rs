@@ -643,20 +643,22 @@ fn a_transaction_opened_before_a_commit_whose_batch_reads_after_it_is_no_conflic
 /// puts beside. What stands under the key is no tree, whether its
 /// value is one that a read of the node brings or one that is read
 /// from its cell for the question: no conflict by the date of a host,
-/// for a small item and for a large one alike. The store is written
-/// before the writer is opened over it, so that the node is one of the
-/// pages.
+/// for a small item and for a large one alike. The item is written
+/// through the writer and made pages before the race, so that the node
+/// is one of the pages.
 #[test]
 fn two_writers_of_an_item_do_not_meet_by_the_date_of_a_host_whatever_its_size() {
     let v = version();
     for size in [6usize, 9_000] {
         let dir = tempfile::tempdir().expect("a directory");
-        let stored = Lignin::open_with_engine(dir.path()).expect("a database");
-        (stored.insert(ROOT, b"m", Element::new_item(vec![1; size]), None, None, v))
+        let db = writer(dir.path());
+        (db.insert(ROOT, b"m", Element::new_item(vec![1; size]), None, None, v))
             .unwrap()
             .expect("an item");
-        drop(stored);
-        let db = writer(dir.path());
+        let handed = db.engine().unkept_hand_over().expect("the writer");
+        handed.expect("a hand-over");
+        let (pages, _) = db.engine().unkept_pages().expect("the writer");
+        assert!(pages > 0, "{size}: the item is in the pages");
         let (other, done) = beside(&db, move |db| {
             (db.insert(ROOT, b"z", item(3), None, None, v))
                 .unwrap()
