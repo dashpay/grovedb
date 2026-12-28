@@ -1751,12 +1751,18 @@ impl Store {
                 groups: &groups,
             };
             let making = Making::begin(Arc::clone(&self.core.vfs), dir, self.options())?;
-            making.finish_on(&on, marker)
+            making.finish_on(&on, &*self.core, marker)
         })();
+        // The guard of the marker is let go of. Where the checkpoint has
+        // no name of it, the pin holds nothing that anyone reads: behind
+        // an error, and behind a copy, which stands on no pin (MK8).
         match &made {
-            Ok(store) => debug_assert_eq!(store.versions().0, sample.last()),
-            // The guard of the marker is let go of. Where the checkpoint
-            // has no name of it, the pin holds nothing that anyone reads.
+            Ok(store) => {
+                debug_assert_eq!(store.versions().0, sample.last());
+                if store.core.stands_on.is_empty() {
+                    self.look_in_passing();
+                }
+            }
             Err(_) => self.look_in_passing(),
         }
         made

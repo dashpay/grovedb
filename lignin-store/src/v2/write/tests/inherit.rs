@@ -22,7 +22,7 @@ pub(super) fn manifest_at(vfs: &SimVfs, dir: &Path) -> Manifest {
 
 /// The page files a manifest lists, each with its number and whether the
 /// store writes it.
-fn page_files(manifest: &Manifest) -> Vec<(u32, bool)> {
+pub(super) fn page_files(manifest: &Manifest) -> Vec<(u32, bool)> {
     (manifest.files.iter())
         .filter(|file| file.kind() == FileKind::Pages)
         .map(|file| (file.number(), file.state() != FileState::Inherited))

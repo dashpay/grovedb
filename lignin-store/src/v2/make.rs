@@ -57,6 +57,19 @@
 //!   ([`mark`], MR2). A directory with the manifest and
 //!   without them is a store that never opens, which no making clears:
 //!   it is to be removed.
+//! - **MK8. Where the file system makes no link from the store to the
+//!   directory of the checkpoint, the store of the checkpoint is made of
+//!   copies and stands on no pin.** The link of the first page file says
+//!   so, where it is refused as one that crosses devices, that is not
+//!   supported or that is not permitted; and a state that lies in no
+//!   page file has nothing to link. Every page that the state names is
+//!   written where it lies in the store, in a file of the same number
+//!   that the new store writes; the base of the state is laid out anew
+//!   in those files, with its free map; and the manifest names no pin.
+//!   What is durable before the manifest is what MK3 says. No marker
+//!   gets a second name: the pin of the call holds the places while they
+//!   are copied, and the store that made it releases it at its next
+//!   look.
 
 use std::{
     io::ErrorKind,
@@ -77,7 +90,7 @@ use lignin_format::{
 use lignin_io::{Create, OpenMode, SyncItem, Vfs, VfsFile, VfsLock};
 
 use super::{
-    base::{lay_out, Lies},
+    base::{lay_out, Lies, ReadPlace},
     error::{Error, Refusal},
     files::{
         self, install_manifest, io, numbered_name, remove_if_present, survey, survey_locked, Found,
@@ -132,6 +145,16 @@ pub(crate) struct StandsOn<'a> {
 
 /// How many images a making writes with one call at most.
 const RUN: usize = 256;
+
+/// Whether a link that was refused with `kind` is one that the file
+/// system does not make from the one path to the other at all: the two
+/// are on different file systems, or theirs has no links.
+fn no_links(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    )
+}
 
 /// A store that is being made: its pages are written, and nothing names
 /// them until [`Making::finish`].
@@ -376,26 +399,27 @@ impl Making {
         Store::open_locked(vfs, &dir, options, lock)
     }
 
-    /// Ends the making as that of the store of a checkpoint (MK7): the
-    /// store that stands on the pin of `on` is made when this returns
-    /// `Ok`, and not before. Nothing was written into the making.
+    /// Ends the making as that of the store of a checkpoint (MK7, MK8):
+    /// the store is made when this returns `Ok`, and not before. Nothing
+    /// was written into the making. It stands on the pin of `on` where
+    /// the page files of `on` are linked, and on none where the pages of
+    /// the state are copied, which are read through `read`.
     /// `marker` is the guard that the making holds alone on the marker of
-    /// the pin: it is let go of once the marker has its name here, so
-    /// that the store can be opened.
+    /// the pin: it is let go of once the marker has its name here, or
+    /// once the copy is durable, so that the store can be opened and the
+    /// pin of a copy released.
     pub(crate) fn finish_on(
-        self,
+        mut self,
         on: &StandsOn<'_>,
+        read: &dyn ReadPlace,
         marker: Box<dyn VfsLock>,
     ) -> Result<Store, Error> {
         let pages_dir = self.dir.join(PAGES_DIR);
-        let from = on.from.join(PAGES_DIR);
-        for &(file, _) in on.files {
-            let name = files::page_file_name(file);
-            (self
-                .vfs
-                .hard_link(&from.join(&name), &pages_dir.join(&name)))
-            .map_err(io("linking a page file into a checkpoint"))?;
-        }
+        // Its own base, where the pages are copied.
+        let copied = match self.link(on)? {
+            true => None,
+            false => Some(self.copy(on, read)?),
+        };
         let one = FileId::MIN;
         let head = on.table.head();
         let log_start = FIRST_ITEM_OFFSET;
@@ -407,16 +431,35 @@ impl Making {
             LiveFile::new(FileKind::Log, FileState::Closed, one.get(), log_len)
                 .map_err(Error::File)?,
         ];
-        for &(file, len) in on.files {
-            live.push(
-                LiveFile::new(FileKind::Pages, FileState::Inherited, u32::from(file), len)
-                    .map_err(Error::File)?,
-            );
+        match &copied {
+            None => {
+                for &(file, len) in on.files {
+                    live.push(
+                        LiveFile::new(FileKind::Pages, FileState::Inherited, u32::from(file), len)
+                            .map_err(Error::File)?,
+                    );
+                }
+            }
+            Some(_) => {
+                for file in self.space.own_files() {
+                    let pages = u64::from(self.space.taken_extent(file)) + 1;
+                    let len = pages * PAGE_SIZE as u64;
+                    live.push(
+                        LiveFile::new(FileKind::Pages, FileState::Open, u32::from(file), len)
+                            .map_err(Error::File)?,
+                    );
+                }
+            }
         }
         live.push(
             LiveFile::new(FileKind::Journal, FileState::Open, one.get(), journal_start)
                 .map_err(Error::File)?,
         );
+        let (directory, free_map) = match &copied {
+            // It has no page of its own, so no file with a free map.
+            None => (on.directory.to_vec(), Vec::new()),
+            Some(lies) => (lies.directory.clone(), lies.free_map.clone()),
+        };
         let manifest = Manifest {
             last_log: Some(one),
             last_journal: Some(one),
@@ -434,12 +477,11 @@ impl Making {
                     file: one,
                     offset: journal_start,
                 },
-                directory: on.directory.to_vec(),
-                // It has no page of its own, so no file with a free map.
-                free_map: Vec::new(),
+                directory,
+                free_map,
                 moved: on.table.moved_nodes().to_vec(),
             },
-            stands_on: Some(on.pin),
+            stands_on: copied.is_none().then_some(on.pin),
             pins: Vec::new(),
             files: live,
         };
@@ -458,32 +500,100 @@ impl Making {
         })?;
         let (log_dir, journal_dir) = (self.dir.join(LOG_DIR), self.dir.join(JOURNAL_DIR));
         // What the linked files hold of the state is durable in the store
-        // they are of. Their names here are not yet.
-        let syncs = [
+        // they are of, and their names here are not yet. The files of a
+        // copy are written here, and nothing of them is durable.
+        let mut syncs: Vec<SyncItem<'_>> = (self.files.iter())
+            .map(|file| SyncItem::Data(file.handle()))
+            .collect();
+        syncs.extend([
             SyncItem::Data(&*log),
             SyncItem::Data(&*journal),
             SyncItem::Dir(&pages_dir),
             SyncItem::Dir(&log_dir),
             SyncItem::Dir(&journal_dir),
-        ];
+        ]);
         (self.vfs.sync_together(&syncs)).map_err(io("syncing the files of a checkpoint"))?;
         drop((log, journal));
         match install_manifest(&*self.vfs, &self.dir, &manifest) {
             Ok(()) => {}
             Err(Install::NotMade(error) | Install::InDoubt(error)) => return Err(error),
         }
-        // The markers get their names here, last and by one rename:
-        // until then the directory holds no pin (MR2).
-        mark::name_in(&*self.vfs, on.from, on.pin, on.behind, &self.dir)?;
+        if copied.is_none() {
+            // The markers get their names here, last and by one rename:
+            // until then the directory holds no pin (MR2).
+            mark::name_in(&*self.vfs, on.from, on.pin, on.behind, &self.dir)?;
+        }
         drop(marker);
         let Self {
             vfs,
             dir,
             options,
             lock,
+            files,
             ..
         } = self;
+        drop(files);
         Store::open_locked(vfs, &dir, options, lock)
+    }
+
+    /// Links the page files of `on` into the making, each under its
+    /// number. `false` where the file system makes no link from that
+    /// store to here, or the state lies in no page file: nothing is
+    /// linked then (MK8).
+    fn link(&self, on: &StandsOn<'_>) -> Result<bool, Error> {
+        let pages_dir = self.dir.join(PAGES_DIR);
+        let from = on.from.join(PAGES_DIR);
+        for (linked, &(file, _)) in on.files.iter().enumerate() {
+            let name = files::page_file_name(file);
+            match (self.vfs).hard_link(&from.join(&name), &pages_dir.join(&name)) {
+                Ok(()) => {}
+                Err(error) if linked == 0 && no_links(error.kind()) => return Ok(false),
+                Err(error) => return Err(io("linking a page file into a checkpoint")(error)),
+            }
+        }
+        Ok(!on.files.is_empty())
+    }
+
+    /// Copies the pages that the state of `on` names into the making,
+    /// each to the place it lies at, and lays the base of that state out
+    /// in the files that this made (MK8). Answered is where the base
+    /// lies. Nothing of it is durable.
+    fn copy(&mut self, on: &StandsOn<'_>, read: &dyn ReadPlace) -> Result<Lies, Error> {
+        // In the order of the places: one file behind the other, and the
+        // pages that follow one another with one write.
+        let mut places: Vec<Place> = on.table.pages().map(|(_, place)| place).collect();
+        places.sort_unstable();
+        let mut image = [0; PAGE_SIZE];
+        for place in places {
+            read.read(place, &mut image)?;
+            (self
+                .space
+                .change(place, PlaceState::Free, PlaceState::Taken))
+            .map_err(|_| Error::Damaged {
+                what: "the state names one place twice",
+            })?;
+            let follows = self.run_at.is_some_and(|at| {
+                at.file() == place.file()
+                    && u64::from(at.index()) + (self.run.len() / PAGE_SIZE) as u64
+                        == u64::from(place.index())
+            });
+            if !follows || self.run.len() >= RUN * PAGE_SIZE {
+                self.flush()?;
+                self.run_at = Some(place);
+            }
+            self.run.extend_from_slice(&image);
+        }
+        self.flush()?;
+        // A file below one that holds a page was made with it, and is
+        // the store's own with nothing in it.
+        for file in 1..=self.files.len() {
+            self.space.add_file(file as u8, true);
+        }
+        let (lies, pages) = lay_out(on.table, &mut self.space, None)?;
+        for page in &pages {
+            self.write_own(page.place, &page.image)?;
+        }
+        Ok(lies)
     }
 
     /// Makes the first file of the log or of the journal, with what

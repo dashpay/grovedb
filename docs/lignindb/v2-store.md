@@ -70,7 +70,7 @@ system as holes.
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
 | `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
-| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). |
+| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). Where the file system makes no link from the store to that directory, the store of the checkpoint is made of copies of the pages of the state and stands on no pin (MK8); the pin of the call is then released by a look that the call makes before it answers, where the turn is free at that moment, and by the store's next look where it is not. |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::take_replayed` | The groups that the open of the session read, as bytes: the groups of the commits above the one that the pages cover, one behind the other, all that the open took and none that it did not. They are what the log of the session begins with. The first call answers them, with no byte where there is none, and every later call `None`. |
 | `Store::base_figures`, `BaseFigures` | What a rule for the next base weighs: the bytes of the records of the journal behind the base in force, those of pins and of their releases among them, and the pages that the base lies in. It makes no call of the file layer and waits for no sync. The two figures are read one after the other: beside a thread that appends a record or makes a base they are no pair of one moment. |
@@ -115,6 +115,7 @@ exists only once the record is durable.
 | MK4 | A making clears only what a making left, and refuses everything else with nothing changed. | `store`: `a_making_makes_again_what_a_making_left_that_did_not_end`, `a_making_refuses_a_store_and_changes_nothing`, `a_store_whose_manifest_was_taken_away_is_not_made_again`, `a_making_refuses_a_directory_that_holds_what_no_making_wrote`, `a_crash_at_any_moment_of_the_clearing_leaves_what_a_making_makes_again`; `files`: `a_directory_holds_nothing_a_store_what_a_making_left_or_something_else`, `what_no_making_writes_is_named` |
 | MK5 | Once the manifest is durable it counts, and the open removes the marker. | `store`: `an_open_removes_the_marker_that_a_crash_left_beside_the_manifest` |
 | MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable but one: behind it the markers are given their names (MR2). Its first file of the log holds the groups of the commits above the covered one, and the manifest names that file closed at its whole length. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
+| MK8 | Where the file system makes no link from the store to the directory of a checkpoint, its store is made of copies and stands on no pin. The link of the first page file says so, where it is refused as one that crosses devices, that is not supported or that is not permitted; a state that lies in no page file has nothing to link. Every page that the state names is written where it lies in the store, in a file of the same number that the new store writes; the base of the state is laid out anew in those files, with its free map; the files are durable before the manifest; and no marker gets a second name, so the pin of the call is released at the next look. | `write`: `a_checkpoint_on_another_file_system_is_made_of_copies_and_stands_on_no_pin`, `a_link_that_is_refused_as_one_that_is_never_made_gives_a_copy_and_any_other_fails_the_call`, `a_copy_is_made_of_a_checkpoint_and_a_checkpoint_of_a_copy`, `a_checkpoint_of_a_store_with_no_page_has_nothing_to_link_and_stands_on_no_pin`, `a_copy_has_every_page_file_up_to_the_last_one_that_holds_a_page_of_the_state`, `a_copy_whose_making_fails_is_there_or_is_not_and_its_pin_is_released`, `a_crash_at_any_moment_of_the_making_of_a_copy_leaves_a_whole_store_or_none_and_no_pin` |
 | MK6 | A making locks the directory before it makes or clears anything else, and looks again under the lock. | `store`: `a_directory_that_is_filled_between_the_look_and_the_lock_is_refused`, `a_lock_file_that_goes_between_the_look_and_the_lock_is_not_made_again`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused`, `what_has_the_name_of_the_manifest_or_of_the_lock_file_and_is_no_file_is_refused`; `files`: `the_lock_of_a_store_is_held_once`, `a_lock_file_that_was_listed_and_went_is_not_made_again`, `what_has_the_name_of_the_lock_file_and_is_no_file_is_not_locked` |
 
 ### 3.3 The open and the reads (`store`, `pool`, `base`)
@@ -285,6 +286,7 @@ What stands after a crash, or after a removal that was half made:
 | names of the markers made in the store, not yet moved into the checkpoint | they are no checkpoint's: the open of the store removes them and releases the pin; the pins of the stores behind are held by that store as before, and by nothing more |
 | the manifest of the checkpoint durable, the names not moved in | a directory that never opens (`Error::NotHeld`) and holds no pin, of the store it was made of or of a store behind that; no making clears it, it is to be removed |
 | the names moved in | the checkpoint, whole; its pin stands |
+| a copy (MK8), in part or whole | one name at most: the pin is released by the look that the call makes before it answers, by the next look where that one found the turn taken, or at the open; what is there of the copy is no store, or a whole store that stands on no pin |
 | a removal half made, the marker's name in the checkpoint gone | released once no open checkpoint holds the guard |
 | a removal half made, the marker's name still there, in the checkpoint's `stands` or among names that a making left in its `pins` | the pin stands; the directory opens or does not, and is one to remove again |
 | the word released durable, the record of the release not | the open reads the word and writes the record |
@@ -896,6 +898,32 @@ directory is removed.
   written no page of its own, the store of a checkpoint among them,
   writes the table of the pin into a file that the pin is the first to
   name.
+- **A copy is made of the pages of the state, not of the files** (MK8).
+  The page files copied whole would carry every place that is free in
+  the store and the pages of its own base and of its pins, and the new
+  store could give out no place of them without a free map of its own.
+  So the pages are written at the places they lie at, since an image is
+  held to its place, and a base is laid out for them. What comes out is
+  a store as any other: it has the room of an ordinary pool
+  (`Options::pool_bytes`), gives out what the state left free, and its
+  files hold the state, its base and nothing else. A file with a number
+  below the last one that holds a page of the state is made too, and is
+  the store's own with nothing in it. A page is read through the store
+  that the call is made on, one read a page, and pages that follow one
+  another are written with one call, 256 at most.
+- **Whether links can be made is not asked beforehand: the first link
+  says so.** By the manuals of `link(2)`, Linux and Apple's systems
+  refuse a link between two file systems as one that crosses devices;
+  a file system that has no links refuses it on Linux as not permitted
+  and on Apple's systems as not supported. The three are taken alike. A
+  link that is not permitted for another reason leads to a copy as
+  well, which is a checkpoint all the same and costs the bytes of the
+  state; a link that fails in any other way fails the call. The tests
+  make these refusals in a file layer over the simulated one. One test
+  more makes the call through the file layer of the system, from one
+  file system to another; it needs a directory on a second file system
+  and is run by hand
+  (`a_checkpoint_across_two_file_systems_of_the_system_is_made_of_copies`).
 - **The store of a checkpoint has a pool of 32 MiB unless it is told
   otherwise** (`Options::checkpoint_pool_bytes`). It is the room of
   every store that stands on a pin, in place of `Options::pool_bytes`,

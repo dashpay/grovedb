@@ -18,7 +18,7 @@ use crate::v2::{
 
 /// Removes the directory `dir` with all it holds, as whoever removes a
 /// checkpoint does: the names of its files, and then its own.
-fn remove_tree(vfs: &SimVfs, dir: &Path) {
+pub(super) fn remove_tree(vfs: &SimVfs, dir: &Path) {
     for entry in vfs.read_dir(dir).expect("a directory") {
         let path = dir.join(&entry.name);
         match entry.kind {
@@ -71,7 +71,7 @@ fn not_held(result: Result<Store, Error>) -> (usize, &'static str) {
 }
 
 /// The bytes of the file at `path`.
-fn bytes_at(vfs: &SimVfs, path: &Path) -> Vec<u8> {
+pub(super) fn bytes_at(vfs: &SimVfs, path: &Path) -> Vec<u8> {
     let file = vfs.open(path, OpenMode::Read).expect("a file");
     let mut bytes = vec![0; file.len().expect("a length") as usize];
     file.read_exact_at(&mut bytes, 0).expect("a read");
@@ -87,7 +87,7 @@ fn change(vfs: &SimVfs, one: &Path, other: &Path) {
 }
 
 /// How many places of the store are taken.
-fn taken(store: &Store) -> usize {
+pub(super) fn taken(store: &Store) -> usize {
     store
         .state()
         .ledger

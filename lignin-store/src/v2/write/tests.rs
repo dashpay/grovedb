@@ -20,6 +20,7 @@ use lignin_io::{
     Create, OpenMode, SimVfs, Vfs,
 };
 
+mod copied;
 mod flight;
 mod held;
 mod holes;
