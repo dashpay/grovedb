@@ -465,8 +465,7 @@ fn emptied_after(
         };
         // A tree that keeps flat records has them whatever its entry
         // says of a root.
-        let flat = |tree_type: TreeType| tree_type.uses_non_merk_data_storage();
-        let records = prefix == own && entry.tree_type().is_ok_and(flat);
+        let records = prefix == own && entry.keeps_flat_records();
         if entry.root_key.is_some() || records {
             if prefix != own && merks.iter().any(|(merk, _)| *merk == prefix) {
                 return Err(rows_left(host));
@@ -474,8 +473,7 @@ fn emptied_after(
             found.drops.push(prefix);
             continue;
         }
-        let indexed = |tree_type: TreeType| tree_type.is_indexed_primary();
-        if prefix == own && !entry.tree_type().is_ok_and(indexed) {
+        if prefix == own && !entry.is_indexed_primary() {
             found.restated = merks.first().copied();
         }
     }
@@ -622,7 +620,7 @@ pub(super) fn left(
         // hosts none of them: each that is entered there is dropped. A
         // secondary is stored under the tag of its axis, and the big sum
         // axis under that of the sum axis: these are all.
-        if (entry.tree_type()).is_ok_and(|tree_type: TreeType| tree_type.is_indexed_primary()) {
+        if entry.is_indexed_primary() {
             for axis in [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg] {
                 let secondary = secondary_prefix_for(&own, axis.tag()).value;
                 let under = |entry: LigninEntry| {

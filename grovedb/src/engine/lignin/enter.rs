@@ -638,8 +638,7 @@ pub(super) fn owed(
         // them.
         if parts.len() == 1 && prefix == own && matches!(host_of(parts, host), Host::Stored) {
             let one_merk = |entry: LigninEntry| {
-                let indexed = (entry.tree_type()).is_ok_and(|tree| tree.is_indexed_primary());
-                !indexed && entry.host.is_some_and(|at| at.position == 0)
+                !entry.is_indexed_primary() && entry.host.is_some_and(|at| at.position == 0)
             };
             if entered(prefix)?.is_some_and(one_merk) {
                 continue;

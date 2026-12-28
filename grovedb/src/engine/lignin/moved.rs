@@ -147,7 +147,6 @@ use grovedb_merk::{
     store::lignin::{
         LigninEntry, LigninHost, LigninMove, LigninOutcome, LigninSettled, LigninView,
     },
-    TreeType,
 };
 use grovedb_storage::{error::CommitError, prefix::secondary_prefix_for, Error};
 
@@ -366,13 +365,14 @@ fn makes_room(
     entry: &LigninEntry,
 ) -> Result<Vec<[u8; 32]>, Error> {
     let first = entry.host.as_ref().filter(|host| host.position == 0);
-    let (Some(host), Ok(tree)) = (first, entry.tree_type()) else {
+    // An entry whose bytes begin with no tree type makes no room.
+    let (Some(host), true) = (first, entry.is_of_a_tree()) else {
         return Ok(Vec::new());
     };
     if entry.root_key.is_some() {
         return Ok(Vec::new());
     }
-    if tree.is_indexed_primary() {
+    if entry.is_indexed_primary() {
         // A secondary is stored under the tag of its axis, and the big
         // sum axis under that of the sum axis: these are all.
         let mut leaving = vec![prefix];
@@ -390,7 +390,7 @@ fn makes_room(
         }
         return Ok(leaving);
     }
-    Ok(match tree.uses_non_merk_data_storage() {
+    Ok(match entry.keeps_flat_records() {
         true => Vec::new(),
         false => vec![prefix],
     })
@@ -458,8 +458,7 @@ pub(super) fn moved(view: LigninView<'_>, parts: &[LigninSettled]) -> Result<Mov
             let new_key = scan.nodes[hosting].0.to_vec();
             // The node of a tree that keeps its data flat points at no
             // Merk, before the move and after it.
-            let flat = |tree: TreeType| tree.uses_non_merk_data_storage();
-            let hosted = match pair.entry.tree_type().is_ok_and(flat) {
+            let hosted = match pair.entry.keeps_flat_records() {
                 true => Vec::new(),
                 false => scan.hosted[hosting].clone(),
             };

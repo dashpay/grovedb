@@ -203,7 +203,8 @@ pub use self::{
     },
     cursor::LigninCursor,
     directory::{
-        keeps_flat_records, tree_type_bytes, tree_type_from_bytes, LigninEntry, LigninHosted,
+        is_indexed_primary, keeps_flat_records, tree_type_bytes, tree_type_from_bytes, LigninEntry,
+        LigninHosted,
     },
     flat::{LigninFlatCursor, LigninKeyspace},
     left::left_behind_key,
@@ -934,7 +935,7 @@ impl<'db> LigninNodeStore<'db> {
     /// leave a cell hosting what its element does not.
     fn note_trees_under(&self, change_set: &LigninChangeSet) -> Result<(), Error> {
         let holds_nodes =
-            |entry: &LigninEntry| entry.root_key.is_some() && keeps_flat_records(&entry.tree_type);
+            |entry: &LigninEntry| entry.root_key.is_some() && entry.keeps_flat_records();
         if !self.entry()?.as_ref().is_some_and(holds_nodes) {
             return Ok(());
         }
