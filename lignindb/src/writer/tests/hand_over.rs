@@ -1006,6 +1006,84 @@ fn a_clear_whose_commit_states_no_host_is_handed_over_with_the_way_to_the_host()
     assert!(fails_without_its_rule(Fault::WayNotBrought, scenario));
 }
 
+/// The way to a host that no commit states starts at the root of its
+/// Merk as the view has it. A group names a root by its identity alone,
+/// and a commit of the same group may have made that root: a node `z`
+/// over the root `k` that the pages have. Its key is in its entry of
+/// the group, and the way goes from it through the records of the
+/// pages to the host.
+#[test]
+fn the_way_to_a_host_starts_at_a_root_that_a_commit_of_its_group_made() {
+    let scenario = || {
+        let store = Store::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &ONE);
+        let host = Store::host(&ONE, &[UNDER]);
+        let above = [over, host];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+        let node = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"m")),
+        );
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(ROOT, b"h"));
+        // One group: a clear that states nothing of the host, and a
+        // commit that makes a root over the root of the host's Merk.
+        let clear = [SubtreeWrite::Clear { subtree: UNDER }];
+        store.commit(&[], &clear).expect("a commit");
+        let mut made = put(b"z", &TWO, ValuePut::Value(b"a root"), None);
+        made.left = link(b"k", &ONE);
+        let above = merk(
+            ROOT,
+            std::slice::from_ref(&made),
+            &[],
+            RootPut::Set(Some(b"z")),
+        );
+        store.commit(&[above], &[]).expect("a commit");
+        store.hand_over();
+        assert!(!store.in_pages(UNDER, b"m"));
+        for key in [&b"z"[..], b"k", b"h"] {
+            assert!(store.in_pages(ROOT, key), "{key:?}");
+        }
+        assert_eq!(
+            store.session.made_whole()[4],
+            2,
+            "the host and the node over it"
+        );
+        // The Merk is written into after it, with its host.
+        let host = Store::host(&TWO, &[UNDER]);
+        let mut over = put(b"k", &TWO, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &TWO);
+        let mut top = put(b"z", &ONE, ValuePut::Value(b"a root"), None);
+        top.left = link(b"k", &TWO);
+        let above = [top, over, host];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"z")));
+        let node = put(b"n", &TWO, ValuePut::Value(b"after the clear"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"n")),
+        );
+        store.commit(&[above, below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"n") && !store.in_pages(UNDER, b"m"));
+    };
+    assert!(fails_without_its_rule(
+        Fault::RootKeyOfThePagesAlone,
+        scenario
+    ));
+}
+
 /// A Merk that a group drops leaves with every node, and the drop takes
 /// what its root reaches. Under a tree that keeps flat records a change
 /// set states a root of one node, and the node that was the root is

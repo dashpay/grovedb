@@ -1195,7 +1195,8 @@ impl Session {
                 else {
                     continue;
                 };
-                let root = Self::root_in_view(view, under, &stated, merk.generation, pages);
+                let entries = (&stated, &group, &brought);
+                let root = Self::root_in_view(view, under, entries, merk.generation, pages);
                 let Ok(Some(root)) = root else {
                     continue;
                 };
@@ -1522,12 +1523,14 @@ impl Session {
     /// The root of the Merk `merk`, whose pages are under `pages`, as
     /// the view has it: what a commit of the group stated, else what an
     /// earlier one did by its key, else what the pages name. It is
-    /// given with its key, which a root that was stated with none has
-    /// from the pages.
+    /// given with its key. A group names a root by its identity alone:
+    /// a root that a commit made or wrote has its key in its entry
+    /// (`brought` and `group`), and one that no commit wrote is the
+    /// root that the pages have.
     fn root_in_view(
         view: &View,
         under: &Arc<dyn Epoch>,
-        stated: &Stated,
+        (stated, group, brought): (&Stated, &Group, &Part),
         merk: Generation,
         pages: Subtree,
     ) -> Result<Option<Root>, String> {
@@ -1566,13 +1569,25 @@ impl Session {
             },
         };
         match root {
-            Some(root) if root.key.is_empty() => match entered()? {
-                Some((handle, key)) if handle.identity == root.identity => Ok(Some(Root {
-                    key: Key::new(&key),
-                    ..root
-                })),
-                _ => Err("the key of its root is not known".to_owned()),
-            },
+            Some(root) if root.key.is_empty() => {
+                let entry = match planted(Fault::RootKeyOfThePagesAlone) {
+                    true => None,
+                    false => (brought.get(root.identity)).or_else(|| group.get(root.identity)),
+                };
+                if let Some(Entry::Record(record) | Entry::Hashes(record)) = entry {
+                    return Ok(Some(Root {
+                        key: record.key.clone(),
+                        ..root
+                    }));
+                }
+                match entered()? {
+                    Some((handle, key)) if handle.identity == root.identity => Ok(Some(Root {
+                        key: Key::new(&key),
+                        ..root
+                    })),
+                    _ => Err("the key of its root is not known".to_owned()),
+                }
+            }
             root => Ok(root),
         }
     }
@@ -1699,7 +1714,7 @@ impl Session {
             let Some(pages) = pages else {
                 return Err(lost(subtree, "no page has its nodes"));
             };
-            let root = Self::root_in_view(view, under, stated, merk, pages);
+            let root = Self::root_in_view(view, under, (stated, group, brought), merk, pages);
             let root = root.map_err(|why| lost(subtree, &why))?;
             let Some(root) = root else {
                 return Err(lost(subtree, "the Merk has no node"));
