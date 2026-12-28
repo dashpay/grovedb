@@ -105,21 +105,41 @@ fn at_every_size_on(number: usize, steps: u64, seed: u64) {
 /// `path`, in the order of its cursor: the nodes of the Merk there and
 /// its records that no node links.
 fn records(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    records_around(db, path, || {})
+    records_around(db, path, false, || {})
 }
 
 /// [`records`] by a cursor that is opened and set on its first record
 /// before `meanwhile` runs, and goes through the records after it: a
 /// cursor shows the records of the view it was opened on, whatever is
 /// committed and handed over while it is held.
-fn records_around(db: &Grove, path: &[&[u8]], meanwhile: impl FnOnce()) -> Vec<(Vec<u8>, Vec<u8>)> {
+///
+/// With `moves_on` the cursor is one of a transaction that writes, and
+/// after `meanwhile` that transaction opens the subtree again and sets
+/// a second cursor on it: the transaction then reads the newest view,
+/// over the pages of the hand-over, and the first cursor still shows
+/// the view it was opened on.
+fn records_around(
+    db: &Grove,
+    path: &[&[u8]],
+    moves_on: bool,
+    meanwhile: impl FnOnce(),
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let engine = db.engine();
-    let transaction = engine.start_read_transaction();
+    let transaction = match moves_on {
+        true => engine.start_transaction(),
+        false => engine.start_read_transaction(),
+    };
     let handle = engine.subtree(path.into(), None, &transaction).unwrap();
     let mut cursor = NodeStore::cursor(&handle);
     cursor.seek_to_first().unwrap();
     let _ = cursor.valid().unwrap();
     meanwhile();
+    let again = engine.subtree(path.into(), None, &transaction).unwrap();
+    if moves_on {
+        let mut second = NodeStore::cursor(&again);
+        second.seek_to_first().unwrap();
+        let _ = second.valid().unwrap();
+    }
     cursor.seek_to_first().unwrap();
     let mut held = Vec::new();
     while cursor.valid().unwrap() {
@@ -804,8 +824,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
     let (pages, _) = unkept.engine().unkept_pages().expect("the writer");
     match at {
         usize::MAX => assert_eq!(pages, pages_at_first, "a hand-over before the end"),
-        1 | 300 => assert!(pages > pages_at_first, "no hand-over at {at} bytes"),
-        _ => {}
+        _ => assert!(pages > pages_at_first, "no hand-over at {at} bytes"),
     }
     let handed = unkept.engine().unkept_hand_over().expect("the writer");
     let handed = handed.expect("a last hand-over");
@@ -1060,10 +1079,12 @@ fn way_back(number: usize, at: usize, bulk: bool, back: Back) {
     // that no node links, which the hand-over states as a flat record.
     // A cursor of the writer's grove that was opened before shows what
     // it showed before: the records of its own view.
-    for name in [&b"m"[..], b"b", b"x"] {
+    // The cursor of the second child is one of a transaction that
+    // writes and reads the newest view before the cursor goes on.
+    for (at, name) in [&b"m"[..], b"b", b"x"].into_iter().enumerate() {
         let path = [parent, tree];
         let before = records(&unkept, &path);
-        let held = records_around(&unkept, &path, || {
+        let held = records_around(&unkept, &path, at == 1, || {
             both("a keyed child", &child(under, &[name], b"a keyed child"));
         });
         assert_eq!(
