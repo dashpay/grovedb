@@ -484,6 +484,14 @@ impl LigninEngine {
 
     /// After a commit of the writer that keeps nothing: hands its
     /// commits over where they have the size that is set.
+    ///
+    /// A hand-over that is refused is what the commit answers that
+    /// brought the commits to that size, and that commit is published
+    /// all the same: what it wrote is read from then on. The commits
+    /// stay with the session and the pages as they were, and every
+    /// commit after it asks for the hand-over again and answers with
+    /// its refusal. So a caller of this hidden open sees a refused
+    /// hand-over at the commit that met it.
     fn hand_over_where_due(&self) -> Result<(), Error> {
         let (Some((session, ..)), Some(pages)) = (&self.unkept, &self.pages) else {
             return Ok(());
