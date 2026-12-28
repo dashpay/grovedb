@@ -70,7 +70,7 @@ system as holes.
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
 | `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
-| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open. The call looks at the markers, makes a marker and a pin of that state, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). |
+| `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::take_replayed` | The groups that the open of the session read, as bytes: the groups of the commits above the one that the pages cover, one behind the other, all that the open took and none that it did not. They are what the log of the session begins with. The first call answers them, with no byte where there is none, and every later call `None`. |
 | `Store::base_figures`, `BaseFigures` | What a rule for the next base weighs: the bytes of the records of the journal behind the base in force, those of pins and of their releases among them, and the pages that the base lies in. It makes no call of the file layer and waits for no sync. The two figures are read one after the other: beside a thread that appends a record or makes a base they are no pair of one moment. |
@@ -114,7 +114,7 @@ exists only once the record is durable.
 | MK3 | The manifest is the last thing a making makes durable. | `store`: `a_manifest_that_is_not_the_last_thing_made_durable_is_found_by_a_crash`; the campaign: `manifest-last` |
 | MK4 | A making clears only what a making left, and refuses everything else with nothing changed. | `store`: `a_making_makes_again_what_a_making_left_that_did_not_end`, `a_making_refuses_a_store_and_changes_nothing`, `a_store_whose_manifest_was_taken_away_is_not_made_again`, `a_making_refuses_a_directory_that_holds_what_no_making_wrote`, `a_crash_at_any_moment_of_the_clearing_leaves_what_a_making_makes_again`; `files`: `a_directory_holds_nothing_a_store_what_a_making_left_or_something_else`, `what_no_making_writes_is_named` |
 | MK5 | Once the manifest is durable it counts, and the open removes the marker. | `store`: `an_open_removes_the_marker_that_a_crash_left_beside_the_manifest` |
-| MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable but one: behind it the markers are given their names (MR2). | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
+| MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable but one: behind it the markers are given their names (MR2). Its first file of the log holds the groups of the commits above the covered one, and the manifest names that file closed at its whole length. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
 | MK6 | A making locks the directory before it makes or clears anything else, and looks again under the lock. | `store`: `a_directory_that_is_filled_between_the_look_and_the_lock_is_refused`, `a_lock_file_that_goes_between_the_look_and_the_lock_is_not_made_again`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused`, `what_has_the_name_of_the_manifest_or_of_the_lock_file_and_is_no_file_is_refused`; `files`: `the_lock_of_a_store_is_held_once`, `a_lock_file_that_was_listed_and_went_is_not_made_again`, `what_has_the_name_of_the_lock_file_and_is_no_file_is_not_locked` |
 
 ### 3.3 The open and the reads (`store`, `pool`, `base`)
@@ -168,7 +168,7 @@ to its Merk and to what names it is the walk of the maker
 | RC1 | The base, then the records behind its position in the journal, then the groups of the commits above the last covered one; no record from before the position. | `write`: `a_write_back_is_in_force_once_its_record_is_durable_and_an_open_applies_it`, `a_crash_at_any_moment_of_write_backs_leaves_the_state_of_the_records_that_are_durable`; `journal`: `records_are_made_durable_one_by_one_and_read_back_from_a_position`, which reads from a position inside a file with the rule and without it (`Rule::FromPosition`); `log`: `the_log_is_read_from_the_position_of_its_base_and_from_no_other_place`, `a_log_whose_files_are_not_what_the_manifest_names_is_refused` |
 | RC2 | One boundary decides for everything: the commit that the last record covers. | `ledger`: `a_ledger_that_is_opened_holds_what_the_log_adopted`; `write`: `a_commit_that_adopts_a_page_beyond_the_border_is_given_its_filler_by_the_write_back_that_covers_it`; the campaign: `above-covered`, `log-first` |
 | RC3 | A record is applied only as a whole and only where it fits. | `a_record_that_fits_makes_the_table_of_its_epoch`, `a_record_that_does_not_follow_the_one_before_it_is_damage`, `a_record_frees_exactly_the_places_that_its_pages_left` |
-| RC4 | An adoption is nothing new only where number and place both agree with the table; the same number at another place, or the same place under another number, is damage. | `an_adoption_is_nothing_new_only_where_number_and_place_agree_with_the_table`; `write`: `a_commit_that_adopts_what_the_table_has_otherwise_is_damage` |
+| RC4 | An adoption is nothing new only where number and place both agree with the table; the same number at another place, or the same place under another number, is damage. The base of a checkpoint's store is the table of a pin, which holds the pages that the commits above the covered one adopted: its open finds each of them so. | `an_adoption_is_nothing_new_only_where_number_and_place_agree_with_the_table`; `write`: `a_commit_that_adopts_what_the_table_has_otherwise_is_damage`, `a_checkpoint_is_at_the_last_commit_with_the_groups_that_no_record_covers` |
 | RC5 | An open changes nothing before all of this has read; what a session left that no manifest names is removed then. | `write`: `a_log_that_holds_what_a_later_version_wrote_refuses_the_store_and_nothing_is_cut`, `a_page_file_that_no_manifest_names_is_removed_by_the_open_and_made_again`; the campaign: a store that is refused has the fingerprint it had |
 
 | RC6 | The pins that stand are those of the base and those made behind it, less those released, and only their tables are read. A place that a write-back left and did not free is one that a pin holds. | `write`: `a_pin_keeps_its_state_through_write_backs_an_open_and_a_base_until_its_release`, `a_crash_at_any_moment_of_a_pin_and_its_release_leaves_the_pin_whole_or_none`; the campaign: `pinned-kept` |
@@ -236,7 +236,7 @@ for. A life that fails is shrunk to the steps that still fail.
 
 | Rule | What it says | Tests |
 | --- | --- | --- |
-| CK1 | The store of a checkpoint stands on a pin of the store it is made of, and its manifest names the pin. The call makes the pin, of the newest state, which has to be one that the records cover whole, and the pin has a marker. An error of the call does not say that there is no checkpoint: the call made again answers `Error::Exists` where there is one, and can fail as a making does. Whether a store that is there opens is its markers' to say, and so is whether its pin stands. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_checkpoint_is_made_of_the_newest_state_once_the_records_cover_it_whole`, `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked`, `a_store_that_is_no_longer_at_its_path_makes_no_checkpoint` |
+| CK1 | The store of a checkpoint stands on a pin of the store it is made of, and its manifest names the pin. The call makes the pin, of the newest state, and the pin has a marker. The checkpoint is at the last commit that was published when the call took the state: the state and the end of the log are taken at one moment, and the groups of the commits that no record covers are copied into the checkpoint's log up to that end. No write-back is made for it, and one that is in force and not handed over is waited for: the call answers `Error::NotReady` there and has made nothing. An error of the call does not say that there is no checkpoint: the call made again answers `Error::Exists` where there is one, and can fail as a making does. Whether a store that is there opens is its markers' to say, and so is whether its pin stands. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_checkpoint_is_at_the_last_commit_with_the_groups_that_no_record_covers`, `a_checkpoint_waits_for_the_hand_over_of_a_write_back_that_is_in_force`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` (a checkpoint that opens is at the commit it was made at); `log`: `a_sample_of_the_log_gives_the_groups_above_a_commit_up_to_its_moment`; `write`: `a_checkpoint_whose_making_fails_is_there_or_is_not_as_the_call_made_again_says`, `a_checkpoint_into_a_directory_that_another_has_locked_is_refused_each_time_it_is_asked`, `a_store_that_is_no_longer_at_its_path_makes_no_checkpoint` |
 | CK2 | A page file that a store inherited is read and nothing else: no place of it is given out, and none is made a hole. | The type: `files::Readable` has no call that writes, truncates or punches, and a store has nothing else of such a file. `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (no byte of an inherited file changes through commits, write-backs, holes and a base); `base`: `the_free_map_has_no_page_for_a_file_that_the_store_inherited`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out` |
 | CK3 | A file keeps its number in every store that inherits it, and a store's own page files have the numbers that are left; the 64th is refused by name. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited` (a checkpoint of a checkpoint), `the_sixty_fourth_page_file_is_refused_by_name`, `a_checkpoint_that_has_written_no_page_is_made_a_checkpoint_of` |
 
@@ -445,6 +445,18 @@ A hole needs nothing durable (H2): a place that is punched is free, so
 nothing that a crash keeps names it, and whether the crash keeps the
 punch, loses it or keeps a part of it, the place is free and holds what
 no one reads.
+
+A checkpoint is at the last commit that was published when its call
+took the state, and nothing of the store it is made of is written for
+that but the pin: no write-back is made. The log is durable up to that
+commit before the pin's record (P8). The pin holds the table of the
+state, with the pages that the commits above the covered one adopted.
+The groups of those commits are copied out of the log, up to the end
+that was taken with the state, into the first file of the checkpoint's
+own log, which is durable before the checkpoint's manifest is given its
+name. An open of the checkpoint takes them as any open takes the groups
+above the covered commit (RC1, RC2), and finds the pages they adopt in
+its table (RC4).
 
 The store of a checkpoint is durable as a store that is made is (MK7):
 its manifest is the last thing given a name. From that rename on the
@@ -798,12 +810,32 @@ directory is removed.
   its own manifest. So the pages of a pin are read through a type of
   their own (`PinnedPages`), which shows numbers, places and images and
   no head, and a checkpoint is made by the call that makes its pin.
-- **A checkpoint is made of a state that the records cover whole,** and
-  is at the commit that the state covers. The groups of the commits
-  above the covered one are the log's; a state with a page that only
-  such a group brings is refused by name, and a write-back that covers
-  the commit makes it one. Carrying groups into a checkpoint is left to
-  whoever joins a state of the pages with the layer above it.
+- **A checkpoint is at the last published commit, and no write-back is
+  made for it.** A write-back at the call would put the maker's work
+  for every commit that no record covers onto the call. The state and
+  the end of the log are taken together under the log's lock, which a
+  commit holds from its append to its publication: a commit is in the
+  checkpoint whole or not at all, and waits for no more than that.
+- **A checkpoint waits for the hand-over of a write-back that is in
+  force.** Between the record of a write-back and its hand-over the
+  newest view is the state before the write-back, and the log is cut up
+  to the commit that the record covers: the groups that the older state
+  needs may be named no more. The call answers `Error::NotReady` there,
+  as a base and the next write-back do, and has made nothing; its
+  caller asks again behind the hand-over, which is the next thing that
+  whoever carried the write-back out does.
+- **The groups are copied, not linked.** They are read through the
+  handles that wrote them, with no lock held, up to the lengths that
+  were taken, so commits and a cut of the log go on beside the copy. A
+  checkpoint inherits no file of the log: there is one way to make one,
+  whatever file the log is in, and no file that is ready for the log to
+  turn to is used up. What is copied is at most what the commits since
+  the last write-back wrote. The file is named closed at its whole
+  length, so that a group that is not whole there refuses the store;
+  the first open of the checkpoint, which the call makes, copies the
+  groups into the file of its session, as every open of a store does
+  (L2), and so does each open after it until a write-back of the
+  checkpoint covers them.
 - **A marker is a file outside the format, and the manifest keeps its
   one field for the pin.** The format is frozen (`v2-format.md`, section
   7), and a list of pins in the manifest or a kind in the record of a

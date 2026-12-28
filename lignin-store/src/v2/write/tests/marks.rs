@@ -984,8 +984,7 @@ fn a_checkpoint_through_the_file_layer_of_the_system_holds_its_pin_until_it_is_g
     // The checkpoint beside the store is linked: its page files and its
     // marker are the store's, under a second name.
     let checkpoint = store.checkpoint(&to).expect("a checkpoint");
-    // It is at the commit that the records cover, one below the last.
-    assert_eq!(checkpoint.versions().0, version(last - 1));
+    assert_eq!(checkpoint.versions().0, version(last));
     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
     let pin = one_pin(&store);
     assert_eq!(pin.marker, Some(to.clone()));

@@ -44,7 +44,11 @@
 //!   linked under its number and listed as inherited, with the length
 //!   that the state of the pin needs of it, which is durable; the table
 //!   of the pin is the table of its base; it has no page of its own and
-//!   so no free map; and its manifest names the pin. The links, the
+//!   so no free map; and its manifest names the pin. Its first file of
+//!   the log holds the groups of the commits above the one that the
+//!   state covers, up to the commit it is made at, and the manifest names
+//!   that file closed at its whole length: a group that is not whole
+//!   there refuses the store. The links, the
 //!   first file of the log and of the journal and their names are
 //!   durable before the manifest is given its name (MK3), so what a crash
 //!   leaves of the making is no store (MK2) and a making clears it (MK4).
@@ -120,6 +124,10 @@ pub(crate) struct StandsOn<'a> {
     /// How many pins that store stands on itself: the markers behind the
     /// pin's own.
     pub(crate) behind: usize,
+    /// The groups of the commits above the one that the state covers, up
+    /// to the commit that the checkpoint is made at, one behind the
+    /// other.
+    pub(crate) groups: &'a [u8],
 }
 
 /// How many images a making writes with one call at most.
@@ -392,8 +400,11 @@ impl Making {
         let head = on.table.head();
         let log_start = FIRST_ITEM_OFFSET;
         let journal_start = FileHeader::ENCODED_LEN as u64;
+        // The file of the log ends where its groups end, and is named
+        // so: a reader holds it to that length.
+        let log_len = log_start + on.groups.len() as u64;
         let mut live = vec![
-            LiveFile::new(FileKind::Log, FileState::Open, one.get(), log_start)
+            LiveFile::new(FileKind::Log, FileState::Closed, one.get(), log_len)
                 .map_err(Error::File)?,
         ];
         for &(file, len) in on.files {
@@ -438,7 +449,9 @@ impl Making {
                 base: 0,
                 after: head.covers,
             };
-            log::write_file_start(&header, &start, out)
+            log::write_file_start(&header, &start, out)?;
+            out.extend_from_slice(on.groups);
+            Ok(())
         })?;
         let journal = self.start(JOURNAL_DIR, numbered_name(one, "jnl"), |out| {
             journal::write_file_start(&FileHeader::new(FileKind::Journal, one.get())?, out)

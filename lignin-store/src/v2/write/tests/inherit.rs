@@ -65,6 +65,20 @@ pub(super) fn covered_store(vfs: &SimVfs, options: Options) -> (Store, Expected)
     (store, pages)
 }
 
+/// As `covered_store`, with two commits more that no write-back covers
+/// and that are durable: the second adopts the pages of a load. Answers
+/// the version of the last with it.
+pub(super) fn store_with_commits(vfs: &SimVfs, options: Options) -> (Store, Expected, u64) {
+    let (store, mut pages) = covered_store(vfs, options);
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let (load, adopted) = loaded(&store, 2, 5);
+    (store.commit(&group(MADE_AT + 3, &adopted), Some(&load))).expect("a commit");
+    drop(load);
+    store.sync_log().expect("a sync");
+    pages.extend(adopted.iter().map(|adopted| (adopted.page.get(), 5)));
+    (store, pages, MADE_AT + 3)
+}
+
 /// The one pin of `store`.
 pub(super) fn one_pin(store: &Store) -> EpochPin {
     let pins = store.epoch_pins();
@@ -212,45 +226,144 @@ pub(super) fn open_at(vfs: &SimVfs, dir: &Path) -> Result<Store, Error> {
     Store::open(Arc::new(vfs.clone()), dir, in_order())
 }
 
-fn not_ready_why<T>(result: Result<T, Error>) -> &'static str {
-    match result {
-        Err(Error::NotReady { why }) => why,
-        Err(other) => panic!("{other}"),
-        Ok(_) => panic!("it was made"),
+/// A write-back that is in force and not handed over: the newest view is
+/// the state before it, and the log is cut up to the commit that its
+/// record covers. A checkpoint waits for the hand-over, as a base and the
+/// next write-back do, and makes nothing until then.
+#[test]
+fn a_checkpoint_waits_for_the_hand_over_of_a_write_back_that_is_in_force() {
+    let vfs = sim(69);
+    // A file of the log is full at its first group: a cut turns the log.
+    let options = Options {
+        log_file_bytes: 1,
+        ..in_order()
+    };
+    let (store, mut pages) = covered_store(&vfs, options);
+    let to = checkpoint_dir();
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    (store.commit(&group(MADE_AT + 3, &[]), None)).expect("a commit");
+    let (made, new) = write_back(&store, MADE_AT + 3, &[1, 2], 1, &[], 6).expect("a write-back");
+    pages.extend([(1, 6), (2, 6), (new[0], 6)]);
+    // The log is cut of the files that hold the two groups: a record
+    // that is durable covers them, and the newest view does not.
+    let begins = |vfs: &SimVfs| manifest_at(vfs, &dir()).base.log.file;
+    let before = begins(&vfs);
+    store.cut_log().expect("a cut");
+    assert!(begins(&vfs) > before);
+    assert_eq!(store.view().table().head().covers, version(MADE_AT + 1));
+    (store.commit(&group(MADE_AT + 4, &[]), None)).expect("a commit");
+
+    let files = vfs.fingerprint();
+    for _ in 0..2 {
+        let refused = store.checkpoint(&to).expect_err("it waits");
+        let waits = matches!(refused, Error::NotReady { why } if why.contains("hand-over"));
+        assert!(waits, "{refused}");
     }
+    // Nothing was made: no pin, no marker, no directory.
+    assert_eq!(store.epoch_pins(), []);
+    assert_eq!(vfs.fingerprint(), files);
+    assert_eq!(store.ended(), None);
+
+    drop(made.hand_over().expect("a hand-over"));
+    let checkpoint = store.checkpoint(&to).expect("a checkpoint");
+    assert_eq!(checkpoint.versions().0, version(MADE_AT + 4));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    assert_eq!(manifest_at(&vfs, &to).base.covers, version(MADE_AT + 3));
+    drop(checkpoint);
+    let checkpoint = open_at(&vfs, &to).expect("the checkpoint");
+    assert_eq!(checkpoint.versions().0, version(MADE_AT + 4));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
 }
 
 #[test]
-fn a_checkpoint_is_made_of_the_newest_state_once_the_records_cover_it_whole() {
+fn a_checkpoint_is_at_the_last_commit_with_the_groups_that_no_record_covers() {
     let vfs = sim(67);
     let (store, pages) = covered_store(&vfs, in_order());
     let to = checkpoint_dir();
 
-    // A state with a page that only the log brings: nothing is made, in
-    // the directory or of a pin, and no marker is left.
+    // Three commits that no write-back covers. The second adopts the
+    // pages of a load.
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
     let (load, adopted) = loaded(&store, 2, 5);
-    (store.commit(&group(MADE_AT + 2, &adopted), Some(&load))).expect("a commit");
+    (store.commit(&group(MADE_AT + 3, &adopted), Some(&load))).expect("a commit");
     drop(load);
-    let why = not_ready_why(store.checkpoint(&to));
-    assert!(why.contains("a write-back has to cover it first"), "{why}");
-    assert!(
-        matches!(vfs.read_dir(&to), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    );
-    assert!(store.epoch_pins().is_empty());
-    assert!(
-        matches!(vfs.read_dir(&dir().join(PINS_DIR)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    );
-
-    // Once a write-back covers the commit, the newest state is one.
-    let (made, _) = write_back(&store, MADE_AT + 2, &[], 0, &[], 0).expect("a write-back");
-    drop(made.hand_over().expect("a hand-over"));
+    (store.commit(&group(MADE_AT + 4, &[]), None)).expect("a commit");
     let mut with_load = pages.clone();
     with_load.extend(adopted.iter().map(|adopted| (adopted.page.get(), 5)));
+    let epoch = store.view().epoch();
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 4), version(MADE_AT + 1))
+    );
+
+    // The checkpoint is at the last of them. No write-back was made for
+    // it: the store is at the epoch it was at, the pin is of that epoch,
+    // and the base of the checkpoint covers what the records cover. The
+    // log is durable up to the commit the checkpoint is at (P8).
     let checkpoint = store.checkpoint(&to).expect("a checkpoint");
-    assert_eq!(checkpoint.versions().0, version(MADE_AT + 2));
+    assert_eq!(checkpoint.versions().0, version(MADE_AT + 4));
     assert_eq!(reads_pages(&checkpoint, &with_load), Ok(()));
-    drop(checkpoint);
     let pin = one_pin(&store);
+    assert_eq!((store.view().epoch(), pin.epoch), (epoch, epoch));
+    assert_eq!(store.versions().1, version(MADE_AT + 4));
+    assert_eq!(manifest_at(&vfs, &to).base.covers, version(MADE_AT + 1));
+    drop(checkpoint);
+    // An open of it takes the groups as any open does, and finds the
+    // pages they adopt in its table.
+    for _ in 0..2 {
+        let checkpoint = open_at(&vfs, &to).expect("the checkpoint");
+        assert_eq!(checkpoint.versions().0, version(MADE_AT + 4));
+        assert_eq!(reads_pages(&checkpoint, &with_load), Ok(()));
+    }
+
+    // The store goes on. A write-back covers the three commits, writes
+    // one of the adopted pages again and gives the other up; holes, a
+    // base, a commit more and a write-back that is given free places.
+    let (first, second) = (adopted[0].page.get(), adopted[1].page.get());
+    let (made, _) =
+        write_back(&store, MADE_AT + 4, &[1, 2, first], 1, &[second], 6).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    store.give_back(usize::MAX).expect("holes");
+    store.base().expect("a base");
+    (store.commit(&group(MADE_AT + 5, &[]), None)).expect("a commit");
+    let (made, _) =
+        write_back(&store, MADE_AT + 5, &[3, 4, 5, 6], 3, &[], 7).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    store.give_back(usize::MAX).expect("holes");
+    assert_eq!(one_pin(&store), pin);
+    // The checkpoint reads the state it was made of: the pin holds the
+    // places of the pages that the commits above the covered one
+    // adopted, as it holds every other place of the state.
+    let checkpoint = open_at(&vfs, &to).expect("the checkpoint");
+    assert_eq!(checkpoint.versions().0, version(MADE_AT + 4));
+    assert_eq!(reads_pages(&checkpoint, &with_load), Ok(()));
+
+    // The checkpoint goes on as a store from that commit: a commit, a
+    // write-back that covers its commits, those it was given among them,
+    // a base, and an open.
+    (checkpoint.commit(&group(MADE_AT + 5, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&checkpoint, MADE_AT + 5, &[2], 0, &[], 8).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    let mut after = with_load.clone();
+    after.insert(2, 8);
+    assert_eq!(reads_pages(&checkpoint, &after), Ok(()));
+    drop(checkpoint);
+    let checkpoint = open_at(&vfs, &to).expect("the checkpoint");
+    assert_eq!(checkpoint.versions().0, version(MADE_AT + 5));
+    assert_eq!(reads_pages(&checkpoint, &after), Ok(()));
+    checkpoint.base().expect("a base");
+    drop(checkpoint);
+    let checkpoint = open_at(&vfs, &to).expect("the checkpoint");
+    assert_eq!(reads_pages(&checkpoint, &after), Ok(()));
+
+    // A checkpoint of that checkpoint, behind a commit of its own that
+    // nothing covers, is at that commit.
+    (checkpoint.commit(&group(MADE_AT + 6, &[]), None)).expect("a commit");
+    let nested = PathBuf::from("/nested");
+    let inner = checkpoint.checkpoint(&nested).expect("a checkpoint of it");
+    assert_eq!(inner.versions().0, version(MADE_AT + 6));
+    assert_eq!(reads_pages(&inner, &after), Ok(()));
+    drop((inner, checkpoint));
 
     // A directory that holds a store takes no checkpoint. The pin that
     // the refused call made has a marker of one name, and the call
@@ -260,11 +373,11 @@ fn a_checkpoint_is_made_of_the_newest_state_once_the_records_cover_it_whole() {
     let listed = (vfs.read_dir(&dir().join(PINS_DIR))).expect("the markers");
     assert_eq!(listed.len(), 1);
 
-    // A second checkpoint, of the same state, has a pin and a marker of
-    // its own.
+    // A second checkpoint is at the commit that the store is at now, and
+    // has a pin and a marker of its own.
     let other = PathBuf::from("/other");
     let second = store.checkpoint(&other).expect("a checkpoint");
-    assert_eq!(reads_pages(&second, &with_load), Ok(()));
+    assert_eq!(second.versions().0, version(MADE_AT + 5));
     let pins = store.epoch_pins();
     assert_eq!(pins.len(), 2);
     assert_eq!(pins[0], pin);
@@ -491,7 +604,9 @@ fn a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_
     let (mut none, mut never_opens, mut whole, mut states) = (0, 0, 0, 0);
     for point in 1.. {
         let vfs = sim(73);
-        let (store, pages) = covered_store(&vfs, in_order());
+        // Two durable commits that no write-back covers, one of which
+        // adopts pages: the checkpoint is made at the second.
+        let (store, pages, last) = store_with_commits(&vfs, in_order());
         vfs.crash_at(CrashPoint::AfterChange(vfs.stats().changes + point));
         let made = store.checkpoint(&checkpoint_dir());
         let ended = !vfs.is_powered_off();
@@ -506,6 +621,9 @@ fn a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_
             match open_at(&after, &checkpoint_dir()) {
                 Ok(checkpoint) => {
                     whole += 1;
+                    // It is at the commit it was made at, and at no
+                    // other, with the pages that the commits adopted.
+                    assert_eq!(checkpoint.versions().0, version(last), "{point}");
                     assert_eq!(reads_pages(&checkpoint, &pages), Ok(()), "{point}");
                     let manifest = manifest_at(&after, &checkpoint_dir());
                     let pin = one_pin(&source);
