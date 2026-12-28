@@ -31,9 +31,9 @@ use super::flat_scene::{self, Touch, Watch};
 use super::{
     case::Case,
     close::{self, Closes},
-    families::{breaks_the_put_contract, Answer, AtALeftRecord, Counts, Family, Known, Without},
+    families::{breaks_the_put_contract, Answer, Counts, Family, Known, Without},
     state::{
-        first_difference, held_of, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
+        first_difference, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
         take_away, Listing, NodeKey, Place, Record,
     },
 };
@@ -788,39 +788,42 @@ fn made_again<'c, E: StreamEngine>(
     Ok(runner)
 }
 
-/// What the reference's block showed before a question: the records
-/// that it holds of those that a plain delete left, and its root hash.
-type Kept = (Vec<NodeKey>, [u8; 32]);
+/// What a block showed before a question: the node records that it
+/// holds at and below the trees that a plain delete removed
+/// ([`Known::held_below_plain_deletes`]), and its root hash.
+type Held = (BTreeSet<NodeKey>, [u8; 32]);
 
-/// What the candidate's block showed before a question: how many of
-/// those records it holds, and its root hash.
-type Beside = (usize, [u8; 32]);
+/// The records to take away from a copy, and the root hash of the
+/// reference's block.
+type Kept = (Vec<NodeKey>, [u8; 32]);
 
 /// What a look at the blocks of the two engines before a question
 /// leads to: the records to take away from a copy with the root hash
 /// of the reference's block, or what came of the question without it
-/// being put. Nothing is asked where the reference holds none of the
-/// records, the candidate holds one, or the blocks have two root
-/// hashes. A block of the reference that could not be read breaks the
-/// instrument, whether or not the candidate's could be: the read then
-/// cannot be said to be of no family. A block of the candidate that
-/// could not be read where the reference's could is the candidate's
-/// own failure.
+/// being put. The records are those that the reference's block holds
+/// and the candidate's does not, at and below the trees that a plain
+/// delete removed. Nothing is asked where there is none, or the blocks
+/// have two root hashes. A block of the reference that could not be
+/// read breaks the instrument, whether or not the candidate's could
+/// be: the read then cannot be said to be of no family. A block of the
+/// candidate that could not be read where the reference's could is the
+/// candidate's own failure.
 fn before_asking(
-    reference: Result<Kept, String>,
-    candidate: Result<Beside, String>,
+    reference: Result<Held, String>,
+    candidate: Result<Held, String>,
 ) -> Result<Kept, AskedAgain> {
     match (reference, candidate) {
         (Err(why), _) => Err(AskedAgain::Broken(format!(
             "the reference's block could not be read before the question: {why}"
         ))),
         (Ok(_), Err(why)) => Err(AskedAgain::Unread(why)),
-        (Ok((kept, root)), Ok((0, of_the_candidate)))
-            if !kept.is_empty() && root == of_the_candidate =>
-        {
-            Ok((kept, root))
+        (Ok((held, root)), Ok((beside, of_the_candidate))) => {
+            let kept: Vec<NodeKey> = held.difference(&beside).cloned().collect();
+            match !kept.is_empty() && root == of_the_candidate {
+                true => Ok((kept, root)),
+                false => Err(AskedAgain::NotAsked),
+            }
         }
-        (Ok(_), Ok(_)) => Err(AskedAgain::NotAsked),
     }
 }
 
@@ -836,18 +839,20 @@ fn before_asking(
 /// made again in its order ([`Given`]). The copy has to hold the
 /// records, to have the root hash of the reference's block and to
 /// answer the operation as the reference did ([`judged`]). Then the
-/// left records of the model that the reference holds are removed from
-/// the block of the copy, and the copy is asked the operation once
-/// more: it answers without those records as the reference would had
-/// it never kept them. The reference's own block is only read here. No
+/// records that the reference alone holds at and below the trees that
+/// a plain delete removed are taken away from the block of the copy,
+/// and the copy is asked the operation once more: it answers without
+/// those records as the reference would had it never kept them. They
+/// are read from the two blocks here, and not taken from what the case
+/// remembers ([`Known::held_below_plain_deletes`]). The reference's own block is only read here. No
 /// savepoint is set on it and nothing is written through it, so what
 /// it tracks for its commit is what the case made it track, with an
 /// undo scope open or none: a savepoint that is set inside an open undo
 /// scope poisons a transaction of the RocksDB engine.
 ///
-/// Nothing is asked where the step is none of those forms, the case
-/// remembers no such record, the reference holds none or the candidate
-/// holds one, or the blocks have two root hashes ([`before_asking`]).
+/// Nothing is asked where the step is none of those forms, the
+/// reference holds no such record that the candidate does not hold, or
+/// the blocks have two root hashes ([`before_asking`]).
 /// Where the candidate's block cannot be read for that and the
 /// reference's can, nothing is asked either, and the caller has a
 /// finding against the candidate ([`AskedAgain::Unread`]).
@@ -873,10 +878,6 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
     }
     let (reference_db, reference_runner) = reference;
     let (candidate_db, candidate_runner) = candidate;
-    let left = known.left_by_plain_deletes();
-    if left.is_empty() {
-        return not_asked;
-    }
     let looked = |root: Result<[u8; 32], grovedb::Error>| {
         root.map_err(|error| format!("reading the root hash of a block: {error}"))
     };
@@ -884,15 +885,15 @@ fn asked_without_the_left_records<'db, A: StreamEngine, B: StreamEngine>(
         seen.map_err(|panic| format!("{PANICKED}{panic}"))
             .and_then(|seen| seen)
     }
-    let of_the_reference = flat(catching(|| -> Result<Kept, String> {
+    let of_the_reference = flat(catching(|| -> Result<Held, String> {
         let was = reference_runner.transactions().block();
-        let kept = held_of(reference_db, was, &left)?;
+        let held = known.held_below_plain_deletes(reference_db, was, grove_version)?;
         let root = looked(reference_db.root_hash(Some(was), grove_version).unwrap())?;
-        Ok((kept.into_iter().cloned().collect(), root))
+        Ok((held, root))
     }));
-    let of_the_candidate = flat(catching(|| -> Result<Beside, String> {
+    let of_the_candidate = flat(catching(|| -> Result<Held, String> {
         let is = candidate_runner.transactions().block();
-        let beside = nodes_held(candidate_db, is, &left)?;
+        let beside = known.held_below_plain_deletes(candidate_db, is, grove_version)?;
         let root = looked(candidate_db.root_hash(Some(is), grove_version).unwrap())?;
         Ok((beside, root))
     }));
@@ -1332,7 +1333,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             no_element,
             below_plain_deletes,
             below_over,
-            under_a_left_record,
             under_a_dedicated_insert,
         ) = catching(|| {
             let (db, version) = (reference_db, case.grove_version);
@@ -1341,8 +1341,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let looked = known.looked_through((db, block), candidate, op, version);
             let no_element =
                 known.named_by_a_kept_record_alone((db, block), candidate, op, version);
-            let under_a_left_record =
-                known.under_a_left_record((db, block), candidate, op, version);
             let plain_deletes = Known::trees_under_a_plain_delete(db, block, op, version);
             let below_plain_deletes = Known::records_below(db, block, &plain_deletes, version);
             let over = Known::trees_under(db, block, op, version);
@@ -1359,7 +1357,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 no_element,
                 below_plain_deletes,
                 below_over,
-                under_a_left_record,
                 under_a_dedicated_insert,
             )
         })
@@ -1553,23 +1550,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 let (was, is) = (&was.step, &is.step);
                 Known::family_of_cost(looked.as_ref(), was, is, &parts, unchanged)
             };
-            let refused_write = || {
-                // The reference read what the candidate did not: it
-                // was charged more bytes loaded, and no fewer seeks and
-                // hash calls.
-                let (more, less) = (&was.step.cost, &is.step.cost);
-                let reference_read_more = more.storage_loaded_bytes > less.storage_loaded_bytes
-                    && more.seek_count >= less.seek_count
-                    && more.hash_node_calls >= less.hash_node_calls;
-                let at = AtALeftRecord {
-                    subtrees: &under_a_left_record,
-                    reference_said: &was.remarks,
-                    candidate_said: &is.remarks,
-                    reference_read_more,
-                    in_the_order_listed: Known::looks_in_the_order_listed(case.grove_version),
-                };
-                known.family_of_refused_write(op, reference, candidate, &parts, unchanged, &at)
-            };
             // The reference took a write into a subtree that it opened by
             // a record it kept.
             let taken_write = || {
@@ -1626,7 +1606,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let family = refusal
                 .or_else(root_key)
                 .or_else(cost)
-                .or_else(refused_write)
                 .or_else(taken_write)
                 .or_else(appended_over)
                 .or_else(as_a_fresh_tree)
@@ -2834,26 +2813,39 @@ mod tests {
     }
 
     /// The blocks of the two engines are read before a question. The
-    /// question is put where the reference holds a record that a plain
-    /// delete left, the candidate none, and the blocks have one root
-    /// hash; it is not put, and the read is judged without it, where
-    /// one of the three is not so. A block of the reference that could
-    /// not be read breaks the instrument, also where the candidate's
-    /// could not be read either.
+    /// question is put where the reference holds a node record, at or
+    /// below a tree that a plain delete removed, that the candidate
+    /// does not hold, and the blocks have one root hash: what the
+    /// reference alone holds is taken away, and what both hold stays.
+    /// It is not put, and the read is judged without it, where the
+    /// reference holds nothing there that the candidate does not, or
+    /// the blocks have two root hashes. A block of the reference that
+    /// could not be read breaks the instrument, also where the
+    /// candidate's could not be read either.
     #[test]
     fn blocks_that_cannot_be_read_before_a_question_break_the_instrument() {
         let key: NodeKey = (vec![b"a".to_vec()], b"x".to_vec());
+        let other: NodeKey = (vec![b"a".to_vec()], b"y".to_vec());
         let root = [7; 32];
-        let kept = || Ok((vec![key.clone()], root));
-        let beside = || Ok((0, root));
+        let held = |keys: &[&NodeKey]| -> Result<Held, String> {
+            Ok((keys.iter().map(|key| (*key).clone()).collect(), root))
+        };
+        let (kept, beside) = (|| held(&[&key]), || held(&[]));
         assert_eq!(
             before_asking(kept(), beside()),
             Ok((vec![key.clone()], root))
         );
+        // A record that both hold stays: the other is taken away.
+        assert_eq!(
+            before_asking(held(&[&key, &other]), held(&[&other])),
+            Ok((vec![key.clone()], root))
+        );
         let not_asked = Err(AskedAgain::NotAsked);
-        assert_eq!(before_asking(Ok((Vec::new(), root)), beside()), not_asked);
-        assert_eq!(before_asking(kept(), Ok((1, root))), not_asked);
-        assert_eq!(before_asking(kept(), Ok((0, [8; 32]))), not_asked);
+        assert_eq!(before_asking(held(&[]), beside()), not_asked);
+        assert_eq!(before_asking(kept(), held(&[&key])), not_asked);
+        assert_eq!(before_asking(held(&[]), held(&[&key])), not_asked);
+        let another_root = Ok((BTreeSet::new(), [8; 32]));
+        assert_eq!(before_asking(kept(), another_root), not_asked);
         let gone = || Err("reading the root hash of a block: gone".to_string());
         let why = "the reference's block could not be read before the question: reading the root \
                    hash of a block: gone";
@@ -2873,7 +2865,7 @@ mod tests {
     #[test]
     fn a_block_that_the_candidate_alone_cannot_read_before_a_question_is_a_finding() {
         let key: NodeKey = (vec![b"a".to_vec()], b"x".to_vec());
-        let kept = Ok((vec![key], [7; 32]));
+        let kept = Ok((BTreeSet::from([key]), [7; 32]));
         let unread = before_asking(
             kept,
             Err("listing the node records: an error of its store".into()),

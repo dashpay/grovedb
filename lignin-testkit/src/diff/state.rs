@@ -680,22 +680,6 @@ pub fn nodes_held<'db, E: StreamEngine>(
     Ok(held)
 }
 
-/// Those of the node records `keys` that are stored as `transaction`
-/// sees `db` ([`nodes_held`] counts them).
-pub fn held_of<'k, 'db, E: StreamEngine>(
-    db: &'db Db<E>,
-    transaction: &Tx<'db, E>,
-    keys: &[&'k NodeKey],
-) -> Result<Vec<&'k NodeKey>, String> {
-    let mut held = Vec::new();
-    for key in keys.iter().copied() {
-        if nodes_held(db, transaction, &[key])? == 1 {
-            held.push(key);
-        }
-    }
-    Ok(held)
-}
-
 /// Removes the node records `keys` from `db` inside `transaction`, each
 /// at once through the engine's own handle of its subtree, with no
 /// element or Merk told of it. It is for a copy of a database that is
