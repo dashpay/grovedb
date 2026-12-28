@@ -54,6 +54,7 @@ mod restore;
 mod root_keys;
 mod scopes;
 mod side_by_side;
+pub(crate) mod stale_looks;
 mod sync;
 #[cfg(feature = "rocksdb_storage")]
 mod undo_scopes;

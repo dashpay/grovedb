@@ -129,6 +129,12 @@ pub struct Counts {
     pub stated: AtomicU64,
     /// Values stated that the transaction held byte for byte.
     pub same: AtomicU64,
+    /// Values stated over a node of the committed state that hosts a
+    /// Merk, or that holds the element of a tree whose data is a Merk,
+    /// where a commit outside the transaction wrote the key since the
+    /// handles of the batch read: each is taken to be met
+    /// (`transactions.md` CF9).
+    pub stated_over_hosts: AtomicU64,
     /// Batches applied.
     pub applications: AtomicU64,
     /// Batches with a change set applied by key. In everything: the
@@ -406,6 +412,9 @@ pub struct Session {
     /// How many Merks an element hosts by its kind, where the session
     /// was told ([`Self::with_places`]).
     places: Option<crate::txn::Places>,
+    /// Which elements are trees whose data is a Merk, where the
+    /// session was told ([`Self::with_merk_trees`]).
+    pub(super) merk_trees: Option<fn(&[u8]) -> bool>,
     /// The transactions that are open, each by what it holds: a commit
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
@@ -447,6 +456,7 @@ impl Session {
             base: None,
             flat_kinds: None,
             places: None,
+            merk_trees: None,
             open: Mutex::default(),
             counts: Counts::default(),
         })
@@ -579,6 +589,20 @@ impl Session {
     #[must_use]
     pub fn with_places(mut self, places: crate::txn::Places) -> Self {
         self.places = Some(places);
+        self
+    }
+
+    /// The session, told which elements are trees whose data is a
+    /// Merk: `trees` says it of the bytes of a node's value, and says
+    /// no of what is no tree and of a tree that keeps flat records. A
+    /// value that a batch states over a node of such an element is
+    /// dated at the read of the batch's handles, as one over a node
+    /// whose record names a Merk is (`transactions.md` CF9). A session
+    /// that is told nothing dates such a value by what the record
+    /// names alone.
+    #[must_use]
+    pub fn with_merk_trees(mut self, trees: fn(&[u8]) -> bool) -> Self {
+        self.merk_trees = Some(trees);
         self
     }
 

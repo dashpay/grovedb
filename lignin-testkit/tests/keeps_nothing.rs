@@ -3864,6 +3864,8 @@ fn a_clear_of_a_tree_of_flat_records_whose_children_the_pages_hold_commits_as_on
 enum PutOver {
     Item,
     Tree,
+    /// A tree, with an item below it by the same batch.
+    TreeAndItem,
 }
 
 /// Where a child tree and the item below it are when its key is put
@@ -4013,16 +4015,21 @@ fn put_over_a_child_tree<'db, E: Engine>(
     seen("before the put", Some(&transaction));
     let element = match over {
         PutOver::Item => Element::new_item(vec![9; 21]),
-        PutOver::Tree => Element::empty_tree(),
+        PutOver::Tree | PutOver::TreeAndItem => Element::empty_tree(),
     };
     let through = Some(&transaction);
     match by_batch {
         true => {
             let op =
                 QualifiedGroveDbOp::insert_or_replace_op(at(ROOTED_IN_F), b"t".to_vec(), element);
+            let below = (over == PutOver::TreeAndItem).then(|| {
+                let item = Element::new_item(vec![3; 19]);
+                QualifiedGroveDbOp::insert_or_replace_op(at(OVER_IN_T), b"w".to_vec(), item)
+            });
+            let ops: Vec<_> = std::iter::once(op).chain(below).collect();
             call!(
                 "PUT by a batch",
-                db.apply_batch(vec![op], None, through, version)
+                db.apply_batch(ops, None, through, version)
             );
         }
         false => call!(
@@ -4031,9 +4038,17 @@ fn put_over_a_child_tree<'db, E: Engine>(
         ),
     }
     looks!("after the put");
+    call!(
+        "after the put: get t/w",
+        db.get(OVER_IN_T, b"w", Some(&transaction), version)
+    );
     seen("after the put", Some(&transaction));
     commit!("the commit of the put");
     looks!("after its commit");
+    call!(
+        "after its commit: get t/w",
+        db.get(OVER_IN_T, b"w", Some(&transaction), version)
+    );
     seen("after its commit", None);
     drop(transaction);
     call!("the root hash", db.root_hash(None, version));
@@ -4050,10 +4065,11 @@ const LEFT_WITH_ITS_ELEMENT: [&str; 2] = [
 
 /// A put at the key of a child tree under a tree that keeps flat
 /// records, where the child tree holds an item: an item or a tree is
-/// put there, direct or by a batch, with the child tree committed, in
-/// the store that the writer was opened over, or written by the
-/// transaction of the put, and with the tree holding a record of its
-/// own or none. On grove versions 1 to 3, which take such a put.
+/// put there, direct or by a batch, or a tree with an item below it by
+/// one batch, with the child tree committed, in the store that the
+/// writer was opened over, or written by the transaction of the put,
+/// and with the tree holding a record of its own or none. On grove
+/// versions 1 to 3, which take such a put.
 ///
 /// The subtree of the child tree leaves with its element, where
 /// RocksDB keeps its records (`engine.md`, "An element written over a
@@ -4061,17 +4077,25 @@ const LEFT_WITH_ITS_ELEMENT: [&str; 2] = [
 /// put and after its commit, the writer does not, and each is charged
 /// for what it read. That is the one difference, and every history
 /// has it: every other call answers and is charged as on RocksDB.
-/// Under the key a Merk stands before the put and none from the put
-/// on. The group of the put's commit keeps the rules of a group as far
-/// as the writer states one, and states the Merk of the child tree as
-/// dropped where a commit before the put's, or the store, held it.
+/// Under the key a Merk stands before the put. From the put on none
+/// stands there, or, where an item came below the tree with it,
+/// another Merk than the one that left, which the record under the key
+/// names and whose root is that item. The group of the put's commit
+/// keeps the rules of a group as far as the writer states one, states
+/// the Merk of the child tree as dropped where a commit before the
+/// put's, or the store, held it, and names the Merk that came with the
+/// put with its root.
 #[test]
 fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
     let mut wrong: Vec<String> = Vec::new();
     let mut ran = 0;
     for (number, version) in (grovedb_version::version::GROVE_VERSIONS.iter().enumerate()).take(3) {
-        for over in [PutOver::Item, PutOver::Tree] {
+        for over in [PutOver::Item, PutOver::Tree, PutOver::TreeAndItem] {
             for by_batch in [false, true] {
+                // An item below the tree comes with it by a batch alone.
+                if over == PutOver::TreeAndItem && !by_batch {
+                    continue;
+                }
                 for child in [
                     ChildIs::Committed,
                     ChildIs::Stored,
@@ -4147,23 +4171,55 @@ fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
                         if before.is_none() {
                             wrong.push(format!("{named}: no Merk under the key before the put"));
                         }
-                        if put.is_some() || after.is_some() {
+                        let stood = before.as_ref().map(|before| before.generation);
+                        // What stands under the key from the put on: no
+                        // Merk, or, where an item came below the tree
+                        // with it, another Merk than the one that left,
+                        // which the record under the key names, with the
+                        // item as its root.
+                        let made = |said: &Option<lignindb::writer::RootSaid>| match over {
+                            PutOver::Item | PutOver::Tree => said.is_none(),
+                            PutOver::TreeAndItem => said.as_ref().is_some_and(|said| {
+                                Some(said.generation) != stood
+                                    && said.stated == Some(Some(b"w".to_vec()))
+                                    && said.node != Some(false)
+                                    && said.named
+                            }),
+                        };
+                        let of = |said: &Option<lignindb::writer::RootSaid>| {
+                            said.as_ref().map(|said| said.generation)
+                        };
+                        if !made(put) || !made(after) || of(put) != of(after) {
                             wrong.push(format!(
-                                "{named}: a Merk stands under the key after the put: {put:?}, \
-                                 and after its commit: {after:?}"
+                                "{named}: under the key, where {stood:?} stood, after the put: \
+                                 {put:?}, and after its commit: {after:?}"
                             ));
                         }
                         // The Merk of the child tree that a commit or the
-                        // store held is stated as dropped. One that the
+                        // store held is stated as dropped, by the
+                        // generation it had before the put. One that the
                         // transaction of the put made was never committed.
-                        let dropped = usize::from(child != ChildIs::InItsTransaction);
+                        // The Merk that came with the put is named by the
+                        // record of its host, with its root.
+                        let dropped: Vec<u64> = match child {
+                            ChildIs::InItsTransaction => Vec::new(),
+                            ChildIs::Committed | ChildIs::Stored => stood.into_iter().collect(),
+                        };
                         match group {
-                            Ok(group) if group.dropped.len() == dropped => {}
-                            Ok(group) => wrong.push(format!(
-                                "{named}: the group of the put states {} Merks as dropped, and \
-                                 {dropped} left: {group:?}",
-                                group.dropped.len()
-                            )),
+                            Ok(group) => {
+                                let names = match of(after) {
+                                    Some(made) => (group.hosted.iter())
+                                        .any(|(merk, rooted, _)| *merk == made && *rooted),
+                                    None => true,
+                                };
+                                if group.dropped != dropped || !names {
+                                    wrong.push(format!(
+                                        "{named}: the group of the put, where {stood:?} stood \
+                                         under the key and {:?} stands: {group:?}",
+                                        of(after)
+                                    ));
+                                }
+                            }
                             Err(fault) => {
                                 wrong.push(format!("{named}: the group of the put: {fault}"))
                             }
@@ -4182,5 +4238,5 @@ fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert_eq!(ran, 72);
+    assert_eq!(ran, 90);
 }

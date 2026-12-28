@@ -1136,7 +1136,7 @@ impl<'db> LigninNodeStore<'db> {
     /// subtree.
     fn apply(&self, write: &access::Write) -> Result<(), Error> {
         self.says_that_it_writes();
-        let written = self.held.access.apply(write)?;
+        let written = (self.held.access).apply_read_at(write, self.held.stamp)?;
         for (merk, locations) in write.merks.iter().zip(&written.locations) {
             if merk.subtree != self.held.subtree.prefix {
                 continue;

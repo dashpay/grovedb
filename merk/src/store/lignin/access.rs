@@ -563,6 +563,15 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
     /// nothing.
     fn apply(&self, write: &Write) -> Result<Written, Error>;
 
+    /// Applies `write` as [`Access::apply`] does, for a handle that was
+    /// opened under `stamp` ([`Access::stamp`]) and makes the write at
+    /// once. An access that dates what a write states by the read of
+    /// the handle that states it takes `stamp` for that read. One that
+    /// dates nothing so applies the write as it is.
+    fn apply_read_at(&self, write: &Write, _stamp: Option<(u64, u64)>) -> Result<Written, Error> {
+        self.apply(write)
+    }
+
     /// Applies the batches of `parts` to the transaction, one operation
     /// each and in their order, and all of them or none. `enters` are
     /// subtrees that are entered or stated anew with them, each with the
@@ -703,6 +712,8 @@ pub(super) type KeptValue<'a> = (&'a [u8], Option<u64>, Option<(u64, u64)>);
 #[derive(Debug, Default)]
 pub(super) struct HeldBeside {
     stamp: Stamped,
+    /// The oldest stamp that a handle which staged into the batch told.
+    oldest: Option<(u64, u64)>,
     /// The values in the order they were staged, each with the version
     /// its handle read it at where that is not its stamp's, and with the
     /// stamp its handle was opened under.
@@ -710,6 +721,16 @@ pub(super) struct HeldBeside {
     /// The places of `values` by subtree and key, and for one key in the
     /// order of the staging: made where a value is first asked for.
     order: OnceLock<Vec<u32>>,
+}
+
+/// The older of two stamps, each of a handle that told one or `None`:
+/// the count of its transaction and the version it read rise together.
+fn older(one: Option<(u64, u64)>, other: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, None) => one,
+        (None, other) => other,
+    }
 }
 
 /// The stamps the handles of a batch were opened under.
@@ -734,8 +755,16 @@ impl HeldBeside {
         }
     }
 
+    /// The oldest stamp among those that the handles of the batch were
+    /// opened under, where one of them told one: a stamp is older than
+    /// another where its handle was opened before the other's.
+    pub(super) const fn oldest(&self) -> Option<(u64, u64)> {
+        self.oldest
+    }
+
     /// Takes in that a handle opened under `stamp` staged into the batch.
     pub(super) fn stage(&mut self, stamp: Option<(u64, u64)>) {
+        self.oldest = older(self.oldest, stamp);
         self.stamp = match (self.stamp, stamp) {
             (held, None) => held,
             (Stamped::Untold, Some(stamp)) => Stamped::One(stamp),
@@ -761,6 +790,7 @@ impl HeldBeside {
 
     /// Takes in what a later operation held.
     pub(super) fn take_in(&mut self, other: Self) {
+        self.oldest = older(self.oldest, other.oldest);
         self.stamp = match (self.stamp, other.stamp) {
             (held, Stamped::Untold) => held,
             (Stamped::Untold, other) => other,

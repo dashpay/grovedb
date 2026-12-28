@@ -1336,6 +1336,7 @@ fn a_keep_is_dated_by_its_handle_s_stamp_and_refused_by_name_with_none() {
         // The batch tells no stamp for all its handles.
         let staged = Staged {
             stamp: None,
+            oldest: None,
             kept: &kept,
             made: &|_, _| false,
             tight: true,
@@ -1416,6 +1417,7 @@ fn a_kept_value_is_dated_at_its_read_as_far_back_as_64_commits() {
         };
         let staged = Staged {
             stamp: Some(stamp),
+            oldest: None,
             kept: &kept,
             made: &|_, _| false,
             tight: true,

@@ -993,6 +993,16 @@ fn open_in<'db>(
         .expect("the Merk opens")
 }
 
+/// The root Merk under `root` on a handle that writes at once.
+fn open_at_once<'db>(view: LigninView<'db>, root: &Option<Vec<u8>>) -> Merk<LigninNodeStore<'db>> {
+    let store = LigninNodeStore::immediate(view, ROOT);
+    let tree_type = TreeType::NormalTree;
+    let root = root.clone();
+    Merk::open_layered_with_root_key(store, root, tree_type, NO_VALUE_DEFINED_COST, version())
+        .unwrap()
+        .expect("the Merk opens")
+}
+
 /// Every node of the Merk of `subtree` under `root`, as a handle that is
 /// opened now reads it through `view`, from the root along the links.
 fn read_in(
@@ -2530,5 +2540,309 @@ fn a_node_whose_record_is_of_another_length_with_its_value_kept_is_in_the_list()
     println!("in the list for a length: {in_its_transaction:?}, then {behind_a_savepoint:?}");
     for counted in [in_its_transaction, behind_a_savepoint] {
         assert!(counted.iter().all(|kind| *kind > 0), "{counted:?}");
+    }
+}
+
+/// Two handles of one group with another transaction's commit between
+/// their openings. The handle of the Merk that holds the host's node is
+/// the older, and the group states a value over that node, which the
+/// other commit wrote after the handle was opened. The handles saw two
+/// stamps, so the batch tells the transaction none for all of them,
+/// and the oldest among them: the stated value is dated at it, and the
+/// commit of the transaction is refused as a conflict. Where both
+/// handles are opened after the other commit, the commit is taken.
+#[test]
+fn a_value_stated_over_a_host_is_dated_at_the_oldest_handle_of_its_group() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        LigninUnkept::new(base, session.begin())
+    };
+    let child = LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    };
+    // The element and a node of the Merk it hosts, committed: the
+    // record of the element's node names that Merk.
+    let (above, below) = {
+        let first = begin();
+        let view: LigninView<'_> = (&first).into();
+        let staged = LigninBatch::new();
+        staged.enter(&child, b"tree").expect("the enter is staged");
+        let mut upper = open_in(view, &ROOT, Some(&staged), None);
+        apply(&mut upper, &[put(50, 0)]);
+        let above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), None);
+        apply(&mut lower, &[put(1, 0)]);
+        let below = lower.root_key();
+        drop(lower);
+        (staged.apply(view).value).expect("the batch is applied");
+        let committed = first.txn().commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        (above, below)
+    };
+    let ended = |older: bool| {
+        let stale = begin();
+        let view: LigninView<'_> = (&stale).into();
+        let staged = LigninBatch::new();
+        let early = older.then(|| open_in(view, &ROOT, Some(&staged), above.clone()));
+        // Another transaction states a value for the host's node, and
+        // commits.
+        {
+            let other = begin();
+            let view: LigninView<'_> = (&other).into();
+            let staged = LigninBatch::new();
+            let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+            apply(&mut upper, &[put(50, 5)]);
+            drop(upper);
+            (staged.apply(view).value).expect("the other batch is applied");
+            let committed = other.txn().commit();
+            assert!(
+                matches!(committed, Ok(Committed::Published(_))),
+                "{committed:?}"
+            );
+        }
+        let mut upper = early.unwrap_or_else(|| open_in(view, &ROOT, Some(&staged), above.clone()));
+        let mut lower = open_in(view, &child, Some(&staged), below.clone());
+        apply(&mut upper, &[put(50, 9)]);
+        apply(&mut lower, &[put(2, 9)]);
+        drop((upper, lower));
+        (staged.apply(view).value).expect("the batch is applied");
+        stale.txn().commit()
+    };
+    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    assert_eq!(ended(true), Err(WriterError::Conflict));
+    assert_eq!(met(), 1);
+    let taken = ended(false);
+    assert!(matches!(taken, Ok(Committed::Published(_))), "{taken:?}");
+    assert_eq!(met(), 1);
+}
+
+/// A handle that writes at once states a value over a node that hosts a
+/// Merk, which another transaction's commit wrote after the handle was
+/// opened. The write tells the transaction the stamp that its handle
+/// was opened under, the stated value is dated at it, and the commit of
+/// the transaction is refused as a conflict. Where the handle is opened
+/// after the other commit, the commit is taken.
+#[test]
+fn a_value_that_a_handle_states_at_once_over_a_host_is_dated_at_its_opening() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        LigninUnkept::new(base, session.begin())
+    };
+    let child = LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    };
+    // The element and a node of the Merk it hosts, committed: the
+    // record of the element's node names that Merk.
+    let above = {
+        let first = begin();
+        let view: LigninView<'_> = (&first).into();
+        let staged = LigninBatch::new();
+        staged.enter(&child, b"tree").expect("the enter is staged");
+        let mut upper = open_in(view, &ROOT, Some(&staged), None);
+        apply(&mut upper, &[put(50, 0)]);
+        let above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), None);
+        apply(&mut lower, &[put(1, 0)]);
+        drop(lower);
+        (staged.apply(view).value).expect("the batch is applied");
+        let committed = first.txn().commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        above
+    };
+    let ended = |older: bool| {
+        let stale = begin();
+        let view: LigninView<'_> = (&stale).into();
+        let early = older.then(|| open_at_once(view, &above));
+        // Another transaction states a value for the host's node, and
+        // commits.
+        {
+            let other = begin();
+            let view: LigninView<'_> = (&other).into();
+            let staged = LigninBatch::new();
+            let mut upper = open_in(view, &ROOT, Some(&staged), above.clone());
+            apply(&mut upper, &[put(50, 5)]);
+            drop(upper);
+            (staged.apply(view).value).expect("the other batch is applied");
+            let committed = other.txn().commit();
+            assert!(
+                matches!(committed, Ok(Committed::Published(_))),
+                "{committed:?}"
+            );
+        }
+        let mut upper = early.unwrap_or_else(|| open_at_once(view, &above));
+        apply(&mut upper, &[put(50, 9)]);
+        drop(upper);
+        stale.txn().commit()
+    };
+    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    assert_eq!(ended(true), Err(WriterError::Conflict));
+    assert_eq!(met(), 1);
+    let taken = ended(false);
+    assert!(matches!(taken, Ok(Committed::Published(_))), "{taken:?}");
+    assert_eq!(met(), 1);
+}
+
+/// One handle that writes at once makes several writes in one
+/// transaction, as a restore and a load do: over the node that hosts a
+/// Merk, over it again, and over another key. Its own earlier writes
+/// are no commits from outside, and a second write of the host's key is
+/// over the transaction's own entry: nothing is met, and the commit is
+/// published.
+#[test]
+fn a_handle_that_writes_at_once_again_meets_no_write_of_its_own_transaction() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        LigninUnkept::new(base, session.begin())
+    };
+    let child = LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    };
+    // The element and a node of the Merk it hosts, committed: the
+    // record of the element's node names that Merk.
+    let above = {
+        let first = begin();
+        let view: LigninView<'_> = (&first).into();
+        let staged = LigninBatch::new();
+        staged.enter(&child, b"tree").expect("the enter is staged");
+        let mut upper = open_in(view, &ROOT, Some(&staged), None);
+        apply(&mut upper, &[put(50, 0)]);
+        let above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), None);
+        apply(&mut lower, &[put(1, 0)]);
+        drop(lower);
+        (staged.apply(view).value).expect("the batch is applied");
+        let committed = first.txn().commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        above
+    };
+    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    let again = begin();
+    let view: LigninView<'_> = (&again).into();
+    let mut upper = open_at_once(view, &above);
+    apply(&mut upper, &[put(50, 3)]);
+    apply(&mut upper, &[put(50, 4)]);
+    apply(&mut upper, &[put(60, 1)]);
+    apply(&mut upper, &[put(50, 5), put(60, 2)]);
+    drop(upper);
+    let committed = again.txn().commit();
+    assert!(
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
+    );
+    assert_eq!(met(), 0);
+}
+
+/// A handle that writes at once and lives over the end of its
+/// transaction has a stamp from before that end. What it read cannot be
+/// dated: after a rollback it may hold what the rollback took back. So a
+/// value that it states over the node that hosts a Merk is taken as
+/// met, and the commit of the transaction is refused as a conflict,
+/// after a rollback and after a commit alike. A handle that is opened
+/// after the end states the same value, and its commit is published.
+#[test]
+fn a_handle_that_lives_over_the_end_of_its_transaction_is_not_dated() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let session = path.keep_nothing().expect("a session over the pages");
+    let begin = || {
+        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
+        LigninUnkept::new(base, session.begin())
+    };
+    let child = LigninSubtree {
+        prefix: [222; 32],
+        host: Some(LigninHost {
+            subtree: ROOT.prefix,
+            key: be(50),
+            hosted: vec![[222; 32]],
+        }),
+    };
+    // The element and a node of the Merk it hosts, committed: the
+    // record of the element's node names that Merk.
+    let above = {
+        let first = begin();
+        let view: LigninView<'_> = (&first).into();
+        let staged = LigninBatch::new();
+        staged.enter(&child, b"tree").expect("the enter is staged");
+        let mut upper = open_in(view, &ROOT, Some(&staged), None);
+        apply(&mut upper, &[put(50, 0)]);
+        let above = upper.root_key();
+        drop(upper);
+        let mut lower = open_in(view, &child, Some(&staged), None);
+        apply(&mut lower, &[put(1, 0)]);
+        drop(lower);
+        (staged.apply(view).value).expect("the batch is applied");
+        let committed = first.txn().commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        above
+    };
+    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    for (round, commits) in [(1, false), (2, true)] {
+        let over = begin();
+        let view: LigninView<'_> = (&over).into();
+        let mut upper = open_at_once(view, &above);
+        apply(&mut upper, &[put(50, 10 * round)]);
+        match commits {
+            true => {
+                let committed = over.txn().commit();
+                assert!(
+                    matches!(committed, Ok(Committed::Published(_))),
+                    "{committed:?}"
+                );
+            }
+            false => over.txn().rollback().expect("the rollback"),
+        }
+        assert_eq!(met(), round - 1);
+        apply(&mut upper, &[put(50, 10 * round + 1)]);
+        drop(upper);
+        assert_eq!(over.txn().commit(), Err(WriterError::Conflict));
+        assert_eq!(met(), round);
+        let mut anew = open_at_once(view, &above);
+        apply(&mut anew, &[put(50, 10 * round + 1)]);
+        drop(anew);
+        let committed = over.txn().commit();
+        assert!(
+            matches!(committed, Ok(Committed::Published(_))),
+            "{committed:?}"
+        );
+        assert_eq!(met(), round);
     }
 }

@@ -78,7 +78,7 @@ pub mod reader;
 mod restore;
 mod stopped;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     path::Path,
@@ -293,8 +293,16 @@ impl LigninEngine {
         let mut engine = Self::open_with(path, options)?;
         let session = engine.db.keep_nothing();
         let session = session.map_err(|error| failed(error.to_string()))?;
+        /// Whether the element with the bytes `value` is a tree whose
+        /// data is a Merk: no tree that keeps flat records.
+        fn merk_tree(value: &[u8]) -> bool {
+            use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
+
+            let tree_type = enter::element_of(value).and_then(|element| element.tree_type());
+            tree_type.is_some_and(|tree_type| !tree_type.uses_non_merk_data_storage())
+        }
         let session = told(session).with_flat_kinds(keeps_flat_records);
-        let session = session.with_places(places);
+        let session = session.with_places(places).with_merk_trees(merk_tree);
         // The Merk at the root of a grove is the base Merk of the store.
         let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
         let lease = lignin_tree::node::Lease::take();
