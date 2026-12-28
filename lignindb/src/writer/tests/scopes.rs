@@ -374,7 +374,13 @@ fn a_dated_drop_claims_a_read_of_the_merk_that_its_node_is_in() {
             read,
         }]
     };
-    let refused = apply(beside.txn(), &pages, &drop_under(Some(cell(1))), &[], &[]);
+    let refused = apply(
+        beside.txn(),
+        &pages,
+        &drop_under(Some(cell(1).carried())),
+        &[],
+        &[],
+    );
     assert_eq!(refused, overlap(Unit::data(X)));
     assert_eq!(
         apply(beside.txn(), &pages, &drop_under(None), &[], &[]),

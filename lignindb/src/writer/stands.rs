@@ -29,10 +29,7 @@ use std::{
     sync::Arc,
 };
 
-use lignin_tree::{
-    layer::{Generation, Identity, Key, Ordered, Small},
-    node::NodeHandle,
-};
+use lignin_tree::layer::{Generation, Handle, Identity, Key, Ordered, Place, Small};
 
 use crate::txn::{HostName, Subtree, Unit};
 
@@ -59,6 +56,24 @@ impl Name {
     }
 }
 
+/// What pages that name a Merk by its generation say of it: the pages
+/// of the store that keeps a node by its identity. The generation is
+/// the Merk's name there, and the session takes it for its own name of
+/// the Merk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagesMerk {
+    /// The generation of the Merk.
+    pub generation: Generation,
+    /// The root of the Merk, by its identity and the place of its
+    /// record in the state that was asked, or `None` for a Merk with no
+    /// node. The place is of that state alone.
+    pub root: Option<Handle>,
+    /// Whether the Merk holds a record that no node links.
+    pub unlinked: bool,
+    /// Whether every value of the Merk lies in value pages of its own.
+    pub own_value_pages: bool,
+}
+
 /// What the pages hold of a subtree that is entered there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagesEntry {
@@ -76,6 +91,10 @@ pub struct PagesEntry {
     /// The key of the root node of its Merk, or `None` for a Merk with
     /// no node and for a tree that keeps its data flat.
     pub root_key: Option<Vec<u8>>,
+    /// What the pages say of the Merk by its generation, where they
+    /// name a Merk so ([`PagesMerk`]): `None` for pages that keep a
+    /// subtree by its prefix, whose Merk the session numbers itself.
+    pub merk: Option<PagesMerk>,
 }
 
 impl PagesEntry {
@@ -91,6 +110,7 @@ impl PagesEntry {
                 position: host.position,
             }),
             root_key: entry.root().map(|root| root.key.to_vec()),
+            merk: None,
         }
     }
 }
@@ -103,12 +123,16 @@ pub enum PagesHosted {
     /// The pages have no node under the host's key, or its cell names
     /// no root at the position.
     Nothing,
-    /// The Merk whose root the cell names.
+    /// The Merk that the record names at the position.
     Merk {
-        /// The key of its root node.
-        root_key: Vec<u8>,
+        /// The key of its root node, or `None` for a Merk with no node,
+        /// which only pages that name a Merk by its generation say.
+        root_key: Option<Vec<u8>>,
         /// The tree type of the subtree, as the bytes that name it.
         tree_type: Vec<u8>,
+        /// What the pages say of the Merk by its generation
+        /// ([`PagesEntry::merk`]).
+        merk: Option<PagesMerk>,
     },
     /// The cell names a root, and the record does not say what kind of
     /// tree hangs there: its element is no tree.
@@ -189,14 +213,17 @@ pub(super) struct Standing {
 
 impl Standing {
     /// The Merk of the pages that `entry` is, entered under `subtree`,
-    /// with the generation the session gives it, which names it, and
     /// below the Merks `above`: those of the Merk that its host is in.
+    /// Its generation, which names it, is the one that the pages say
+    /// where they name a Merk by a generation, and `given`, which the
+    /// session gave the prefix, otherwise.
     pub(super) fn of_pages(
         subtree: Subtree,
-        generation: Generation,
+        given: Generation,
         entry: PagesEntry,
         above: Box<[Name]>,
     ) -> Self {
+        let generation = entry.merk.map_or(given, |merk| merk.generation);
         Self {
             name: Name::Pages(generation.get()),
             above,
@@ -223,6 +250,12 @@ impl Standing {
 
 /// What a view holds of the subtrees: what the commits entered, took out
 /// and left.
+///
+/// Nothing takes an entry out of `stands`, `gone`, `roots` and
+/// `unreached` while the session runs, and a hand-over leaves them as
+/// they are: they grow with the prefixes and the Merks that the commits
+/// of the session have met, and the session counts them
+/// (`Session::holds`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Subtrees {
     /// What a commit left under a prefix: a Merk, or with `None` that
@@ -248,7 +281,7 @@ pub(super) struct Subtrees {
     /// generation, as a commit kept it: its key, the node and where its
     /// cell lies, where that was read ([`Own::page_roots`]). It answers
     /// while the key of the Merk's root is that key.
-    pub(super) page_roots: Ordered<(Key, Identity, Option<NodeHandle>)>,
+    pub(super) page_roots: Ordered<(Key, Identity, Option<Place>)>,
 }
 
 impl Subtrees {
@@ -318,7 +351,7 @@ pub(super) struct Own {
     /// root of the Merk has the node from here while the key of the
     /// root is that key, and the commit reads no page. The pages do not
     /// change while the session lives, so none of these is taken back.
-    pub(super) page_roots: BTreeMap<Generation, (Key, Identity, Option<NodeHandle>)>,
+    pub(super) page_roots: BTreeMap<Generation, (Key, Identity, Option<Place>)>,
 }
 
 impl Own {
@@ -402,8 +435,10 @@ pub(super) struct Dropped {
     /// The first byte of its tree type.
     pub(super) tree_type: u8,
     /// Its root as it was committed, or `None` for a Merk with no node
-    /// and for one whose root no entry of the layer and no page names.
-    pub(super) root: Option<Identity>,
+    /// and for one whose root no entry of the layer and no page names;
+    /// with the place of its record in the pages, where the root was
+    /// read there.
+    pub(super) root: Option<(Identity, Option<Place>)>,
     /// Whether it may hold a record that its tree does not reach.
     pub(super) unreached: bool,
     /// Whether an element hosted it.

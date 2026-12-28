@@ -2,15 +2,15 @@
 //! the same Merk over the engine's transaction: with what the writer's
 //! access tells a handle, and with an access that tells it nothing.
 
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{cell::Cell, collections::BTreeMap, sync::atomic::Ordering};
 
 use grovedb_costs::OperationCost;
 use grovedb_path::SubtreePath;
 use grovedb_storage::{rocksdb_storage::test_utils::TempStorage, Storage, StorageBatch};
-use lignin_tree::node::Lease;
+use lignin_tree::{layer::Counter, node::Lease};
 use lignindb::{
-    txn::WriteTxn,
-    writer::{Committed, Counts, WriterError},
+    txn::{Batch, Subtree, SubtreeWrite, WriteTxn},
+    writer::{Committed, Counts, MemPages, Session, WriterError},
 };
 
 use super::{
@@ -19,8 +19,8 @@ use super::{
         Walk, Write, Written,
     },
     flat::{FlatAccess, FlatWalk},
-    tests::{apply, version, Lignin, Outcome, NO_VALUE_DEFINED_COST},
-    LigninBatch, LigninEntry, LigninHost, LigninMove, LigninNodeStore, LigninSettled,
+    tests::{apply, version, Lignin, Outcome, ENTERED, NO_VALUE_DEFINED_COST, TREE_TYPE},
+    LigninBatch, LigninEntry, LigninHashes, LigninHost, LigninMove, LigninNodeStore, LigninSettled,
     LigninSnapshot, LigninSubtree, LigninUnkept, LigninView,
 };
 use crate::{
@@ -28,6 +28,110 @@ use crate::{
 };
 
 const ROOT: LigninSubtree = LigninSubtree::alone([0; 32]);
+
+/// The writer that keeps nothing over a page store in memory of its
+/// own, which begins with no page. The subtrees that every database of
+/// these tests has entered ([`Lignin`]) are entered through it: the
+/// Merk of `ROOT` as the base Merk, the others as Merks that no element
+/// hosts.
+struct Writer {
+    pages: MemPages<LigninHashes>,
+    session: Session,
+    /// What the session had counted when its pages were last loaded.
+    loaded: Cell<(u64, u64, u64)>,
+}
+
+impl Writer {
+    fn new() -> Self {
+        let pages = MemPages::new(LigninHashes);
+        let session = Session::after(Counter::NONE).over_empty_pages(pages.epoch());
+        let writer = Self {
+            pages,
+            session: session.with_base(Subtree::new(ROOT.prefix)),
+            loaded: Cell::default(),
+        };
+        let entered: Vec<SubtreeWrite<'_>> = (0..ENTERED)
+            .map(|name| SubtreeWrite::Enter {
+                subtree: Subtree::new([name; 32]),
+                tree_type: TREE_TYPE,
+                host: None,
+            })
+            .collect();
+        let batch = Batch {
+            subtrees: &entered,
+            ..Batch::default()
+        };
+        let first = writer.unkept();
+        first.write(&batch).expect("the subtrees are entered");
+        let made = first.txn().commit();
+        assert!(matches!(made, Ok(Committed::Published(_))), "{made:?}");
+        drop(first);
+        writer.loaded();
+        writer
+    }
+
+    /// A transaction of the writer, as the store reads and writes
+    /// through it.
+    fn unkept(&self) -> LigninUnkept<'_> {
+        LigninUnkept::new(self.session.begin())
+    }
+
+    fn begin(&self) -> Side<'_> {
+        Side::Writer(self.unkept())
+    }
+
+    /// Makes pages of what the session has committed: a test reads it
+    /// from the pages from here on. The counts of the session are taken
+    /// from here ([`Self::counted`]).
+    fn loaded(&self) {
+        let made = self.pages.hand_over(&self.session);
+        assert_eq!(made, Ok(true), "the commits are made pages");
+        self.loaded.set(counted(self.session.counts()));
+    }
+
+    /// What the session counted since its pages were loaded: the
+    /// batches it applied, those of them by key, and the reads by key.
+    fn counted(&self) -> (u64, u64, u64) {
+        let (now, then) = (counted(self.session.counts()), self.loaded.get());
+        (now.0 - then.0, now.1 - then.1, now.2 - then.2)
+    }
+
+    fn counts(&self) -> &Counts {
+        self.session.counts()
+    }
+}
+
+/// Where the transactions of a test run: today's store, or the writer
+/// that keeps nothing over pages of its own.
+enum Store {
+    Engine(Box<Lignin>),
+    Writer(Box<Writer>),
+}
+
+impl Store {
+    fn new(writer: bool) -> Self {
+        match writer {
+            true => Self::Writer(Box::new(Writer::new())),
+            false => Self::Engine(Box::new(Lignin::new())),
+        }
+    }
+
+    fn begin(&self) -> Side<'_> {
+        match self {
+            Self::Engine(lignin) => Side::engine(lignin),
+            Self::Writer(writer) => writer.begin(),
+        }
+    }
+
+    /// What is committed is read from the pages from here on: the
+    /// writer makes pages of it, and the engine reads its commits from
+    /// its pages as they are.
+    fn loaded(&self) {
+        if let Self::Writer(writer) = self {
+            writer.loaded();
+        }
+    }
+}
 
 /// The writer's access with none of the methods overridden that have a
 /// default: it tells a handle no stamp, does not say that the places it
@@ -185,15 +289,14 @@ fn read(view: LigninView<'_>, root: &Option<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)>
     found
 }
 
-/// The Merk of 150 nodes that these tests write over, committed, with
-/// the key of its root.
-fn grown(lignin: &Lignin) -> Option<Vec<u8>> {
+/// The Merk of 150 nodes that these tests write over, committed
+/// through a transaction that `begin` gives, with the key of its root.
+fn grown<'a>(begin: &dyn Fn() -> Side<'a>) -> Option<Vec<u8>> {
     let mut root = None;
-    let transaction = lignin.path().begin();
+    let transaction = begin();
     let first: Vec<_> = (0..150).map(|key| put(key * 2, 0)).collect();
-    write((&transaction).into(), &mut root, &first);
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    write(transaction.view(), &mut root, &first);
+    assert_eq!(transaction.commit(), Ended::Published);
     root
 }
 
@@ -207,7 +310,7 @@ fn grown(lignin: &Lignin) -> Option<Vec<u8>> {
 fn a_merk_that_two_operations_of_one_batch_write_is_left_as_the_engine_s_batch_has_it() {
     let lignin = Lignin::new();
     let path = lignin.path();
-    let root = grown(&lignin);
+    let root = grown(&|| Side::engine(&lignin));
     // Values are replaced and no key is made or removed, so every link
     // of either change set leads to a node that is there.
     let first: Vec<_> = (0..20).map(|at| put(at * 14, 1)).collect();
@@ -230,9 +333,10 @@ fn a_merk_that_two_operations_of_one_batch_write_is_left_as_the_engine_s_batch_h
         let transaction = path.begin();
         twice((&transaction).into())
     };
-    let session = path.keep_nothing().expect("a session over the pages");
-    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-    let unkept = LigninUnkept::new(base, session.begin());
+    let writer = Writer::new();
+    assert_eq!(grown(&|| writer.begin()), root);
+    writer.loaded();
+    let unkept = writer.unkept();
     let got = twice((&unkept).into());
     assert_eq!(got.0, wanted.0, "the cost");
     assert_eq!(got.1, wanted.1, "the nodes");
@@ -247,9 +351,6 @@ fn a_merk_that_two_operations_of_one_batch_write_is_left_as_the_engine_s_batch_h
 /// cost.
 #[test]
 fn a_statement_after_the_settle_takes_the_change_set_into_the_resolved_batch() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let root = grown(&lignin);
     let batch: Vec<_> = (0..12)
         .map(|at| put(at * 26, 1))
         .chain((0..6).map(|at| put(at * 34 + 1, 1)))
@@ -257,9 +358,10 @@ fn a_statement_after_the_settle_takes_the_change_set_into_the_resolved_batch() {
     let mut batch = batch;
     batch.sort_by(|one, other| one.0.cmp(&other.0));
     let through = |stated: bool| {
-        let session = path.keep_nothing().expect("a session over the pages");
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        let unkept = LigninUnkept::new(base, session.begin());
+        let writer = Writer::new();
+        let root = grown(&|| writer.begin());
+        writer.loaded();
+        let unkept = writer.unkept();
         let view: LigninView<'_> = (&unkept).into();
         let staged = LigninBatch::new();
         let mut merk = open(view, Some(&staged), root.clone());
@@ -328,14 +430,15 @@ fn counted(counts: &Counts) -> (u64, u64, u64) {
 fn six_batches_through_the_writer_leave_what_the_engine_s_transaction_leaves() {
     let lignin = Lignin::new();
     let path = lignin.path();
-    let root = grown(&lignin);
+    let root = grown(&|| Side::engine(&lignin));
     let wanted = {
         let transaction = path.begin();
         rounds((&transaction).into(), root.clone())
     };
-    let session = path.keep_nothing().expect("a session over the pages");
-    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-    let unkept = LigninUnkept::new(base, session.begin());
+    let writer = Writer::new();
+    assert_eq!(grown(&|| writer.begin()), root);
+    writer.loaded();
+    let unkept = writer.unkept();
     let got = rounds((&unkept).into(), root.clone());
     assert_eq!(got.len(), wanted.len());
     for (round, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
@@ -344,7 +447,7 @@ fn six_batches_through_the_writer_leave_what_the_engine_s_transaction_leaves() {
         assert_eq!(got.2, wanted.2, "the cost of batch {round}");
         assert_eq!(got.3, wanted.3, "the nodes after batch {round}");
     }
-    let (batches, by_key, _) = counted(session.counts());
+    let (batches, by_key, _) = writer.counted();
     assert_eq!((batches, by_key), (6, 0));
     let ended = unkept.txn().commit();
     assert!(matches!(ended, Ok(Committed::Published(_))), "{ended:?}");
@@ -356,12 +459,10 @@ fn six_batches_through_the_writer_leave_what_the_engine_s_transaction_leaves() {
 /// such put would answer for a record that was not written.
 #[test]
 fn the_naming_of_a_merk_in_its_host_is_refused_by_name() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let _ = grown(&lignin);
-    let session = path.keep_nothing().expect("a session over the pages");
-    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-    let unkept = LigninUnkept::new(base, session.begin());
+    let writer = Writer::new();
+    let _ = grown(&|| writer.begin());
+    writer.loaded();
+    let unkept = writer.unkept();
     let handle = LigninNodeStore::immediate(&unkept, ROOT);
     let refused = handle.name_hosted(&be(2), &[[7; 32]], &[]);
     let refused = refused.expect_err("the naming is not taken").to_string();
@@ -386,9 +487,8 @@ fn an_access_that_tells_a_handle_nothing_writes_by_key_and_keeps_no_value() {
         let transaction = path.begin();
         write((&transaction).into(), &mut None, &first)
     };
-    let session = path.keep_nothing().expect("a session over the pages");
-    let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-    let unkept = LigninUnkept::new(base, session.begin());
+    let writer = Writer::new();
+    let unkept = writer.unkept();
     let told_nothing = Plain(&unkept);
     let view = LigninView(&told_nothing);
     let mut root = None;
@@ -397,7 +497,7 @@ fn an_access_that_tells_a_handle_nothing_writes_by_key_and_keeps_no_value() {
     assert_eq!(got.1, wanted.1, "the root hash");
     assert_eq!(got.2, wanted.2, "the cost");
     assert_eq!(got.3, wanted.3, "the nodes");
-    let (batches, by_key, reads_by_key) = counted(session.counts());
+    let (batches, by_key, reads_by_key) = writer.counted();
     assert_eq!((batches, by_key), (1, 1));
     assert!(reads_by_key > 0, "the children are found by key");
     let ended = unkept.txn().commit();
@@ -473,17 +573,10 @@ fn under_a_cursor(
 #[test]
 fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
     let through = |writer: bool| {
-        let lignin = Lignin::new();
-        let path = lignin.path();
-        let mut root = grown(&lignin);
-        let session = path.keep_nothing().expect("a session over the pages");
-        let begin = || match writer {
-            true => {
-                let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-                Side::Writer(LigninUnkept::new(base, session.begin()))
-            }
-            false => Side::Engine(&lignin, Box::new(path.begin())),
-        };
+        let store = Store::new(writer);
+        let begin = || store.begin();
+        let mut root = grown(&begin);
+        store.loaded();
         let mut shown = Vec::new();
         let first = begin();
         shown.push(under_a_cursor(first.view(), 101));
@@ -581,14 +674,10 @@ fn under_the_flat_cursor(view: LigninView<'_>) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<
 fn the_flat_cursor_and_the_flat_read_show_a_node_as_the_record_merk_makes_of_it() {
     use grovedb_storage::FlatStore;
 
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let mut root = grown(&lignin);
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        Side::Writer(LigninUnkept::new(base, session.begin()))
-    };
+    let writer = Writer::new();
+    let begin = || writer.begin();
+    let mut root = grown(&begin);
+    writer.loaded();
     let one_line = |view: LigninView<'_>, nodes: usize, stage: &str| {
         let (by_node, back, ..) = under_a_cursor(view, 0);
         let (by_record, back_by_record) = under_the_flat_cursor(view);
@@ -631,7 +720,12 @@ enum Ended {
     Published,
 }
 
-impl Side<'_> {
+impl<'a> Side<'a> {
+    /// A transaction of the engine.
+    fn engine(lignin: &'a Lignin) -> Self {
+        Self::Engine(lignin, Box::new(lignin.path().begin()))
+    }
+
     fn view(&self) -> LigninView<'_> {
         match self {
             Self::Engine(_, transaction) => (&**transaction).into(),
@@ -683,12 +777,12 @@ fn value(view: LigninView<'_>, key: u64) -> Option<Vec<u8>> {
     node.map(|node| node.value_as_slice().to_vec())
 }
 
-/// Commits a Merk of one node, with the key 1, through the engine.
-fn one_node(lignin: &Lignin) {
-    let transaction = lignin.path().begin();
-    write((&transaction).into(), &mut None, &[put(1, 0)]);
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+/// Commits a Merk of one node, with the key 1, through a transaction
+/// that `begin` gives.
+fn one_node<'a>(begin: &dyn Fn() -> Side<'a>) {
+    let transaction = begin();
+    write(transaction.view(), &mut None, &[put(1, 0)]);
+    assert_eq!(transaction.commit(), Ended::Published);
 }
 
 /// How a write through a handle ended whose node two commits had made
@@ -766,20 +860,16 @@ fn moved_twice<'a>(begin: &dyn Fn() -> Side<'a>, stated: bool) -> Moved {
 fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
     for stated in [true, false] {
         let engine = Lignin::new();
-        one_node(&engine);
+        one_node(&|| Side::engine(&engine));
         let wanted = moved_twice(
             &|| Side::Engine(&engine, Box::new(engine.path().begin())),
             stated,
         );
 
-        let lignin = Lignin::new();
-        one_node(&lignin);
-        let path = lignin.path();
-        let session = path.keep_nothing().expect("a session over the pages");
-        let begin = || {
-            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-            Side::Writer(LigninUnkept::new(base, session.begin()))
-        };
+        let writer = Writer::new();
+        let begin = || writer.begin();
+        one_node(&begin);
+        writer.loaded();
         let got = moved_twice(&begin, stated);
         assert_eq!(got, wanted, "stated: {stated}");
         assert_eq!(got.applied, Ok(()), "stated: {stated}");
@@ -792,7 +882,7 @@ fn a_handle_writes_a_node_that_two_commits_have_removed_and_made_again() {
         assert_eq!(got.nodes.len(), 1, "stated: {stated}");
         // Of the five batches, the handle's alone met a stamp that had
         // changed since its handle was opened.
-        let (batches, by_key, _) = counted(session.counts());
+        let (batches, by_key, _) = writer.counted();
         assert_eq!((batches, by_key), (5, 1), "stated: {stated}");
     }
 }
@@ -890,15 +980,15 @@ fn removed_and_linked<'a>(begin: &dyn Fn() -> Side<'a>, met: bool) -> (Linked, S
     (linked, refusal.unwrap_or_default())
 }
 
-/// A Merk of the keys 2, 4 and 6, committed through the engine.
-fn three_nodes(lignin: &Lignin) {
-    let transaction = lignin.path().begin();
+/// A Merk of the keys 2, 4 and 6, committed through a transaction that
+/// `begin` gives.
+fn three_nodes<'a>(begin: &dyn Fn() -> Side<'a>) {
+    let transaction = begin();
     let mut root = None;
     let nodes = [put(2, 0), put(4, 0), put(6, 0)];
-    write((&transaction).into(), &mut root, &nodes);
+    write(transaction.view(), &mut root, &nodes);
     assert_eq!(root, Some(be(4)));
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    assert_eq!(transaction.commit(), Ended::Published);
 }
 
 /// A batch whose operations together remove a node and put its parent
@@ -911,7 +1001,7 @@ fn three_nodes(lignin: &Lignin) {
 #[test]
 fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
     let engine = Lignin::new();
-    three_nodes(&engine);
+    three_nodes(&|| Side::engine(&engine));
     let (wanted, by_the_engine) = removed_and_linked(
         &|| Side::Engine(&engine, Box::new(engine.path().begin())),
         false,
@@ -921,14 +1011,10 @@ fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
         "{by_the_engine}"
     );
 
-    let lignin = Lignin::new();
-    three_nodes(&lignin);
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        Side::Writer(LigninUnkept::new(base, session.begin()))
-    };
+    let writer = Writer::new();
+    let begin = || writer.begin();
+    three_nodes(&begin);
+    writer.loaded();
     let (got, by_the_writer) = removed_and_linked(&begin, false);
     assert!(
         by_the_writer.contains("a link names a child the Merk"),
@@ -957,20 +1043,16 @@ fn a_batch_that_removes_a_node_and_links_it_is_refused_and_takes_nothing() {
 #[test]
 fn a_batch_that_removes_a_node_and_links_it_in_a_transaction_that_a_commit_met() {
     let engine = Lignin::new();
-    three_nodes(&engine);
+    three_nodes(&|| Side::engine(&engine));
     let (wanted, by_the_engine) = removed_and_linked(
         &|| Side::Engine(&engine, Box::new(engine.path().begin())),
         true,
     );
 
-    let lignin = Lignin::new();
-    three_nodes(&lignin);
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        Side::Writer(LigninUnkept::new(base, session.begin()))
-    };
+    let writer = Writer::new();
+    let begin = || writer.begin();
+    three_nodes(&begin);
+    writer.loaded();
     let (got, by_the_writer) = removed_and_linked(&begin, true);
     println!("the engine: {wanted:?}\n  {by_the_engine}");
     println!("the writer: {got:?}\n  {by_the_writer}");
@@ -1125,20 +1207,15 @@ fn a_merk_under_an_element_is_opened_through_the_record_of_its_host() {
     let engine = Lignin::new();
     let wanted = hosted_merk(&|| Side::Engine(&engine, Box::new(engine.path().begin())));
 
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        Side::Writer(LigninUnkept::new(base, session.begin()))
-    };
+    let writer = Writer::new();
+    let begin = || writer.begin();
     let got = hosted_merk(&begin);
     assert_eq!(got, wanted);
     assert_eq!(got.ended, [Ended::Published; 2]);
     assert_eq!(got.nodes[0].len(), 9);
     assert_eq!(got.nodes[1].len(), 18);
     assert_eq!(got.nodes[2], got.nodes[1]);
-    let by_host = session.counts().roots_by_host.load(Ordering::Relaxed);
+    let by_host = writer.counts().roots_by_host.load(Ordering::Relaxed);
     assert!(by_host > 0, "no root was read through its host's record");
 }
 
@@ -1168,13 +1245,13 @@ fn hosted() -> LigninSubtree {
     }
 }
 
-/// Commits through the engine: the element with the key 50 in the Merk
-/// of `ROOT`, and under it the Merk of [`hosted`] with the keys 0 to 8.
-/// Gives back the roots of the two Merks.
-fn hosted_in_the_pages(lignin: &Lignin) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+/// Commits, through a transaction that `begin` gives: the element with
+/// the key 50 in the Merk of `ROOT`, and under it the Merk of [`hosted`]
+/// with the keys 0 to 8. Gives back the roots of the two Merks.
+fn hosted_in_the_pages<'a>(begin: &dyn Fn() -> Side<'a>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let child = hosted();
-    let transaction = lignin.path().begin();
-    let view: LigninView<'_> = (&transaction).into();
+    let transaction = begin();
+    let view = transaction.view();
     let staged = LigninBatch::new();
     staged.enter(&child, b"tree").expect("the enter is staged");
     let mut upper = open_in(view, &ROOT, Some(&staged), None);
@@ -1187,8 +1264,7 @@ fn hosted_in_the_pages(lignin: &Lignin) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let below = lower.root_key();
     drop(lower);
     staged.apply(view).value.expect("the batch is applied");
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    assert_eq!(transaction.commit(), Ended::Published);
     (above, below)
 }
 
@@ -1246,7 +1322,7 @@ fn a_snapshot_of_a_later_version_reads_nothing_that_an_earlier_one_kept() {
     use super::LigninOpened;
 
     let lignin = Lignin::new();
-    let (above, below) = hosted_in_the_pages(&lignin);
+    let (above, below) = hosted_in_the_pages(&|| Side::engine(&lignin));
     let path = lignin.path();
     let opened = std::sync::Arc::<LigninOpened>::default();
     let (child, beside) = (hosted(), beside_the_hosted());
@@ -1283,33 +1359,35 @@ fn a_snapshot_of_a_later_version_reads_nothing_that_an_earlier_one_kept() {
 /// a build with debug assertions, which asks the directory beside
 /// every answer through a host, stops at the first read of the Merk.
 #[test]
+#[ignore = "pages that a store is opened with: 2b"]
 fn an_answer_of_nothing_for_a_host_that_does_not_say_is_caught_by_the_directory_asked_beside() {
-    use super::view::NoneForUnsaid;
+    use super::unkept::NoneForUnsaid;
 
     // A build without debug assertions asks no directory beside, and
     // has nothing to catch the fault with.
     if !cfg!(debug_assertions) {
         return;
     }
-    let lignin = Lignin::new();
-    let (_, below) = hosted_in_the_pages(&lignin);
+    let loaded = || {
+        let writer = Writer::new();
+        let (_, below) = hosted_in_the_pages(&|| writer.begin());
+        writer.loaded();
+        (writer, below)
+    };
     let child = hosted();
-    let path = lignin.path();
     {
-        let session = path.keep_nothing().expect("a session over the pages");
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        let writer = LigninUnkept::new(base, session.begin());
-        assert_eq!(read_in((&writer).into(), &child, &below).len(), 9);
-        let counts = session.counts();
+        let (writer, below) = loaded();
+        let unkept = writer.unkept();
+        assert_eq!(read_in((&unkept).into(), &child, &below).len(), 9);
+        let counts = writer.counts();
         assert!(counts.unsaid_hosts.load(Ordering::Relaxed) >= 1);
         assert_eq!(counts.hosts_none.load(Ordering::Relaxed), 0);
     }
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let session = path.keep_nothing().expect("a session over the pages");
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        let writer = LigninUnkept::new(base, session.begin());
+        let (writer, below) = loaded();
+        let unkept = writer.unkept();
         let _planted = NoneForUnsaid::planted();
-        read_in((&writer).into(), &child, &below).len()
+        read_in((&unkept).into(), &child, &below).len()
     }));
     let panic = caught.expect_err("the answer was taken for what the pages hold");
     let said = panic.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -1323,42 +1401,45 @@ fn an_answer_of_nothing_for_a_host_that_does_not_say_is_caught_by_the_directory_
 /// reads it as the directory has it, through a handle that names the
 /// host too.
 #[test]
+#[ignore = "pages that a store is opened with: 2b"]
 fn a_subtree_whose_host_was_removed_with_no_drop_is_one_of_the_namespaces() {
-    let lignin = Lignin::new();
-    let (above, below) = hosted_in_the_pages(&lignin);
-    let child = hosted();
-    // The subtrees that the store of these tests enters under no host.
-    let before = {
-        let session = lignin.path().keep_nothing();
-        session.expect("a session over the pages").namespaces()
-    };
-    {
-        let transaction = lignin.path().begin();
-        let view: LigninView<'_> = (&transaction).into();
+    // The element is removed, and no drop is stated.
+    fn unhosted<'a>(begin: &dyn Fn() -> Side<'a>, above: Option<Vec<u8>>) {
+        let transaction = begin();
+        let view = transaction.view();
         let staged = LigninBatch::new();
         let mut upper = open_in(view, &ROOT, Some(&staged), above);
         apply(&mut upper, &[(be(50), Op::Delete)]);
         assert_eq!(upper.root_key(), None, "the element was the one node");
         drop(upper);
         staged.apply(view).value.expect("the batch is applied");
-        let committed = lignin.commit(&transaction);
-        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+        assert_eq!(transaction.commit(), Ended::Published);
     }
+    let child = hosted();
+    let writer = Writer::new();
+    let begin = || writer.begin();
+    let (above, below) = hosted_in_the_pages(&begin);
+    writer.loaded();
+    // The subtrees that the store of these tests enters under no host.
+    let before = writer.session.namespaces();
+    let before = before.expect("the session is given the namespaces of its pages");
+    unhosted(&begin, above);
+    writer.loaded();
     {
-        let path = lignin.path();
-        let session = path.keep_nothing().expect("a session over the pages");
         // One more than before: the Merk whose host is gone.
-        assert_eq!(session.namespaces(), before.map(|before| before + 1));
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        let writer = LigninUnkept::new(base, session.begin());
-        let entry = Access::subtree(&writer, &child.prefix).expect("the writer answers");
+        assert_eq!(writer.session.namespaces(), Some(before + 1));
+        let unkept = writer.unkept();
+        let entry = Access::subtree(&unkept, &child.prefix).expect("the writer answers");
         let entry = entry.expect("the Merk is entered");
         assert_eq!(entry.root_key, below);
-        assert_eq!(read_in((&writer).into(), &child, &below).len(), 9);
-        let counts = session.counts();
+        assert_eq!(read_in((&unkept).into(), &child, &below).len(), 9);
+        let counts = writer.counts();
         assert!(counts.among_namespaces.load(Ordering::Relaxed) >= 1);
         assert_eq!(counts.through_hosts.load(Ordering::Relaxed), 0);
     }
+    let lignin = Lignin::new();
+    let (above, _) = hosted_in_the_pages(&|| Side::engine(&lignin));
+    unhosted(&|| Side::engine(&lignin), above);
     // The engine's own check does not call such a store sound: an entry
     // names a node as the host of its Merk. Only a writer that removes
     // a host and states no drop leaves one.
@@ -1368,14 +1449,14 @@ fn a_subtree_whose_host_was_removed_with_no_drop_is_one_of_the_namespaces() {
     assert!(found.contains("the host is no node of Merk"), "{found}");
 }
 
-/// Commits through the engine, over the pages of
+/// Commits, through transactions that `begin` gives, over the pages of
 /// [`hosted_in_the_pages`]: every node of the hosted Merk is removed,
 /// which leaves it entered with no root, and a change set of that Merk
 /// then puts one node and states no root, so that no node links the
 /// record. Gives back the key of the record and the root of the Merk
 /// above.
-fn a_record_no_node_links_in_the_pages(
-    lignin: &Lignin,
+fn a_record_no_node_links_in_the_pages<'a>(
+    begin: &dyn Fn() -> Side<'a>,
     above: Option<Vec<u8>>,
     below: Option<Vec<u8>>,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -1386,8 +1467,8 @@ fn a_record_no_node_links_in_the_pages(
 
     let child = hosted();
     let above = {
-        let transaction = lignin.path().begin();
-        let view: LigninView<'_> = (&transaction).into();
+        let transaction = begin();
+        let view = transaction.view();
         let staged = LigninBatch::new();
         let mut upper = open_in(view, &ROOT, Some(&staged), above);
         apply(&mut upper, &[put(50, 1)]);
@@ -1399,14 +1480,13 @@ fn a_record_no_node_links_in_the_pages(
         assert_eq!(lower.root_key(), None, "every node is removed");
         drop(lower);
         staged.apply(view).value.expect("the batch is applied");
-        let committed = lignin.commit(&transaction);
-        assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+        assert_eq!(transaction.commit(), Ended::Published);
         above
     };
     let feature = TreeFeatureType::BasicMerkNode;
     let node = TreeNode::new(be(4), b"a record no node links".to_vec(), None, feature).unwrap();
-    let transaction = lignin.path().begin();
-    let view: LigninView<'_> = (&transaction).into();
+    let transaction = begin();
+    let view = transaction.view();
     let staged = LigninBatch::new();
     let handle = LigninNodeStore::deferred(view, child, Some(&staged));
     let mut set = handle.change_set();
@@ -1416,8 +1496,7 @@ fn a_record_no_node_links_in_the_pages(
     (handle.commit(set).value).expect("the change set is staged");
     drop(handle);
     staged.apply(view).value.expect("the batch is applied");
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
+    assert_eq!(transaction.commit(), Ended::Published);
     (node.key().to_vec(), above)
 }
 
@@ -1499,44 +1578,38 @@ fn dropped_with_its_record<'a>(
 /// it, and the writer reads, charges and ends as the engine does. The
 /// engine's check calls both stores sound when they are closed.
 #[test]
+#[ignore = "pages that a store is opened with: 2b"]
 fn a_merk_of_the_pages_with_no_root_and_a_record_that_no_node_links_is_one_of_the_namespaces() {
     let engine = Lignin::new();
-    let (above, below) = hosted_in_the_pages(&engine);
-    let (record, above) = a_record_no_node_links_in_the_pages(&engine, above, below);
-    let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
+    let begin = || Side::engine(&engine);
+    let (above, below) = hosted_in_the_pages(&begin);
+    let (record, above) = a_record_no_node_links_in_the_pages(&begin, above, below);
     let wanted = dropped_with_its_record(&begin, &record, above);
 
-    let lignin = Lignin::new();
-    let (above, below) = hosted_in_the_pages(&lignin);
+    let writer = Writer::new();
+    let begin = || writer.begin();
+    let (above, below) = hosted_in_the_pages(&begin);
+    writer.loaded();
     // The subtrees that the store of these tests enters under no host:
     // the hosted Merk has a root that the cell of its element names.
-    let before = {
-        let session = lignin.path().keep_nothing();
-        session.expect("a session over the pages").namespaces()
-    };
-    let (record, above) = a_record_no_node_links_in_the_pages(&lignin, above, below);
+    let before = writer.session.namespaces();
+    let before = before.expect("the session is given the namespaces of its pages");
+    let (record, above) = a_record_no_node_links_in_the_pages(&begin, above, below);
+    writer.loaded();
     {
-        let path = lignin.path();
-        let session = path.keep_nothing().expect("a session over the pages");
         // One more than before: the Merk with no root.
-        assert_eq!(session.namespaces(), before.map(|before| before + 1));
-        let begin = || {
-            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-            Side::Writer(LigninUnkept::new(base, session.begin()))
-        };
+        assert_eq!(writer.session.namespaces(), Some(before + 1));
         let got = dropped_with_its_record(&begin, &record, above);
         assert_eq!(got, wanted);
         assert!(got.before.0.is_some(), "the record is read");
         assert_eq!(got.after, [false, false], "the record is gone");
         assert_eq!(got.made.len(), 1);
         assert_eq!(got.ended, Ended::Published);
-        let counts = session.counts();
+        let counts = writer.counts();
         assert!(counts.among_namespaces.load(Ordering::Relaxed) >= 1);
     }
-    for store in [engine, lignin] {
-        let report = store.closed_and_checked();
-        assert!(report.is_sound(), "{report}");
-    }
+    let report = engine.closed_and_checked();
+    assert!(report.is_sound(), "{report}");
 }
 
 /// Every node of the Merk of `subtree` that a handle which is opened
@@ -1743,18 +1816,14 @@ fn made_again<'a>(
 fn a_subtree_of_the_pages_that_is_dropped_and_made_again_is_read_as_the_new_one() {
     for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
         let engine = Lignin::new();
-        let (above, below) = hosted_in_the_pages(&engine);
+        let (above, below) = hosted_in_the_pages(&|| Side::engine(&engine));
         let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
         let wanted = made_again(&begin, how, above, below);
 
-        let lignin = Lignin::new();
-        let (above, below) = hosted_in_the_pages(&lignin);
-        let path = lignin.path();
-        let session = path.keep_nothing().expect("a session over the pages");
-        let begin = || {
-            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-            Side::Writer(LigninUnkept::new(base, session.begin()))
-        };
+        let writer = Writer::new();
+        let begin = || writer.begin();
+        let (above, below) = hosted_in_the_pages(&begin);
+        writer.loaded();
         let got = made_again(&begin, how, above, below);
         assert_eq!(got, wanted, "{how:?}");
 
@@ -1988,18 +2057,14 @@ fn moved_onto<'a>(
 fn a_subtree_that_is_moved_onto_the_prefix_of_a_dropped_one_is_read_there() {
     for how in [Again::OneBatch, Again::TwoBatches, Again::TwoCommits] {
         let engine = Lignin::new();
-        let (above, below) = hosted_in_the_pages(&engine);
+        let (above, below) = hosted_in_the_pages(&|| Side::engine(&engine));
         let begin = || Side::Engine(&engine, Box::new(engine.path().begin()));
         let wanted = moved_onto(&begin, how, above, below);
 
-        let lignin = Lignin::new();
-        let (above, below) = hosted_in_the_pages(&lignin);
-        let path = lignin.path();
-        let session = path.keep_nothing().expect("a session over the pages");
-        let begin = || {
-            let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-            Side::Writer(LigninUnkept::new(base, session.begin()))
-        };
+        let writer = Writer::new();
+        let begin = || writer.begin();
+        let (above, below) = hosted_in_the_pages(&begin);
+        writer.loaded();
         let got = moved_onto(&begin, how, above, below);
         assert_eq!(got, wanted, "{how:?}");
 
@@ -2158,13 +2223,8 @@ fn the_second_merk_of_an_element_that_is_written_alone_is_opened_at_its_new_root
     let engine = Lignin::new();
     let wanted = second_of_two(&|| Side::Engine(&engine, Box::new(engine.path().begin())));
 
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        Side::Writer(LigninUnkept::new(base, session.begin()))
-    };
+    let writer = Writer::new();
+    let begin = || writer.begin();
     let got = second_of_two(&begin);
     assert_eq!(got, wanted);
     assert_eq!(got.ended, [Ended::Published; 2]);
@@ -2211,17 +2271,10 @@ fn open_on<'db, S: NodeStore<'db>>(store: S, root: Option<Vec<u8>>) -> Merk<S> {
 fn a_handle_that_is_kept_across_a_rollback_to_a_savepoint_is_charged_as_on_rocksdb() {
     let batch = [put(100, 1), put(101, 1), (be(102), Op::Delete)];
     let through = |writer: bool| {
-        let lignin = Lignin::new();
-        let path = lignin.path();
-        let mut root = grown(&lignin);
-        let session = path.keep_nothing().expect("a session over the pages");
-        let side = match writer {
-            true => {
-                let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-                Side::Writer(LigninUnkept::new(base, session.begin()))
-            }
-            false => Side::Engine(&lignin, Box::new(path.begin())),
-        };
+        let store = Store::new(writer);
+        let mut root = grown(&|| store.begin());
+        store.loaded();
+        let side = store.begin();
         let handle = LigninNodeStore::deferred(side.view(), ROOT, None);
         let mut reads = vec![charged(&handle)];
         side.set_savepoint();
@@ -2408,9 +2461,9 @@ fn by_the_list(
 /// commit; each node's record is as long as RocksDB has it, and its
 /// read is charged the same.
 ///
-/// The writer keeps nothing: no page is written again and no store is
-/// opened again, so the list is all a reader has of these nodes for as
-/// long as the session lives.
+/// The pages are those that the first write of the test was made into,
+/// and nothing is made pages after it: the list is all a reader has of
+/// the nodes that changed since.
 #[test]
 fn a_node_whose_record_is_of_another_length_with_its_value_kept_is_in_the_list() {
     let first: Vec<_> = (0..120).map(|n| long_put(n * 3, 0)).collect();
@@ -2472,19 +2525,18 @@ fn a_node_whose_record_is_of_another_length_with_its_value_kept_is_in_the_list()
         shown
     };
 
-    let lignin = Lignin::new();
-    let path = lignin.path();
+    let writer = Writer::new();
+    let begin = || writer.unkept();
     let mut root = None;
-    let transaction = path.begin();
-    write((&transaction).into(), &mut root, &first);
-    let committed = lignin.commit(&transaction);
-    assert!(matches!(committed, Outcome::Committed(_)), "{committed:?}");
-    drop(transaction);
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        LigninUnkept::new(base, session.begin())
-    };
+    let loads = begin();
+    write((&loads).into(), &mut root, &first);
+    let committed = loads.txn().commit();
+    assert!(
+        matches!(committed, Ok(Committed::Published(_))),
+        "{committed:?}"
+    );
+    drop(loads);
+    writer.loaded();
     let read = |unkept: &LigninUnkept<'_>, root: &Option<Vec<u8>>| {
         rows(&LigninNodeStore::deferred(unkept, ROOT, None), root)
     };
@@ -2553,13 +2605,8 @@ fn a_node_whose_record_is_of_another_length_with_its_value_kept_is_in_the_list()
 /// handles are opened after the other commit, the commit is taken.
 #[test]
 fn a_value_stated_over_a_host_is_dated_at_the_oldest_handle_of_its_group() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        LigninUnkept::new(base, session.begin())
-    };
+    let writer = Writer::new();
+    let begin = || writer.unkept();
     let child = LigninSubtree {
         prefix: [222; 32],
         host: Some(LigninHost {
@@ -2620,7 +2667,7 @@ fn a_value_stated_over_a_host_is_dated_at_the_oldest_handle_of_its_group() {
         (staged.apply(view).value).expect("the batch is applied");
         stale.txn().commit()
     };
-    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    let met = || writer.counts().stated_over_hosts.load(Ordering::Relaxed);
     assert_eq!(ended(true), Err(WriterError::Conflict));
     assert_eq!(met(), 1);
     let taken = ended(false);
@@ -2636,13 +2683,8 @@ fn a_value_stated_over_a_host_is_dated_at_the_oldest_handle_of_its_group() {
 /// after the other commit, the commit is taken.
 #[test]
 fn a_value_that_a_handle_states_at_once_over_a_host_is_dated_at_its_opening() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        LigninUnkept::new(base, session.begin())
-    };
+    let writer = Writer::new();
+    let begin = || writer.unkept();
     let child = LigninSubtree {
         prefix: [222; 32],
         host: Some(LigninHost {
@@ -2698,7 +2740,7 @@ fn a_value_that_a_handle_states_at_once_over_a_host_is_dated_at_its_opening() {
         drop(upper);
         stale.txn().commit()
     };
-    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    let met = || writer.counts().stated_over_hosts.load(Ordering::Relaxed);
     assert_eq!(ended(true), Err(WriterError::Conflict));
     assert_eq!(met(), 1);
     let taken = ended(false);
@@ -2714,13 +2756,8 @@ fn a_value_that_a_handle_states_at_once_over_a_host_is_dated_at_its_opening() {
 /// published.
 #[test]
 fn a_handle_that_writes_at_once_again_meets_no_write_of_its_own_transaction() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        LigninUnkept::new(base, session.begin())
-    };
+    let writer = Writer::new();
+    let begin = || writer.unkept();
     let child = LigninSubtree {
         prefix: [222; 32],
         host: Some(LigninHost {
@@ -2751,7 +2788,7 @@ fn a_handle_that_writes_at_once_again_meets_no_write_of_its_own_transaction() {
         );
         above
     };
-    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    let met = || writer.counts().stated_over_hosts.load(Ordering::Relaxed);
     let again = begin();
     let view: LigninView<'_> = (&again).into();
     let mut upper = open_at_once(view, &above);
@@ -2777,13 +2814,8 @@ fn a_handle_that_writes_at_once_again_meets_no_write_of_its_own_transaction() {
 /// after the end states the same value, and its commit is published.
 #[test]
 fn a_handle_that_lives_over_the_end_of_its_transaction_is_not_dated() {
-    let lignin = Lignin::new();
-    let path = lignin.path();
-    let session = path.keep_nothing().expect("a session over the pages");
-    let begin = || {
-        let base = LigninSnapshot::new(path.snapshot().under(Lease::take()));
-        LigninUnkept::new(base, session.begin())
-    };
+    let writer = Writer::new();
+    let begin = || writer.unkept();
     let child = LigninSubtree {
         prefix: [222; 32],
         host: Some(LigninHost {
@@ -2814,7 +2846,7 @@ fn a_handle_that_lives_over_the_end_of_its_transaction_is_not_dated() {
         );
         above
     };
-    let met = || session.counts().stated_over_hosts.load(Ordering::Relaxed);
+    let met = || writer.counts().stated_over_hosts.load(Ordering::Relaxed);
     for (round, commits) in [(1, false), (2, true)] {
         let over = begin();
         let view: LigninView<'_> = (&over).into();

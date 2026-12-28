@@ -16,19 +16,10 @@ use std::{
     },
 };
 
-use grovedb_element::Element;
 use grovedb_storage::Error as StorageError;
-use lignin_tree::{
-    cursor::Cursor,
-    directory::{Entry, Host, Root},
-    node::{LoadBuffers, NodeHandle, NodeReader, PinnedNode},
-};
 use lignindb::{
-    snapshot::{
-        Kept, NodeWalk, Opened, Operation, OperationGuard, ReadError, RecordWalk, Snapshot,
-    },
-    txn::{ChildKeys, Column, HostName, StandIns, Subtree, Unit, WriteTxn},
-    writer::{PagesEntry, PagesHosted},
+    snapshot::{Kept, NodeWalk, Opened, Operation, ReadError, RecordWalk, Snapshot},
+    txn::{ChildKeys, Column, StandIns, Subtree, Unit, WriteTxn},
 };
 
 use super::{
@@ -36,11 +27,11 @@ use super::{
         column, stored_node, with_child_keys, Access, BatchPart, Child, LigninEntryRefused,
         Location, Prefix, Seek, StoredNode, SubtreeChange, Walk, Write, Written,
     },
-    directory::{keeps_flat_records, tree_type_bytes},
+    directory::keeps_flat_records,
     flat::{FlatAccess, FlatWalk},
     refused, LigninEntry, LigninHost, LigninHosted, LigninWriter,
 };
-use crate::{cost_model::Keyspace, element::tree_type::ElementTreeTypeExtensions, Error};
+use crate::{cost_model::Keyspace, Error};
 
 /// What a handle reads and writes through: a write transaction, a writer
 /// of one, or a snapshot. It is made of a reference to one of them.
@@ -212,19 +203,10 @@ pub struct LigninOpened {
     kept: Mutex<HashMap<Prefix, Option<Kept>>>,
     lookups: [AtomicU64; Looked::ALL.len()],
     /// The hosts that were looked for: through a place, and by a search
-    /// for the key, each by what the cell answered ([`HostSaid`]).
+    /// for the key, each by what the record answered: the root of a
+    /// Merk, nothing, or a root of which the element does not say what
+    /// it is. A snapshot looks for no host, and counts none.
     hosts: [[AtomicU64; 3]; 2],
-}
-
-/// What the cell of a host answered for a subtree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostSaid {
-    /// The root of a Merk, under an element that says what tree it is.
-    Merk,
-    /// Nothing hangs there: no root at the position, or no node.
-    Nothing,
-    /// A root, under an element that does not say what hangs there.
-    Unsaid,
 }
 
 /// What a snapshot opened a subtree for, where it looked the subtree up
@@ -299,10 +281,6 @@ impl LigninOpened {
     pub fn hosts_answered(&self) -> [[u64; 3]; 2] {
         let loaded = |by: &[AtomicU64; 3]| std::array::from_fn(|at| by[at].load(Ordering::Relaxed));
         [loaded(&self.hosts[0]), loaded(&self.hosts[1])]
-    }
-
-    fn host_said(&self, sought: bool, said: HostSaid) {
-        self.hosts[usize::from(sought)][said as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -399,187 +377,6 @@ impl<'s> LigninSnapshot<'s> {
         }
     }
 
-    /// The cell of the root of the Merk of `subtree`, where that root is
-    /// the node under `key`.
-    pub(super) fn root_at(
-        &self,
-        subtree: &Prefix,
-        key: &[u8],
-    ) -> Result<Option<lignin_format::CellAddress>, Error> {
-        self.reading(subtree, Looked::Root, |opened| {
-            let root = opened.entry().root().filter(|root| root.key == key);
-            Ok(root.map(|root| root.address))
-        })
-    }
-
-    /// What the pages hold of the subtree that is entered under
-    /// `subtree` at the snapshot's version, as the writer that keeps
-    /// nothing asks it: the id of its Merk and the ids of the Merks it
-    /// is below, by which that writer tells what a drop took out.
-    pub(super) fn entered(&self, subtree: &Prefix) -> Result<Option<PagesEntry>, Error> {
-        let operation = self.snapshot.operation();
-        let opened = self.listed(&operation, subtree, Looked::Entry)?;
-        Ok(opened.map(|opened| PagesEntry::listed(opened.entry())))
-    }
-
-    /// Whether the cell of the node under the key of `host` names the
-    /// root of a Merk at the position of `host` or at a later one, at
-    /// the snapshot's version (`lignindb::writer::Base::hosts_any`).
-    pub(super) fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, Error> {
-        let operation = self.snapshot.operation();
-        let Some(opened) = self.open(&operation, host.subtree.as_bytes(), Looked::Host)? else {
-            return Ok(false);
-        };
-        let reader = operation.nodes();
-        let mut buffers = LoadBuffers::new();
-        let (node, sought) = host_node(&reader, &mut buffers, &opened, &host.key, at)?;
-        let from = usize::from(host.position);
-        let any = node.is_some_and(|node| {
-            let mut later = node.node().hosted_roots().skip(from);
-            later.any(|root| root.is_some())
-        });
-        let said = match any {
-            true => HostSaid::Unsaid,
-            false => HostSaid::Nothing,
-        };
-        self.opened.host_said(sought, said);
-        Ok(any)
-    }
-
-    /// Opens `subtree` in `operation` by its entry in the subtree
-    /// directory: as [`Self::open`] does, and by a lookup of its own
-    /// where the subtree was opened through its host
-    /// ([`Self::hosted`]), which keeps no entry of the directory.
-    fn listed<'a, 'o>(
-        &self,
-        operation: &'a Operation<'o>,
-        subtree: &Prefix,
-        why: Looked,
-    ) -> Result<Option<Opened<'a, 'o>>, Error> {
-        match self.open(operation, subtree, why)? {
-            Some(opened) if opened.entry().is_unlisted() => {
-                self.opened.looked_up(why);
-                (operation.open(Subtree::new(*subtree))).map_err(unread)
-            }
-            opened => Ok(opened),
-        }
-    }
-
-    /// What the record of `host` says of the subtree under `subtree`
-    /// at the snapshot's version, as the writer that keeps nothing asks
-    /// it (`lignindb::writer::Base::hosted`): the cell of the node
-    /// under the host's key names the root of each Merk that its
-    /// element hosts, by position (`tree-layout.md` C3). The node is
-    /// found through `at` where that is the handle of its cell, and by
-    /// its key otherwise.
-    ///
-    /// Where the cell names a root, the subtree is opened from here on
-    /// by that root, the key in the root's cell and the tree type that
-    /// the element states: the subtree directory is not asked for it.
-    /// An element that is no tree, and one that hosts more than one
-    /// Merk, does not say what hangs at the position.
-    pub(super) fn hosted(
-        &self,
-        subtree: &Prefix,
-        host: &HostName,
-        at: Option<NodeHandle>,
-    ) -> Result<PagesHosted, Error> {
-        let unread_node = |error: &dyn std::fmt::Display| refused(&error.to_string());
-        let operation = self.snapshot.operation();
-        let Some(opened) = self.open(&operation, host.subtree.as_bytes(), Looked::Host)? else {
-            return Ok(PagesHosted::Nothing);
-        };
-        let reader = operation.nodes();
-        let mut buffers = LoadBuffers::new();
-        let key = &*host.key;
-        let (node, sought) = host_node(&reader, &mut buffers, &opened, key, at)?;
-        let Some(node) = node else {
-            self.opened.host_said(sought, HostSaid::Nothing);
-            return Ok(PagesHosted::Nothing);
-        };
-        let position = usize::from(host.position);
-        let Some(root) = node.node().hosted_roots().nth(position).flatten() else {
-            self.opened.host_said(sought, HostSaid::Nothing);
-            return Ok(PagesHosted::Nothing);
-        };
-        // What kind of tree hangs there is said by the element alone.
-        let element = stored_node(&opened.view_of(&node), true)?.value;
-        let Some(tree_type) = element.as_deref().and_then(only_tree_of) else {
-            self.opened.host_said(sought, HostSaid::Unsaid);
-            #[cfg(test)]
-            if NONE_FOR_UNSAID.with(std::cell::Cell::get) {
-                return Ok(PagesHosted::Nothing);
-            }
-            return Ok(PagesHosted::Unsaid);
-        };
-        self.opened.host_said(sought, HostSaid::Merk);
-        let root_node = reader.node(root, &mut buffers);
-        let root_node = root_node.map_err(|error| unread_node(&error))?;
-        let root_key = root_node.node().key().to_vec();
-        let named = Entry::through_host(
-            Root {
-                address: root,
-                key: &root_key,
-            },
-            &tree_type,
-            Host {
-                parent: host.subtree.as_bytes(),
-                key,
-                position: host.position,
-            },
-        );
-        let named = named.map_err(|error| unread_node(&error))?;
-        let hosted = operation.open_through_host(Subtree::new(*subtree), named);
-        let kept = hosted.map_err(unread)?.keep();
-        // An entry that was kept before stays: both name the same root.
-        (self.opened.kept().entry(*subtree)).or_insert(Some(kept));
-        Ok(PagesHosted::Merk {
-            root_key,
-            tree_type,
-        })
-    }
-
-    /// The nearest subtree after `from` in the order of the prefixes,
-    /// or with `back` before it, under which the snapshot's version may
-    /// hold a record of `column`, as the writer that keeps nothing asks
-    /// it for a step of a cursor from no key
-    /// (`Operation::neighbour` of `lignindb`).
-    pub(super) fn neighbour(
-        &self,
-        column: Column,
-        from: Subtree,
-        back: bool,
-    ) -> Result<Option<Subtree>, Error> {
-        let operation = self.snapshot.operation();
-        operation.neighbour(column, from, back).map_err(unread)
-    }
-
-    /// Every subtree that is entered below the Merk of `subtree` at
-    /// the snapshot's version, at any depth, as the writer that keeps
-    /// nothing asks it for a move of that Merk. It walks every entry of
-    /// the subtree directory: what a move costs there grows with the
-    /// subtrees of the store, and not with what is below the moved one.
-    pub(super) fn entered_below(
-        &self,
-        subtree: &Prefix,
-    ) -> Result<Vec<(Prefix, PagesEntry)>, Error> {
-        let operation = self.snapshot.operation();
-        let Some(opened) = self.listed(&operation, subtree, Looked::Below)? else {
-            return Ok(Vec::new());
-        };
-        let above = opened.entry().id();
-        let mut below = Vec::new();
-        let mut entries = operation.entries().map_err(unread)?;
-        while let Some(listed) = entries.next().map_err(unread)? {
-            let entry = &listed.entry;
-            if !listed.live || !entry.lineage().any(|id| id == above) {
-                continue;
-            }
-            below.push((*listed.subtree.as_bytes(), PagesEntry::listed(entry)));
-        }
-        Ok(below)
-    }
-
     /// Reads in `subtree`, in an operation of its own. A subtree that is
     /// not entered at the snapshot's version has nothing to read.
     fn reading<T>(
@@ -594,68 +391,6 @@ impl<'s> LigninSnapshot<'s> {
             None => Ok(None),
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A fault that a test plants ([`NoneForUnsaid`]).
-    static NONE_FOR_UNSAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A fault that a test plants on its thread, for as long as this is
-/// held: a host whose element does not say what hangs at a position is
-/// answered for with "nothing hangs there" ([`LigninSnapshot::hosted`]).
-#[cfg(test)]
-pub(super) struct NoneForUnsaid;
-
-#[cfg(test)]
-impl NoneForUnsaid {
-    pub(super) fn planted() -> Self {
-        NONE_FOR_UNSAID.with(|planted| planted.set(true));
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for NoneForUnsaid {
-    fn drop(&mut self) {
-        NONE_FOR_UNSAID.with(|planted| planted.set(false));
-    }
-}
-
-/// The node under `key` of the Merk that is opened as `opened`: through
-/// `at` where that is the handle of its cell, and by its key otherwise.
-/// With it, whether the key was searched for.
-fn host_node<'r>(
-    reader: &NodeReader<'r, OperationGuard<'_>>,
-    buffers: &mut LoadBuffers,
-    opened: &Opened<'_, '_>,
-    key: &[u8],
-    at: Option<NodeHandle>,
-) -> Result<(Option<PinnedNode<'r>>, bool), Error> {
-    let followed = (at.filter(|_| opened.root().is_some()))
-        .and_then(|at| reader.resolve(at, buffers).ok().flatten())
-        .filter(|node| node.node().key() == key);
-    if followed.is_some() {
-        return Ok((followed, false));
-    }
-    let mut cursor = Cursor::open(reader, opened.root());
-    let found = cursor.seek(reader, buffers, key);
-    let found = found.map_err(|error| refused(&error.to_string()))?;
-    Ok((found.filter(|node| node.node().key() == key), true))
-}
-
-/// The tree type that the element with the bytes `value` states, as the
-/// subtree directory keeps it ([`tree_type_bytes`]), where the element
-/// is a tree that hosts one Merk. `None` for bytes that are no element,
-/// for an element that is no tree, and for a tree that hosts no Merk or
-/// more than one: none of these says what hangs under it at a position.
-fn only_tree_of(value: &[u8]) -> Option<Vec<u8>> {
-    let grove_version = grovedb_version::version::GroveVersion::latest();
-    let element = Element::deserialize(value, grove_version).ok()?;
-    let tree_type = element.tree_type()?;
-    let one_merk = !tree_type.uses_non_merk_data_storage() && !tree_type.is_indexed_primary();
-    one_merk.then(|| tree_type_bytes(tree_type))
 }
 
 fn node_of(

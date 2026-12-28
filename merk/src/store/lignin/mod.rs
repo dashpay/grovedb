@@ -208,7 +208,7 @@ pub use self::{
     },
     flat::{LigninFlatCursor, LigninKeyspace},
     left::left_behind_key,
-    unkept::LigninUnkept,
+    unkept::{LigninHashes, LigninUnkept},
     view::{LigninOpened, LigninSnapshot, LigninView, Looked as LigninLooked},
 };
 use super::{NodeChange, NodeStore};

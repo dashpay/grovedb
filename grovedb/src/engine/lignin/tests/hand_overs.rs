@@ -1,0 +1,1140 @@
+//! The writer that keeps nothing over the pages that are made of its
+//! commits (`lignindb::writer::MemPages`), beside today's engine: the
+//! same writes go to a grove on each, and after every one of them the
+//! two root hashes are compared, every proof byte for byte and every
+//! query, and at the end every read, before and after a last hand-over.
+//!
+//! The writes are drawn from a seed: items of every length, trees and
+//! sum trees to depth three, a tree that keeps flat records with
+//! appends, deletes, deletes of whole trees, batches, moves, clears and
+//! transactions. Each run is made at four sizes of what the commits
+//! leave outstanding before they are handed over to the pages: one byte,
+//! which hands every commit over, 300 bytes, 4,096 bytes, and never
+//! before the end.
+//!
+//! Most seeds with their lengths end a little past a step that needs
+//! a rule of the hand-over: without that rule the run differs there.
+//! Half of the runs write over what is under a key, and draw four kinds
+//! of step more: an item over a tree, a tree over a tree, alone and in
+//! a batch with an item under it, an item over a tree that keeps flat
+//! records, and a tree over an item.
+//!
+//! Grove versions 1 to 3 take a keyed child under a tree that keeps
+//! flat records. The Merk of such children is opened with no root, so
+//! each put leaves the node that was the root as a record that no node
+//! links. Runs on these versions draw four kinds of step more: such a
+//! child, two of them in one batch, the delete of one, and the clear or
+//! the delete of the tree itself; after each of them the records under
+//! the tree are read on both engines and compared. The last tests take
+//! such a record its ways back, one by one.
+//!
+//! Runs on the later grove versions can draw six kinds of step of
+//! their own: an item that takes backward references, a reference to
+//! it, which changes the value of that item and none of its hashes, so
+//! that its commit states the one node and nothing over it; a node
+//! that is written at the seam with no root, which no node links; a
+//! tree whose element hosts two Merks, with children; and an element
+//! written over that tree, after which one of its Merks or both are
+//! hosted no more while the commits before have said their roots.
+
+use grovedb_merk::store::{NodeCursor, NodeStore};
+use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+use lignindb::Options;
+
+use super::super::LigninEngine;
+use crate::{
+    batch::QualifiedGroveDbOp,
+    bidirectional_references::BidirectionalReference,
+    engine::Engine,
+    operations::{
+        delete::{ClearOptions, DeleteOptions},
+        insert::InsertOptions,
+    },
+    reference_path::ReferencePathType,
+    Element, GroveDb, PathQuery, Query, SizedQuery,
+};
+
+struct Seeded(u64);
+
+impl Seeded {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+}
+
+type Grove = GroveDb<LigninEngine>;
+
+/// The sizes at which the commits are handed over.
+const SIZES: [usize; 4] = [1, 300, 4096, usize::MAX];
+
+fn at_every_size(steps: u64, seed: u64, over: bool) {
+    for at in SIZES {
+        run(at, steps, seed, over, (GROVE_VERSIONS.len(), false));
+    }
+}
+
+/// [`at_every_size`] on the grove version `number`, the fourth or a
+/// later one, with the referrers and the writes at the seam among its
+/// steps.
+fn at_every_size_with_more(number: usize, steps: u64, seed: u64) {
+    for at in SIZES {
+        run(at, steps, seed, seed % 2 == 0, (number, true));
+    }
+}
+
+/// [`at_every_size`] on the grove version `number`, one of the first
+/// three: with keyed children under the trees that keep flat records.
+fn at_every_size_on(number: usize, steps: u64, seed: u64) {
+    for at in SIZES {
+        run(at, steps, seed, seed % 2 == 0, (number, false));
+    }
+}
+
+/// The keys and the lengths of the records that the engine holds under
+/// `path`, in the order of its cursor: the nodes of the Merk there and
+/// its records that no node links.
+fn records(db: &Grove, path: &[&[u8]]) -> Vec<(Vec<u8>, usize)> {
+    let engine = db.engine();
+    let transaction = engine.start_read_transaction();
+    let handle = engine.subtree(path.into(), None, &transaction).unwrap();
+    let mut cursor = NodeStore::cursor(&handle);
+    cursor.seek_to_first().unwrap();
+    let mut held = Vec::new();
+    while cursor.valid().unwrap() {
+        let key = cursor.key().unwrap().expect("a key").to_vec();
+        let Some(length) = cursor.value().unwrap().map(<[u8]>::len) else {
+            break;
+        };
+        held.push((key, length));
+        cursor.next().unwrap();
+    }
+    held
+}
+
+/// Puts, at the seam, one node under `key` into the Merk of the tree at
+/// `path` that the tree of the Merk does not reach: a change set with
+/// the put and no root, as a storage batch that keeps a put over a
+/// later delete of the same key hands a store one. Gives what the
+/// engine answered.
+fn written_at_the_seam(
+    db: &Grove,
+    path: &[&[u8]],
+    key: &[u8],
+    version: &GroveVersion,
+) -> Result<(), String> {
+    use grovedb_merk::{
+        store::{NodeChange, NodeChangeSet},
+        tree::TreeNode,
+        TreeFeatureType,
+    };
+
+    let engine = db.engine();
+    let transaction = engine.start_transaction();
+    let batch = <LigninEngine as Engine>::Batch::default();
+    let handle = engine
+        .subtree(path.into(), Some(&batch), &transaction)
+        .unwrap();
+    let value = Element::new_item(vec![6; 30]).serialize(version);
+    let value = value.expect("the bytes of an element");
+    let node = TreeNode::new(key.to_vec(), value, None, TreeFeatureType::BasicMerkNode).unwrap();
+    let mut change_set = handle.change_set();
+    let prepared = change_set.prepare_node(&node, NodeChange::ValueWritten);
+    let put = change_set.put_node(key, prepared, None);
+    put.map_err(|error| error.to_string())?;
+    let staged = handle.commit(change_set).unwrap();
+    staged.map_err(|error| error.to_string())?;
+    drop(handle);
+    engine
+        .apply_batch(batch, &transaction)
+        .unwrap()
+        .map_err(|error| error.to_string())?;
+    engine
+        .commit_transaction(transaction)
+        .unwrap()
+        .map_err(|error| error.to_string())
+}
+
+/// One run: `steps` writes from `seed` on both groves, on the grove
+/// version `number`, the commits of the writer handed over at `at`
+/// bytes. With `over` the steps also write over what is under a key,
+/// and with `more` they draw the referrers and the writes at the seam.
+fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, bool)) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let keyed = number <= 3;
+    let last = match (keyed, more) {
+        (true, _) => 4,
+        (false, true) => 6,
+        (false, false) => 0,
+    };
+    let kinds = 20 + 4 * u64::from(over) + last;
+    let overriding = InsertOptions {
+        validate_insertion_does_not_override: false,
+        validate_insertion_does_not_override_tree: false,
+        ..InsertOptions::default()
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    let (kept_at, unkept_at) = (dir.path().join("kept"), dir.path().join("unkept"));
+    std::fs::create_dir_all(&kept_at).expect("a directory");
+    let kept: Grove = GroveDb::open_with_engine(&kept_at).expect("a database");
+    let unkept = LigninEngine::open_keeping_nothing(&unkept_at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the writer over no pages"));
+    unkept.engine().unkept_hand_over_at(at);
+    let groves = [&kept, &unkept];
+    let mut random = Seeded(seed.max(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    // The trees that stand, by their paths, and the keys under each.
+    let mut trees: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+    let mut keys: Vec<(Vec<Vec<u8>>, Vec<u8>)> = Vec::new();
+    let same = |what: &str, step: u64| {
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(
+            hashes[0], hashes[1],
+            "the root hashes after step {step}: {what}"
+        );
+    };
+    for step in 0..steps {
+        let at = random.below(trees.len() as u64) as usize;
+        let path = trees[at].clone();
+        let path_of: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        let key = format!("k{}", random.below(24)).into_bytes();
+        let kind = random.below(kinds);
+        // The four kinds of step of the first grove versions, and the
+        // six of a run with more, are the last ones.
+        let kind = match (kind >= kinds - last, keyed, more) {
+            (true, true, _) => 24 + (kind - (kinds - last)),
+            (true, false, true) => 28 + (kind - (kinds - last)),
+            _ => kind,
+        };
+        let what = match kind {
+            0..=5 => {
+                let len = match random.below(8) {
+                    0 => 300 + random.below(4_000) as usize,
+                    _ => 1 + random.below(90) as usize,
+                };
+                let value: Vec<u8> = (0..len).map(|at| at as u8 ^ step as u8).collect();
+                let taken = groves.map(|db| {
+                    let element = Element::new_item(value.clone());
+                    let put = db.insert(path_of.as_slice(), &key, element, None, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    taken[0].is_ok(),
+                    taken[1].is_ok(),
+                    "an item at step {step}: {taken:?}"
+                );
+                let taken = taken.map(|taken| taken.is_ok());
+                if taken[0] && !keys.contains(&(path.clone(), key.clone())) {
+                    keys.push((path.clone(), key.clone()));
+                }
+                "an item"
+            }
+            6 | 7 if path.len() < 3 => {
+                let key = format!("t{}", random.below(5)).into_bytes();
+                let sum = random.below(3) == 0;
+                let taken = groves.map(|db| {
+                    let element = match sum {
+                        true => Element::empty_sum_tree(),
+                        false => Element::empty_tree(),
+                    };
+                    let put = db.insert(path_of.as_slice(), &key, element, None, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    taken[0].is_ok(),
+                    taken[1].is_ok(),
+                    "a tree at step {step} under {path:?}: {taken:?}"
+                );
+                let taken = taken.map(|taken| taken.is_ok());
+                let mut below = path.clone();
+                below.push(key.clone());
+                if taken[0] && !trees.contains(&below) {
+                    trees.push(below);
+                    keys.push((path.clone(), key.clone()));
+                }
+                "a tree"
+            }
+            8 | 9 => {
+                let options = DeleteOptions {
+                    allow_deleting_non_empty_trees: true,
+                    deleting_non_empty_trees_returns_error: false,
+                    ..DeleteOptions::default()
+                };
+                let taken = groves.map(|db| {
+                    let options = Some(options.clone());
+                    let gone = db.delete(path_of.as_slice(), &key, options, None, version);
+                    gone.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a delete at step {step}");
+                "a delete"
+            }
+            10 if path.len() >= 2 && random.below(4) == 0 => {
+                // The tree itself, with what is in it.
+                let (host, name) = (&path_of[..path.len() - 1], path_of[path.len() - 1]);
+                let options = DeleteOptions {
+                    allow_deleting_non_empty_trees: true,
+                    deleting_non_empty_trees_returns_error: false,
+                    ..DeleteOptions::default()
+                };
+                let taken = groves.map(|db| {
+                    let gone = db.delete(host, name, Some(options.clone()), None, version);
+                    gone.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a delete of a tree at step {step}");
+                let taken = taken.map(|taken| taken.is_ok());
+                if taken[0] {
+                    trees.retain(|tree| !tree.starts_with(&path));
+                    keys.retain(|(under, _)| !under.starts_with(&path));
+                }
+                "a delete of a tree"
+            }
+            12 | 13 => {
+                // A proof of everything in the tree, and its items.
+                let mut query = Query::new_with_direction(random.below(2) == 0);
+                query.insert_all();
+                let limit = (random.below(3) == 0).then(|| 1 + random.below(9) as u16);
+                let asked = PathQuery::new(path.clone(), SizedQuery::new(query, limit, None));
+                let proofs = groves.map(|db| {
+                    let proof = db.prove_query(&asked, None, version).unwrap();
+                    proof.map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    proofs[0], proofs[1],
+                    "a proof at step {step} under {path:?}"
+                );
+                let items = groves.map(|db| {
+                    let items = db.query_item_value(&asked, true, true, true, None, version);
+                    items.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(items[0], items[1], "a query at step {step}");
+                "a proof and a query"
+            }
+            14 => {
+                // A batch: three items and a delete.
+                let named = |at: u8| [key.as_slice(), &[b'b', at]].concat();
+                let mut ops: Vec<QualifiedGroveDbOp> = (0..3u8)
+                    .map(|at| {
+                        let element = Element::new_item(vec![at ^ step as u8; 10 + at as usize]);
+                        QualifiedGroveDbOp::insert_or_replace_op(path.clone(), named(at), element)
+                    })
+                    .collect();
+                if keys.contains(&(path.clone(), key.clone()))
+                    && !trees.iter().any(|tree| {
+                        tree.len() == path.len() + 1
+                            && tree.starts_with(&path)
+                            && tree.last() == Some(&key)
+                    })
+                {
+                    ops.push(QualifiedGroveDbOp::delete_op(path.clone(), key.clone()));
+                }
+                let taken = groves.map(|db| {
+                    let applied = db.apply_batch(ops.clone(), None, None, version);
+                    applied.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a batch at step {step}");
+                if taken[0].is_ok() {
+                    for at in 0..3u8 {
+                        if !keys.contains(&(path.clone(), named(at))) {
+                            keys.push((path.clone(), named(at)));
+                        }
+                    }
+                }
+                "a batch"
+            }
+            15 => {
+                // A tree that keeps flat records, and a record appended.
+                let made = groves.map(|db| {
+                    let element = Element::empty_bulk_append_tree(2).expect("a tree");
+                    let put = db.insert(path_of.as_slice(), b"bulk", element, None, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(made[0], made[1], "a tree of flat records at step {step}");
+                for round in 0..1 + random.below(5) {
+                    let value = vec![round as u8 ^ step as u8; 30];
+                    let appended = groves.map(|db| {
+                        let appended = db.bulk_append(
+                            path_of.as_slice(),
+                            b"bulk",
+                            value.clone(),
+                            None,
+                            version,
+                        );
+                        appended.unwrap().map_err(|error| error.to_string())
+                    });
+                    assert_eq!(appended[0], appended[1], "an append at step {step}");
+                }
+                "appends"
+            }
+            16 | 17 if path.len() >= 2 => {
+                // The tree moves to another key, with what is in it.
+                let (host, name) = (
+                    path[..path.len() - 1].to_vec(),
+                    path[path.len() - 1].clone(),
+                );
+                let to = format!("m{}", random.below(4)).into_bytes();
+                let op = QualifiedGroveDbOp::move_op(host.clone(), name.clone(), to.clone());
+                let taken = groves.map(|db| {
+                    let applied = db.apply_batch(vec![op.clone()], None, None, version);
+                    applied.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a move at step {step}");
+                if taken[0].is_ok() {
+                    let mut there = host.clone();
+                    there.push(to.clone());
+                    for tree in trees.iter_mut().filter(|tree| tree.starts_with(&path)) {
+                        tree.splice(..path.len(), there.iter().cloned());
+                    }
+                    for (under, _) in keys
+                        .iter_mut()
+                        .filter(|(under, _)| under.starts_with(&path))
+                    {
+                        under.splice(..path.len(), there.iter().cloned());
+                    }
+                    for (under, key) in keys.iter_mut() {
+                        if *under == host && *key == name {
+                            *key = to.clone();
+                        }
+                    }
+                }
+                "a move"
+            }
+            18 if !path.is_empty() => {
+                // Everything in the tree goes; the tree stays.
+                let options = ClearOptions {
+                    check_for_subtrees: true,
+                    allow_deleting_subtrees: true,
+                    trying_to_clear_with_subtrees_returns_error: false,
+                    ..Default::default()
+                };
+                let cleared = groves.map(|db| {
+                    let cleared =
+                        db.clear_subtree(path_of.as_slice(), Some(options.clone()), None, version);
+                    cleared.map_err(|error| error.to_string())
+                });
+                assert_eq!(cleared[0], cleared[1], "a clear at step {step}");
+                if cleared[0] == Ok(true) {
+                    trees.retain(|tree| !(tree.len() > path.len() && tree.starts_with(&path)));
+                    keys.retain(|(under, _)| !under.starts_with(&path));
+                }
+                "a clear"
+            }
+            20 | 21 => {
+                // An item, or a tree, over a tree: the tree that was
+                // under the key goes with what is in it. The tree is
+                // written alone, or in a batch with an item under it.
+                let children: Vec<Vec<u8>> = (trees.iter())
+                    .filter(|tree| tree.len() == path.len() + 1 && tree.starts_with(&path))
+                    .filter_map(|tree| tree.last().cloned())
+                    .collect();
+                let name = match children.is_empty() {
+                    true => b"t0".to_vec(),
+                    false => children[random.below(children.len() as u64) as usize].clone(),
+                };
+                let mut under = path.clone();
+                under.push(name.clone());
+                let (item, in_batch) = (kind == 20, random.below(2) == 0);
+                let taken = groves.map(|db| match (item, in_batch) {
+                    (true, _) | (false, false) => {
+                        let element = match item {
+                            true => Element::new_item(vec![step as u8; 20]),
+                            false => Element::empty_tree(),
+                        };
+                        let options = Some(overriding.clone());
+                        let put =
+                            db.insert(path_of.as_slice(), &name, element, options, None, version);
+                        put.unwrap().map_err(|error| error.to_string())
+                    }
+                    (false, true) => {
+                        let tree = Element::empty_tree();
+                        let below = Element::new_item(vec![step as u8; 12]);
+                        let ops = vec![
+                            QualifiedGroveDbOp::insert_or_replace_op(
+                                path.clone(),
+                                name.clone(),
+                                tree,
+                            ),
+                            QualifiedGroveDbOp::insert_or_replace_op(
+                                under.clone(),
+                                b"kb".to_vec(),
+                                below,
+                            ),
+                        ];
+                        let applied = db.apply_batch(ops, None, None, version);
+                        applied.unwrap().map_err(|error| error.to_string())
+                    }
+                });
+                assert_eq!(taken[0], taken[1], "over a tree at step {step}");
+                if taken[0].is_ok() {
+                    trees.retain(|tree| !(tree.len() > under.len() && tree.starts_with(&under)));
+                    keys.retain(|(below, _)| !below.starts_with(&under));
+                    match item {
+                        true => {
+                            trees.retain(|tree| *tree != under);
+                            if !keys.contains(&(path.clone(), name.clone())) {
+                                keys.push((path.clone(), name.clone()));
+                            }
+                        }
+                        false => {
+                            if !trees.contains(&under) && under.len() <= 3 {
+                                trees.push(under.clone());
+                            }
+                            if in_batch {
+                                keys.push((under.clone(), b"kb".to_vec()));
+                            }
+                        }
+                    }
+                }
+                match item {
+                    true => "an item over a tree",
+                    false => "a tree over a tree",
+                }
+            }
+            22 => {
+                let taken = groves.map(|db| {
+                    let element = Element::new_item(vec![step as u8; 16]);
+                    let options = Some(overriding.clone());
+                    let put =
+                        db.insert(path_of.as_slice(), b"bulk", element, options, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    taken[0], taken[1],
+                    "an item over a tree of flat records at step {step}"
+                );
+                if taken[0].is_ok() && !keys.contains(&(path.clone(), b"bulk".to_vec())) {
+                    keys.push((path.clone(), b"bulk".to_vec()));
+                }
+                "an item over a tree of flat records"
+            }
+            23 if path.len() < 3 => {
+                let taken = groves.map(|db| {
+                    let options = Some(overriding.clone());
+                    let tree = Element::empty_tree();
+                    let put = db.insert(path_of.as_slice(), &key, tree, options, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a tree over an item at step {step}");
+                if taken[0].is_ok() {
+                    keys.retain(|(under, name)| !(*under == path && *name == key));
+                    let mut made = path.clone();
+                    made.push(key.clone());
+                    if !trees.contains(&made) {
+                        trees.push(made);
+                    }
+                }
+                "a tree over an item"
+            }
+            24..=27 => {
+                // Under the tree that keeps flat records: a keyed
+                // child, two in one batch, the delete of one, and the
+                // clear or the delete of the tree.
+                let mut under = path.clone();
+                under.push(b"bulk".to_vec());
+                let under_of: Vec<&[u8]> = under.iter().map(Vec::as_slice).collect();
+                let name = |random: &mut Seeded| format!("c{}", random.below(5)).into_bytes();
+                let child = |name: &[u8], step: u64| {
+                    let element = Element::new_item(vec![step as u8; 10 + step as usize % 40]);
+                    QualifiedGroveDbOp::insert_or_replace_op(under.clone(), name.to_vec(), element)
+                };
+                let options = DeleteOptions {
+                    allow_deleting_non_empty_trees: true,
+                    deleting_non_empty_trees_returns_error: false,
+                    ..DeleteOptions::default()
+                };
+                let (first, second) = (name(&mut random), name(&mut random));
+                let which = random.below(4);
+                let taken = groves.map(|db| match (kind, which) {
+                    (24 | 25, _) => {
+                        let ops = vec![child(&first, step)];
+                        let applied = db.apply_batch(ops, None, None, version);
+                        applied.unwrap().map_err(|error| error.to_string())
+                    }
+                    (26, _) => {
+                        let ops = vec![child(&first, step), child(&second, step + 1)];
+                        let applied = db.apply_batch(ops, None, None, version);
+                        applied.unwrap().map_err(|error| error.to_string())
+                    }
+                    (_, 0) => {
+                        let options = ClearOptions {
+                            check_for_subtrees: true,
+                            allow_deleting_subtrees: true,
+                            trying_to_clear_with_subtrees_returns_error: false,
+                            ..Default::default()
+                        };
+                        let cleared =
+                            db.clear_subtree(under_of.as_slice(), Some(options), None, version);
+                        cleared.map(|_| ()).map_err(|error| error.to_string())
+                    }
+                    (_, 1) => {
+                        let options = Some(options.clone());
+                        let gone = db.delete(path_of.as_slice(), b"bulk", options, None, version);
+                        gone.unwrap().map_err(|error| error.to_string())
+                    }
+                    _ => {
+                        let options = Some(options.clone());
+                        let gone = db.delete(under_of.as_slice(), &first, options, None, version);
+                        gone.unwrap().map_err(|error| error.to_string())
+                    }
+                });
+                assert_eq!(taken[0], taken[1], "under flat records at step {step}");
+                let held = groves.map(|db| records(db, under_of.as_slice()));
+                assert_eq!(
+                    held[0], held[1],
+                    "the records under {under:?} after step {step} (kind {kind}, {which})"
+                );
+                for name in [first, second] {
+                    if !keys.contains(&(under.clone(), name.clone())) {
+                        keys.push((under.clone(), name));
+                    }
+                }
+                "under flat records"
+            }
+            28 => {
+                // An item that takes backward references.
+                let element =
+                    Element::new_item_allowing_bidirectional_references(vec![step as u8; 12]);
+                let taken = groves.map(|db| {
+                    let options = Some(overriding.clone());
+                    let put = db.insert(
+                        path_of.as_slice(),
+                        b"target",
+                        element.clone(),
+                        options,
+                        None,
+                        version,
+                    );
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a target at step {step}");
+                if taken[0].is_ok() && !keys.contains(&(path.clone(), b"target".to_vec())) {
+                    keys.push((path.clone(), b"target".to_vec()));
+                }
+                "a target"
+            }
+            29 | 30 => {
+                // A reference to it: the item is told who refers to it,
+                // and its hashes stay.
+                let mut to = path.clone();
+                to.push(b"target".to_vec());
+                let name = format!("r{}", random.below(4)).into_bytes();
+                let reference = BidirectionalReference {
+                    forward_reference_path: ReferencePathType::AbsolutePathReference(to),
+                    backward_references: Vec::new(),
+                    cascade_on_update: true,
+                    max_hop: None,
+                };
+                let element = Element::BidirectionalReference(reference, None);
+                let taken = groves.map(|db| {
+                    let put = db.insert(
+                        path_of.as_slice(),
+                        &name,
+                        element.clone(),
+                        None,
+                        None,
+                        version,
+                    );
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(taken[0], taken[1], "a referrer at step {step}");
+                if taken[0].is_ok() && !keys.contains(&(path.clone(), name.clone())) {
+                    keys.push((path.clone(), name));
+                }
+                "a referrer"
+            }
+            31 => {
+                // A node that is written at the seam with no root: no
+                // node links it.
+                let name = format!("loose{}", random.below(3)).into_bytes();
+                let taken =
+                    groves.map(|db| written_at_the_seam(db, path_of.as_slice(), &name, version));
+                assert_eq!(taken[0], taken[1], "a write at the seam at step {step}");
+                let held = groves.map(|db| records(db, path_of.as_slice()));
+                assert_eq!(
+                    held[0], held[1],
+                    "the records under {path:?} after step {step}"
+                );
+                "a write at the seam"
+            }
+            32 => {
+                // A tree whose element hosts two Merks, and children
+                // in it: each child is a node of both.
+                let made = groves.map(|db| {
+                    let element = Element::empty_provable_count_indexed_tree();
+                    let put = db.insert(path_of.as_slice(), b"two", element, None, None, version);
+                    put.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(made[0], made[1], "a tree of two Merks at step {step}");
+                let mut under = path_of.clone();
+                under.push(b"two");
+                for round in 0..1 + random.below(4) as u8 {
+                    let child = Element::new_item(vec![round ^ step as u8; 5]);
+                    let put = groves.map(|db| {
+                        let put = db.insert_into_count_indexed_tree(
+                            under.as_slice(),
+                            &[round * 53],
+                            child.clone(),
+                            None,
+                            version,
+                        );
+                        put.unwrap().map_err(|error| error.to_string())
+                    });
+                    assert_eq!(put[0], put[1], "a child in two Merks at step {step}");
+                }
+                if made[0].is_ok() && !keys.contains(&(path.clone(), b"two".to_vec())) {
+                    keys.push((path.clone(), b"two".to_vec()));
+                }
+                "a tree of two Merks"
+            }
+            33 => {
+                // An element over it by a batch, whole or in parts.
+                // These grove versions take out what the old tree
+                // held; where the new element hosts one Merk or none,
+                // a Merk of the old one is hosted no more.
+                let element = match random.below(4) {
+                    0 => Element::new_item(vec![step as u8; 9]),
+                    1 => Element::empty_sum_tree(),
+                    2 => Element::empty_bulk_append_tree(2).expect("a tree"),
+                    _ => Element::empty_provable_count_indexed_tree(),
+                };
+                let in_parts = random.below(2) == 0;
+                let op = QualifiedGroveDbOp::insert_or_replace_op(
+                    path.clone(),
+                    b"two".to_vec(),
+                    element,
+                );
+                let taken = groves.map(|db| {
+                    let ops = vec![op.clone()];
+                    let applied = match in_parts {
+                        true => {
+                            let none = |_cost: &_, _left: &_| Ok(vec![]);
+                            db.apply_partial_batch(ops, None, none, None, version)
+                        }
+                        false => db.apply_batch(ops, None, None, version),
+                    };
+                    applied.unwrap().map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    taken[0], taken[1],
+                    "an element over a tree of two Merks at step {step}"
+                );
+                if taken[0].is_ok() && !keys.contains(&(path.clone(), b"two".to_vec())) {
+                    keys.push((path.clone(), b"two".to_vec()));
+                }
+                "an element over a tree of two Merks"
+            }
+            _ => {
+                // Three items in one transaction.
+                let taken = groves.map(|db| {
+                    let transaction = db.start_transaction();
+                    let mut said = Vec::new();
+                    for at in 0..3u8 {
+                        let key = [key.as_slice(), &[b'x', at]].concat();
+                        let element = Element::new_item(vec![at; 20 + step as usize % 50]);
+                        let put = db.insert(
+                            path_of.as_slice(),
+                            &key,
+                            element,
+                            None,
+                            Some(&transaction),
+                            version,
+                        );
+                        said.push(put.unwrap().map_err(|error| error.to_string()));
+                    }
+                    let committed = db.commit_transaction(transaction).unwrap();
+                    said.push(committed.map_err(|error| error.to_string()));
+                    said
+                });
+                assert_eq!(
+                    taken[0], taken[1],
+                    "a transaction at step {step} under {path:?}"
+                );
+                if taken[0].iter().all(Result::is_ok) {
+                    for at in 0..3u8 {
+                        let key = [key.as_slice(), &[b'x', at]].concat();
+                        if !keys.contains(&(path.clone(), key.clone())) {
+                            keys.push((path.clone(), key));
+                        }
+                    }
+                }
+                "a transaction"
+            }
+        };
+        same(what, step);
+    }
+    let read = |when: &str| {
+        for (path, key) in &keys {
+            let path_of: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+            let got = groves.map(|db| {
+                let got = db.get(path_of.as_slice(), key, None, version).unwrap();
+                got.map_err(|error| error.to_string())
+            });
+            assert_eq!(got[0], got[1], "{when}: the read of {key:?} under {path:?}");
+        }
+    };
+    read("at the end");
+    let handed = unkept.engine().unkept_hand_over().expect("the writer");
+    handed.expect("a last hand-over");
+    same("after the last hand-over", steps);
+    read("after the last hand-over");
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(
+        refused,
+        [0, 0],
+        "refused over two hand-overs, and for a host"
+    );
+    // The record of every host names what its element has, in the
+    // layer and in the pages.
+    super::stale_looks::hosts_name_what_their_elements_have(&unkept, version, &[]);
+    if more {
+        let line = unkept.engine().unkept_line().unwrap_or_default();
+        println!("seed {seed}, handed over at {at}: {line}");
+    }
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_1() {
+    at_every_size(600, 1, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_2() {
+    at_every_size(600, 2, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_3() {
+    at_every_size(600, 3, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_4() {
+    at_every_size(600, 4, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_5() {
+    at_every_size(600, 5, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_6() {
+    at_every_size(250, 6, true);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_writes_over_trees_seed_9() {
+    at_every_size(150, 9, true);
+}
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_1() {
+    at_every_size(600, 1, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_2() {
+    at_every_size(600, 2, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_3() {
+    at_every_size(600, 3, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_4() {
+    at_every_size(800, 4, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_5() {
+    at_every_size(850, 5, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_8() {
+    at_every_size(1000, 8, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_seed_18() {
+    at_every_size(1320, 18, false);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_1_seed_1() {
+    at_every_size_on(1, 400, 1);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_1_seed_2() {
+    at_every_size_on(1, 400, 2);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_2_seed_3() {
+    at_every_size_on(2, 400, 3);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_2_seed_4() {
+    at_every_size_on(2, 400, 4);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_3_seed_5() {
+    at_every_size_on(3, 400, 5);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_on_grove_version_3_seed_6() {
+    at_every_size_on(3, 400, 6);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_referrers_and_the_seam_seed_1() {
+    at_every_size_with_more(GROVE_VERSIONS.len(), 500, 1);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_referrers_and_the_seam_seed_2() {
+    at_every_size_with_more(GROVE_VERSIONS.len(), 500, 2);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_referrers_and_the_seam_seed_3() {
+    at_every_size_with_more(GROVE_VERSIONS.len(), 500, 3);
+}
+
+#[test]
+fn the_writer_over_its_pages_answers_as_the_engine_does_with_referrers_and_the_seam_seed_4() {
+    at_every_size_with_more(4, 500, 4);
+}
+
+/// The ways back of a record that no node links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    /// Its key is put anew.
+    Anew,
+    /// A batch of two children whose root links it, from each side,
+    /// and one of three.
+    Linked(&'static [&'static [u8]]),
+    /// The tree is cleared.
+    Cleared,
+    /// The tree is deleted, and made again with a child.
+    Dropped,
+    /// The tree over it is moved.
+    Moved,
+    /// The children are deleted, one by one.
+    Deleted,
+}
+
+/// A tree that keeps flat records under a tree, with three records and
+/// three keyed children put one by one: the first two are records that
+/// no node links. Then `back`, a child more, and at every step a
+/// hand-over of the writer and the same answers, records, reads and
+/// root hash on both engines.
+fn way_back(number: usize, at: usize, bulk: bool, back: Back) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let dir = tempfile::tempdir().expect("a directory");
+    let (kept_at, unkept_at) = (dir.path().join("kept"), dir.path().join("unkept"));
+    std::fs::create_dir_all(&kept_at).expect("a directory");
+    let kept: Grove = GroveDb::open_with_engine(&kept_at).expect("a database");
+    let unkept = LigninEngine::open_keeping_nothing(&unkept_at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the writer over no pages"));
+    unkept.engine().unkept_hand_over_at(at);
+    let groves = [&kept, &unkept];
+    let said = format!("grove version {number}, handed over at {at}, bulk {bulk}, {back:?}");
+    let (parent, tree): (&[u8], &[u8]) = (b"p", b"t");
+    let names: [&[u8]; 6] = [b"m", b"b", b"x", b"a", b"n", b"z"];
+    let alike = |what: &str, under: &[&[u8]]| {
+        let mut path = under.to_vec();
+        path.push(tree);
+        let held = groves.map(|db| records(db, &path));
+        assert_eq!(held[0], held[1], "{said}: the records {what}");
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+        for name in names {
+            let got = groves.map(|db| {
+                let got = db.get(path.as_slice(), name, None, version).unwrap();
+                got.map_err(|error| error.to_string())
+            });
+            assert_eq!(got[0], got[1], "{said}: the read of {name:?} {what}");
+        }
+    };
+    let both = |what: &str, step: &dyn Fn(&Grove) -> Result<(), String>| {
+        let ended = groves.map(step);
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+    };
+    let flat = || match bulk {
+        true => Element::empty_bulk_append_tree(2).expect("a tree"),
+        false => Element::empty_mmr_tree(),
+    };
+    let child = |under: &[&[u8]], named: &[&[u8]], value: &[u8]| {
+        let mut path: Vec<Vec<u8>> = under.iter().map(|part| part.to_vec()).collect();
+        path.push(tree.to_vec());
+        let ops: Vec<QualifiedGroveDbOp> = (named.iter())
+            .map(|name| {
+                let element = Element::new_item(value.to_vec());
+                QualifiedGroveDbOp::insert_or_replace_op(path.clone(), name.to_vec(), element)
+            })
+            .collect();
+        move |db: &Grove| {
+            let made = db.apply_batch(ops.clone(), None, None, version).unwrap();
+            made.map_err(|error| error.to_string())
+        }
+    };
+    let root: [&[u8]; 0] = [];
+    let under: &[&[u8]] = &[parent];
+    both("the tree over it", &|db| {
+        let put = db.insert(&root, parent, Element::empty_tree(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    both("the tree", &|db| {
+        let put = db.insert(under, tree, flat(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    for value in 1..=3u8 {
+        both("a record", &|db| match bulk {
+            true => {
+                let appended = db.bulk_append(under, tree, vec![value; 24], None, version);
+                appended
+                    .unwrap()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            false => {
+                let appended = db.mmr_tree_append(under, tree, vec![value; 24], None, version);
+                appended
+                    .unwrap()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+        });
+    }
+    for name in [&b"m"[..], b"b", b"x"] {
+        both("a keyed child", &child(under, &[name], b"a keyed child"));
+    }
+    alike("after the children", under);
+    let delete = DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: false,
+        ..DeleteOptions::default()
+    };
+    let moved: &[&[u8]] = &[b"q"];
+    let mut now = under;
+    match back {
+        Back::Anew => both(
+            "its key put anew",
+            &child(under, &[b"m"], b"put anew, and longer"),
+        ),
+        Back::Linked(named) => both(
+            "a batch that links it",
+            &child(under, named, b"in one batch"),
+        ),
+        Back::Cleared => {
+            let options = ClearOptions {
+                check_for_subtrees: true,
+                allow_deleting_subtrees: true,
+                trying_to_clear_with_subtrees_returns_error: false,
+                ..Default::default()
+            };
+            both("the tree cleared", &|db| {
+                let path = [parent, tree];
+                let cleared = db.clear_subtree(&path, Some(options.clone()), None, version);
+                cleared.map(|_| ()).map_err(|error| error.to_string())
+            });
+        }
+        Back::Dropped => {
+            both("the tree deleted", &|db| {
+                let gone = db.delete(under, tree, Some(delete.clone()), None, version);
+                gone.unwrap().map_err(|error| error.to_string())
+            });
+            alike("after the delete of the tree", under);
+            both("the tree again", &|db| {
+                let put = db.insert(under, tree, flat(), None, None, version);
+                put.unwrap().map_err(|error| error.to_string())
+            });
+            both(
+                "a child of the tree made again",
+                &child(under, &[b"n"], b"of the new tree"),
+            );
+        }
+        Back::Moved => {
+            let op = QualifiedGroveDbOp::move_op(Vec::new(), parent.to_vec(), b"q".to_vec());
+            let mut went = false;
+            both("the tree over it moved", &|db| {
+                let applied = db
+                    .apply_batch(vec![op.clone()], None, None, version)
+                    .unwrap();
+                applied.map_err(|error| error.to_string())
+            });
+            // The first grove versions take no move: the tree stays.
+            for db in groves {
+                went |= db.get(&root, b"q", None, version).unwrap().is_ok();
+            }
+            if went {
+                now = moved;
+            }
+            alike("after the move", now);
+            both(
+                "a child after the move",
+                &child(now, &[b"n"], b"after the move"),
+            );
+        }
+        Back::Deleted => {
+            for name in [&b"m"[..], b"x", b"b"] {
+                both("a keyed child deleted", &|db| {
+                    let path = [parent, tree];
+                    let gone = db.delete(&path, name, Some(delete.clone()), None, version);
+                    gone.unwrap().map_err(|error| error.to_string())
+                });
+                alike("after a delete", under);
+            }
+        }
+    }
+    alike("after its way back", now);
+    both("a child at the end", &child(now, &[b"a"], b"at the end"));
+    alike("at the end", now);
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+}
+
+/// Every way back, at every size, under both kinds of tree that keep
+/// flat records and take a keyed child.
+fn ways_back_on(number: usize) {
+    let backs = [
+        Back::Anew,
+        Back::Linked(&[b"a", b"m"]),
+        Back::Linked(&[b"m", b"z"]),
+        Back::Linked(&[b"a", b"m", b"z"]),
+        Back::Cleared,
+        Back::Dropped,
+        Back::Moved,
+        Back::Deleted,
+    ];
+    for at in SIZES {
+        for bulk in [false, true] {
+            for back in backs {
+                way_back(number, at, bulk, back);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_that_no_node_links_goes_its_ways_back_as_on_the_engine_on_grove_version_1() {
+    ways_back_on(1);
+}
+
+#[test]
+fn a_record_that_no_node_links_goes_its_ways_back_as_on_the_engine_on_grove_version_2() {
+    ways_back_on(2);
+}
+
+#[test]
+fn a_record_that_no_node_links_goes_its_ways_back_as_on_the_engine_on_grove_version_3() {
+    ways_back_on(3);
+}

@@ -1,8 +1,9 @@
 //! The writer that keeps nothing (`lignindb::writer`), held to today's
 //! engine on the reference workload: the same blocks are applied to two
-//! copies of one loaded database, one written by today's transaction and
-//! one through the writer, and every operation's answer and cost and the
-//! root hash after every block are compared. A second run makes each
+//! databases with one load, one written by today's transaction and one
+//! through the writer, which made pages of the load, and every
+//! operation's answer and cost and the root hash after every block are
+//! compared. A second run makes each
 //! operation in a write scope of its transaction, which merges, and
 //! some first in one that is rolled back.
 
@@ -35,17 +36,17 @@ fn next_block(stream: &mut Stream) -> Vec<Op> {
     block
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a directory");
-    for entry in std::fs::read_dir(from).expect("a directory") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a kind").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
+/// A database on the writer that keeps nothing, in the new directory
+/// `at`, with what `load` writes through it made pages of its store:
+/// what follows reads the load from the pages.
+fn unkept_with(at: &Path, load: impl FnOnce(&Grove)) -> Grove {
+    let unkept = LigninEngine::open_keeping_nothing(at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database on the writer"));
+    load(&unkept);
+    if let Some(handed) = unkept.engine().unkept_hand_over() {
+        handed.expect("the load is made pages");
     }
+    unkept
 }
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -65,7 +66,7 @@ fn operations_in_write_scopes_hash_and_cost_as_on_todays_transaction() {
     blocks_hash_and_cost_as_on_todays_transaction(true);
 }
 
-/// Applies the blocks to both copies and compares. With `scoped` each
+/// Applies the blocks to both databases and compares. With `scoped` each
 /// operation is made in a write scope that merges, and every third
 /// first in one that is rolled back.
 fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
@@ -80,24 +81,24 @@ fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
     let mut stream = documents.stream(SEED);
-    {
-        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
-        let db: Grove = GroveDb::from_engine(engine);
-        // The block that sets the contract up, and the load.
+    // The block that sets the contract up, and the load.
+    let load = |db: &Grove, stream: &mut Stream| {
         for _ in 0..=loaded_blocks {
             let transaction = db.start_transaction();
-            for op in next_block(&mut stream) {
-                let applied = apply(&db, &op, Some(&transaction), version);
+            for op in next_block(stream) {
+                let applied = apply(db, &op, Some(&transaction), version);
                 applied.value.expect("an operation of the load");
             }
             (db.commit_transaction(transaction).value).expect("the commit of a loaded block");
         }
+    };
+    let unkept = unkept_with(&unkept, |db| load(db, &mut documents.stream(SEED)));
+    {
+        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
+        load(&GroveDb::from_engine(engine), &mut stream);
     }
-    copy_dir(&kept, &unkept);
     let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the loaded database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the loaded database"));
     for block in 0..blocks {
         let ops = next_block(&mut stream);
         let (here, there) = (kept.start_transaction(), unkept.start_transaction());
@@ -217,12 +218,9 @@ fn a_tree_that_a_later_operation_writes_into_is_dropped_as_on_todays_transaction
     for commit_each in [false, true] {
         let scratch = tempfile::tempdir().expect("a directory");
         let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-        drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-        copy_dir(&kept, &unkept);
-        let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+        let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
         let kept: Grove = GroveDb::from_engine(kept);
-        let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-        let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+        let unkept = unkept_with(&unkept, |_| {});
         let (mut here, mut there) = (kept.start_transaction(), unkept.start_transaction());
         for (at, op) in ops.iter().enumerate() {
             let place = format!("commit each {commit_each}, operation {at}: {op:?}");
@@ -307,12 +305,9 @@ fn a_tree_that_two_transactions_enter_one_after_the_other_is_as_on_todays_transa
     ]);
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    let unkept = unkept_with(&unkept, |_| {});
     // One operation on both, through a transaction of each.
     macro_rules! same {
         ($op:expr, $here:expr, $there:expr, $place:expr $(,)?) => {{
@@ -497,12 +492,9 @@ fn a_keyed_child_beside_flat_records_is_walked_on_one_line_and_deleted_as_on_tod
     let in_tree: &[&[u8]] = &[b"bulk"];
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    let unkept = unkept_with(&unkept, |_| {});
     let alike = |stage: &str| {
         let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
         assert_eq!(got, wanted, "the cursor of the nodes, {stage}");
@@ -577,22 +569,19 @@ fn the_flat_records_of_a_tree_are_read_by_key_and_by_cursor_as_on_todays_engine(
     };
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    {
-        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
-        let db: Grove = GroveDb::from_engine(engine);
+    let load = |db: &Grove| {
         // Two values fill the buffer of the tree, which is then made a
         // chunk and emptied.
         let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
         (db.insert(nowhere, b"bulk", tree, None, None, version))
             .unwrap()
             .expect("a tree");
-        append(&db, 1);
-    }
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+        append(db, 1);
+    };
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    load(&kept);
+    let unkept = unkept_with(&unkept, load);
     // The keys that the cursor of today's engine has shown so far: each
     // is read by key at every stage, also once its record is gone.
     let mut seen: Vec<Vec<u8>> = Vec::new();
@@ -927,19 +916,14 @@ fn move_tree<'db, E: Engine>(
         .expect("a move");
 }
 
-/// A database on RocksDB that `fill` wrote, and a database that `fill`
-/// wrote on today's engine, opened on the writer that keeps nothing:
-/// what `fill` wrote is in the writer's pages.
+/// A database on RocksDB that `fill` wrote, and a database on the
+/// writer that keeps nothing that `fill` wrote through it: what `fill`
+/// wrote is in the writer's pages.
 fn rocksdb_and_unkept(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Grove) {
     let (rocks, unkept) = (scratch.join("rocksdb"), scratch.join("unkept"));
     let rocks = Rocks::open_with_engine(&rocks).expect("a new database");
     fill(&rocks);
-    {
-        let engine = LigninEngine::open_with(&unkept, &Options::default()).expect("a new database");
-        fill(&Grove::from_engine(engine));
-    }
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    (rocks, GroveDb::from_engine(unkept.expect("the database")))
+    (rocks, unkept_with(&unkept, |db| fill(db)))
 }
 
 /// What a database is filled through, on either engine: a tree made

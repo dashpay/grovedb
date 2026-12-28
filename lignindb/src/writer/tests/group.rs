@@ -68,7 +68,7 @@ pub(super) enum Held {
 fn stood_in(view: &View, session: &Session, prefix: &[u8; 32]) -> Option<Arc<Standing>> {
     let merk = match view.subtrees.stands.get(prefix) {
         Some(left) => left.clone(),
-        None => session.cached(Subtree::new(*prefix)).flatten(),
+        None => session.cached(Subtree::new(*prefix), view.epoch).flatten(),
     }?;
     let left = |name: &Name| view.subtrees.gone.get(&name.bytes()).is_some();
     (!left(&merk.name) && !merk.above.iter().any(left)).then_some(merk)

@@ -10,67 +10,47 @@ use std::{
 };
 
 pub use lignin_format::v2::ids::{Counter, Generation, Identity};
-use lignin_format::{CellAddress, PageId, SlotId};
 
-/// The bits of an identity that are the slot of an address.
-const SLOT_BITS: u32 = 16;
-
-/// The identity of the node whose cell is at `address`, where the pages
-/// under the layer do not move: the page's number and then the slot, so
-/// the identity is worked out and nothing is looked up for it. `None` for
-/// a page whose number leaves no room in an identity.
-pub fn of_cell(address: CellAddress) -> Option<Identity> {
-    let page = u64::from(address.page().get());
-    Identity::new((page << SLOT_BITS) | u64::from(address.slot().get()))
-}
-
-/// The page that `identity` names, as [`of_cell`] made it: the page of a
-/// cell, or a number above every page for a node that has no cell.
-pub const fn page_of(identity: Identity) -> u32 {
-    (identity.get() >> SLOT_BITS) as u32
-}
-
-/// The address that `identity` is the identity of by [`of_cell`]. For a
-/// node that has no cell it is an address in no page of the store.
-pub fn cell_of(identity: Identity) -> Option<CellAddress> {
-    let page = PageId::new(page_of(identity))?;
-    let slot = SlotId::new((identity.get() & 0xFFFF) as u16)?;
-    Some(CellAddress::new(page, slot))
-}
-
-/// Gives out the identities of new nodes: each once, above every identity
-/// that [`of_cell`] gives a cell of the pages under the layer.
+/// Gives out the identities of new nodes: each once, above every one
+/// that was given before. An identity says nothing of where its node's
+/// record lies.
 #[derive(Debug)]
 pub struct Source {
-    next: AtomicU64,
+    /// The last identity that was given, or zero where none was.
+    last: AtomicU64,
 }
 
 impl Source {
-    /// A source for a store whose pages have numbers below `pages`. `None`
-    /// where that leaves less than half of the identities for new nodes.
-    pub fn above(pages: u32) -> Option<Self> {
-        let first = (u64::from(pages).max(1) << SLOT_BITS) | 1;
-        (first < Identity::MAX.get() / 2).then(|| Self {
-            next: AtomicU64::new(first),
-        })
+    /// A source that goes on behind `given`: the counter of a store,
+    /// which is the last identity that it gave, or none.
+    pub fn after(given: Counter) -> Self {
+        Self {
+            last: AtomicU64::new(given.last().map_or(0, Identity::get)),
+        }
     }
 
-    /// The first page number that no cell has: the page of the first
-    /// identity this source gave or will give.
+    /// The last identity that this source gave, or that it goes on
+    /// behind: none that it names or that is below it is given again.
     pub fn given(&self) -> Counter {
-        match Identity::new(self.next.load(Ordering::Relaxed) - 1) {
+        match Identity::new(self.last.load(Ordering::Relaxed)) {
             Some(last) => Counter::at(last),
             None => Counter::NONE,
         }
     }
 
-    /// An identity that no node has had.
+    /// An identity that no node has had, or `None` where none is left.
     pub fn take(&self) -> Option<Identity> {
+        let mut last = self.last.load(Ordering::Relaxed);
         loop {
-            let raw = self.next.fetch_add(1, Ordering::Relaxed);
-            // No identity has the slot zero: each reads as an address.
-            if raw & 0xFFFF != 0 {
-                return Identity::new(raw);
+            if last >= Identity::MAX.get() {
+                return None;
+            }
+            let next = last + 1;
+            let taken =
+                (self.last).compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed);
+            match taken {
+                Ok(_) => return Identity::new(next),
+                Err(now) => last = now,
             }
         }
     }
@@ -131,31 +111,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_identity_is_the_address_of_its_cell_and_back() {
-        let address = CellAddress::new(PageId::new(7).unwrap(), SlotId::new(9).unwrap());
-        let identity = of_cell(address).unwrap();
-        assert_eq!(identity.get(), (7 << 16) | 9);
-        assert_eq!(page_of(identity), 7);
-        assert_eq!(cell_of(identity), Some(address));
-        let far = CellAddress::new(PageId::new(u32::MAX).unwrap(), SlotId::new(1).unwrap());
-        assert_eq!(of_cell(far), None);
-    }
-
-    #[test]
-    fn a_source_gives_each_identity_once_above_the_pages_and_none_with_no_slot() {
-        let source = Source::above(3).unwrap();
-        assert_eq!(source.given(), Counter::at(Identity::new(3 << 16).unwrap()));
-        let mut last = 0;
-        for _ in 0..70_000 {
-            let identity = source.take().unwrap();
-            assert!(identity.get() > last && page_of(identity) >= 3);
-            assert!(cell_of(identity).is_some());
+    fn a_source_gives_each_identity_once_behind_its_counter_and_none_past_the_last() {
+        let source = Source::after(Counter::NONE);
+        assert_eq!(source.given(), Counter::NONE);
+        let first = source.take().unwrap();
+        assert_eq!(first.get(), 1);
+        assert_eq!(source.given(), Counter::at(first));
+        let behind = Source::after(Counter::at(Identity::new(70_000).unwrap()));
+        let mut last = 70_000;
+        for _ in 0..1_000 {
+            let identity = behind.take().unwrap();
+            assert_eq!(identity.get(), last + 1);
             last = identity.get();
         }
-        assert_eq!(source.given().last().map(Identity::get), Some(last));
-        assert!(Source::above(u32::MAX).is_none());
-        assert!(Source::above(1 << 23).is_none());
-        assert!(Source::above((1 << 23) - 1).is_some());
+        assert_eq!(behind.given().last().map(Identity::get), Some(last));
+        let full = Source::after(Counter::at(Identity::new(Identity::MAX.get() - 1).unwrap()));
+        assert_eq!(full.take(), Some(Identity::MAX));
+        assert_eq!(full.take(), None);
+        assert_eq!(full.take(), None);
+        assert_eq!(full.given(), Counter::at(Identity::MAX));
     }
 
     #[test]

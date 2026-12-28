@@ -207,6 +207,57 @@ pub(super) enum Fault {
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
+    /// A node of the pages that is removed by the place its handle told
+    /// is stated with no place. The model is over no pages that a
+    /// hand-over makes: the tests of the hand-over plant this and the
+    /// four after it.
+    RemovedWithNoPlace,
+    /// The root of a Merk that is a node of the pages which no commit
+    /// changed is stated with no place.
+    RootOfPagesUnplaced,
+    /// The root of a Merk that is dropped, where it is a node of the
+    /// pages, is stated with no place.
+    DroppedRootUnplaced,
+    /// A hand-over leaves the hosts as the commits stated them: a Merk
+    /// that was entered apart from the put of its host is named by no
+    /// record.
+    MadeMerkUnnamed,
+    /// Over pages that hold only what the session handed over, the
+    /// pages are asked all the same what is entered under a prefix.
+    PagesSayWhatIsEntered,
+    /// A Merk that the commits of the session made and a hand-over
+    /// wrote is taken to hold no node where the layer notes none.
+    NoNodeOfAMadeMerk,
+    /// A hand-over leaves a node that the root of its Merk does not
+    /// reach as the commits stated it: an entry of the group, or a
+    /// record of the pages.
+    UnlinkedLeftAsEntries,
+    /// A hand-over tells the new pages the host of a Merk only where it
+    /// wrote the Merk for the first time: a Merk that the record of its
+    /// host names at another place since is looked for at the old one.
+    HostsToldOnce,
+    /// A hand-over takes a group that states a root of a Merk which
+    /// does not link the root that the pages have of it, where that
+    /// root is neither removed nor stated as a flat record: its record
+    /// stays in a page where no reader finds it.
+    RootOfThePagesLeft,
+    /// A change set that is told tight and makes a node which none of
+    /// its nodes links, and which is not the root it states, marks
+    /// nothing: over pages the Merk holds a record that no node links,
+    /// and no one looks for it.
+    MadeUnlinkedUnmarked,
+    /// A hand-over keeps the root that an earlier commit of its group
+    /// said of a Merk whose host a later commit left out, also where
+    /// the view has another root of it.
+    RootOfAnEarlierCommit,
+    /// A hand-over that is to name a Merk in the record of a host
+    /// which no commit states does not state that node itself, with
+    /// the way to it: it is refused.
+    WayNotBrought,
+    /// A commit that states a Merk anew keeps nothing of it for the
+    /// hand-over: the record of its host in the pages names the Merk
+    /// with the tree type and at the place it had before.
+    StatedAnewUnnamed,
 }
 
 #[cfg(test)]

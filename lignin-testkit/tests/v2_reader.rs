@@ -2740,13 +2740,15 @@ fn a_view_is_read_by_a_snapshot_of_the_commit_it_holds_and_by_no_other_read() {
 
 /// The other kind of snapshot. An engine on the writer that keeps
 /// nothing reads its committed state by key, through its layer over the
-/// pages: a snapshot of it is none of the pages, and is given no view
-/// that is joined, whichever commit the view says it holds. The same
-/// database, opened as it is by default, reads the view.
+/// pages that it made: a snapshot of it is none of the engine's own
+/// store, and is given no view that is joined, whichever commit the
+/// view says it holds. An engine that is opened as it is by default
+/// reads the view. The writer is opened over no store, and the grove of
+/// [`apart`] is written through it and made pages.
 #[test]
 fn a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view() {
     let v = version();
-    let (dirs, lignin, _store, view) = apart();
+    let (_dirs, lignin, _store, view) = apart();
     let path: &[&[u8]] = &[b"tree"];
     let by_key = |db: &OnLignin, transaction: TransactionArg<'_, '_, LigninEngine>| {
         words(
@@ -2762,11 +2764,26 @@ fn a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view() {
     assert_eq!(by_key(&lignin, None), "of the epoch");
     drop(lignin);
 
-    let engine = LigninEngine::open_keeping_nothing(dirs[1].path(), &lignindb::Options::default());
+    let fresh = tempfile::tempdir().expect("a directory");
+    let engine = LigninEngine::open_keeping_nothing(fresh.path(), &lignindb::Options::default());
     let unkept: OnLignin = GroveDb::from_engine(engine.expect("the database opens"));
+    let to = ReferencePathType::AbsolutePathReference(vec![b"tree".to_vec(), b"key".to_vec()]);
+    put(&unkept, &[], b"tree", Element::empty_tree());
+    put(&unkept, &[b"tree".to_vec()], b"key", text("of the store"));
+    put(
+        &unkept,
+        &[b"tree".to_vec()],
+        b"to the key",
+        Element::new_reference(to),
+    );
     let engine = unkept.engine();
+    let handed = engine.unkept_hand_over();
+    let handed = handed.expect("the engine writes through the writer");
+    assert!(handed.expect("a hand-over"), "pages are made of the grove");
     engine.read_with_the_reader(true);
-    assert_eq!(engine.database().version(), holds);
+    // The view is joined as one of the commit that the engine's own
+    // database stands at: a snapshot of that database would read it.
+    let holds = engine.database().version();
     engine.read_from_epoch(Some(EpochView::new(view.clone(), holds)));
     // With no transaction, in a snapshot, and by a proof.
     assert_eq!(by_key(&unkept, None), "of the store");

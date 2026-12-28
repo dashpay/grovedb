@@ -1,0 +1,1232 @@
+//! The hand-over of a session's commits to pages that the maker makes
+//! of them, held to small Merks: each rule that the hand-over needs of
+//! the writer is taken out in turn, and the hand-over or the read after
+//! it has to fail.
+
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
+};
+
+use lignin_tree::layer::{Counter, Handle, Record};
+
+use super::{link, put};
+use crate::{
+    txn::{
+        Batch, BatchError, Column, HostName, HostPut, Hosted, MerkWrite, NodePut, RecordWrite,
+        RootPut, Subtree, SubtreeWrite, Unit, ValuePut,
+    },
+    writer::{
+        fault::{plant, Fault},
+        over::{row_key, Epoch},
+        Base, Made, MemPages, PagesHosted, Session, Staged, Txn, WriterError,
+    },
+};
+
+/// Makes the two hashes that a page does not keep, with no state.
+#[derive(Debug, Clone, Copy, Default)]
+struct Plain;
+
+impl Made for Plain {
+    fn value_hash(&self, value: &[u8]) -> [u8; 32] {
+        [value.len() as u8; 32]
+    }
+
+    fn kv_hash(&self, key: &[u8], value_hash: &[u8; 32]) -> [u8; 32] {
+        let mut hash = *value_hash;
+        hash[0] ^= key.len() as u8;
+        hash
+    }
+
+    fn unlinked(&self, record: &Record, value: &[u8]) -> Result<Vec<u8>, String> {
+        Ok([b"the node ", &*record.key, b" with ", value].concat())
+    }
+}
+
+/// The base Merk.
+const ROOT: Subtree = Subtree::new([0; 32]);
+/// A subtree that the node `h` of the base Merk hosts.
+const UNDER: Subtree = Subtree::new([5; 32]);
+/// The prefix that a move brings the subtree of `UNDER` to, under the
+/// node `j` of the base Merk.
+const MOVED: Subtree = Subtree::new([6; 32]);
+/// A Merk that nothing hosts, beside the base Merk.
+const ELSEWHERE: Subtree = Subtree::new([9; 32]);
+const HOST: HostPut<'static> = HostPut {
+    subtree: ROOT,
+    key: b"h",
+    position: 0,
+};
+const ONE: [u8; 32] = [1; 32];
+const TWO: [u8; 32] = [2; 32];
+
+/// A session over a page store in memory that holds nothing at first,
+/// with the base Merk entered.
+struct Store {
+    pages: MemPages<Plain>,
+    session: Session,
+}
+
+fn merk<'a>(
+    subtree: Subtree,
+    nodes: &'a [NodePut<'a>],
+    removed: &'a [&'a [u8]],
+    root: RootPut<'a>,
+) -> MerkWrite<'a> {
+    MerkWrite {
+        subtree,
+        nodes,
+        removed,
+        root,
+        anchored: false,
+        whole: false,
+    }
+}
+
+impl Store {
+    fn new() -> Self {
+        Self::told(|session| session)
+    }
+
+    /// [`Self::new`], with a session that is told what `told` tells it.
+    fn told(told: impl FnOnce(Session) -> Session) -> Self {
+        let pages = MemPages::new(Plain);
+        let session = Session::after(Counter::NONE).over_empty_pages(pages.epoch());
+        let store = Self {
+            pages,
+            session: told(session.with_base(ROOT)),
+        };
+        let enter = [ROOT, ELSEWHERE].map(|subtree| SubtreeWrite::EnterIfAbsent {
+            subtree,
+            tree_type: &[0],
+            host: None,
+        });
+        store
+            .commit(&[], &enter)
+            .expect("the Merks that nothing hosts are entered");
+        store
+    }
+
+    /// A hand-over that writes no page of the base Merk and of none
+    /// under it: the list of the last hand-over then names no node of
+    /// theirs, and a place that a commit states of one has to be right
+    /// by itself.
+    fn hand_over_elsewhere(&self, round: u8) {
+        let hash = [round; 32];
+        let node = put(b"e", &hash, ValuePut::Value(&hash), None);
+        let write = merk(
+            ELSEWHERE,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"e")),
+        );
+        self.commit(&[write], &[]).expect("a commit");
+        self.hand_over();
+    }
+
+    /// A transaction, with the pages under the view that it reads.
+    fn begin(&self) -> (Txn<'_>, Arc<dyn Epoch>) {
+        let txn = self.session.begin();
+        let view = txn.pin();
+        let pages = view.under().pages().expect("a view over pages");
+        (txn, Arc::clone(pages))
+    }
+
+    fn apply(
+        txn: &Txn<'_>,
+        pages: &Arc<dyn Epoch>,
+        merks: &[MerkWrite<'_>],
+        subtrees: &[SubtreeWrite<'_>],
+    ) -> Result<(), WriterError> {
+        let batch = Batch {
+            merks,
+            subtrees,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.map(|_| ())
+    }
+
+    /// One batch, committed by a transaction of its own.
+    fn commit(
+        &self,
+        merks: &[MerkWrite<'_>],
+        subtrees: &[SubtreeWrite<'_>],
+    ) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        Self::apply(&txn, &pages, merks, subtrees)?;
+        txn.commit().map(|_| ())
+    }
+
+    fn hand_over(&self) {
+        let handed = self.pages.hand_over(&self.session);
+        assert!(handed.expect("a hand-over"), "there were commits to make");
+    }
+
+    /// Whether the pages under the newest view have a node under `key`.
+    fn in_pages(&self, subtree: Subtree, key: &[u8]) -> bool {
+        let view = self.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let found = Base::find(&**pages, subtree, key);
+        found.expect("a read of the pages").is_some()
+    }
+
+    /// The base Merk with the node `h`, and under that node the Merk of
+    /// `UNDER` with the root `m` and its left child `c`; handed over.
+    fn with_a_hosted_merk() -> Self {
+        let store = Self::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let mut host = put(b"h", &ONE, ValuePut::Value(b"a tree"), None);
+        host.hosted = Hosted::Set(&[UNDER]);
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+        let above = merk(
+            ROOT,
+            std::slice::from_ref(&host),
+            &[],
+            RootPut::Set(Some(b"h")),
+        );
+        let below = [top, child];
+        let below = merk(UNDER, &below, &[], RootPut::Set(Some(b"m")));
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        store
+    }
+
+    /// The node `h` stated again, with what it hosts.
+    fn host<'a>(hash: &'a [u8; 32], hosted: &'a [Subtree]) -> NodePut<'a> {
+        let mut host = put(b"h", hash, ValuePut::Value(b"a tree"), None);
+        host.hosted = Hosted::Set(hosted);
+        host
+    }
+}
+
+/// Whether `scenario` fails with `fault` planted, after it passed with
+/// nothing planted.
+fn fails_without_its_rule(fault: Fault, scenario: impl Fn()) -> bool {
+    scenario();
+    plant(Some(fault));
+    let outcome = catch_unwind(AssertUnwindSafe(scenario));
+    plant(None);
+    outcome.is_err()
+}
+
+#[test]
+fn a_commit_is_made_into_pages_and_read_from_them() {
+    let store = Store::new();
+    let node = put(b"a", &ONE, ValuePut::Value(&[3; 40]), None);
+    let write = merk(
+        ROOT,
+        std::slice::from_ref(&node),
+        &[],
+        RootPut::Set(Some(b"a")),
+    );
+    store.commit(&[write], &[]).expect("a commit");
+    assert!(!store.in_pages(ROOT, b"a"));
+    store.hand_over();
+    assert!(store.in_pages(ROOT, b"a"));
+    assert!(!store.pages.hand_over(&store.session).expect("a hand-over"));
+}
+
+#[test]
+fn a_node_of_the_pages_that_its_handle_names_is_removed_by_its_place() {
+    let scenario = || {
+        let store = Store::new();
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+        let nodes = [top, child];
+        let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"m")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        store.hand_over_elsewhere(1);
+        // The handle that read the child tells where it lies, and the
+        // removal names the node by that.
+        let (txn, pages) = store.begin();
+        let found = Base::find(&*pages, ROOT, b"c").expect("a read");
+        let (identity, record) = found.expect("the child");
+        let place = record.cell;
+        txn.place(ROOT, b"c", Handle { identity, place });
+        let top = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+        let write = merk(ROOT, std::slice::from_ref(&top), &[b"c"], RootPut::Keep);
+        Store::apply(&txn, &pages, &[write], &[]).expect("a batch");
+        txn.commit().expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"m") && !store.in_pages(ROOT, b"c"));
+    };
+    assert!(fails_without_its_rule(Fault::RemovedWithNoPlace, scenario));
+}
+
+#[test]
+fn a_root_that_moves_to_a_node_of_the_pages_is_stated_with_its_place() {
+    // Of a Merk that nothing hosts.
+    let alone = || {
+        let store = Store::new();
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+        let nodes = [top, child];
+        let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"m")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        store.hand_over_elsewhere(1);
+        // The root goes, and its child, which no commit writes, is the
+        // root.
+        let write = merk(ROOT, &[], &[b"m"], RootPut::Set(Some(b"c")));
+        store.commit(&[write], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"c") && !store.in_pages(ROOT, b"m"));
+    };
+    assert!(fails_without_its_rule(Fault::RootOfPagesUnplaced, alone));
+    // Of a Merk under a host, which is stated again with it.
+    let hosted = || {
+        let store = Store::with_a_hosted_merk();
+        store.hand_over_elsewhere(1);
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let below = merk(UNDER, &[], &[b"m"], RootPut::Set(Some(b"c")));
+        store.commit(&[above, below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"c") && !store.in_pages(UNDER, b"m"));
+    };
+    assert!(fails_without_its_rule(Fault::RootOfPagesUnplaced, hosted));
+}
+
+/// What the pages under the newest view have at the place of the node
+/// `h` where `UNDER` hung.
+fn under_the_host(store: &Store) -> PagesHosted {
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let host = HostName {
+        subtree: ROOT,
+        key: b"h"[..].into(),
+        position: 0,
+    };
+    Base::hosted(&**pages, UNDER, &host, None).expect("a read of the pages")
+}
+
+#[test]
+fn a_dropped_merk_names_its_root_in_the_pages_by_its_place() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        store.hand_over_elsewhere(1);
+        // The root moves to a node that no commit writes: the pages
+        // name another root for the Merk than the commits do.
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let below = merk(UNDER, &[], &[b"m"], RootPut::Set(Some(b"c")));
+        store.commit(&[above, below], &[]).expect("a commit");
+        // The Merk is dropped before the next hand-over, and its host
+        // is written with nothing under it.
+        let host = Store::host(&ONE, &[]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+        store.commit(&[above], &drop).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"h"));
+        assert_eq!(under_the_host(&store), PagesHosted::Nothing);
+    };
+    assert!(fails_without_its_rule(Fault::DroppedRootUnplaced, scenario));
+}
+
+#[test]
+fn a_host_that_keeps_what_its_page_hosts_hosts_no_merk_that_is_dropped() {
+    let store = Store::with_a_hosted_merk();
+    assert_ne!(under_the_host(&store), PagesHosted::Nothing);
+    // The host is written with nothing under it: its record says
+    // nothing of what it hosts, and keeps what its page has.
+    let host = Store::host(&TWO, &[]);
+    let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+    let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+    store.commit(&[above], &drop).expect("a commit");
+    store.hand_over();
+    assert!(store.in_pages(ROOT, b"h"));
+    assert_eq!(under_the_host(&store), PagesHosted::Nothing);
+}
+
+#[test]
+fn a_merk_that_is_entered_apart_from_the_put_of_its_host_is_named_at_the_hand_over() {
+    let unit = Unit {
+        subtree: UNDER,
+        column: Column::Aux,
+    };
+    let scenario = || {
+        let store = Store::new();
+        let (txn, pages) = store.begin();
+        // The host is put with nothing said of what it hosts, and the
+        // subtree is entered by a batch that does not put the host: no
+        // record names the Merk, which has a flat record and no node.
+        let host = put(b"h", &ONE, ValuePut::Value(b"a tree"), None);
+        let above = merk(
+            ROOT,
+            std::slice::from_ref(&host),
+            &[],
+            RootPut::Set(Some(b"h")),
+        );
+        Store::apply(&txn, &pages, &[above], &[]).expect("a batch");
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let record = [RecordWrite::Put {
+            unit,
+            key: b"k",
+            value: b"a flat record",
+        }];
+        let batch = Batch {
+            records: &record,
+            subtrees: &enter,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("a batch");
+        txn.commit().expect("a commit");
+        store.hand_over();
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let read = Base::record(&**pages, unit, b"k").expect("a read of the pages");
+        assert_eq!(read.as_deref(), Some(&b"a flat record"[..]));
+    };
+    assert!(fails_without_its_rule(Fault::MadeMerkUnnamed, scenario));
+}
+
+/// The flat records of the subtree of `UNDER`, in a column that a clear
+/// leaves.
+const KEPT: Unit = Unit {
+    subtree: UNDER,
+    column: Column::Aux,
+};
+
+/// A store whose pages hold the Merk of `UNDER` with a flat record, and
+/// a group that holds the move of that Merk to `MOVED`. Gives back the
+/// store, and the key of the row that the pages hold of the record.
+fn moved_in_the_group() -> (Store, Vec<u8>) {
+    let store = Store::with_a_hosted_merk();
+    let (txn, pages) = store.begin();
+    let record = [RecordWrite::Put {
+        unit: KEPT,
+        key: b"k",
+        value: b"a flat record",
+    }];
+    let batch = Batch {
+        records: &record,
+        ..Batch::default()
+    };
+    let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+    applied.expect("a batch");
+    txn.commit().expect("a commit");
+    store.hand_over();
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+    let merk = entry.and_then(|entry| entry.merk).expect("the Merk");
+    let row = row_key(KEPT, merk.generation, b"k").expect("a row");
+    assert_eq!(
+        store.pages.row(&row).as_deref(),
+        Some(&b"a flat record"[..])
+    );
+    // The move: the host `h` goes and the host `j` names the Merk.
+    let (txn, pages) = store.begin();
+    let found = Base::find(&*pages, ROOT, b"h").expect("a read");
+    let (identity, host) = found.expect("the host");
+    let place = host.cell;
+    let read = Handle { identity, place };
+    let moved = [SubtreeWrite::Move {
+        from: UNDER,
+        to: MOVED,
+        host: HostPut {
+            subtree: ROOT,
+            key: b"j",
+            position: 0,
+        },
+        read: Some(read.carried()),
+        below: &[],
+    }];
+    let mut host = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[MOVED]);
+    let above = merk_of_the_host(&host, &[b"h"], RootPut::Set(Some(b"j")));
+    Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
+    txn.commit().expect("a commit");
+    (store, row)
+}
+
+/// The change set of the base Merk that puts `host` and removes
+/// `removed`.
+fn merk_of_the_host<'a>(
+    host: &'a NodePut<'a>,
+    removed: &'a [&'a [u8]],
+    root: RootPut<'a>,
+) -> MerkWrite<'a> {
+    merk(ROOT, std::slice::from_ref(host), removed, root)
+}
+
+/// The key of the row that a record of `KEPT` has under `MOVED`, where
+/// the Merk keeps the generation that `row` names.
+fn row_under_moved(row: &[u8]) -> Vec<u8> {
+    let head = row_key(KEPT, generation_of(row), b"").expect("a row");
+    assert!(row.starts_with(&head));
+    let unit = Unit {
+        subtree: MOVED,
+        column: Column::Aux,
+    };
+    row_key(unit, generation_of(row), &row[head.len()..]).expect("a row")
+}
+
+/// The generation that the row `row` of a record is of.
+fn generation_of(row: &[u8]) -> lignin_tree::layer::Generation {
+    match lignin_format::v2::rows::Row::of(row).expect("a row") {
+        lignin_format::v2::rows::Row::Record { generation, .. } => generation,
+        other => panic!("no row of a record: {other:?}"),
+    }
+}
+
+#[test]
+fn a_merk_that_is_moved_and_cleared_in_one_group_has_its_flat_records_under_its_own_prefix() {
+    let (store, row) = moved_in_the_group();
+    let clear = [SubtreeWrite::Clear { subtree: MOVED }];
+    let mut host = put(b"j", &TWO, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[MOVED]);
+    let above = merk_of_the_host(&host, &[], RootPut::Keep);
+    store.commit(&[above], &clear).expect("a commit");
+    store.hand_over();
+    // The clear takes the nodes and leaves the flat records of the
+    // other columns: the pages have them under the prefix that the Merk
+    // stands under, and no more under the one it came from.
+    assert!(!store.in_pages(MOVED, b"m") && !store.in_pages(MOVED, b"c"));
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let unit = Unit {
+        subtree: MOVED,
+        column: Column::Aux,
+    };
+    let read = Base::record(&**pages, unit, b"k").expect("a read of the pages");
+    assert_eq!(read.as_deref(), Some(&b"a flat record"[..]));
+    assert_eq!(store.pages.row(&row), None);
+}
+
+#[test]
+fn a_merk_that_is_moved_and_dropped_in_one_group_leaves_its_rows_where_they_lay() {
+    let (store, row) = moved_in_the_group();
+    let drop = [SubtreeWrite::Drop { subtree: MOVED }];
+    let above = merk(ROOT, &[], &[b"j"], RootPut::Set(None));
+    store.commit(&[above], &drop).expect("a commit");
+    store.hand_over();
+    // Nothing is entered under either prefix, and no node of the Merk
+    // is read.
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    for subtree in [UNDER, MOVED] {
+        let entry = Base::entry(&**pages, subtree).expect("a read of the pages");
+        assert!(entry.is_none(), "{subtree:?}");
+    }
+    // The commit of the move states no row, and the hand-over writes
+    // the rows of a Merk anew only where the Merk stands: the row of
+    // the dropped Merk stays under the prefix that the Merk came from,
+    // where nothing reads it, and the drop names the prefix that the
+    // Merk was dropped under. A commit that states the rows of its
+    // move removes this row with the drop.
+    assert_eq!(
+        store.pages.row(&row).as_deref(),
+        Some(&b"a flat record"[..])
+    );
+    assert_eq!(store.pages.row(&row_under_moved(&row)), None);
+}
+
+#[test]
+fn a_child_that_is_put_with_nothing_changed_is_linked_by_the_place_of_its_page() {
+    let store = Store::new();
+    let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+    top.left = link(b"c", &ONE);
+    let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+    let nodes = [top, child];
+    let write = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"m")));
+    store.commit(&[write], &[]).expect("a commit");
+    store.hand_over();
+    store.hand_over_elsewhere(1);
+    // The child is put as it is: its entry changes nothing, and the
+    // group leaves it out. Its parent, whose hash changes, links it.
+    let mut top = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+    top.left = link(b"c", &ONE);
+    let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+    let nodes = [top, child];
+    let write = merk(ROOT, &nodes, &[], RootPut::Keep);
+    store.commit(&[write], &[]).expect("a commit");
+    store.hand_over();
+    assert!(store.in_pages(ROOT, b"m") && store.in_pages(ROOT, b"c"));
+}
+
+/// The prefix of a subtree under the node `q` of the Merk of `UNDER`,
+/// and the one it has once that Merk stands under `MOVED`.
+const INNER: Subtree = Subtree::new([7; 32]);
+const INNER_MOVED: Subtree = Subtree::new([8; 32]);
+
+/// A Merk under the node `q` of a moved Merk, entered where the move
+/// left a Merk with no node behind: the host `q`, which the move did
+/// not write, names that Merk in the pages still. With `asked` the
+/// pages are asked what is entered there.
+fn entered_where_a_move_left_a_merk(asked: bool) -> Result<(), WriterError> {
+    let store = Store::new();
+    let hosts = [
+        HOST,
+        HostPut {
+            subtree: UNDER,
+            key: b"q",
+            position: 0,
+        },
+    ];
+    let enter = [UNDER, INNER].map(|subtree| SubtreeWrite::Enter {
+        subtree,
+        tree_type: &[0],
+        host: Some(hosts[usize::from(subtree == INNER)]),
+    });
+    let host = Store::host(&ONE, &[UNDER]);
+    let mut inner = put(b"q", &ONE, ValuePut::Value(b"a tree"), None);
+    inner.hosted = Hosted::Set(&[INNER]);
+    let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+    let below = merk(
+        UNDER,
+        std::slice::from_ref(&inner),
+        &[],
+        RootPut::Set(Some(b"q")),
+    );
+    store.commit(&[above, below], &enter).expect("a commit");
+    store.hand_over();
+    // The move names nothing below: the Merk under `q` has no node and
+    // is left.
+    let (txn, pages) = store.begin();
+    let found = Base::find(&*pages, ROOT, b"h").expect("a read");
+    let (identity, read) = found.expect("the host");
+    let place = read.cell;
+    let moved = [SubtreeWrite::Move {
+        from: UNDER,
+        to: MOVED,
+        host: HostPut {
+            subtree: ROOT,
+            key: b"j",
+            position: 0,
+        },
+        read: Some(Handle { identity, place }.carried()),
+        below: &[],
+    }];
+    let mut host = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[MOVED]);
+    let above = merk_of_the_host(&host, &[b"h"], RootPut::Set(Some(b"j")));
+    Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
+    txn.commit().expect("a commit");
+    store.hand_over();
+    // A subtree is entered under `q` where the Merk stands now.
+    let enter = [SubtreeWrite::Enter {
+        subtree: INNER_MOVED,
+        tree_type: &[0],
+        host: Some(HostPut {
+            subtree: MOVED,
+            key: b"q",
+            position: 0,
+        }),
+    }];
+    // Every node on the way from the base root is written, as a
+    // change of a hash writes it.
+    let mut host = put(b"j", &TWO, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[MOVED]);
+    let top = merk_of_the_host(&host, &[], RootPut::Keep);
+    let mut inner = put(b"q", &TWO, ValuePut::Value(b"a tree"), None);
+    inner.hosted = Hosted::Set(&[INNER_MOVED]);
+    let above = merk(MOVED, std::slice::from_ref(&inner), &[], RootPut::Keep);
+    let node = put(b"u", &ONE, ValuePut::Value(b"under"), None);
+    let below = merk(
+        INNER_MOVED,
+        std::slice::from_ref(&node),
+        &[],
+        RootPut::Set(Some(b"u")),
+    );
+    if asked {
+        plant(Some(Fault::PagesSayWhatIsEntered));
+    }
+    let entered = store.commit(&[top, above, below], &enter);
+    plant(None);
+    entered?;
+    store.hand_over();
+    assert!(store.in_pages(INNER_MOVED, b"u"));
+    Ok(())
+}
+
+#[test]
+fn a_place_that_a_host_names_where_a_move_left_a_merk_is_no_subtree_that_is_entered() {
+    assert_eq!(entered_where_a_move_left_a_merk(false), Ok(()));
+    let refused = WriterError::Batch(BatchError::Entered {
+        subtree: INNER_MOVED,
+    });
+    assert_eq!(entered_where_a_move_left_a_merk(true), Err(refused));
+}
+
+#[test]
+fn a_merk_that_is_entered_where_one_was_dropped_takes_its_place_in_a_host_that_keeps_its_page() {
+    let store = Store::with_a_hosted_merk();
+    // The Merk under the host goes, and the host is written with
+    // nothing said of what it hosts: its record keeps what its page has.
+    let host = Store::host(&TWO, &[]);
+    let above = merk_of_the_host(&host, &[], RootPut::Keep);
+    let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+    store.commit(&[above], &drop).expect("a commit");
+    // Another subtree is entered under the same node, by a batch that
+    // does not put the node: the hand-over names it there.
+    let unit = Unit {
+        subtree: MOVED,
+        column: Column::Aux,
+    };
+    let enter = [SubtreeWrite::Enter {
+        subtree: MOVED,
+        tree_type: &[0],
+        host: Some(HOST),
+    }];
+    let record = [RecordWrite::Put {
+        unit,
+        key: b"k",
+        value: b"a flat record",
+    }];
+    let batch = Batch {
+        records: &record,
+        subtrees: &enter,
+        ..Batch::default()
+    };
+    let (txn, pages) = store.begin();
+    let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+    applied.expect("a batch");
+    txn.commit().expect("a commit");
+    store.hand_over();
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let read = Base::record(&**pages, unit, b"k").expect("a read of the pages");
+    assert_eq!(read.as_deref(), Some(&b"a flat record"[..]));
+    assert!(!store.in_pages(MOVED, b"m"));
+}
+
+/// A Merk that a hand-over wrote has its nodes in the pages and none in
+/// the layer. A cursor over the data column of its subtree and a read
+/// of a flat record there ask whether the Merk may hold a node, and the
+/// root that is stated of it answers: the pages are not asked what is
+/// entered. A Merk that was entered and never written holds none.
+#[test]
+fn a_merk_that_a_hand_over_wrote_is_known_to_hold_its_nodes() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        let (txn, pages) = store.begin();
+        let view = txn.pin();
+        for (subtree, holds) in [(ROOT, true), (UNDER, true), (ELSEWHERE, false)] {
+            let now = txn.holds_nodes(&*pages, subtree);
+            let at_a_view = txn.holds_nodes_at(&*pages, &view, subtree);
+            let committed = txn.committed_holds_nodes(&*pages, subtree);
+            let answers = [now, at_a_view, committed].map(|holds| holds.expect("an answer"));
+            assert_eq!(answers, [holds; 3], "{subtree:?}");
+        }
+    };
+    assert!(fails_without_its_rule(Fault::NoNodeOfAMadeMerk, scenario));
+}
+
+/// The tree type of a tree that keeps flat records, as the session of
+/// the test below is told it.
+const FLAT: &[u8] = &[7];
+
+fn keeps_flat(tree_type: &[u8]) -> bool {
+    tree_type == FLAT
+}
+
+/// The Merk under a tree that keeps flat records is opened with no
+/// root, whatever it holds: each change set states a root of one node,
+/// and the node that was the root is linked by nothing. The pages keep
+/// such a node as a flat row of the data column, with the bytes that
+/// the maker of the tree has for it, and a group holds no entry that no
+/// root reaches. So the hand-over states the node as a row: one that a
+/// hand-over before wrote as a record of the Merk, whose record is
+/// removed, and one that the same group made.
+#[test]
+fn a_node_that_no_root_reaches_is_handed_over_as_a_flat_row() {
+    for between in [true, false] {
+        let scenario = || {
+            let store = Store::told(|session| session.with_flat_kinds(keeps_flat));
+            let enter = [SubtreeWrite::Enter {
+                subtree: UNDER,
+                tree_type: FLAT,
+                host: Some(HOST),
+            }];
+            let host = Store::host(&ONE, &[UNDER]);
+            let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+            let first = put(b"m", &ONE, ValuePut::Value(b"first"), None);
+            let below = merk(
+                UNDER,
+                std::slice::from_ref(&first),
+                &[],
+                RootPut::Set(Some(b"m")),
+            );
+            store.commit(&[above, below], &enter).expect("a commit");
+            if between {
+                store.hand_over();
+                assert!(store.in_pages(UNDER, b"m"));
+            }
+            let host = Store::host(&TWO, &[UNDER]);
+            let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+            let second = put(b"b", &TWO, ValuePut::Value(b"second"), None);
+            let below = merk(
+                UNDER,
+                std::slice::from_ref(&second),
+                &[],
+                RootPut::Set(Some(b"b")),
+            );
+            store.commit(&[above, below], &[]).expect("a commit");
+            store.hand_over();
+            // The tree of the Merk is the second node, and the first is
+            // a row of its data column.
+            assert!(store.in_pages(UNDER, b"b"));
+            assert!(!store.in_pages(UNDER, b"m"));
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+            let merk = entry.and_then(|entry| entry.merk).expect("the Merk");
+            assert!(merk.unlinked, "the Merk says that it holds such a record");
+            assert_eq!(store.session.made_whole()[3], 1, "one node was made a row");
+            let row = row_key(Unit::data(UNDER), merk.generation, b"m").expect("a row");
+            assert_eq!(
+                store.pages.row(&row).as_deref(),
+                Some(&b"the node m with first"[..])
+            );
+        };
+        assert!(
+            fails_without_its_rule(Fault::UnlinkedLeftAsEntries, scenario),
+            "with a hand-over between: {between}"
+        );
+    }
+}
+
+/// The pages find a Merk through its host, at the place where the
+/// record of the host names it. A commit states a host again with its
+/// two Merks in the other order: after the hand-over each prefix is
+/// read as its own Merk, since the new pages are told the host of every
+/// Merk that stands, at the place it has now. The pages before the
+/// hand-over go on finding each Merk at the place it had in them.
+#[test]
+fn a_host_that_names_its_merks_in_another_order_is_told_to_the_new_pages() {
+    let scenario = || {
+        let store = Store::new();
+        let second = HostPut {
+            position: 1,
+            ..HOST
+        };
+        let enter = [
+            SubtreeWrite::Enter {
+                subtree: UNDER,
+                tree_type: &[0],
+                host: Some(HOST),
+            },
+            SubtreeWrite::Enter {
+                subtree: MOVED,
+                tree_type: &[0],
+                host: Some(second),
+            },
+        ];
+        let host = Store::host(&ONE, &[UNDER, MOVED]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let (u, v) = (
+            put(b"u", &ONE, ValuePut::Value(b"of the first"), None),
+            put(b"v", &TWO, ValuePut::Value(b"of the second"), None),
+        );
+        let one = merk(
+            UNDER,
+            std::slice::from_ref(&u),
+            &[],
+            RootPut::Set(Some(b"u")),
+        );
+        let two = merk(
+            MOVED,
+            std::slice::from_ref(&v),
+            &[],
+            RootPut::Set(Some(b"v")),
+        );
+        store.commit(&[above, one, two], &enter).expect("a commit");
+        store.hand_over();
+        let (_held, before) = store.begin();
+        // The host again, with its Merks in the other order.
+        let anew = [(UNDER, 1), (MOVED, 0)].map(|(subtree, position)| SubtreeWrite::Convert {
+            subtree,
+            tree_type: &[0],
+            position: Some(position),
+        });
+        let host = Store::host(&TWO, &[MOVED, UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        store.commit(&[above], &anew).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"u") && !store.in_pages(UNDER, b"v"));
+        assert!(store.in_pages(MOVED, b"v") && !store.in_pages(MOVED, b"u"));
+        let found = |subtree: Subtree, key: &[u8]| {
+            let found = Base::find(&*before, subtree, key);
+            found.expect("a read of the pages before").is_some()
+        };
+        assert!(found(UNDER, b"u") && found(MOVED, b"v"));
+    };
+    assert!(fails_without_its_rule(Fault::HostsToldOnce, scenario));
+    assert!(fails_without_its_rule(Fault::StatedAnewUnnamed, scenario));
+}
+
+/// The record of a host has the tree type of each Merk that it hosts.
+/// A commit states a Merk that lies in the pages anew, as a tree of
+/// another type: the pages of the next hand-over say that type of it.
+#[test]
+fn a_merk_that_is_stated_anew_has_its_tree_type_in_the_new_pages() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        let kind = |store: &Store| {
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+            entry.expect("the Merk is entered").tree_type.to_vec()
+        };
+        assert_eq!(kind(&store), [0]);
+        let anew = [SubtreeWrite::Convert {
+            subtree: UNDER,
+            tree_type: &[4],
+            position: Some(0),
+        }];
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        store.commit(&[above], &anew).expect("a commit");
+        store.hand_over();
+        assert_eq!(kind(&store), [4]);
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+    };
+    assert!(fails_without_its_rule(Fault::StatedAnewUnnamed, scenario));
+}
+
+/// A hand-over leaves no record of the pages where no reader finds it.
+/// A change set that is told tight states another root of a Merk and
+/// says nothing of the node that was its root: the root that it states
+/// does not link that node, which is neither removed nor a flat record
+/// from here on. The hand-over is refused by name, and the pages are
+/// as they were.
+#[test]
+fn a_root_that_does_not_link_the_root_of_the_pages_is_refused_at_the_hand_over() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let other = put(b"n", &TWO, ValuePut::Value(b"other"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&other),
+            &[],
+            RootPut::Set(Some(b"n")),
+        );
+        store.commit(&[above, below], &[]).expect("a commit");
+        let why = match store.pages.hand_over(&store.session) {
+            Err(WriterError::HandOver(why)) => why,
+            other => panic!("the hand-over ended as {other:?}"),
+        };
+        assert!(
+            why.contains("does not link the root it has in the pages"),
+            "{why}"
+        );
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        assert!(!store.in_pages(UNDER, b"n"));
+    };
+    assert!(fails_without_its_rule(Fault::RootOfThePagesLeft, scenario));
+}
+
+/// A clear gives its Merk another generation, and the record of the
+/// host is what names a Merk by its generation in the pages. A commit
+/// clears a Merk and writes nothing of the node that hosts it, which
+/// lies under the root of its own Merk: the hand-over states that node
+/// and the root over it as their pages have them, and the host names
+/// the Merk that the clear left.
+#[test]
+fn a_clear_whose_commit_states_no_host_is_handed_over_with_the_way_to_the_host() {
+    let scenario = || {
+        let store = Store::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let mut over = put(b"k", &ONE, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &ONE);
+        let host = Store::host(&ONE, &[UNDER]);
+        let above = [over, host];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let child = put(b"c", &ONE, ValuePut::Value(b"child"), None);
+        let below = [top, child];
+        let below = merk(UNDER, &below, &[], RootPut::Set(Some(b"m")));
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        let generation = |store: &Store| {
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+            let merk = entry.and_then(|entry| entry.merk).expect("the Merk");
+            (merk.generation, merk.root.is_some())
+        };
+        let (before, rooted) = generation(&store);
+        assert!(rooted);
+        let clear = [SubtreeWrite::Clear { subtree: UNDER }];
+        store.commit(&[], &clear).expect("a commit");
+        store.hand_over();
+        let (after, rooted) = generation(&store);
+        assert!(after != before && !rooted, "the Merk that the clear left");
+        assert!(!store.in_pages(UNDER, b"m") && !store.in_pages(UNDER, b"c"));
+        assert!(store.in_pages(ROOT, b"k") && store.in_pages(ROOT, b"h"));
+        assert_eq!(
+            store.session.made_whole()[4],
+            2,
+            "the host and the root over it"
+        );
+        // The Merk is written into after it, with its host.
+        let host = Store::host(&TWO, &[UNDER]);
+        let mut over = put(b"k", &TWO, ValuePut::Value(b"over the host"), None);
+        over.left = link(b"h", &TWO);
+        let above = [over, host];
+        let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+        let node = put(b"n", &TWO, ValuePut::Value(b"after the clear"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"n")),
+        );
+        store.commit(&[above, below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"n") && !store.in_pages(UNDER, b"m"));
+        assert_eq!(generation(&store), (after, true));
+    };
+    assert!(fails_without_its_rule(Fault::WayNotBrought, scenario));
+}
+
+/// A Merk that a group drops leaves with every node, and the drop takes
+/// what its root reaches. Under a tree that keeps flat records a change
+/// set states a root of one node, and the node that was the root is
+/// linked by nothing: where the same group drops the Merk, that node
+/// leaves with it. One that a commit of the group made is named no
+/// more, and one that the pages have is removed from them.
+#[test]
+fn a_record_that_no_node_links_leaves_with_a_merk_that_its_group_drops() {
+    let scenario = |between: bool| {
+        let store = Store::told(|session| session.with_flat_kinds(keeps_flat));
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: FLAT,
+            host: Some(HOST),
+        }];
+        let host = Store::host(&ONE, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let first = put(b"m", &ONE, ValuePut::Value(b"first"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&first),
+            &[],
+            RootPut::Set(Some(b"m")),
+        );
+        store.commit(&[above, below], &enter).expect("a commit");
+        if between {
+            store.hand_over();
+            assert!(store.in_pages(UNDER, b"m"));
+        }
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let second = put(b"b", &TWO, ValuePut::Value(b"second"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&second),
+            &[],
+            RootPut::Set(Some(b"b")),
+        );
+        store.commit(&[above, below], &[]).expect("a commit");
+        let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+        let above = merk(ROOT, &[], &[b"h"], RootPut::Set(None));
+        store.commit(&[above], &drop).expect("a commit");
+        store.hand_over();
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+        assert!(entry.is_none(), "nothing is entered under the prefix");
+        assert_eq!(store.session.made_whole()[3], 0, "no node was made a row");
+    };
+    scenario(true);
+    assert!(fails_without_its_rule(Fault::UnlinkedLeftAsEntries, || {
+        scenario(false);
+    }));
+}
+
+/// A change set can state one node and nothing over it: the value of
+/// the node changes and its hashes do not, so no node on the way to it
+/// has anything to say. A group holds no entry that no root reaches:
+/// the hand-over states the nodes on the way as their pages have them,
+/// up to the root of the Merk and through the node that hosts it.
+#[test]
+fn a_node_that_is_stated_with_nothing_over_it_is_handed_over_with_the_way_to_it() {
+    let scenario = |over: bool| {
+        let store = Store::with_a_hosted_merk();
+        let child = put(b"c", &ONE, ValuePut::Value(b"the child, told again"), None);
+        // With `over` the change set puts the node over it as it is:
+        // the layer holds an entry of that node which changed nothing,
+        // and no commit states it.
+        let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+        top.left = link(b"c", &ONE);
+        let nodes = match over {
+            true => vec![child, top],
+            false => vec![child],
+        };
+        let below = merk(UNDER, &nodes, &[], RootPut::Keep);
+        store.commit(&[below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let (identity, record) = Base::find(&**pages, UNDER, b"c")
+            .expect("a read of the pages")
+            .expect("the child");
+        let at = Handle {
+            identity,
+            place: record.cell,
+        };
+        let value = Base::value(&**pages, UNDER, b"c", at).expect("its value");
+        assert_eq!(value, b"the child, told again");
+        // The root of the Merk and the node that hosts it.
+        assert_eq!(store.session.made_whole()[4], 2);
+    };
+    for over in [false, true] {
+        assert!(
+            fails_without_its_rule(Fault::WayNotBrought, || scenario(over)),
+            "with the node over it told again: {over}"
+        );
+    }
+}
+
+/// A commit states a node with nothing over it, and a later commit of
+/// the same group drops the Merk: the node leaves with its Merk, whose
+/// drop takes what the root reaches in the pages, and the group is
+/// given no entry of it that no root reaches.
+#[test]
+fn a_node_that_is_stated_with_nothing_over_it_leaves_with_a_merk_that_its_group_drops() {
+    let store = Store::with_a_hosted_merk();
+    let child = put(b"c", &ONE, ValuePut::Value(b"the child, told again"), None);
+    let below = merk(UNDER, std::slice::from_ref(&child), &[], RootPut::Keep);
+    store.commit(&[below], &[]).expect("a commit");
+    let drop = [SubtreeWrite::Drop { subtree: UNDER }];
+    let above = merk(ROOT, &[], &[b"h"], RootPut::Set(None));
+    store.commit(&[above], &drop).expect("a commit");
+    store.hand_over();
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+    assert!(entry.is_none(), "nothing is entered under the prefix");
+}
+
+/// A change set that is told tight makes a node which none of its
+/// nodes links, and states no root: the node is a record that no node
+/// links, as a write at the seam leaves one. Over pages the Merk is
+/// marked with that batch, and the hand-over states the node as a flat
+/// record.
+#[test]
+fn a_node_that_its_change_set_links_nowhere_marks_its_merk_and_is_handed_over_as_a_flat_row() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        let alone = put(b"x", &TWO, ValuePut::Value(b"linked by nothing"), None);
+        let below = merk(UNDER, std::slice::from_ref(&alone), &[], RootPut::Keep);
+        store.commit(&[below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        assert!(!store.in_pages(UNDER, b"x"));
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+        let merk = entry.and_then(|entry| entry.merk).expect("the Merk");
+        assert!(merk.unlinked, "the Merk says that it holds such a record");
+        assert_eq!(store.session.made_whole()[3], 1, "one node was made a row");
+        let row = row_key(Unit::data(UNDER), merk.generation, b"x").expect("a row");
+        assert_eq!(
+            store.pages.row(&row).as_deref(),
+            Some(&b"the node x with linked by nothing"[..])
+        );
+    };
+    assert!(fails_without_its_rule(
+        Fault::MadeUnlinkedUnmarked,
+        scenario
+    ));
+}
+
+/// How many Merks the element with the bytes `value` hosts: the one
+/// that is written as a tree of one Merk has one place, every other
+/// two.
+fn one_place_or_two(value: &[u8]) -> usize {
+    match value == b"a tree of one" {
+        true => 1,
+        false => 2,
+    }
+}
+
+/// A commit states a host with its two Merks, and with it the root of
+/// each. A later commit of the same group writes the element as one of
+/// one Merk and removes the node of the second, which hangs under the
+/// node still: no record names that Merk any more, so nothing in the
+/// group takes back the root that the earlier commit said of it. The
+/// root that the hand-over names is the one that the view has, which
+/// is none.
+#[test]
+fn a_root_that_an_earlier_commit_said_is_not_kept_for_a_merk_that_its_host_names_no_more() {
+    let scenario = || {
+        let store = Store::told(|session| session.with_places(one_place_or_two));
+        let second = HostPut {
+            position: 1,
+            ..HOST
+        };
+        let enter = [
+            SubtreeWrite::Enter {
+                subtree: UNDER,
+                tree_type: &[0],
+                host: Some(HOST),
+            },
+            SubtreeWrite::Enter {
+                subtree: MOVED,
+                tree_type: &[0],
+                host: Some(second),
+            },
+        ];
+        let host = Store::host(&ONE, &[UNDER, MOVED]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let (u, v) = (
+            put(b"u", &ONE, ValuePut::Value(b"of the first"), None),
+            put(b"v", &TWO, ValuePut::Value(b"of the second"), None),
+        );
+        let one = merk(
+            UNDER,
+            std::slice::from_ref(&u),
+            &[],
+            RootPut::Set(Some(b"u")),
+        );
+        let two = merk(
+            MOVED,
+            std::slice::from_ref(&v),
+            &[],
+            RootPut::Set(Some(b"v")),
+        );
+        store.commit(&[above, one, two], &enter).expect("a commit");
+        let mut host = put(b"h", &TWO, ValuePut::Value(b"a tree of one"), None);
+        host.hosted = Hosted::Set(&[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let gone: [&[u8]; 1] = [b"v"];
+        let two = merk(MOVED, &[], &gone, RootPut::Set(None));
+        store.commit(&[above, two], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"u"));
+        assert!(!store.in_pages(MOVED, b"v"));
+    };
+    assert!(fails_without_its_rule(
+        Fault::RootOfAnEarlierCommit,
+        scenario
+    ));
+}

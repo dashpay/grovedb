@@ -94,7 +94,7 @@ use lignin_format::{
     },
 };
 use lignin_tree::layer::{
-    page_of, Changed, Counter, Entry, Generation, HostedMerk, Hosts, Identity, Layers, Link, Part,
+    Changed, Counter, Entry, Generation, HostedMerk, Hosts, Identity, Layers, Link, Part, Place,
     Record, Value,
 };
 
@@ -124,7 +124,10 @@ pub(super) struct Unhosted {
     pub(super) generation: Generation,
     /// The first byte of its tree type.
     pub(super) tree_type: u8,
-    pub(super) root: Option<Identity>,
+    /// Its root, with the place of the root's record in the pages where
+    /// the commit has it from them: a root that the group holds no
+    /// entry of is found by it.
+    pub(super) root: Option<(Identity, Option<Place>)>,
     /// Whether it may hold a record that its tree does not reach.
     pub(super) unreached: bool,
 }
@@ -143,6 +146,10 @@ pub(super) struct Brought {
     pub(super) record: Arc<Record>,
 }
 
+/// What says the node of a Merk's root, with the place of its record
+/// in the pages where that is known ([`Commit::rooted`]).
+pub(super) type Rooted<'a> = dyn Fn(&HostedMerk) -> Option<(Identity, Option<Place>)> + 'a;
+
 /// What a commit hands over to be stated.
 pub(super) struct Commit<'a> {
     /// The version that the commit publishes.
@@ -150,9 +157,10 @@ pub(super) struct Commit<'a> {
     /// The identity counter of the session.
     pub(super) counter: Counter,
     /// The nodes of the view that the commit is laid over, and the
-    /// first page number that no cell under the layer has.
+    /// counter of identities that the pages under it cover: a node
+    /// above it has no record in a page.
     pub(super) before: &'a Layers,
-    pub(super) pages: u32,
+    pub(super) pages: Counter,
     /// The entries of the transaction.
     pub(super) own: &'a Part,
     /// The nodes it holds an entry of, each with the generation of its
@@ -176,8 +184,9 @@ pub(super) struct Commit<'a> {
     pub(super) moved: &'a dyn Fn(Generation) -> bool,
     /// The node of the root of a Merk as the commit leaves it, for a
     /// Merk as the record of its host names it. The record names the
-    /// Merks it hosts and no root.
-    pub(super) rooted: &'a dyn Fn(&HostedMerk) -> Option<Identity>,
+    /// Merks it hosts and no root. With the place of that node's record
+    /// in the pages, where the commit has it from them.
+    pub(super) rooted: &'a Rooted<'a>,
     /// Whether a Merk may hold a record that its tree does not reach,
     /// by the Merk's generation, as the commit leaves it. The record
     /// of a host names the Merks it hosts and no mark.
@@ -242,7 +251,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             Entry::Removed(_) => match commit.before.get(*identity) {
                 Some(Entry::Removed(_)) => true,
                 Some(Entry::Record(_) | Entry::Hashes(_)) => false,
-                None => page_of(*identity) >= commit.pages,
+                None => commit.pages.last().is_none_or(|last| *identity > last),
             },
         };
         if nothing {
@@ -318,9 +327,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             tree_type: merk.tree_type,
             columns: columns(&RowColumn::RECORDS),
             unlinked: merk.unreached,
-            unhosted: Some(LogUnhosted {
-                root: merk.root.map(|root| (root, None)),
-            }),
+            unhosted: Some(LogUnhosted { root: merk.root }),
         };
         group.namespace(&entry).map_err(refused)?;
     }
@@ -337,9 +344,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
                 false => columns(&RowColumn::RECORDS),
             },
             unlinked: merk.unreached,
-            unhosted: Some(LogUnhosted {
-                root: merk.root.map(|root| (root, None)),
-            }),
+            unhosted: Some(LogUnhosted { root: merk.root }),
         };
         group.dropped(&record).map_err(refused)?;
         // The entry of a Merk that nothing hosted goes with the Merk. A
@@ -416,7 +421,7 @@ fn node(
                         .and_then(|bytes| bytes.first().copied())
                         .unwrap_or(0),
                     generation: merk.generation,
-                    root: (commit.rooted)(merk).map(|root| (root, None)),
+                    root: (commit.rooted)(merk),
                     unlinked: (commit.marked)(merk.generation),
                 };
             }

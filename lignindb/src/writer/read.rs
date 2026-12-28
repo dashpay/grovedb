@@ -13,11 +13,7 @@
 
 use std::{ops::Bound, sync::Arc};
 
-use lignin_format::CellAddress;
-use lignin_tree::{
-    layer::{cell_of, Entry, HostedRoot, Identity, Record, Value},
-    node::NodeHandle,
-};
+use lignin_tree::layer::{Entry, Handle, HostedRoot, Identity, Record, Value};
 
 use super::{
     error::WriterError,
@@ -27,9 +23,13 @@ use super::{
 };
 use crate::txn::{Column, HostName, Subtree, Unit};
 
-/// The pages under a layer, as a read goes to them: at the one version
-/// they have while the session lives.
+/// The pages under a layer, as a read goes to them: one epoch of them.
 pub trait Pages {
+    /// Which epoch of the pages this is ([`Base::epoch`](super::Base::epoch)).
+    fn epoch(&self) -> u64 {
+        0
+    }
+
     /// A node as the pages show it.
     type Node;
     /// What a read of the pages fails with.
@@ -42,13 +42,13 @@ pub trait Pages {
         &self,
         subtree: Subtree,
         key: &[u8],
-        hint: Option<NodeHandle>,
+        hint: Option<Handle>,
         with_value: bool,
     ) -> Result<Option<Self::Node>, Self::Error>;
 
     /// The cell of the root of the Merk of `subtree`, where that root is
     /// the node under `key`.
-    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, Self::Error>;
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Handle>, Self::Error>;
 
     /// What the pages hold of the subtree that is entered under
     /// `subtree`, or `None` where none is entered there
@@ -61,13 +61,13 @@ pub trait Pages {
         &self,
         subtree: Subtree,
         host: &HostName,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<PagesHosted, Self::Error>;
 
     /// Whether the cell of the node under the key of `host` names the
     /// root of a Merk at the position of `host` or at a later one
     /// ([`Base::hosts_any`](super::Base::hosts_any)).
-    fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, Self::Error> {
+    fn hosts_any(&self, _host: &HostName, _at: Option<Handle>) -> Result<bool, Self::Error> {
         Ok(true)
     }
 
@@ -106,7 +106,7 @@ pub trait Pages {
     ) -> Result<Option<Subtree>, Self::Error>;
 
     /// The handle of the cell of `node`.
-    fn handle(&self, node: &Self::Node) -> Option<NodeHandle>;
+    fn handle(&self, node: &Self::Node) -> Option<Handle>;
 
     /// What `node`, which was read under `key`, is as a record: each
     /// link with the child's identity, key and place, its own cell, its
@@ -167,7 +167,7 @@ impl Txn<'_> {
         subtree: Subtree,
         host: Option<(Subtree, &[u8])>,
         key: &[u8],
-        hint: Option<NodeHandle>,
+        hint: Option<Handle>,
         with_value: bool,
     ) -> Result<(u64, Read<P::Node>), P::Error> {
         // A transaction that a commit has met reads by record key, its
@@ -232,10 +232,7 @@ impl Txn<'_> {
             (None, Some(prefix)) => pages.root_at(prefix, key)?,
             (Some(_), _) | (None, None) => None,
         };
-        let root = match root {
-            Some(root) => self.session().of_base(root)?,
-            None => None,
-        };
+        let root = root.map(|root| root.identity);
         if let Some(identity) = root
             && let Some(Entry::Record(record) | Entry::Hashes(record)) =
                 self.committed_node(identity)
@@ -270,7 +267,8 @@ impl Txn<'_> {
                 // The asked key is looked for as any other.
                 Some(_) => {}
                 None => {
-                    if let Some(at) = root.hint
+                    let at = root.hint.map(|at| Handle::at(root.identity, at));
+                    if let Some(at) = at
                         && let Some(read) = self.by_handle(pages, prefix, key, at, with_value)?
                     {
                         Counts::add(&counts.roots_by_host);
@@ -293,10 +291,8 @@ impl Txn<'_> {
                 else {
                     return Err(WriterError::Base("a noted node has no record".to_owned()).into());
                 };
-                let at = (record.cell).or_else(|| cell_of(identity).map(NodeHandle::of_no_cell));
-                if let Some(at) = at {
-                    self.place(subtree, key, at);
-                }
+                let place = record.cell;
+                self.place(subtree, key, Handle { identity, place });
                 return found(Read::Entry(identity, record));
             }
             None => {}
@@ -338,7 +334,7 @@ impl Txn<'_> {
         pages: &P,
         prefix: Option<Subtree>,
         key: &[u8],
-        at: NodeHandle,
+        at: Handle,
         with_value: bool,
     ) -> Result<Option<Read<P::Node>>, P::Error> {
         let Some(identity) = self.session().identity_at(at)? else {
@@ -359,13 +355,22 @@ impl Txn<'_> {
                 };
                 Counts::add(&counts.misses);
                 let node = pages.node(prefix, key, Some(at), with_value)?;
-                Ok(Some(match node {
-                    Some(node) => {
+                // The pages answer with the node under the key. Where
+                // that is another than the handle names, the handle
+                // names no node of the key any more, and the node is
+                // found by its key, as itself.
+                let named = |node: &P::Node| {
+                    let found = pages.handle(node);
+                    found.is_none_or(|found| found.identity == identity)
+                };
+                Ok(match node {
+                    Some(node) if named(&node) => {
                         self.saw_in(pages, identity, key, &node);
-                        Read::Page(node)
+                        Some(Read::Page(node))
                     }
-                    None => Read::None,
-                }))
+                    Some(_) => None,
+                    None => Some(Read::None),
+                })
             }
         }
     }
@@ -391,14 +396,15 @@ impl Txn<'_> {
         }
     }
 
-    /// The bytes of the value of `record`, a record of the layer in the
-    /// Merk of `subtree`: the bytes it states, or the value of its cell,
+    /// The bytes of the value of `record`, the record of the node
+    /// `identity` in the layer, in the Merk of `subtree`: the bytes it states, or the value of its cell,
     /// which is read from its page once and stays with the record, and
     /// with every record that is made from it to keep the value.
     pub fn value_of<P: Pages>(
         &self,
         pages: &P,
         subtree: Subtree,
+        identity: Identity,
         record: &Record,
     ) -> Result<Arc<[u8]>, P::Error> {
         if let Value::Bytes(bytes) = &record.value {
@@ -415,7 +421,13 @@ impl Txn<'_> {
         // prefix than the Merk's own, once it was moved.
         let prefix = self.pages_prefix(pages, subtree)?;
         let prefix = prefix.ok_or_else(|| no_value("a kept value is of no Merk of the pages"))?;
-        let node = pages.node(prefix, &record.key, Some(cell), true)?;
+        let at = Handle::at(identity, cell);
+        let node = pages.node(prefix, &record.key, Some(at), true)?;
+        // The value is the one of this node's own record.
+        let node = node.filter(|node| {
+            let found = pages.handle(node);
+            found.is_none_or(|found| found.identity == identity)
+        });
         let read = node.and_then(|node| pages.record(&record.key, &node));
         let value = read.and_then(|read| read.brought.get().cloned());
         let value = value.ok_or_else(|| no_value("a cell under the layer has no value"))?;
