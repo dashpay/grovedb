@@ -655,13 +655,33 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         keeps_nothing,
     } = invocation;
     let reference = Side::<Reference>::of(engine_name::<Reference>());
+    // How many values that a batch stated over a node which hosts a Merk
+    // the writer took to be met by a commit since the read of the batch,
+    // over the cases of the run.
+    let met = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let candidate = match keeps_nothing {
-        true => keeping_nothing(),
+        true => {
+            let met = std::sync::Arc::clone(&met);
+            keeping_nothing().seen_at_the_end_by(move |db| {
+                use std::sync::atomic::Ordering::Relaxed;
+                if let Some(counts) = db.engine().unkept_counts() {
+                    met.fetch_add(counts.stated_over_hosts.load(Relaxed), Relaxed);
+                }
+            })
+        }
         false => Side::<Candidate>::of(engine_name::<Candidate>()),
     };
     match command {
         Command::Fuzz => {
             let differed = fuzz_and_report(&reference, &candidate, settings, out)?;
+            if *keeps_nothing {
+                let met = met.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "the writer took {met} values stated over a node that hosts a Merk to be met \
+                     by a commit since the read of their batch"
+                );
+            }
             Ok(u8::from(differed.is_some()))
         }
         Command::Case => {

@@ -123,7 +123,7 @@ fn the_corpus_streams_answer_alike_on_rocksdb_and_on_lignindb() {
 /// it stated as groups, the groups that are stated in part, those of
 /// them that are so for a host which names no Merk, and the hosts that
 /// a commit brought into its group.
-type Counted = Arc<Mutex<[u64; 4]>>;
+type Counted = Arc<Mutex<[u64; 5]>>;
 
 /// The same with LigninDB written through the writer that keeps nothing
 /// (`LigninEngine::open_keeping_nothing`): every answer of every step and
@@ -146,6 +146,7 @@ fn the_corpus_streams_answer_alike_on_rocksdb_and_on_the_writer_that_keeps_nothi
                 &counts.groups_without_rows,
                 &counts.groups_without_hosts,
                 &counts.hosts_brought,
+                &counts.stated_over_hosts,
             ];
             let mut counted = counted.lock().expect("no reader panics");
             for (sum, count) in counted.iter_mut().zip(read) {
@@ -187,7 +188,7 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
     assert!(!cases.is_empty());
 
     let next = AtomicUsize::new(0);
-    let ended: Mutex<Vec<(usize, Ended, [u64; 4])>> = Mutex::new(Vec::new());
+    let ended: Mutex<Vec<(usize, Ended, [u64; 5])>> = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -213,7 +214,7 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
     // What the writer that keeps nothing counted over the corpus, and
     // the traces in which a group was stated in part for a host that
     // names no Merk, and in which a commit brought a host.
-    let mut counted = [0u64; 4];
+    let mut counted = [0u64; 5];
     let (mut without_hosts, mut brought) = (Vec::new(), Vec::new());
     for (at, outcome, of_trace) in ended {
         let (version, name, case) = &cases[at];
@@ -250,8 +251,9 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
     if counted[0] > 0 {
         println!(
             "the writer stated {} commits as groups: {} in part, {} of them for a host that \
-             names no Merk; {} hosts were brought",
-            counted[0], counted[1], counted[2], counted[3]
+             names no Merk; {} hosts were brought; {} values stated over a node that hosts a Merk \
+             were taken to be met",
+            counted[0], counted[1], counted[2], counted[3], counted[4]
         );
         println!("in part for a host, by trace: {without_hosts:?}");
         println!("a host brought, by trace: {brought:?}");
