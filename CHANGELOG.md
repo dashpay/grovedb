@@ -23,8 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope left it usable only for a full `rollback`.
 
 ### Changed
-- `ClientPersistentCommitmentTree` remembers the node hashes it computed, so
-  only its first `witness` or `anchor` hashes the whole pool.
 - Only for a transaction that uses undo scopes: a commit with a scope open is
   refused and consumes the transaction, `rollback_to_savepoint` is refused
   while one is open, and `set_savepoint` inside one poisons the transaction.

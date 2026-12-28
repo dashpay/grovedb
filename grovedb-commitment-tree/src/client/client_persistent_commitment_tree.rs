@@ -50,7 +50,8 @@ use crate::commitment_frontier::{merkle_hash_from_bytes, CommitmentTreeError};
 /// same database to resume where you left off.
 ///
 /// [`witness`](Self::witness) and [`anchor`](Self::anchor) remember the hashes
-/// they compute until the tree is dropped, in 100 to 230 bytes per note.
+/// they compute until the tree is dropped, in 100 to 230 bytes per note. Notes
+/// that a rollback or reset replaced count too.
 pub struct ClientPersistentCommitmentTree {
     inner: ShardTree<SqliteShardStore, { NOTE_COMMITMENT_TREE_DEPTH as u8 }, SHARD_HEIGHT>,
     memo: RefCell<RootMemo>,
