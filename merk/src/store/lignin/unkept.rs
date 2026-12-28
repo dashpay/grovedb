@@ -270,10 +270,16 @@ impl<'s> LigninUnkept<'s> {
     }
 
     /// The pages under the newest view, which the transaction reads
-    /// from here on: a call of the store takes them once, so that the
-    /// pages of a hand-over are read by the call after it and never
-    /// beside the view before it. A read or a write through the view of
-    /// a transaction whose session holds no pages is refused.
+    /// from here on. Each read of a call takes them where it begins,
+    /// with the view it reads, so the pages of a hand-over are read by
+    /// the read after it and never beside the view before it; a read
+    /// that asks twice (a record of the data column, then the node
+    /// under its key) takes them once. A call that reads more than
+    /// once before it writes may take them again between its reads: a
+    /// node that a read found is held by its identity, and a place that
+    /// no longer holds it is not followed. A read or a write through
+    /// the view of a transaction whose session holds no pages is
+    /// refused.
     fn pages(&self) -> Result<Arc<dyn Epoch>, Error> {
         pages_of(&self.txn.pin())
     }
@@ -355,10 +361,11 @@ impl<'s> LigninUnkept<'s> {
     }
 
     /// What a read shows of the node of `record`, whose value is read
-    /// where `with_value` asks for it.
+    /// where `with_value` asks for it. A cursor reads over the view
+    /// `at` of its open, which `pages` are of.
     fn stored(
         &self,
-        pages: &Under,
+        (pages, at): (&Under, Option<&Arc<View>>),
         subtree: &Prefix,
         identity: Identity,
         record: &Record,
@@ -383,7 +390,10 @@ impl<'s> LigninUnkept<'s> {
         let value = match with_value {
             true => {
                 let of = Subtree::new(*subtree);
-                let value = self.txn.value_of(pages, of, identity, record)?;
+                let value = match at {
+                    Some(at) => self.txn.value_of_at(pages, at, of, identity, record)?,
+                    None => self.txn.value_of(pages, of, identity, record)?,
+                };
                 Some(value.to_vec())
             }
             false => None,
@@ -437,7 +447,7 @@ impl<'s> LigninUnkept<'s> {
         self.version.store(version, Ordering::Relaxed);
         let page = match read {
             Read::Entry(identity, record) => {
-                let node = self.stored(&pages, subtree, identity, &record, with_value);
+                let node = self.stored((&pages, None), subtree, identity, &record, with_value);
                 return node.map(Some);
             }
             Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
@@ -469,15 +479,20 @@ impl<'s> LigninUnkept<'s> {
     /// record there, whoever asks. `None` where no node is under the
     /// key, and nothing is read where the subtree holds no node at all
     /// (`lignindb::writer::Txn::holds_nodes`).
-    fn node_as_record(&self, subtree: &Prefix, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        let (pages, of) = (Under(self.pages()?), Subtree::new(*subtree));
-        if !self.txn.holds_nodes(&pages, of)? {
+    fn node_as_record(
+        &self,
+        pages: &Under,
+        subtree: &Prefix,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let of = Subtree::new(*subtree);
+        if !self.txn.holds_nodes(pages, of)? {
             return Ok(None);
         }
-        let (_, read) = (self.txn).read(&pages, of, None, key, None, true)?;
+        let (_, read) = (self.txn).read(pages, of, None, key, None, true)?;
         let node = match read {
             Read::Entry(identity, record) => {
-                self.stored(&pages, subtree, identity, &record, true)?
+                self.stored((pages, None), subtree, identity, &record, true)?
             }
             Read::Page(node) if node.record.is_none() => node,
             Read::Page(_) | Read::None => return Ok(None),
@@ -489,16 +504,17 @@ impl<'s> LigninUnkept<'s> {
     /// the key, whatever the transaction wrote there.
     fn committed_node_as_record(
         &self,
+        pages: &Under,
         subtree: &Prefix,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
-        let (pages, of) = (Under(self.pages()?), Subtree::new(*subtree));
-        if !self.txn.committed_holds_nodes(&pages, of)? {
+        let of = Subtree::new(*subtree);
+        if !self.txn.committed_holds_nodes(pages, of)? {
             return Ok(None);
         }
-        let node = match self.txn.committed_read(&pages, of, key, true)? {
+        let node = match self.txn.committed_read(pages, of, key, true)? {
             Read::Entry(identity, record) => {
-                self.stored(&pages, subtree, identity, &record, true)?
+                self.stored((pages, None), subtree, identity, &record, true)?
             }
             Read::Page(node) if node.record.is_none() => node,
             Read::Page(_) | Read::None => return Ok(None),
@@ -725,7 +741,7 @@ impl UnkeptNodes<'_, '_> {
             return Ok(flat);
         }
         let pages = Under(pages_of(&self.view)?);
-        let flat = (self.unkept.txn).keeps_flat_under(&pages, self.subtree)?;
+        let flat = (self.unkept.txn).keeps_flat_under_at(&pages, &self.view, self.subtree)?;
         self.flat = Some(flat);
         Ok(flat)
     }
@@ -812,7 +828,8 @@ impl Walk for UnkeptNodes<'_, '_> {
         let page = match read {
             Read::Entry(identity, record) => {
                 let prefix = self.subtree.as_bytes();
-                return (self.unkept.stored(&pages, prefix, identity, &record, true)).map(Some);
+                let over = (&pages, Some(&self.view));
+                return (self.unkept.stored(over, prefix, identity, &record, true)).map(Some);
             }
             Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
             Read::Page(node) => Some(node),
@@ -919,7 +936,8 @@ impl FlatWalk for UnkeptRecords<'_, '_> {
             let node = match read {
                 Read::Entry(identity, node) => {
                     let prefix = subtree.as_bytes();
-                    Some(self.unkept.stored(&pages, prefix, identity, &node, true)?)
+                    let over = (&pages, Some(&self.view));
+                    Some(self.unkept.stored(over, prefix, identity, &node, true)?)
                 }
                 Read::Page(node) if node.record.is_none() => Some(node),
                 Read::Page(_) | Read::None => None,
@@ -999,7 +1017,7 @@ impl Access for LigninUnkept<'_> {
         let (pages, of) = (Under(self.pages()?), Subtree::new(*subtree));
         let page = match self.txn.committed_read(&pages, of, key, false)? {
             Read::Entry(identity, record) => {
-                return (self.stored(&pages, subtree, identity, &record, false)).map(Some);
+                return (self.stored((&pages, None), subtree, identity, &record, false)).map(Some);
             }
             Read::Page(node) if node.record.is_none() => return Ok(Some(node)),
             Read::Page(node) => Some(node),
@@ -1095,16 +1113,26 @@ impl Access for LigninUnkept<'_> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
-        let pages = Under(self.pages()?);
-        let held = match self.txn.flat(&pages, unit, key)? {
-            Flat::Held(held) => held.map(|value| value.to_vec()),
-            Flat::Pages(prefix) => page_record(&*pages.0, keyspace, prefix.as_bytes(), key)?,
-        };
-        // A key of the data column holds one record: where no flat
-        // record is under it, a node can be.
-        match held {
-            None if matches!(keyspace, Keyspace::Data) => self.node_as_record(subtree, key),
-            held => Ok(held),
+        loop {
+            let pages = Under(self.pages()?);
+            let view = self.txn.version();
+            let held = match self.txn.flat(&pages, unit, key)? {
+                Flat::Held(held) => held.map(|value| value.to_vec()),
+                Flat::Pages(prefix) => page_record(&*pages.0, keyspace, prefix.as_bytes(), key)?,
+            };
+            // A key of the data column holds one record: where no flat
+            // record is under it, a node can be. Both are asked of one
+            // view and its pages: a commit between the two can make the
+            // node a flat record, and each half would then miss it.
+            match held {
+                None if matches!(keyspace, Keyspace::Data) => {
+                    let node = self.node_as_record(&pages, subtree, key)?;
+                    if self.txn.version() == view {
+                        return Ok(node);
+                    }
+                }
+                held => return Ok(held),
+            }
         }
     }
 
@@ -1115,16 +1143,22 @@ impl Access for LigninUnkept<'_> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
         let unit = Unit::new(column(keyspace), Subtree::new(*subtree));
-        let pages = Under(self.pages()?);
-        let held = match (self.txn).committed_flat_read(&pages, unit, key)? {
-            Flat::Held(held) => held.map(|value| value.to_vec()),
-            Flat::Pages(prefix) => page_record(&*pages.0, keyspace, prefix.as_bytes(), key)?,
-        };
-        match held {
-            None if matches!(keyspace, Keyspace::Data) => {
-                self.committed_node_as_record(subtree, key)
+        loop {
+            let pages = Under(self.pages()?);
+            let view = self.txn.version();
+            let held = match (self.txn).committed_flat_read(&pages, unit, key)? {
+                Flat::Held(held) => held.map(|value| value.to_vec()),
+                Flat::Pages(prefix) => page_record(&*pages.0, keyspace, prefix.as_bytes(), key)?,
+            };
+            match held {
+                None if matches!(keyspace, Keyspace::Data) => {
+                    let node = self.committed_node_as_record(&pages, subtree, key)?;
+                    if self.txn.version() == view {
+                        return Ok(node);
+                    }
+                }
+                held => return Ok(held),
             }
-            held => Ok(held),
         }
     }
 

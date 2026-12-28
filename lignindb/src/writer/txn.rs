@@ -4231,20 +4231,34 @@ impl<'s> Txn<'s> {
 
     /// The prefix under which the pages have the Merk that stands under
     /// `subtree` for the transaction, where they have it: another than
-    /// `subtree` for a Merk that was moved.
+    /// `subtree` for a Merk that was moved. With `at`, the Merk that
+    /// stands there over that view, which is the view of a cursor's
+    /// open and the one that `pages` are of.
     pub(super) fn pages_prefix<P: Pages>(
         &self,
         pages: &P,
+        at: Option<&Arc<View>>,
         subtree: Subtree,
     ) -> Result<Option<Subtree>, P::Error> {
         let mut state = self.lock();
         self.begin(&mut state);
-        if state.quiet() {
-            return Ok(Some(subtree));
+        let session = self.session;
+        let asker = match at {
+            Some(_) => Asker::Cursor,
+            None => Asker::Read,
+        };
+        let under = |state: &State| -> Result<Option<Subtree>, P::Error> {
+            if state.quiet() {
+                return Ok(Some(subtree));
+            }
+            session.of_pages(subtree, &OfPages(pages, asker))?;
+            let under = state.under(session, subtree)?;
+            Ok(under.and_then(|under| under.pages))
+        };
+        match at {
+            Some(at) => state.at_view(at, under),
+            None => under(&state),
         }
-        (self.session).of_pages(subtree, &OfPages(pages, Asker::Read))?;
-        let under = state.under(self.session, subtree)?;
-        Ok(under.and_then(|under| under.pages))
     }
 
     /// What `state` reads of `key` outside the pages, under the prefix
@@ -4947,10 +4961,21 @@ impl<'s> Txn<'s> {
                 continue;
             };
             asked(subtree)?;
-            if state.stood(self.session, subtree)?.is_nothing() {
+            let stood = state.stood(self.session, subtree)?;
+            let Some(merk) = stood.merk() else {
                 return Err(WriterError::Batch(BatchError::NotEntered { subtree }));
-            }
+            };
             if state.view.under.pages().is_some() {
+                // The tree type and the place of a Merk are in the
+                // record of its host, where the hand-over writes them
+                // anew. A Merk that no element hosts has its tree type
+                // in its entry among the namespaces, which no commit
+                // states for a statement anew.
+                if merk.host.is_none() {
+                    return Err(WriterError::TreeType(format!(
+                        "the subtree under {subtree:?} is stated anew, and no element hosts it"
+                    )));
+                }
                 self.session.takes(subtree, tree_type, true)?;
             }
             state.state_anew(subtree, Some((Small::new(tree_type), position)));
@@ -6043,6 +6068,39 @@ impl<'s> Txn<'s> {
         }
         let under = state.under(self.session, subtree)?;
         Ok(under.is_some_and(|under| state.may_hold_unreached(&under)))
+    }
+
+    /// [`Self::keeps_flat_under`], as a cursor reads the subtree over
+    /// the view `at` of its open, which `pages` are of: asked where the
+    /// cursor first moves. What the transaction itself entered or
+    /// marked under the prefix is as it is at this call.
+    pub fn keeps_flat_under_at<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+    ) -> Result<bool, P::Error> {
+        let kinds = self.session.flat_kinds;
+        let mut state = self.lock();
+        self.begin(&mut state);
+        let session = self.session;
+        let flat = |merk: &Standing| kinds.is_some_and(|kinds| kinds(merk.tree_type.as_slice()));
+        state.at_view(at, |state| -> Result<bool, P::Error> {
+            if kinds.is_none() && !state.marks_any() {
+                return Ok(false);
+            }
+            let of_pages = session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
+            if state.quiet() {
+                return Ok(of_pages.is_some_and(|merk| flat(&merk)));
+            }
+            let stood = state.stood(session, subtree)?;
+            let merk = stood.own.as_ref().or(stood.committed.as_ref());
+            if merk.is_some_and(|merk| flat(merk)) {
+                return Ok(true);
+            }
+            let under = state.under(session, subtree)?;
+            Ok(under.is_some_and(|under| state.may_hold_unreached(&under)))
+        })
     }
 
     /// [`Self::keeps_flat_under`], of the Merk that is committed under
@@ -8189,23 +8247,23 @@ impl<'s> Txn<'s> {
             // handed over (`Session::hand_over`): the hosts that name
             // none are kept for it here, and a move and a clear are
             // found there by what stands under their prefixes.
-            if hosts_left_out && before.under.pages().is_some() {
-                self.session.owe_hosts(std::mem::take(&mut stated_hosted));
+            let mut owed: Vec<Subtree> = Vec::new();
+            if hosts_left_out {
+                owed.append(&mut stated_hosted);
             }
             // A Merk that the transaction stated anew has its tree type
             // and its place in the record of its host, and the group
             // says neither of a Merk that the pages have: the hand-over
             // names it there as it stands.
-            if before.under.pages().is_some() && !planted(Fault::StatedAnewUnnamed) {
+            if !planted(Fault::StatedAnewUnnamed) {
                 let hosted = anew.iter().filter(|(_, merk)| merk.host.is_some());
-                let hosted = hosted.map(|(subtree, _)| *subtree).collect();
-                self.session.owe_hosts(hosted);
+                owed.extend(hosted.map(|(subtree, _)| *subtree));
             }
             // The Merks that this commit touched are what the next
             // hand-over goes over: those it wrote a key under, those it
             // entered, took or stated anew, and those of the nodes
             // that host a Merk it wrote, which its group may bring.
-            if before.under.pages().is_some() {
+            let touched: Vec<Subtree> = {
                 let wrote = under.iter().map(|wrote| wrote.subtree);
                 let stood = subtrees.stands.keys().copied();
                 let hosts = under_hosts.iter();
@@ -8215,8 +8273,8 @@ impl<'s> Txn<'s> {
                     .flat_map(|took| took.prefixes.iter().chain(&took.cleared));
                 let anew = anew.iter().map(|(subtree, _)| *subtree);
                 let touched = wrote.chain(stood).chain(hosts);
-                (self.session).touch(touched.chain(taken.copied()).chain(anew));
-            }
+                touched.chain(taken.copied()).chain(anew).collect()
+            };
             let dropped: Vec<&Dropped> = took.iter().flat_map(|took| &took.dropped).collect();
             let stated = group::Commit {
                 version: before.version + 1,
@@ -8251,7 +8309,12 @@ impl<'s> Txn<'s> {
                     return Err(error);
                 }
             };
+            // The session keeps the group for the hand-over, with the
+            // hosts that the hand-over owes and the Merks it goes over:
+            // a commit that could not be stated leaves none of them.
             if before.under.pages().is_some() {
+                self.session.owe_hosts(owed);
+                self.session.touch(touched.into_iter());
                 let mut outstanding =
                     (self.session.outstanding.lock()).unwrap_or_else(PoisonError::into_inner);
                 outstanding.take(before.version + 1, out);

@@ -1997,7 +1997,10 @@ impl Session {
     /// Every Merk that stands and that the commits of the group named a
     /// node of is one that the hand-over goes over: the check of a
     /// build with debug assertions, which goes over every Merk that
-    /// stands for it.
+    /// stands for it. It asks for the nodes alone: a Merk that the
+    /// record of a host names, and of which the commits wrote no node,
+    /// no row and no root, is not gone over, and is found in the new
+    /// pages where it was.
     #[cfg(debug_assertions)]
     fn walks_every_named_merk(view: &View, stated: &Stated, walked: &[(Subtree, &Arc<Standing>)]) {
         let named: BTreeSet<Generation> = stated.named().map(|(_, of)| of).collect();

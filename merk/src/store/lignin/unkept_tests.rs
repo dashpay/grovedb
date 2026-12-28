@@ -569,9 +569,12 @@ fn under_a_cursor(
 /// cost: over the committed Merk, with the transaction's own puts and
 /// removals, and after the commit of those through a new transaction.
 /// A cursor that was opened before a commit beside its transaction
-/// shows the Merk as it was committed at its open.
+/// shows the Merk as it was committed at its open, keys and records:
+/// also after the writer has made pages of that commit and the
+/// cursor's transaction has read through the newest view.
 #[test]
 fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
+    let helds = std::cell::RefCell::new(Vec::new());
     let through = |writer: bool| {
         let store = Store::new(writer);
         let begin = || store.begin();
@@ -596,22 +599,39 @@ fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
         let beside = begin();
         let held = {
             use crate::store::NodeCursor;
-            let store = LigninNodeStore::deferred(beside.view(), ROOT, None);
-            let mut cursor = store.cursor();
+            let nodes = LigninNodeStore::deferred(beside.view(), ROOT, None);
+            let mut cursor = nodes.cursor();
             cursor.seek(be(100)).unwrap();
             assert_eq!(first.commit(), Ended::Published);
-            let mut keys = Vec::new();
+            // The commit is made pages, and the transaction of the
+            // cursor reads a key through the newest view: the cursor
+            // stays on the view and the pages of its open.
+            store.loaded();
+            assert_eq!(
+                value(beside.view(), 100),
+                Some(value_of(100, 1)),
+                "{writer}"
+            );
+            let mut shown = Vec::new();
             while cursor.valid().unwrap() {
-                keys.push(cursor.key().unwrap().map(<[u8]>::to_vec).expect("a key"));
-                if keys.len() == 4 {
+                let key = cursor.key().unwrap().map(<[u8]>::to_vec).expect("a key");
+                let record = cursor
+                    .value()
+                    .unwrap()
+                    .map(<[u8]>::to_vec)
+                    .expect("a record");
+                shown.push((key, record));
+                if shown.len() == 4 {
                     break;
                 }
                 cursor.next().unwrap();
                 cursor.status().expect("the cursor steps");
             }
-            keys
+            shown
         };
-        assert_eq!(held, [be(100), be(102), be(104), be(106)], "{writer}");
+        let keys: Vec<Vec<u8>> = held.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(keys, [be(100), be(102), be(104), be(106)], "{writer}");
+        helds.borrow_mut().push(held);
         // And one that it opens afterwards.
         shown.push(under_a_cursor(beside.view(), 101));
         drop(beside);
@@ -620,6 +640,11 @@ fn a_cursor_over_the_writer_shows_what_the_engine_s_cursor_shows() {
         shown
     };
     let (wanted, got) = (through(false), through(true));
+    let helds = helds.into_inner();
+    assert_eq!(
+        helds[1], helds[0],
+        "the records of the cursor that was held"
+    );
     assert_eq!(got.len(), wanted.len());
     for (at, (got, wanted)) in got.iter().zip(&wanted).enumerate() {
         assert_eq!(got.0, wanted.0, "the records, forward, of the walk {at}");

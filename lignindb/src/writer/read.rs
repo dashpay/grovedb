@@ -17,7 +17,7 @@ use lignin_tree::layer::{Entry, Handle, HostedRoot, Identity, Record, Value};
 
 use super::{
     error::WriterError,
-    session::{Asker, Counts, OfPages},
+    session::{Asker, Counts, OfPages, View},
     stands::{PagesEntry, PagesHosted},
     txn::{Reading, Txn},
 };
@@ -397,12 +397,39 @@ impl Txn<'_> {
     }
 
     /// The bytes of the value of `record`, the record of the node
-    /// `identity` in the layer, in the Merk of `subtree`: the bytes it states, or the value of its cell,
-    /// which is read from its page once and stays with the record, and
-    /// with every record that is made from it to keep the value.
+    /// `identity` in the layer, in the Merk of `subtree`: the bytes it
+    /// states, or the value of its cell, which is read from its page
+    /// once and stays with the record, and with every record that is
+    /// made from it to keep the value.
     pub fn value_of<P: Pages>(
         &self,
         pages: &P,
+        subtree: Subtree,
+        identity: Identity,
+        record: &Record,
+    ) -> Result<Arc<[u8]>, P::Error> {
+        self.value_over(pages, None, subtree, identity, record)
+    }
+
+    /// [`Self::value_of`], as a cursor reads the entry over the view
+    /// `at` of its open, which `pages` are of: the Merk under the
+    /// prefix is the one that stands there over that view, whatever
+    /// the newest view has there.
+    pub fn value_of_at<P: Pages>(
+        &self,
+        pages: &P,
+        at: &Arc<View>,
+        subtree: Subtree,
+        identity: Identity,
+        record: &Record,
+    ) -> Result<Arc<[u8]>, P::Error> {
+        self.value_over(pages, Some(at), subtree, identity, record)
+    }
+
+    fn value_over<P: Pages>(
+        &self,
+        pages: &P,
+        at: Option<&Arc<View>>,
         subtree: Subtree,
         identity: Identity,
         record: &Record,
@@ -419,7 +446,7 @@ impl Txn<'_> {
             .ok_or_else(|| no_value("a kept value has no cell"))?;
         // The cell is of the Merk as the pages have it: under another
         // prefix than the Merk's own, once it was moved.
-        let prefix = self.pages_prefix(pages, subtree)?;
+        let prefix = self.pages_prefix(pages, at, subtree)?;
         let prefix = prefix.ok_or_else(|| no_value("a kept value is of no Merk of the pages"))?;
         let at = Handle::at(identity, cell);
         let node = pages.node(prefix, &record.key, Some(at), true)?;

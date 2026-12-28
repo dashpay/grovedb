@@ -1,10 +1,14 @@
 //! The group of a commit: what the commit changed, as the entries of the
 //! log of the new store state it (`docs/lignindb/v2-log.md`).
 //!
-//! **No group is kept.** This writer keeps nothing: a group is encoded so
-//! that a commit does the work of one, and the bytes of the newest lie in
-//! the session until the next commit. Nothing reads them but a test and
-//! whoever counts them.
+//! **A group is kept until its commit is made into pages.** This writer
+//! keeps nothing in a file: a group is encoded so that a commit does the
+//! work of one, and the bytes of the newest lie in the session until the
+//! next commit. Over pages that are made of the commits, the session
+//! also keeps the groups of the commits since the last hand-over, in
+//! their order, and the hand-over reads them (`Session::hand_over`).
+//! Over other pages nothing reads a group but a test and whoever counts
+//! it.
 //!
 //! A group states:
 //!
@@ -57,13 +61,19 @@
 //! made and removed again, which was never a node of the store, nor one
 //! that it wrote as it was.
 //!
-//! These are not as a store that is opened from its log needs them,
-//! since the pages under this writer are not that store's:
+//! These are not as a store that is opened from its log needs them.
+//! The hand-over has the layer and the views beside the groups, and
+//! makes up for each; whoever has the groups alone does not:
 //!
-//! - **No hint.** A hint is a place in a page of the new store, and the
-//!   cells here are in pages of another layout.
-//! - **No adopted entry.** This writer only reads today's pages and
-//!   never adopts a page.
+//! - **A hint for a root alone.** The root of a Merk is stated with the
+//!   place of its record in the pages, where the commit has it from
+//!   them. A link states none, and neither does a removal: the
+//!   hand-over takes the place of a removed node from its entry in the
+//!   layer.
+//! - **No adopted entry.** The hand-over gives the maker nodes of the
+//!   pages that no commit wrote, as their pages have them: those on the
+//!   way to a host that no commit stated, and to a node that a commit
+//!   stated with nothing over it. No group says so.
 //! - **The hash of a value is always stated.** Whether it follows from
 //!   the value is not said where a node is written.
 //! - **The kind of a kept value is two zero bytes,** and the tree type

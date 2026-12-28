@@ -808,8 +808,9 @@ fn a_record_that_no_node_links_is_handed_over_as_a_flat_row() {
 /// record of the host names it. A commit states a host again with its
 /// two Merks in the other order: after the hand-over each prefix is
 /// read as its own Merk, since the new pages are told the host of every
-/// Merk that stands, at the place it has now. The pages before the
-/// hand-over go on finding each Merk at the place it had in them.
+/// Merk that the commits of the group touched, at the place it has now.
+/// The pages before the hand-over go on finding each Merk at the place
+/// it had in them.
 #[test]
 fn a_host_that_names_its_merks_in_another_order_is_told_to_the_new_pages() {
     let scenario = || {
@@ -1128,6 +1129,27 @@ fn the_way_to_a_host_starts_at_a_root_that_a_commit_of_its_group_made() {
         Fault::RootKeyOfThePagesAlone,
         scenario
     ));
+}
+
+/// Over pages, the tree type of a Merk is in the record of its host,
+/// and that of a Merk which no element hosts is in its entry among the
+/// namespaces, which a statement anew does not write: such a statement
+/// is refused where it is applied, and nothing of its batch is taken.
+#[test]
+fn a_merk_that_no_element_hosts_is_not_stated_anew_over_pages() {
+    let store = Store::new();
+    let (txn, pages) = store.begin();
+    let anew = [SubtreeWrite::Convert {
+        subtree: ELSEWHERE,
+        tree_type: &[3],
+        position: None,
+    }];
+    let refused = Store::apply(&txn, &pages, &[], &anew);
+    assert!(
+        matches!(&refused, Err(WriterError::TreeType(why)) if why.contains("is stated anew")),
+        "{refused:?}"
+    );
+    assert!(txn.is_empty());
 }
 
 /// A commit can move the root of a Merk to another node of the pages
