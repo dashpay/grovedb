@@ -943,3 +943,106 @@ fn what_a_marker_reads_as_is_what_it_was_made_with() {
     let store = open(&vfs, in_order()).expect("the store");
     assert_eq!(one_pin(&store).marker, Some(target));
 }
+
+/// A store of `PAGES` long pages in `dir`, made through `vfs`, behind a
+/// write-back and with a commit above it, and what its state says. The
+/// tests that make a call through the file layer of the system begin
+/// with it.
+pub(super) fn made_on_the_system(vfs: &Arc<dyn Vfs>, dir: &Path) -> (Store, Expected, u64) {
+    let mut making = Store::make(Arc::clone(vfs), dir, in_order()).expect("a making");
+    for _ in 0..PAGES {
+        let number = making.number().expect("a number");
+        let place = making.place().expect("a place");
+        let image = long_page(number, &payload(number.get(), 0), place).expect("a long page");
+        making.write(number, place, &image).expect("a write");
+    }
+    let store = (making.finish(First {
+        covers: version(MADE_AT),
+        counter: Counter::at(Identity::new(COUNTER).expect("an identity")),
+        flat_root: None,
+    }))
+    .expect("a store");
+    (store.commit(&group(MADE_AT + 1, &[]), None)).expect("a commit");
+    let (made, new) = write_back(&store, MADE_AT + 1, &[2, 5], 1, &[7], 1).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    (store.commit(&group(MADE_AT + 2, &[]), None)).expect("a commit");
+    let mut pages = made_pages();
+    pages.remove(&7);
+    pages.extend([(2, 1), (5, 1), (new[0], 1)]);
+    (store, pages, MADE_AT + 2)
+}
+
+#[test]
+fn a_checkpoint_through_the_file_layer_of_the_system_holds_its_pin_until_it_is_gone() {
+    // The files, the names and the guards of the system, where every
+    // other test of the markers has those of the simulated file layer.
+    let home = tempfile::tempdir().expect("a directory");
+    let vfs: Arc<dyn Vfs> = Arc::new(lignin_io::StdVfs);
+    let (dir, to) = (home.path().join("db"), home.path().join("checkpoint"));
+    let (store, pages, last) = made_on_the_system(&vfs, &dir);
+
+    // The checkpoint beside the store is linked: its page files and its
+    // marker are the store's, under a second name.
+    let checkpoint = store.checkpoint(&to).expect("a checkpoint");
+    // It is at the commit that the records cover, one below the last.
+    assert_eq!(checkpoint.versions().0, version(last - 1));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    let pin = one_pin(&store);
+    assert_eq!(pin.marker, Some(to.clone()));
+    let marker = dir.join(PINS_DIR).join(pin_mark_name(pin.id));
+    assert_eq!(vfs.links(&marker).expect("the names of the marker"), 2);
+    let second = to.join(STANDS_DIR).join(stand_mark_name(1));
+    assert_eq!(vfs.links(&second).expect("the names of the marker"), 2);
+    let manifest = (read_manifest(&*vfs, &to).expect("a manifest that reads")).expect("a manifest");
+    assert_eq!(manifest.stands_on, Some(pin.id));
+    let mut linked = 0;
+    for file in (manifest.files.iter()).filter(|file| file.kind() == FileKind::Pages) {
+        assert_eq!(file.state(), FileState::Inherited);
+        let name = crate::v2::files::page_file_name(file.number() as u8);
+        assert_eq!(
+            vfs.links(&dir.join(PAGES_DIR).join(name)).expect("a file"),
+            2
+        );
+        linked += 1;
+    }
+    assert!(linked > 0);
+
+    // It is closed and opened: its guards are let go of and taken again,
+    // and a look of the store between them finds two names.
+    drop(checkpoint);
+    store.give_back(0).expect("a look");
+    assert_eq!(one_pin(&store), pin);
+    let checkpoint = Store::open(Arc::clone(&vfs), &to, in_order()).expect("the checkpoint");
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+
+    // The store goes on and replaces pages of the state. The directory
+    // of the checkpoint is removed while it is open: the marker has one
+    // name, the open checkpoint has its guard, and the pin stands
+    // through a look. The checkpoint reads on through its handles.
+    (store.commit(&group(last + 1, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&store, last + 1, &[1, 2, 3], 0, &[], 6).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    std::fs::remove_dir_all(&to).expect("the checkpoint is removed");
+    assert_eq!(vfs.links(&marker).expect("the names of the marker"), 1);
+    store.give_back(usize::MAX).expect("a look, and holes");
+    assert_eq!(one_pin(&store), pin);
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+
+    // Once it is closed the next look releases the pin, and the marker
+    // is gone.
+    drop(checkpoint);
+    store.give_back(0).expect("a look");
+    assert!(store.epoch_pins().is_empty());
+    assert!(matches!(
+        vfs.links(&marker),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    // The release is durable in the journal: an open finds no pin, and
+    // the store reads its own state.
+    drop(store);
+    let store = Store::open(Arc::clone(&vfs), &dir, in_order()).expect("the store");
+    assert!(store.epoch_pins().is_empty());
+    let mut after = pages.clone();
+    after.extend([(1, 6), (2, 6), (3, 6)]);
+    assert_eq!(reads_pages(&store, &after), Ok(()));
+}
