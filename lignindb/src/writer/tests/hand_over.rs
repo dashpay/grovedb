@@ -1417,6 +1417,139 @@ fn a_node_that_is_stated_with_nothing_over_it_is_handed_over_with_the_way_to_it(
     }
 }
 
+/// A hand-over goes over the Merks that the commits of its group
+/// touched. A Merk of which they wrote nothing, under a host that they
+/// stated anew with what it hosts and with a node made over it, is in
+/// the new pages where it was: its host names it there, and a later
+/// commit writes it and is handed over.
+#[test]
+fn a_merk_that_no_commit_of_the_group_writes_stays_under_a_host_that_is_stated_anew() {
+    let store = Store::with_a_hosted_merk();
+    let hosted = [UNDER];
+    let host = Store::host(&TWO, &hosted);
+    let mut over = put(b"k", &TWO, ValuePut::Value(b"over the host"), None);
+    over.left = link(b"h", &TWO);
+    let above = [host, over];
+    let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"k")));
+    store.commit(&[above], &[]).expect("a commit");
+    store.hand_over();
+    assert!(store.in_pages(ROOT, b"k") && store.in_pages(ROOT, b"h"));
+    assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+    assert_ne!(under_the_host(&store), PagesHosted::Nothing);
+    let child = put(b"c", &TWO, ValuePut::Value(b"child, later"), None);
+    let mut top = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+    top.left = link(b"c", &TWO);
+    let nodes = [child, top];
+    let below = merk(UNDER, &nodes, &[], RootPut::Keep);
+    let host = Store::host(&ONE, &hosted);
+    let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+    store.commit(&[above, below], &[]).expect("a commit");
+    store.hand_over();
+    assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+    assert_ne!(under_the_host(&store), PagesHosted::Nothing);
+}
+
+/// The hand-over states a host that no commit stated with the way to
+/// it, and on through the hosts above up to the base Merk. A Merk that
+/// no element hosts, beside the base Merk, has its root in its entry
+/// among the namespaces, and the way does not start there: a host in
+/// such a Merk that the hand-over has to state is refused by name, and
+/// the pages stay as they were. No caller has an element in such a
+/// Merk.
+#[test]
+fn a_host_in_a_merk_that_no_element_hosts_is_refused_where_the_hand_over_has_to_state_it() {
+    let store = Store::new();
+    let host = HostPut {
+        subtree: ELSEWHERE,
+        key: b"e",
+        position: 0,
+    };
+    let enter = [SubtreeWrite::Enter {
+        subtree: UNDER,
+        tree_type: &[0],
+        host: Some(host),
+    }];
+    let hosted = [UNDER];
+    let mut node = put(b"e", &ONE, ValuePut::Value(b"a tree"), None);
+    node.hosted = Hosted::Set(&hosted);
+    let above = merk(
+        ELSEWHERE,
+        std::slice::from_ref(&node),
+        &[],
+        RootPut::Set(Some(b"e")),
+    );
+    let top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+    let below = merk(
+        UNDER,
+        std::slice::from_ref(&top),
+        &[],
+        RootPut::Set(Some(b"m")),
+    );
+    store.commit(&[above, below], &enter).expect("a commit");
+    store.hand_over();
+    assert!(store.in_pages(ELSEWHERE, b"e") && store.in_pages(UNDER, b"m"));
+    // The root of the Merk is told again with another value: its
+    // commit states nothing of the host.
+    let top = put(b"m", &ONE, ValuePut::Value(b"top, told again"), None);
+    let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+    store.commit(&[below], &[]).expect("a commit");
+    let handed = store.pages.hand_over(&store.session);
+    let said = format!("{:?}", handed.expect_err("the hand-over is refused"));
+    assert!(
+        said.contains("no element hosts it and it is not the base Merk"),
+        "{said}"
+    );
+    assert!(store.in_pages(ELSEWHERE, b"e") && store.in_pages(UNDER, b"m"));
+}
+
+/// A change set that removes a node writes the node over it, with no
+/// link to the node that goes: the change sets of a Merk do. One that
+/// removes a node and says nothing of the node over it leaves a link in
+/// the pages to a node that is no more, with what hung under it. Where
+/// the way to a host that the hand-over has to state leads over that
+/// link, the hand-over is refused by name, and the pages stay as they
+/// were.
+#[test]
+fn a_way_to_a_host_over_a_link_to_a_node_that_a_commit_removed_is_refused_by_name() {
+    let store = Store::new();
+    let enter = [SubtreeWrite::Enter {
+        subtree: UNDER,
+        tree_type: &[0],
+        host: Some(HOST),
+    }];
+    let hosted = [UNDER];
+    let host = Store::host(&ONE, &hosted);
+    let mut between = put(b"k", &ONE, ValuePut::Value(b"between"), None);
+    between.left = link(b"h", &ONE);
+    let mut over = put(b"n", &ONE, ValuePut::Value(b"over"), None);
+    over.left = link(b"k", &ONE);
+    let above = [host, between, over];
+    let above = merk(ROOT, &above, &[], RootPut::Set(Some(b"n")));
+    let top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+    let below = merk(
+        UNDER,
+        std::slice::from_ref(&top),
+        &[],
+        RootPut::Set(Some(b"m")),
+    );
+    store.commit(&[above, below], &enter).expect("a commit");
+    store.hand_over();
+    // The root of the hosted Merk is told again with another value:
+    // the hand-over has to state the host.
+    let top = put(b"m", &ONE, ValuePut::Value(b"top, told again"), None);
+    let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+    store.commit(&[below], &[]).expect("a commit");
+    // The node between is removed, and nothing is said of the node
+    // over it.
+    let gone: [&[u8]; 1] = [b"k"];
+    let above = merk(ROOT, &[], &gone, RootPut::Keep);
+    store.commit(&[above], &[]).expect("a commit");
+    let handed = store.pages.hand_over(&store.session);
+    let said = format!("{:?}", handed.expect_err("the hand-over is refused"));
+    assert!(said.contains("a node on it is removed"), "{said}");
+    assert!(store.in_pages(ROOT, b"k") && store.in_pages(UNDER, b"m"));
+}
+
 /// A commit states a node of a Merk and nothing of the node that hosts
 /// the Merk: its change sets leave the hashes of the Merk as they
 /// were. The root of the Merk is told again with another value; or one

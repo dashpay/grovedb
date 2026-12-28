@@ -616,8 +616,10 @@ pub struct Holds {
     /// The answers of what the pages hold under those prefixes: one
     /// for a prefix and an epoch of the pages.
     pub answers: usize,
-    /// The Merks that the commits since the last hand-over touched:
-    /// what the next hand-over goes over.
+    /// The prefixes that the commits since the last hand-over touched,
+    /// those of the Merks that they dropped among them: the next
+    /// hand-over goes over the Merks that stand under them, and over
+    /// those that the commits owe it besides.
     pub touched: usize,
 }
 
