@@ -837,6 +837,125 @@ fn a_lock_is_not_durable_and_locking_a_file_that_is_there_changes_no_crash_state
     power_loss(guard.is_at(p("/LOCK")));
 }
 
+/// A shared guard is no part of a crash state either. Counting the names
+/// of a file and asking a guard for its file are no operations, and with
+/// the power off they fail as every call does.
+#[test]
+fn shared_guards_and_the_count_of_names_are_no_part_of_a_crash_state() {
+    let fs = sim(32);
+    drop(create_durable(&fs, "/MARK", b"held"));
+    let ops = fs.stats().ops;
+    let first = fs.lock_shared_existing(p("/MARK")).unwrap();
+    let second = fs.lock_shared_existing(p("/MARK")).unwrap();
+    assert_eq!(kind(fs.lock(p("/MARK"))), ErrorKind::WouldBlock);
+    assert_eq!(kind(fs.lock_existing(p("/MARK"))), ErrorKind::WouldBlock);
+    assert_eq!(
+        kind(fs.lock_shared_existing(p("/missing"))),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        kind(fs.lock_shared_existing(p("/"))),
+        ErrorKind::IsADirectory
+    );
+    // Each of them was an operation, as taking a lock is.
+    assert_eq!(fs.stats().ops, ops + 6);
+    check(&fs);
+
+    let ops = fs.stats().ops;
+    assert_eq!(fs.links(p("/MARK")).unwrap(), 1);
+    assert_eq!(kind(fs.links(p("/missing"))), ErrorKind::NotFound);
+    assert_eq!(kind(fs.links(p("/"))), ErrorKind::IsADirectory);
+    assert_eq!(first.links().unwrap(), 1);
+    let file = first.file().expect("its file");
+    assert_eq!(fs.stats().ops, ops);
+    assert_eq!(read_handle(file), b"held");
+    assert_eq!(kind(file.write_at(b"x", 0)), ErrorKind::InvalidInput);
+    check(&fs);
+
+    let image = fs.crash_image();
+    assert_eq!((image.names().len(), image.changes().len()), (0, 0));
+    for plan in [image.lose_all(), image.keep_all()] {
+        let after = recover(&image, &plan);
+        assert_eq!(tree(&after), tree_of(&[("MARK", Some("held"))]));
+        drop(after.lock_existing(p("/MARK")).unwrap());
+    }
+
+    // One of the two goes with the file it was given, and the other holds.
+    drop(first);
+    check(&fs);
+    assert_eq!(kind(fs.lock(p("/MARK"))), ErrorKind::WouldBlock);
+    let ops = fs.stats().ops;
+    fs.crash_at(CrashPoint::AfterOp(ops + 1));
+    fs.sync_dir(p("/")).unwrap();
+    power_loss(fs.links(p("/MARK")));
+    power_loss(second.links());
+    power_loss(fs.lock_shared_existing(p("/MARK")));
+    // The file is given, since giving it is no call, and does nothing.
+    power_loss(second.file().expect("its file").len());
+    drop(second);
+    check(&fs);
+}
+
+/// What a guard's file wrote is a write as any other: a crash may lose it
+/// until it is synced and keeps it from then on. And the names of a file
+/// are counted as they are now: a name whose removal a crash does not
+/// keep is there again.
+#[test]
+fn a_crash_keeps_what_a_guards_file_wrote_once_it_is_synced() {
+    let fs = sim(33);
+    let guard = fs.lock(p("/MARK")).unwrap();
+    fs.sync_dir(p("/")).unwrap();
+    let file = guard.file().expect("its file");
+    file.write_at(b"held", 0).unwrap();
+    let image = fs.crash_image();
+    assert_eq!((image.names().len(), image.changes().len()), (0, 1));
+    assert_eq!(read(&recover(&image, &image.lose_all()), "/MARK"), b"");
+    assert_eq!(read(&recover(&image, &image.keep_all()), "/MARK"), b"held");
+    file.sync_all().unwrap();
+    let image = fs.crash_image();
+    assert_eq!((image.names().len(), image.changes().len()), (0, 0));
+    assert_eq!(read(&recover(&image, &image.lose_all()), "/MARK"), b"held");
+
+    // A second name in another directory, durable, and then removed.
+    fs.create_dir(p("/checkpoint")).unwrap();
+    fs.sync_dir(p("/")).unwrap();
+    fs.hard_link(p("/MARK"), p("/checkpoint/MARK")).unwrap();
+    fs.sync_dir(p("/checkpoint")).unwrap();
+    assert_eq!(guard.links().unwrap(), 2);
+    fs.remove_file(p("/checkpoint/MARK")).unwrap();
+    assert_eq!(guard.links().unwrap(), 1);
+    file.write_at(b"released", 0).unwrap();
+    file.sync_all().unwrap();
+    let image = fs.crash_image();
+    let lost = recover(&image, &image.lose_all());
+    assert_eq!(lost.links(p("/MARK")).unwrap(), 2);
+    assert_eq!(read(&lost, "/checkpoint/MARK"), b"released");
+    let kept = recover(&image, &image.keep_all());
+    assert_eq!(kept.links(p("/MARK")).unwrap(), 1);
+    assert_eq!(kind(kept.links(p("/checkpoint/MARK"))), ErrorKind::NotFound);
+    fs.sync_dir(p("/checkpoint")).unwrap();
+    let image = fs.crash_image();
+    let lost = recover(&image, &image.lose_all());
+    assert_eq!(lost.links(p("/MARK")).unwrap(), 1);
+
+    // The guard keeps its file when the last name goes, beside a handle
+    // that appends to it, and the file goes with the last of them.
+    let log = fs
+        .open(p("/MARK"), OpenMode::Append(Create::Never))
+        .unwrap();
+    check(&fs);
+    fs.remove_file(p("/MARK")).unwrap();
+    assert_eq!(guard.links().unwrap(), 0);
+    file.write_at(b"gone", 0).unwrap();
+    assert_eq!(log.append(b"!").unwrap(), 8);
+    assert_eq!(read_handle(file), b"goneased!");
+    check(&fs);
+    drop(log);
+    check(&fs);
+    drop(guard);
+    check(&fs);
+}
+
 #[test]
 fn handles_and_images_show_what_they_are() {
     let fs = sim(18);

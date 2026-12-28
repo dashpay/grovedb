@@ -76,6 +76,10 @@ fn not_there(fs: &SimVfs, path: &Path, dir_there: Option<ErrorKind>) -> Option<E
     }
 }
 
+/// A shared guard of the lock file at a path, on the simulator and on the
+/// system.
+type SharedGuards = (&'static str, Box<dyn VfsLock>, Box<dyn VfsLock>);
+
 fn pick<'a>(rng: &mut SimRng, from: &[&'a str]) -> &'a str {
     from[rng.below(from.len() as u64) as usize]
 }
@@ -83,19 +87,24 @@ fn pick<'a>(rng: &mut SimRng, from: &[&'a str]) -> &'a str {
 #[test]
 fn random_operations_end_as_they_do_on_the_operating_system() {
     let mut renamed_dirs = 0;
-    for seed in 0..40 {
+    // How often a shared guard was given, and how often it was refused.
+    let (mut shared_taken, mut shared_refused) = (0_u64, 0_u64);
+    // How often a guard's file had no name, one, or more.
+    let mut counted = [0_u64; 3];
+    for seed in 0..64 {
         let dir = tempfile::tempdir().unwrap();
         let (real, real_root) = (StdVfs, dir.path());
         let (fs, sim_root) = (sim(seed), p("/"));
         let mut rng = SimRng::new(seed);
         let mut handles: Vec<(Box<dyn VfsFile>, Box<dyn VfsFile>)> = Vec::new();
         let mut locks = BTreeMap::new();
+        let mut shared: Vec<SharedGuards> = Vec::new();
         let anything = [&FILES[..], &DIRS[..]].concat();
 
         for step in 0..400 {
             let what = format!("seed {seed}, step {step}");
             let on = |path: &str| (sim_root.join(path), real_root.join(path));
-            match rng.below(29) {
+            match rng.below(32) {
                 0..=4 => {
                     let (sim_path, real_path) = on(pick(&mut rng, &anything));
                     let create = [Create::Never, Create::IfMissing, Create::New];
@@ -241,6 +250,26 @@ fn random_operations_end_as_they_do_on_the_operating_system() {
                 14 if !handles.is_empty() => {
                     handles.swap_remove(rng.below(handles.len() as u64) as usize);
                 }
+                29..=31 => {
+                    // A shared guard of a lock file that is there, beside
+                    // the guards that are held, alone or shared, on the
+                    // file that has the name now or on one that had it;
+                    // or a shared guard is let go of.
+                    if !shared.is_empty() && rng.below(3) == 0 {
+                        shared.swap_remove(rng.below(shared.len() as u64) as usize);
+                    } else {
+                        let path = pick(&mut rng, &LOCKS);
+                        let (sim_path, real_path) = on(path);
+                        let taken = both(
+                            fs.lock_shared_existing(&sim_path),
+                            real.lock_shared_existing(&real_path),
+                            &format!("{what}: a shared guard of {path}"),
+                        );
+                        shared_taken += u64::from(taken.is_some());
+                        shared_refused += u64::from(taken.is_none());
+                        shared.extend(taken.map(|(sim, real)| (path, sim, real)));
+                    }
+                }
                 _ if !handles.is_empty() => {
                     let (sim_file, real_file) = &handles[rng.below(handles.len() as u64) as usize];
                     let offset = rng.below(90);
@@ -285,6 +314,25 @@ fn random_operations_end_as_they_do_on_the_operating_system() {
                 _ => {}
             }
             check(&fs);
+            for path in anything.iter().chain(&LOCKS) {
+                let (sim_path, real_path) = on(path);
+                same(
+                    fs.links(&sim_path),
+                    real.links(&real_path),
+                    &format!("{what}: links {path}"),
+                );
+            }
+            for (path, (sim_guard, real_guard)) in &locks {
+                let what = format!("{what}: the names of the guard's file of {path}");
+                let names = both(sim_guard.links(), real_guard.links(), &what);
+                let (sim_names, real_names) = names.expect("a guard counts its names");
+                assert_eq!(sim_names, real_names, "{what}");
+                counted[sim_names.min(2) as usize] += 1;
+            }
+            for (path, sim_guard, real_guard) in &shared {
+                let what = format!("{what}: the names of the file of a shared guard of {path}");
+                same(sim_guard.links(), real_guard.links(), &what);
+            }
 
             if step % 40 == 39 {
                 assert_eq!(tree(&fs), tree_under(&real, real_root), "{what}");
@@ -296,4 +344,9 @@ fn random_operations_end_as_they_do_on_the_operating_system() {
         assert_eq!(fs.stats().faults, 0);
     }
     assert!(renamed_dirs > 100, "{renamed_dirs} directories renamed");
+    assert!(counted[1] > 100, "{counted:?} counts of a guard's names");
+    assert!(
+        shared_taken > 100 && shared_refused > 100,
+        "{shared_taken} shared guards given and {shared_refused} refused"
+    );
 }

@@ -90,6 +90,12 @@ macro_rules! conformance_tests {
             lock_excludes_until_it_is_dropped,
             lock_creates_its_file_and_leaves_it,
             lock_existing_makes_no_file,
+            shared_guards_stand_beside_each_other_and_keep_a_lone_one_out,
+            a_guard_gives_its_lock_file_to_read_and_alone_to_write,
+            #[cfg_attr($host_files_under_miri, ignore = "Miri has no hard links")]
+            the_names_of_a_file_are_counted,
+            #[cfg_attr($host_files_under_miri, ignore = "Miri has no hard links")]
+            a_guard_is_on_its_file_under_every_name_of_it,
             #[cfg_attr($host_files_under_miri, ignore = "Miri has no inode numbers")]
             a_guard_says_whether_its_file_is_at_a_path,
             #[cfg_attr($host_files_under_miri, ignore = "Miri has no inode numbers")]
@@ -1105,6 +1111,180 @@ pub(crate) fn lock_existing_makes_no_file(vfs: &dyn Vfs, root: &Path) {
     assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
     drop(guard);
     assert_eq!(read_path(vfs, &path), b"kept");
+}
+
+pub(crate) fn shared_guards_stand_beside_each_other_and_keep_a_lone_one_out(
+    vfs: &dyn Vfs,
+    root: &Path,
+) {
+    let path = root.join("MARK");
+    assert_fails(vfs.lock_shared_existing(&path), ErrorKind::NotFound);
+    assert_fails(
+        vfs.lock_shared_existing(&root.join("missing").join("MARK")),
+        ErrorKind::NotFound,
+    );
+    assert_eq!(vfs.read_dir(root).unwrap(), []);
+    assert_fails(vfs.lock_shared_existing(root), ErrorKind::IsADirectory);
+
+    drop(vfs.lock(&path).unwrap());
+    let first = vfs.lock_shared_existing(&path).unwrap();
+    let second = vfs.lock_shared_existing(&path).unwrap();
+    assert_fails(vfs.lock(&path), ErrorKind::WouldBlock);
+    assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
+    // One of them is enough to keep a lone guard out, whichever is left.
+    drop(first);
+    assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
+    let third = vfs.lock_shared_existing(&path).unwrap();
+    drop(second);
+    assert_fails(vfs.lock(&path), ErrorKind::WouldBlock);
+    drop(third);
+
+    // And a lone guard keeps every shared one out.
+    let alone = vfs.lock_existing(&path).unwrap();
+    assert_fails(vfs.lock_shared_existing(&path), ErrorKind::WouldBlock);
+    assert_fails(vfs.lock_shared_existing(&path), ErrorKind::WouldBlock);
+    drop(alone);
+    drop(vfs.lock_shared_existing(&path).unwrap());
+    drop(vfs.lock(&path).unwrap());
+    assert_eq!(
+        vfs.read_dir(root).unwrap(),
+        [entry("MARK", EntryKind::File)]
+    );
+}
+
+pub(crate) fn a_guard_gives_its_lock_file_to_read_and_alone_to_write(vfs: &dyn Vfs, root: &Path) {
+    let path = root.join("MARK");
+    let guard = vfs.lock(&path).unwrap();
+    let file = guard
+        .file()
+        .expect("a guard of this file layer gives its file");
+    assert_eq!(file.len().unwrap(), 0);
+    file.write_at(b"held", 0).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(read_path(vfs, &path), b"held");
+    // It is the same file each time, and the guard is held as before.
+    let again = guard.file().expect("and gives it again");
+    again.write_at(b"released", 0).unwrap();
+    again.sync_data().unwrap();
+    assert_eq!(file.len().unwrap(), 8);
+    assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
+    assert_fails(file.append(b"more"), ErrorKind::InvalidInput);
+    drop(guard);
+    assert_eq!(read_path(vfs, &path), b"released");
+
+    // A shared guard reads it and does not write it.
+    let shared = vfs.lock_shared_existing(&path).unwrap();
+    let beside = vfs.lock_shared_existing(&path).unwrap();
+    for guard in [&shared, &beside] {
+        let file = guard.file().expect("a shared guard gives its file too");
+        let mut content = [0; 8];
+        file.read_exact_at(&mut content, 0).unwrap();
+        assert_eq!(&content, b"released");
+        assert_fails(file.write_at(b"held", 0), ErrorKind::InvalidInput);
+        assert_fails(file.set_len(0), ErrorKind::InvalidInput);
+        assert_fails(file.append(b"more"), ErrorKind::InvalidInput);
+    }
+    drop(beside);
+
+    // The file is the guard's: it is read once its name is gone.
+    vfs.remove_file(&path).unwrap();
+    let mut content = [0; 8];
+    let file = shared.file().expect("the file it gave before");
+    file.read_exact_at(&mut content, 0).unwrap();
+    assert_eq!(&content, b"released");
+    drop(shared);
+    assert_eq!(vfs.read_dir(root).unwrap(), []);
+
+    // So is the file of a lone guard, which goes on writing it.
+    let guard = vfs.lock(&path).unwrap();
+    vfs.remove_file(&path).unwrap();
+    let file = guard.file().expect("a file with no name");
+    file.write_at(b"gone", 0).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(file.len().unwrap(), 4);
+    drop(guard);
+    assert_eq!(vfs.read_dir(root).unwrap(), []);
+}
+
+pub(crate) fn the_names_of_a_file_are_counted(vfs: &dyn Vfs, root: &Path) {
+    let dir = root.join("dir");
+    vfs.create_dir(&dir).unwrap();
+    let (path, link, moved) = (root.join("file"), dir.join("link"), dir.join("moved"));
+    assert_fails(vfs.links(&path), ErrorKind::NotFound);
+    assert_fails(
+        vfs.links(&root.join("missing").join("file")),
+        ErrorKind::NotFound,
+    );
+    assert_fails(vfs.links(&dir), ErrorKind::IsADirectory);
+
+    write_new(vfs, &path, b"content");
+    assert_eq!(vfs.links(&path).unwrap(), 1);
+    vfs.hard_link(&path, &link).unwrap();
+    assert_eq!(vfs.links(&path).unwrap(), 2);
+    assert_eq!(vfs.links(&link).unwrap(), 2);
+
+    // A guard counts the names of its file, by whichever it was taken,
+    // and counting takes no lock and gives no handle.
+    let guard = vfs.lock_existing(&link).unwrap();
+    assert_eq!(guard.links().unwrap(), 2);
+    assert_eq!(vfs.links(&path).unwrap(), 2);
+    // A name that moves is a name still.
+    vfs.rename(&link, &moved).unwrap();
+    assert_eq!(guard.links().unwrap(), 2);
+    assert_fails(vfs.links(&link), ErrorKind::NotFound);
+
+    // Another file is put over one of the names: that name is the other
+    // file's now.
+    let other = root.join("other");
+    write_new(vfs, &other, b"other");
+    vfs.rename(&other, &path).unwrap();
+    assert_eq!(guard.links().unwrap(), 1);
+    assert_eq!(vfs.links(&path).unwrap(), 1);
+    assert_eq!(vfs.links(&moved).unwrap(), 1);
+    assert_eq!(read_path(vfs, &moved), b"content");
+
+    // With its last name gone the file has none, and is the guard's.
+    vfs.remove_file(&moved).unwrap();
+    assert_eq!(guard.links().unwrap(), 0);
+    assert_fails(vfs.links(&moved), ErrorKind::NotFound);
+    drop(guard);
+    assert_eq!(vfs.links(&path).unwrap(), 1);
+}
+
+pub(crate) fn a_guard_is_on_its_file_under_every_name_of_it(vfs: &dyn Vfs, root: &Path) {
+    let dir = root.join("dir");
+    vfs.create_dir(&dir).unwrap();
+    let (path, link) = (root.join("MARK"), dir.join("MARK"));
+    let guard = vfs.lock(&path).unwrap();
+    vfs.hard_link(&path, &link).unwrap();
+    assert!(guard.is_at(&path).unwrap() && guard.is_at(&link).unwrap());
+    assert_fails(vfs.lock(&link), ErrorKind::WouldBlock);
+    assert_fails(vfs.lock_existing(&link), ErrorKind::WouldBlock);
+    assert_fails(vfs.lock_shared_existing(&link), ErrorKind::WouldBlock);
+    // What the guard's file is given is read under the other name.
+    let file = guard
+        .file()
+        .expect("a guard of this file layer gives its file");
+    file.write_at(b"held", 0).unwrap();
+    assert_eq!(read_path(vfs, &link), b"held");
+
+    // The name the guard was taken by goes: it is held under the other.
+    vfs.remove_file(&path).unwrap();
+    assert!(!guard.is_at(&path).unwrap() && guard.is_at(&link).unwrap());
+    assert_eq!(guard.links().unwrap(), 1);
+    assert_fails(vfs.lock_existing(&link), ErrorKind::WouldBlock);
+    drop(guard);
+
+    // Shared guards by two names are guards of one file.
+    vfs.hard_link(&link, &path).unwrap();
+    let first = vfs.lock_shared_existing(&path).unwrap();
+    let second = vfs.lock_shared_existing(&link).unwrap();
+    assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
+    drop(first);
+    assert_fails(vfs.lock_existing(&path), ErrorKind::WouldBlock);
+    assert_eq!(second.links().unwrap(), 2);
+    drop(second);
+    drop(vfs.lock_existing(&path).unwrap());
 }
 
 pub(crate) fn a_guard_says_whether_its_file_is_at_a_path(vfs: &dyn Vfs, root: &Path) {

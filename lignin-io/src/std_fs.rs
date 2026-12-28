@@ -15,6 +15,9 @@
 //! | [`Vfs::sync_dir`] | `fsync` on the directory, opened read-only | `fcntl(F_FULLFSYNC)` on the directory, opened read-only |
 //! | [`Vfs::sync_together`] | for each item of this backend, its call above, in the order of the list, until one fails | for its items on an APFS volume, `fsync` on each and then `fcntl(F_FULLFSYNC)` once for the volume, and for each other item of this backend its call above, until one fails |
 //! | [`Vfs::lock`] | `flock(LOCK_EX \| LOCK_NB)` | the same |
+//! | [`Vfs::lock_shared_existing`] | `flock(LOCK_SH \| LOCK_NB)`, on a descriptor that was opened to read | the same |
+//! | [`Vfs::links`], [`VfsLock::links`] | `st_nlink` of `stat` on the path, and of `fstat` on the guard's descriptor | the same |
+//! | [`VfsLock::file`] | no call: the guard's descriptor | the same |
 //! | [`Vfs::hard_link`] | `linkat` | the same |
 //! | [`Vfs::rename`] | `rename`; its `EEXIST` is answered as [`DirectoryNotEmpty`](std::io::ErrorKind::DirectoryNotEmpty) | the same |
 //! | [`Vfs::remove_dir`] | `rmdir`; its `EEXIST` is answered as [`DirectoryNotEmpty`](std::io::ErrorKind::DirectoryNotEmpty) | the same |
@@ -33,7 +36,10 @@
 //! another process. Writers are kept apart the same way: an append handle
 //! holds an exclusive `flock` on its file and a write handle a shared one.
 //! A `flock` holds back this backend in every process. It does not hold back
-//! a program that opens the file some other way.
+//! a program that opens the file some other way. A guard and the file it
+//! gives are one descriptor: what is written through a guard's file is
+//! written by the holder of the lock, and a handle that [`Vfs::open`] gives
+//! for a lock file is kept out or let in by the `flock` it asks for itself.
 //!
 //! The atomic rename, the changes of names that are kept only with the
 //! changes they build on, and the undamaged bytes that the contract promises
@@ -311,11 +317,23 @@ impl Vfs for StdVfs {
     }
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
-        Ok(Box::new(StdLock::acquire(path, true, || {})?))
+        Ok(Box::new(StdLock::acquire(path, true, false, || {})?))
     }
 
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
-        Ok(Box::new(StdLock::acquire(path, false, || {})?))
+        Ok(Box::new(StdLock::acquire(path, false, false, || {})?))
+    }
+
+    fn lock_shared_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        Ok(Box::new(StdLock::acquire(path, false, true, || {})?))
+    }
+
+    fn links(&self, path: &Path) -> io::Result<u64> {
+        let named = fs::metadata(path)?;
+        if named.is_dir() {
+            return Err(path_error(ErrorKind::IsADirectory, path, "is a directory"));
+        }
+        Ok(named.nlink())
     }
 }
 
@@ -844,24 +862,42 @@ fn sync_sharing(group: &Sharing<'_>, shared: &SharedFlush<'_>) -> io::Result<()>
     })
 }
 
+/// The lock is held by the descriptor of `held`, which is also the lock
+/// file as a handle: one that writes for a guard that is alone, one that
+/// reads for a shared one.
 #[derive(Debug)]
 struct StdLock {
-    file: File,
+    held: StdFile,
 }
 
 impl StdLock {
     /// Takes the lock of the file at `path`, which is made if it is not
-    /// there and `create` says so. `locked` is run each time a file was
-    /// locked, before it is looked at again.
-    fn acquire(path: &Path, create: bool, mut locked: impl FnMut()) -> io::Result<Self> {
+    /// there and `create` says so: alone, or with `shared` beside other
+    /// shared guards. `locked` is run each time a file was locked, before
+    /// it is looked at again.
+    fn acquire(
+        path: &Path,
+        create: bool,
+        shared: bool,
+        mut locked: impl FnMut(),
+    ) -> io::Result<Self> {
         loop {
+            // A shared guard writes nothing, and asks for no more than to
+            // read. Opened so, a directory opens too.
             let file = OpenOptions::new()
                 .read(true)
-                .write(true)
+                .write(!shared)
                 .create(create)
                 .truncate(false)
                 .open(path)?;
-            if let Err(error) = file.try_lock() {
+            if shared && file.metadata()?.is_dir() {
+                return Err(path_error(ErrorKind::IsADirectory, path, "is a directory"));
+            }
+            let taken = match shared {
+                true => file.try_lock_shared(),
+                false => file.try_lock(),
+            };
+            if let Err(error) = taken {
                 return Err(match error {
                     TryLockError::WouldBlock => {
                         path_error(ErrorKind::WouldBlock, path, "is locked")
@@ -870,7 +906,16 @@ impl StdLock {
                 });
             }
             locked();
-            let lock = Self { file };
+            let access = match shared {
+                true => Access::Read,
+                false => Access::Write,
+            };
+            let held = StdFile {
+                file,
+                access,
+                sync_failure: Mutex::new(None),
+            };
+            let lock = Self { held };
             // Otherwise the file was removed or replaced after it was opened,
             // and the lock that counts is on the file the path names now.
             if lock.is_named(path)? {
@@ -880,7 +925,7 @@ impl StdLock {
     }
 
     fn is_named(&self, path: &Path) -> io::Result<bool> {
-        let held = self.file.metadata()?;
+        let held = self.held.file.metadata()?;
         match fs::metadata(path) {
             Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -897,11 +942,19 @@ impl VfsLock for StdLock {
             named => named,
         }
     }
+
+    fn links(&self) -> io::Result<u64> {
+        Ok(self.held.file.metadata()?.nlink())
+    }
+
+    fn file(&self) -> Option<&dyn VfsFile> {
+        Some(&self.held)
+    }
 }
 
 impl Drop for StdLock {
     fn drop(&mut self) {
-        unlock_now(&self.file);
+        unlock_now(&self.held.file);
     }
 }
 

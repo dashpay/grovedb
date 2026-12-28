@@ -363,7 +363,7 @@ fn lock_follows_a_lock_file_replaced_while_it_was_being_locked() {
     let path = root.join("LOCK");
 
     let mut attempts = 0;
-    let lock = StdLock::acquire(&path, true, || {
+    let lock = StdLock::acquire(&path, true, false, || {
         attempts += 1;
         match attempts {
             1 => fs::remove_file(&path).unwrap(),
@@ -392,7 +392,7 @@ fn lock_existing_makes_no_file_when_the_lock_file_goes_while_it_is_locked() {
     fs::write(&path, b"").unwrap();
 
     let mut attempts = 0;
-    let gone = StdLock::acquire(&path, false, || {
+    let gone = StdLock::acquire(&path, false, false, || {
         attempts += 1;
         // A second time here would be a file that was made again.
         assert_eq!(attempts, 1, "the lock file was made");
@@ -405,7 +405,7 @@ fn lock_existing_makes_no_file_when_the_lock_file_goes_while_it_is_locked() {
     // Another file under the name is the one that is locked.
     fs::write(&path, b"first").unwrap();
     let mut attempts = 0;
-    let lock = StdLock::acquire(&path, false, || {
+    let lock = StdLock::acquire(&path, false, false, || {
         attempts += 1;
         if attempts == 1 {
             fs::rename(&path, root.join("moved")).unwrap();
@@ -421,6 +421,114 @@ fn lock_existing_makes_no_file_when_the_lock_file_goes_while_it_is_locked() {
         ErrorKind::WouldBlock
     );
     drop(vfs.lock_existing(&root.join("moved")).unwrap());
+}
+
+/// A shared guard follows a replaced lock file as a lone one does: it is
+/// on the file that has the name, whose bytes its file reads, and it
+/// gives up with nothing made when the file is gone.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no inode numbers")]
+fn a_shared_guard_is_on_the_file_that_has_the_name_once_it_is_locked() {
+    let (vfs, root, _dir) = setup();
+    let path = root.join("MARK");
+    fs::write(&path, b"first").unwrap();
+
+    let mut attempts = 0;
+    let shared = StdLock::acquire(&path, false, true, || {
+        attempts += 1;
+        if attempts == 1 {
+            fs::rename(&path, root.join("moved")).unwrap();
+            fs::write(&path, b"second").unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert!(shared.is_named(&path).unwrap());
+    let mut content = [0; 6];
+    let file = shared.file().expect("its file");
+    file.read_exact_at(&mut content, 0).unwrap();
+    assert_eq!(&content, b"second");
+    assert_eq!(
+        vfs.lock_existing(&path).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    // The file it let go of is free.
+    drop(vfs.lock_existing(&root.join("moved")).unwrap());
+    drop(shared);
+
+    let mut attempts = 0;
+    let gone = StdLock::acquire(&path, false, true, || {
+        attempts += 1;
+        assert_eq!(attempts, 1, "the lock file was made");
+        fs::remove_file(&path).unwrap();
+    });
+    assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(
+        vfs.read_dir(&root).unwrap().len(),
+        1,
+        "the file that was moved away, and no other"
+    );
+}
+
+/// A shared guard asks for no more than to read its file: it is taken of
+/// a file that this process may not write, where a lone one is refused.
+/// And the guard is one descriptor with the file it gives: no second one
+/// is opened for it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has neither permissions nor processes")]
+fn a_shared_guard_needs_no_right_to_write_and_no_second_descriptor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // As a process of its own, in which no other test opens or closes a
+    // file: how many descriptors it has before it takes two shared
+    // guards, and with them.
+    if env::var(ROLE).as_deref() == Ok("count") {
+        let path = PathBuf::from(env::var_os(LOCK_PATH).unwrap());
+        let open_descriptors = || {
+            let listed = fs::read_dir("/dev/fd").expect("the list of this process's descriptors");
+            listed.count()
+        };
+        let before = open_descriptors();
+        let shared = StdVfs.lock_shared_existing(&path).unwrap();
+        let beside = StdVfs.lock_shared_existing(&path).unwrap();
+        assert!(shared.file().is_some() && beside.file().is_some());
+        println!("{CHILD_SAYS}{before} {}", open_descriptors());
+        return;
+    }
+
+    let (vfs, root, _dir) = setup();
+    let path = root.join("MARK");
+    fs::write(&path, b"held").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // Whoever may write every file is refused nothing, and shows nothing.
+    let may_write = OpenOptions::new().write(true).open(&path).is_ok();
+
+    let shared = vfs.lock_shared_existing(&path).unwrap();
+    let beside = vfs.lock_shared_existing(&path).unwrap();
+    let mut content = [0; 4];
+    let file = shared.file().expect("its file");
+    file.read_exact_at(&mut content, 0).unwrap();
+    assert_eq!(&content, b"held");
+    assert!(beside.file().is_some());
+    drop((shared, beside));
+
+    // A descriptor for each guard, and none more.
+    let test = concat!(
+        module_path!(),
+        "::a_shared_guard_needs_no_right_to_write_and_no_second_descriptor"
+    );
+    let mut child = test_child(test, "count", &path);
+    let report = child_report(&mut child);
+    assert!(child.wait().unwrap().success());
+    let (before, with) = report.split_once(' ').expect("two counts");
+    let (before, with): (usize, usize) = (before.parse().unwrap(), with.parse().unwrap());
+    assert_eq!(with, before + 2, "a descriptor for each guard");
+
+    if !may_write {
+        let refused = vfs.lock_existing(&path).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        drop(vfs.lock_shared_existing(&path).unwrap());
+    }
 }
 
 #[test]
@@ -583,6 +691,13 @@ const CHILD_SAYS: &str = "lock child: ";
 
 fn lock_child(role: &str, path: &Path) -> Child {
     let test = concat!(module_path!(), "::lock_excludes_other_processes");
+    test_child(test, role, path)
+}
+
+/// This test binary as a process of its own that runs the one test
+/// `test`, named with its whole path, in the role `role` and with `path`
+/// as its lock file.
+fn test_child(test: &str, role: &str, path: &Path) -> Child {
     let test = test.split_once("::").unwrap().1;
     Command::new(env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])

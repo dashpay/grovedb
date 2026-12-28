@@ -49,7 +49,7 @@
 //! | The contract says | The simulator does |
 //! | --- | --- |
 //! | A process that exits loses nothing, absent a failed write-back. | Dropping every handle and lock changes no name, and no file that has a name: open the file system again and all of it is there. What a write-back that failed lost, it lost when it failed, and with the last handle of a file goes the record of that failure (the last row). |
-//! | A lock is not durable. | No crash state has a guard: every lock file of a [`CrashImage::recover`]ed file system is free. Locking a file that is there records no change, with [`Vfs::lock`] or with [`Vfs::lock_existing`], and [`Vfs::lock`] records one [`NameChange`] when it makes the file. [`VfsLock::is_at`] is no operation: it is not counted, no fault falls on it, and with the power off it fails as every call does. |
+//! | A lock is not durable. | No crash state has a guard: every lock file of a [`CrashImage::recover`]ed file system is free. Locking a file that is there records no change, with [`Vfs::lock`], with [`Vfs::lock_existing`] or with [`Vfs::lock_shared_existing`], and [`Vfs::lock`] records one [`NameChange`] when it makes the file. [`VfsLock::is_at`], [`Vfs::links`] and [`VfsLock::links`] are no operations: they are not counted, no fault falls on them, and with the power off they fail as every call does. Neither is [`VfsLock::file`], which gives a handle: what is done through that handle are operations as through any other, and a crash treats what it wrote as it treats any write. |
 //! | Synced content is durable. | A sync that returns `Ok` puts the changes it covers into the file's durable version, and no crash plan can take them out. The changes that an earlier failed sync left unknown are not among them: it settles those as the row "A failed sync cannot be made good" says. |
 //! | Any subset of the unsynced changes of a file survives. | Each change that a `write_at`, an `append` or a `set_len` makes is a [`FileChange`], and a [`CrashPlan`] keeps any of them. |
 //! | In any order. | A plan lists the surviving changes in the order they are applied, which is free. |
@@ -314,7 +314,7 @@ mod tests;
 use std::{
     fmt, io,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use self::state::{canonical, Armed, FileId, State};
@@ -631,18 +631,31 @@ impl Vfs for SimVfs {
     }
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
-        let file = self.shared.state().lock(path, true)?;
-        Ok(Box::new(SimLock {
-            shared: self.shared.clone(),
-            file,
-        }))
+        self.guard(path, true, false)
     }
 
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
-        let file = self.shared.state().lock(path, false)?;
+        self.guard(path, false, false)
+    }
+
+    fn lock_shared_existing(&self, path: &Path) -> io::Result<Box<dyn VfsLock>> {
+        self.guard(path, false, true)
+    }
+
+    fn links(&self, path: &Path) -> io::Result<u64> {
+        self.shared.state().links(path)
+    }
+}
+
+impl SimVfs {
+    fn guard(&self, path: &Path, create: bool, shared: bool) -> io::Result<Box<dyn VfsLock>> {
+        let file = self.shared.state().lock(path, create, shared)?;
         Ok(Box::new(SimLock {
             shared: self.shared.clone(),
             file,
+            alone: !shared,
+            path: canonical(path),
+            handle: OnceLock::new(),
         }))
     }
 }
@@ -701,6 +714,13 @@ impl Drop for SimFile {
 struct SimLock {
     shared: Arc<Shared>,
     file: FileId,
+    /// Whether the guard is alone: its file is then one that writes.
+    alone: bool,
+    /// The path the guard was taken by, which the operations of its file
+    /// are shown under.
+    path: Arc<str>,
+    /// The lock file as a handle, from when it is first asked for.
+    handle: OnceLock<SimFile>,
 }
 
 impl fmt::Debug for SimLock {
@@ -712,6 +732,21 @@ impl fmt::Debug for SimLock {
 impl VfsLock for SimLock {
     fn is_at(&self, path: &Path) -> io::Result<bool> {
         self.shared.state().is_at(path, self.file)
+    }
+
+    fn links(&self) -> io::Result<u64> {
+        self.shared.state().links_of(self.file)
+    }
+
+    fn file(&self) -> Option<&dyn VfsFile> {
+        Some(self.handle.get_or_init(|| {
+            let mut state = self.shared.state();
+            let handle = state.open_locked(self.file, self.alone, self.path.clone());
+            SimFile {
+                shared: self.shared.clone(),
+                handle,
+            }
+        }))
     }
 }
 
