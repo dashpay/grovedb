@@ -1024,3 +1024,267 @@ also costs:
 
 A pin of an older state takes its places back and keeps them taken, so
 they are counted with what the store holds on disk until the release.
+
+## 12. What a checkpoint costs, beside RocksDB's
+
+`lignin-testkit/examples/v2_checkpoint.rs` counts it, and its head says
+how: each figure is of one phase of one process, counted from outside by
+`perf stat`, which the process switches on as the phase begins and off as
+it ends. The state is the reference workload with two properties
+(1,000,000 documents, the index by owner and time of creation, aged by
+2,020,000 state transitions). The store of pages holds it in 260,957
+pages: its directory is 1,086.5 MB on the device, 1,077.8 MB of them one
+page file. The directory of the GroveDB on RocksDB is 1,313.0 MB, with
+26 table files. Both are as the run of section 12.3 counts them at its
+start, behind the open of each. Every run has a fresh copy of the state,
+the two engines are taken in turn, and the figure is the middle of the
+rounds with the least and the most behind it.
+
+The host is a virtual machine with eight cores of a Xeon E5-2696 v4 and
+16 GB, Linux 6.8, a release build with rustc 1.101.0, and the runs were
+made on 28 December 2026. *In memory* has the
+files in a file system of the memory, five rounds. *On the disk* has them
+on ext4 on the machine's virtual disk, thirty rounds; one sync of 4 KiB
+that were written took 0.23 ms there (0.18 to 0.28, the tenth and the
+ninetieth part of 200), one with nothing written 0.08 ms, and one of a
+directory that got a new name 0.55 ms (0.46 to 0.93). The machine shares
+its host with others, and one of them was building during the rounds on
+the disk. What that did to the figures was not measured apart: over the
+rounds the instructions lie close together and the times do not, as the
+least and the most behind each figure say.
+
+The layer is what the store holds above its pages: nothing; the groups
+of 40 commits that no write-back has written, each of 32 rows of 2,000
+bytes, 2.63 MB of groups, called 2.6 MB here; and those of 159 commits,
+10.45 MB, called 10.4 MB. RocksDB's side of a layer is rows of the same
+length, committed in transactions of 32 and not flushed: 41 of them,
+2.64 MB of keys and values, and 162, 10.43 MB. Each side is filled until
+its own count reaches the bytes that were asked for, 2,600,000 and
+10,400,000, so RocksDB's side has 32 and 96 rows more.
+
+### 12.1 The call beside what a caller of GroveDB does
+
+Who makes a checkpoint of a GroveDB on RocksDB and serves reads from it
+makes it (`create_checkpoint`) and opens it. `Store::checkpoint` is one
+call for both: it answers the store of the checkpoint open. So the row is
+the store's call over RocksDB's making and the first open of what it
+made, together:
+
+| Layer | Instructions, in memory | Time, in memory | Instructions, on the disk | Time, on the disk |
+| --- | --- | --- | --- | --- |
+| none | 0.878 (0.875 to 0.881) | 0.412 (0.356 to 0.577) | 0.908 (0.879 to 0.916) | 0.691 (0.382 to 1.065) |
+| 2.6 MB | 0.770 (0.767 to 0.776) | 0.400 (0.315 to 0.409) | 0.813 (0.787 to 0.819) | 0.701 (0.431 to 1.190) |
+| 10.4 MB | 0.719 (0.701 to 0.719) | 0.627 (0.527 to 0.881) | 0.780 (0.752 to 0.784) | 0.777 (0.572 to 1.039) |
+
+Instructions are those of the user's side and the kernel's. An earlier
+run of thirty rounds on the disk, on the same states, had the time at
+0.62, 0.64 and 0.74. In it one call of the store took 1.48 s, where its
+other twenty-nine took 0.07 to 0.17, and one making of RocksDB's took
+0.71 s, where its other twenty-nine took 4 to 17 ms. Each was seen once
+in thirty, neither is explained, and the run of the figures here has no
+such round: its longest call of the store took 0.26 s.
+
+### 12.2 The parts
+
+On the disk, the middle of thirty: instructions in millions, the time,
+the bytes that the process wrote, and the calls that sync (`fsync` and
+`fdatasync`).
+
+| Layer | | The store's call | RocksDB's making | RocksDB's open of the checkpoint | A later open of the store's checkpoint |
+| --- | --- | --- | --- | --- | --- |
+| none | instructions | 178.6 | 2.1 | 194.6 | 116.6 |
+| | time, ms | 78.5 (52.7 to 117.9) | 6.1 (4.2 to 23.1) | 105.5 (83.3 to 147.8) | 37.1 (24.7 to 52.6) |
+| | written, MB | 1.19 | 0.02 | 0.10 | 0.07 |
+| | syncs | 27 | 3 | 7 | 7 |
+| 2.6 MB | instructions | 199.5 | 13.9 | 231.5 | 136.8 |
+| | time, ms | 95.4 (64.4 to 200.5) | 16.4 (11.8 to 39.3) | 124.0 (91.6 to 161.7) | 51.0 (39.4 to 77.5) |
+| | written, MB | 6.45 | 2.71 | 0.10 | 2.70 |
+| | syncs | 27 | 4 | 9 | 7 |
+| 10.4 MB | instructions | 296.1 | 40.3 | 339.6 | 197.4 |
+| | time, ms | 175.1 (132.2 to 257.9) | 60.0 (32.4 to 77.8) | 168.9 (129.7 to 249.9) | 96.1 (78.8 to 148.4) |
+| | written, MB | 22.10 | 10.65 | 0.10 | 10.52 |
+| | syncs | 27 | 4 | 9 | 7 |
+
+**The making alone is not within the bound.** The store's call has no
+making without the open of what it made. Held against RocksDB's making
+alone it is 86, 14 and 7.3 times the instructions and 13, 6.0 and 3.1
+times the time on the disk (150, 21 and 11 times, and 44, 5.6 and 5.2
+times, in memory). RocksDB's making of a checkpoint of a database that
+has nothing to flush is a link for each table file and one small file,
+2.1 million instructions; with a layer it first writes what the layer
+holds. The store's call less a later open, the middles of each, is 41, 44
+and 79 ms on the disk, beside 6.1, 16 and 60 ms of RocksDB's making.
+
+What the store's call does:
+
+- **A pin and its table:** the table of the state is written anew, 257
+  pages for these 260,957, 1.05 MB, and read again into the base of the
+  checkpoint's store. The manifest of the checkpoint's store is written
+  by the making and again by the open inside the call, 67 kB each time.
+  The two are nearly all of the 1.19 MB that are written with no layer.
+- **The groups, twice:** the call copies the groups of the commits that
+  no record covers into the first file of the checkpoint's log, and the
+  open inside the call writes them again into the file of its session,
+  as every open of a store does (L2). 2.6 MB of groups are 6.45 MB
+  written, 10.4 MB are 22.10 MB.
+- **27 calls that sync,** of files and of directories: 19 of the making
+  and 8 of the open inside it.
+- **The open of a store,** which is most of the instructions: a later
+  open is 117 million of them, 450 for each page of this state, and the
+  rest of the call is 240 for each.
+
+**A later open of the checkpoint** takes 0.60, 0.59 and 0.58 of the
+instructions of RocksDB's open of its checkpoint and 0.35, 0.42 and 0.57
+of its time on the disk. It writes the groups again each time: 2.70 MB
+and 10.52 MB.
+
+### 12.3 What the checkpoints hold on the device
+
+`v2_checkpoint cycles` and `rocks-cycles` age the same state further in
+cycles of 10,000 state transitions, make a checkpoint at the end of each,
+open it and keep it open, and then remove the oldest of more than three:
+four stand for a moment, three from one making to the next. The
+store makes a base where the journal behind the base in force holds more
+bytes than the pages of that base, and at least 1 MiB. Counted is what
+the directories hold on the device, each file once whatever names it
+has, every 200 state transitions and at a cycle's end: behind each
+write-back of the store and behind the same blocks of RocksDB.
+
+Over ten cycles on the disk the store with its checkpoints holds
+1,957.1 MB at its largest, behind the last making and before the oldest
+of its four checkpoints is removed: 1,955.6 MB of page files, 0.9 MB of
+journal, 0.2 MB of log, and 0.3 MB that are the checkpoints' own. The
+GroveDB on RocksDB with its checkpoints holds 2,906.4 MB at its largest,
+inside the ninth cycle, between two makings, where it has three
+checkpoints. That is 0.67 at the largest of each, and
+0.58 to 0.73 cycle by cycle. In an earlier run on the same states the
+store held the same bytes and RocksDB 2,968.2 MB at its largest: its
+size moves with its compactions.
+
+A checkpoint of the store holds the places of its state through its
+pin: at the last making the newest state names 275,321 places and the
+pins of the three older checkpoints hold 199,983 beside it. A checkpoint
+of RocksDB holds table files, which the database gives up as it
+compacts.
+
+### 12.4 What a commit waits for
+
+`v2_checkpoint beside` and `rocks-beside` have a second thread commit
+back to back while the first makes a checkpoint: groups of 16,000 bytes,
+with no write-back and no sync of its own. Timed is the call that
+commits and nothing around it. On RocksDB the first thread opens the
+checkpoint behind the making. A call that ran beside the making and
+beside the open is counted with the making. A run has 20 commits or 150
+before the making, and each kind has thirty runs on the disk and ten in
+memory. One sync of 4 KiB took 0.24 to 0.42 ms on the disk at the time
+of these runs. In the tables a cell with two figures has the runs with
+20 commits before the making first and those with 150 second, each the
+middle of its runs.
+
+On the disk:
+
+| The commit calls of a run that ran | How many, about | The middle of a call | The longest of a run, the middle of the runs | The longest of all runs |
+| --- | --- | --- | --- | --- |
+| beside the store's call (102 and 130 ms) | 2,200 and 2,800 | 25 and 25 µs | 1.7 and 2.5 ms | 13.3 ms |
+| beside nothing, on the store | 50 and 310 | 26 and 25 µs | 0.1 and 0.3 ms | 3.1 ms |
+| beside RocksDB's making (9 and 21 ms) | 70 and 120 | 95 and 99 µs | 0.4 and 0.8 ms | 12.4 ms |
+| beside the open of RocksDB's checkpoint (109 and 129 ms) | 750 and 820 | 96.5 and 102 µs | 1.6 and 1.5 ms | 19.4 ms |
+| beside nothing, on RocksDB | 40 and 300 | 94.5 and 100.5 µs | 0.4 and 0.5 ms | 2.4 ms |
+
+In memory:
+
+| The commit calls of a run that ran | How many, about | The middle of a call | The longest of a run, the middle of the runs | The longest of all runs |
+| --- | --- | --- | --- | --- |
+| beside the store's call (40 and 54 ms) | 1,200 and 1,500 | 18 and 17.5 µs | 0.4 and 0.5 ms | 2.9 ms |
+| beside nothing, on the store | 50 and 310 | 18 and 18 µs | 0.1 and 0.2 ms | 9.9 ms |
+| beside RocksDB's making (2 and 6 ms) | 20 and 50 | 73.5 and 81 µs | 0.1 and 0.1 ms | 0.9 ms |
+| beside the open of RocksDB's checkpoint (92 and 88 ms) | 680 and 740 | 77.5 and 81 µs | 1.0 and 0.2 ms | 2.2 ms |
+| beside nothing, on RocksDB | 40 and 300 | 79.5 and 78.5 µs | 43.6 and 43.7 ms | 71.5 ms |
+
+**What the runs show.** The middle of a commit's call is the same
+within a few microseconds beside a checkpoint and beside nothing, on
+both engines. On the disk the longest call of a run is longer beside the
+store's call, and beside the open of RocksDB's checkpoint, than beside
+nothing; in memory it is so beside the store's call. How much of that is
+the checkpoint's the runs do not say: they time the call and not what it
+waits for, and a run has 2,200 calls beside the store's call and 50
+beside nothing, so the longest of the one kind is not held against the
+longest of the other like against like. In memory the store's longest
+call of all, 9.9 ms, ran beside nothing. In memory every run of RocksDB
+has a call of 36 to 72 ms beside nothing, and on the disk none has: that
+was not looked into.
+
+**The longest call of a commit beside a making** took 13.3 ms in 60
+makings on the disk, where RocksDB's longest took 12.4 ms beside its
+making and 19.4 ms beside the open of its checkpoint. An earlier run of
+as many makings had 29.6 ms, and 14.5 and 16.2 ms; it counted a call of
+RocksDB's that ran beside the making and beside the open with both.
+
+**What the store's locks hold of a commit is bounded work, and no
+bounded time.** A making holds the log's lock, under which a commit
+appends, for the moment at which the state and the end of the log are
+taken, and the lock under which a commit publishes for a part of at
+most 4,096 places at a time of a pass over the table of the pin (W15).
+Neither is held over a sync (W6).
+
+**On a disk an append can wait in the file system while the making
+writes.** At the time of the earlier run, one run on the disk and one in
+memory were made under a trace of the system's calls, which slows them.
+The long calls of the thread
+that commits were its appends to the log's file, held by the file
+system; the longest, 24.8 ms on the disk, ran beside a write of the
+other thread into the page file that was held for 22 ms at the same
+moment. The thread waited for a lock twice on the disk, 3.4 ms at the
+longest under the trace, and eight times in memory, 0.14 ms at the
+longest. Of the longest calls of the runs without a trace, those of the
+tables, it is not known what they waited for.
+
+Commits that are each made durable by a sync of their own: not measured.
+A caller that makes its checkpoint behind a commit, on the thread that
+writes, has no commit beside the making.
+
+## 13. Not built: an open that writes nothing
+
+An open of a store makes the files of its session before it answers (L2,
+JL2): it syncs the directory, removes what an unfinished making or open
+left, makes a file of the log that begins with the groups above the
+commit that the pages cover and a file of the journal with the records
+that no base holds, syncs both with their directories, and installs a
+manifest that names them. For the store of a checkpoint that is 8 of the
+27 calls that sync in `Store::checkpoint`, one of the two writes of the
+groups in that call, and the write of the groups at every later open
+(section 12.2). No figure asks for less, so nothing of what follows is
+built. It is here for the day on which a figure does.
+
+An open that writes nothing until the first write of its session would
+hold by these rules:
+
+1. **The groups are read from the files of the log that the manifest
+   names,** from the position of the base on, as an open reads them
+   today. For the store of a checkpoint that was not opened since its
+   making that is the one file that the making wrote and made durable.
+   The state that is served is the same.
+2. **The open takes the store's lock and the guards of its markers as it
+   does today.** A second opener is refused whether the first has
+   written or not.
+3. **The first call that writes begins the session.** A commit, a load
+   of pages, a pin, a write-back, a base, a release, a cut of the log
+   and a punch of what is free each write a file of the store, and so
+   does every call that is added later. Whichever comes first does what
+   the open does today before it writes anything of its own, under the
+   store's locks. Until then nothing of an earlier session is appended
+   to.
+4. **What an unfinished making or open left is removed at that first
+   write** and not at the open: a store that was only read leaves its
+   directory as it found it.
+5. **Nothing durable rests on a read,** so the sync of the directory at
+   the open goes with the rest: the first call that writes makes it
+   before it relies on the name of the manifest.
+
+Two points are open. The look at the markers at the open writes in
+three ways: it removes the names that an unfinished making of a
+checkpoint left, it removes a marker that no pin has, and it releases
+the pins whose checkpoint is gone or whose marker says that they are
+released. Whether each of the three begins the session or waits for the
+first call that writes is to be said. And what `Store::versions` and
+`Store::sync_log` answer before the session has begun is to be said.
