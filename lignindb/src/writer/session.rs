@@ -920,7 +920,9 @@ impl Session {
         // The same makes a group whole that its commit stated in part:
         // a Merk whose root was stated where the record of its host
         // names none, a Merk that a commit stated anew, whose tree type
-        // and place the record of its host has, a Merk that a move
+        // and place the record of its host has, a Merk of which a
+        // commit stated a node and nothing of its host, through which
+        // a group reaches its root, a Merk that a move
         // brought under another prefix,
         // whose pages are under the prefix it came from, and a Merk
         // that a clear left, whose flat records are under the
@@ -2020,8 +2022,9 @@ impl Session {
     }
 
     /// Keeps the prefixes of the Merks whose root a commit stated where
-    /// the record of the host names none, and of those that a commit
-    /// stated anew, for the next hand-over.
+    /// the record of the host names none, of those that a commit stated
+    /// anew, and of those of which a commit stated a node and nothing
+    /// of the host, for the next hand-over.
     pub(super) fn owe_hosts(&self, prefixes: Vec<Subtree>) {
         let mut owed = self
             .owed_hosts

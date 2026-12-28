@@ -268,6 +268,11 @@ pub(super) enum Fault {
     /// which keeps such a node as a flat record, is refused for a
     /// record that would host a Merk.
     LeftHostTaken,
+    /// A commit that states a node of a Merk and nothing of the node
+    /// that hosts the Merk keeps nothing of it for the hand-over: the
+    /// group reaches the root of the Merk through no entry, and is
+    /// refused.
+    HostLeftOutUnowed,
     /// The page store in memory has the maker write a write-back into
     /// the store itself and not into a copy of it: a write-back that
     /// fails after its pages are written leaves the numbers and the

@@ -8368,6 +8368,42 @@ impl<'s> Txn<'s> {
                 let hosted = anew.iter().filter(|(_, merk)| merk.host.is_some());
                 owed.extend(hosted.map(|(subtree, _)| *subtree));
             }
+            // A group reaches the root of a Merk through the node that
+            // hosts the Merk. A commit that states a node of a Merk
+            // states that host too, but for one whose change sets
+            // leave the hashes of the Merk as they were: the host is
+            // put as it is then, or not at all. Over pages the
+            // hand-over states such a host as its page has it.
+            if before.under.pages().is_some() && !planted(Fault::HostLeftOutUnowed) {
+                let states = |identity: Identity| match own.get(identity) {
+                    Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                        !group::left_out(record, &moved)
+                    }
+                    Some(Entry::Removed(_)) | None => false,
+                };
+                let left_out = |merk: &Standing| {
+                    let Some(host) = &merk.host else {
+                        return false;
+                    };
+                    let wrote = keys.get(&Unit::data(host.subtree));
+                    let wrote = wrote.and_then(|wrote| wrote.get(&*host.key));
+                    match wrote.map(|wrote| &wrote.newest) {
+                        Some(Held::Node { identity, .. }) => !states(*identity),
+                        _ => true,
+                    }
+                };
+                let mut hosts = under_hosts.iter().filter(|(_, merk)| left_out(merk));
+                let mut hosts = hosts.by_ref().peekable();
+                if hosts.peek().is_some() {
+                    let stated: BTreeSet<Generation> = (laid.iter())
+                        .filter(|(_, identity)| states(*identity))
+                        .map(|(merk, _)| *merk)
+                        .collect();
+                    let unreached =
+                        hosts.filter(|(_, merk)| stated.contains(&now(merk.generation)));
+                    owed.extend(unreached.map(|(subtree, _)| *subtree));
+                }
+            }
             // The Merks that this commit touched are what the next
             // hand-over goes over: those it wrote a key under, those it
             // entered, took or stated anew, and those of the nodes

@@ -222,6 +222,13 @@ fn roots_moved(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
     }
 }
 
+/// Whether the group leaves the entry `record` of a node out: nothing
+/// of it changed, and the transaction neither stated the root of a Merk
+/// that it names as hosted nor is the first to mark one.
+pub(super) fn left_out(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
+    record.changed.is_nothing() && !roots_moved(record, moved)
+}
+
 /// The columns that hold records.
 fn columns(of: &[RowColumn]) -> Columns {
     let mut columns = Columns::NONE;
@@ -253,9 +260,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             continue;
         };
         let nothing = match entry {
-            Entry::Record(record) | Entry::Hashes(record) => {
-                record.changed.is_nothing() && !roots_moved(record, commit.moved)
-            }
+            Entry::Record(record) | Entry::Hashes(record) => left_out(record, commit.moved),
             // A node that the transaction made and removed again was
             // never a node of the store.
             Entry::Removed(_) => match commit.before.get(*identity) {

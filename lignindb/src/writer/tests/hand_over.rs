@@ -1417,6 +1417,82 @@ fn a_node_that_is_stated_with_nothing_over_it_is_handed_over_with_the_way_to_it(
     }
 }
 
+/// A commit states a node of a Merk and nothing of the node that hosts
+/// the Merk: its change sets leave the hashes of the Merk as they
+/// were. The root of the Merk is told again with another value; or one
+/// transaction puts an entry and removes it again, and puts the host
+/// as it is. A group reaches the root of a Merk through the node that
+/// hosts it, so the hand-over states that node as its page has it,
+/// with the way to it.
+#[test]
+fn a_merk_whose_commit_states_nothing_of_its_host_is_handed_over_with_the_way_to_the_host() {
+    let scenario = |put_and_removed: bool| {
+        let store = Store::with_a_hosted_merk();
+        let (txn, pages) = store.begin();
+        let told = match put_and_removed {
+            true => {
+                let mut top = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+                top.left = link(b"c", &ONE);
+                top.right = link(b"x", &ONE);
+                let entry = put(b"x", &ONE, ValuePut::Value(b"an entry"), None);
+                let nodes = [top, entry];
+                let below = merk(UNDER, &nodes, &[], RootPut::Keep);
+                Store::apply(&txn, &pages, &[below], &[]).expect("the put of the entry");
+                let mut top = put(b"m", &ONE, ValuePut::Value(b"top"), None);
+                top.left = link(b"c", &ONE);
+                let below = merk(UNDER, std::slice::from_ref(&top), &[b"x"], RootPut::Keep);
+                let hosted = [UNDER];
+                let host = Store::host(&ONE, &hosted);
+                let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+                Store::apply(&txn, &pages, &[above, below], &[]).expect("its removal");
+                &b"top"[..]
+            }
+            false => {
+                let mut top = put(b"m", &ONE, ValuePut::Value(b"top, told again"), None);
+                top.left = link(b"c", &ONE);
+                let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+                Store::apply(&txn, &pages, &[below], &[]).expect("the root told again");
+                &b"top, told again"[..]
+            }
+        };
+        txn.commit().expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+        assert!(!store.in_pages(UNDER, b"x"));
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let (identity, record) = Base::find(&**pages, UNDER, b"m")
+            .expect("a read of the pages")
+            .expect("the root");
+        let at = Handle {
+            identity,
+            place: record.cell,
+        };
+        let value = Base::value(&**pages, UNDER, b"m", at).expect("its value");
+        assert_eq!(value, told);
+        // The node that hosts the Merk, and no node of the Merk.
+        assert_eq!(store.session.made_whole()[4], 1);
+        // Another commit is handed over from the pages that were made.
+        let child = put(b"c", &TWO, ValuePut::Value(b"child"), None);
+        let mut top = put(b"m", &TWO, ValuePut::Value(told), None);
+        top.left = link(b"c", &TWO);
+        let nodes = [top, child];
+        let below = merk(UNDER, &nodes, &[], RootPut::Keep);
+        let hosted = [UNDER];
+        let host = Store::host(&TWO, &hosted);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        store.commit(&[above, below], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m") && store.in_pages(UNDER, b"c"));
+    };
+    for put_and_removed in [false, true] {
+        assert!(
+            fails_without_its_rule(Fault::HostLeftOutUnowed, || scenario(put_and_removed)),
+            "with an entry put and removed: {put_and_removed}"
+        );
+    }
+}
+
 /// A commit states a node with nothing over it, and a later commit of
 /// the same group drops the Merk: the node leaves with its Merk, whose
 /// drop takes what the root reaches in the pages, and the group is
