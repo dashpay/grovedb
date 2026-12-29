@@ -15,6 +15,7 @@ section "The redesign"):
 - how a view of the new store is joined to an engine (section 6)
 - what the store does for it (section 7)
 - what was measured (section 8)
+- how every subtree of a state is walked, with its prefix (section 10)
 
 It builds on the formats ([`v2-spine-page.md`](v2-spine-page.md),
 [`v2-value-page.md`](v2-value-page.md),
@@ -30,7 +31,10 @@ half rows (`seam::Row`): of each node its key, its value and the length of
 Merk's record of it, and no record, on every lower half. The join is
 `lignindb::epoch` and `LigninEngine::read_from_epoch`. Nothing uses either
 but the tests and the bench: no view is joined to a new engine, and the
-engine's own store is read as before.
+engine's own store is read as before. The walk of section 10 is the trait
+`reader::Hosts` beside `Lower`, with the walk itself in `reader::hosts`
+(`merk/src/store/lignin/reader/hosts.rs`); nothing calls it but its tests
+and an example of the test kit.
 
 ## 1. Terms
 
@@ -174,7 +178,10 @@ engine's own store is read as before.
     before it asks the spine (Q22);
   - the descent of the flat tree goes from a branch only to a page below
     the level that the branch states;
-  - the pages of a long value are read by their levels, which fall.
+  - the pages of a long value are read by their levels, which fall;
+  - the search for the hosts of a Merk (Q27) carries how deep each record
+    on its way is. It keeps that way in a list and calls itself for no
+    record, so it takes no stack by the depth of a Merk.
 
   A walk that would go further fails the read (`Stop::Failed`, Q14), and
   the upper half passes it on. The three walks that call themselves go
@@ -563,3 +570,97 @@ count by kind (`a_small_pool_evicts_and_a_pin_keeps_its_image`,
 `lignin-io`: the hint changes no byte and no length through a handle of
 each mode (`a_hint_of_a_read_changes_nothing`, in the conformance suite of
 every file layer).
+
+## 10. The walk over the namespaces
+
+A state of the store has no list of its subtrees. What it has: each
+record says what hangs from it (`v2-spine-page.md`, 2.5), and a namespace
+that holds flat records, or whose Merk no element hosts, has an entry
+among the namespaces (`v2-flat-page.md`, 8.1). Whoever needs every subtree
+of a state with its prefix reads both, by the rules of this section.
+
+The lower half's part is the trait `reader::Hosts` beside `Lower`
+(`seam.rs`), which `Spine` has. The walk is `reader::hosts::Walk`. It is
+said in the terms of the seam and names nothing of a store, so a lower
+half can make it as well as an upper half. The one thing it cannot make
+is handed to it (`reader::Names`): the prefixes of the subtrees of an
+element that hosts more than one, which the engine of a grove alone
+names (`grovedb::engine::lignin::reader::hosts::GroveNames`).
+
+- **Q26. A record says what hangs from it, and no prefix**
+  (`Hosts::hangs`): nothing; a subtree under an element that is no tree;
+  or the Merks that its element hosts, by position, each with its
+  generation, its tree type, whether it has a node and whether it holds a
+  record that no node links. A prefix is the hash of a whole path, so the
+  walk carries the path and makes each prefix where it comes to the host.
+  The Merk at the first position has the prefix of its host's path. Where
+  a record hosts more than one Merk, the walk reads the element, which
+  names the others by their axes. It reads no other value.
+- **Q27. The hosts of a Merk are found by reading its records**
+  (`Hosts::next_host`): in the order of the keys, from behind a key on,
+  with no value read. No record says which of the records below it are
+  hosts, so a Merk is read whole: one of a million items with three trees
+  among them costs the pages of a million records. The search ends at a
+  host, at the end of the Merk, or behind the last of a count of records
+  that its caller gives.
+- **Q28. The entries among the namespaces are shown in the order of their
+  prefixes** (`Hosts::entries`), each with its generation, the columns
+  that hold flat records of it, the word on records that no node links,
+  and its Merk where no element hosts it. One entry is read by its prefix
+  (`Hosts::entry`). A pass ends behind a count of entries, never between
+  two entries of one prefix, and the next goes on behind the last prefix
+  that was shown.
+- **Q29. The walk goes depth first, the hosts of a Merk in the order of
+  their keys.** At a host it shows every Merk that hangs there, by
+  position, with its prefix and the generations of the subtrees above it,
+  the topmost first. Then it goes down into each that has a node, the
+  first position first, before it goes on to the next host. A Merk at a
+  later position is walked with the path of its host. A subtree under an
+  element that is no tree is found by the entry of its namespace. The
+  walk shows neither its root nor what no host leads to: a Merk that no
+  element hosts and a namespace of flat records alone are among the
+  entries (Q28).
+- **Q30. A walk is made in pieces, and a piece ends at a place.** A piece
+  reads at most a count of records. Its place is the keys of the hosts on
+  the way down from the root of the walk, each with the position that was
+  gone into, and the key that the walk is behind in the deepest Merk
+  (`Walk::place`). A walk begins at a place under any lower half
+  (`Walk::at`): it reads the way down by key, one read for each host.
+  Where a key of the way holds no record, or nothing hangs at its
+  position, the walk goes on behind that key in the Merk above. On one
+  state the pieces show what one walk shows. What they show together
+  where records changed between two of them is no rule of this document.
+- **Q31. A walk begins at any Merk whose path is known** (`Root`), with
+  the generations above it as its caller gives them. The path is needed
+  for the prefixes and a prefix does not do instead: the prefixes below a
+  Merk are hashes of paths that begin with its own. A walk from a root
+  whose path is not known, as a drop record names one (`v2-flat-page.md`,
+  8.4), still gives the generations of the Merks below it, and the
+  prefixes are found by those: every namespace that holds a flat record
+  has an entry among the namespaces (`v2-flat-page.md`, 8.1, E2, E9),
+  whose key holds its prefix and its generation, so one pass over the
+  entries finds the prefixes of the generations that the walk gave.
+- **Q32. The walk has no bound of depth, and hosts that lead in a round
+  fail it** (`hosts::ROUND`). A generation is given to one subtree and
+  never to another, so no way down a grove holds one twice, however deep
+  the grove is; a way that does is of hosts that lead in a round, and the
+  walk fails there (`Stop::Failed`, as in Q14). So no store that a writer
+  can make is refused for its depth. The generations that the root of a
+  walk is given with (Q31) are of its way: a host below that names one of
+  them fails the walk, and so does a root that is given with one twice.
+  The way is kept in memory, a key and a few words for each tree on it.
+  A record that hosts more Merks than its element has subtrees fails the
+  walk too, and so does whatever fails the read of a record (Q14, Q25).
+
+The tests are in `lignin-testkit/tests/v2_hosts.rs`, on a store in memory
+that the bulk builder made from a grove on RocksDB.
+
+| Rule | Code | Tests |
+| --- | --- | --- |
+| Q26 | `Spine::hangs`, `hosts::below` | `a_walk_shows_every_subtree_with_its_prefix_and_the_generations_above_it` (the subtrees, prefixes and order against the grove on RocksDB, read along the links of its Merks; the generations against the hosts' records as the maker's check walk reads them; trees four deep, a tree with no node, a tree of flat records, an indexed tree with three secondaries, a key of 255 bytes; the walk asks for every spine page of the store and for no other page), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` |
+| Q27 | `Spine::next_host` | `a_walk_in_pieces_shows_what_a_walk_in_one_shows` (pieces of 0 to 301 records: the same Merks, and each record read once), `the_search_for_hosts_goes_as_deep_as_a_merk_is_and_keeps_its_way_off_the_stack` (a Merk built by hand, one way down: 257 deep whole and in pieces, on a thread of 512 KiB, with a host at its end; 258, and rounds of 2, 40 and 257 nodes, fail the walk, in one piece and in pieces) |
+| Q28 | `Spine::entries`, `Spine::entry`, `lignin_tree::flat_rows::FlatRows` | `a_walk_shows_every_subtree_with_its_prefix_and_the_generations_above_it` (against the rows of the flat tree as the maker's check walk reads them; passes of 0 to one more than there are entries), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` |
+| Q29 | `Walk::piece` | the two tests of Q26 |
+| Q30 | `Walk::place`, `Walk::at` | `a_walk_in_pieces_shows_what_a_walk_in_one_shows` (each piece under a lower half of its own), `a_walk_from_a_place_whose_keys_are_gone_goes_on_behind_them` (a key with no record, a key of an item, a position with nothing at it or behind it, a later position of a host), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (pieces of 1 and of 64) |
+| Q31 | `Root`, `Root::base` | `a_walk_begins_at_a_merk_that_its_caller_names` (a Merk two trees down, whole, in pieces and from places; with its own generation alone; a Merk with no host in it, and one at a later position) |
+| Q32 | `Walk::new`, `Walk::enter`, `Walk::leave`, `hosts::below` | `a_grove_of_any_depth_is_walked_and_hosts_that_lead_in_a_round_fail_by_their_generation` (a chain of 5,000 trees below one another, built by hand, walked whole and in pieces; with its last tree hosting its first, the walk fails when it comes to that one again), `hosts_that_lead_in_a_round_and_a_record_of_more_merks_than_its_element_fail_the_walk` (a round through the root Merk; a walk begun at a Merk below the base, given with a generation above it that a host below names; a root given with one generation twice, whole and from a place) |

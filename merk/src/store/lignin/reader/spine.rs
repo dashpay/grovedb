@@ -50,11 +50,15 @@ use lignin_format::v2::{
     Epoch, Generation, Identity, Image, NodePlace, PageNumber, Slot,
 };
 use lignin_store::v2::{Error as StoreError, Pages};
+use lignin_tree::flat_rows::FlatRows;
 
 use super::{
     super::refused,
     pages::{FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED},
-    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
+    seam::{
+        Answer, Hangs, HashOf, Hosts, Hung, Lower, Named, Record, Row, Rule, Scan, Span, Stop,
+        Visit,
+    },
     too_deep,
 };
 use crate::{
@@ -1188,5 +1192,195 @@ where
 
     fn beside(&mut self, _keys: &mut SpineKeys, _back: bool, _limit: usize) -> Result<usize, Stop> {
         Err(Stop::Passed(BESIDE))
+    }
+}
+
+/// What the entry `entry` of the namespace under `prefix` says, in the
+/// terms of the seam.
+fn named(prefix: &[u8; 32], generation: Generation, entry: &NamespaceEntry) -> Named<SpineMerk> {
+    let unhosted = entry.unhosted.map(|unhosted| Hung {
+        merk: SpineMerk {
+            root: unhosted.root,
+            unlinked: entry.unlinked,
+            own_value_pages: unhosted.own_value_pages,
+        },
+        generation: generation.get(),
+        tree_type: entry.tree_type,
+        has_node: unhosted.root.is_some(),
+        unlinked: entry.unlinked,
+    });
+    Named {
+        prefix: *prefix,
+        generation: generation.get(),
+        lines: Column::RECORDS.map(|column| entry.columns.has(column)),
+        unlinked: entry.unlinked,
+        unhosted,
+    }
+}
+
+/// A record on the way of a search for hosts ([`Hosts::next_host`]) that
+/// waits while the records on its left are passed.
+struct Waits {
+    /// Which of the pages of the way holds it.
+    page: usize,
+    slot: Slot,
+    /// It is the `depth`th record on its way from the root of its Merk.
+    depth: usize,
+    /// Where its key begins in the image, and how long the key is.
+    key_at: u16,
+    key_len: u8,
+    right: Option<NodePlace>,
+    /// Whether something hangs from it.
+    hosts: bool,
+}
+
+impl<'v, P: Pages> Hosts for Spine<'v, P>
+where
+    P::Pin<'v>: Clone,
+{
+    fn hangs(&mut self, host: &Self::Record) -> Result<Hangs<SpineMerk>, Stop> {
+        Ok(match host.record()?.hosting().map_err(unread)? {
+            Hosting::Nothing => Hangs::Nothing,
+            Hosting::Under => Hangs::Under,
+            Hosting::Merks(merks) => {
+                let hung = merks.iter().map(|merk| Hung {
+                    merk: SpineMerk {
+                        root: merk.root,
+                        unlinked: merk.unlinked,
+                        own_value_pages: merk.own_value_pages,
+                    },
+                    generation: merk.generation.get(),
+                    tree_type: merk.tree_type,
+                    has_node: merk.root.is_some(),
+                    unlinked: merk.unlinked,
+                });
+                Hangs::Merks(hung.collect())
+            }
+        })
+    }
+
+    fn next_host(
+        &mut self,
+        merk: &SpineMerk,
+        behind: Option<&[u8]>,
+        most: usize,
+    ) -> Result<(Scan<Self::Record>, usize), Stop> {
+        let most = most.max(1);
+        let (mut read, mut behind) = (0, behind);
+        // The pages of the records that wait, in the order the way came
+        // to them, each pinned once, and the records. The search calls
+        // itself for no record: its way is here and not on the stack.
+        let mut pages: Vec<(PageNumber, P::Pin<'v>)> = Vec::new();
+        let mut way: Vec<Waits> = Vec::new();
+        // The record to go down from, and how deep it is.
+        let mut down = merk.root.map(|root| (root, 1));
+        loop {
+            while let Some((place, depth)) = down.take() {
+                if depth > DEEPEST {
+                    return Err(too_deep());
+                }
+                if pages
+                    .last()
+                    .is_none_or(|(number, _)| *number != place.page())
+                {
+                    pages.push((place.page(), self.pin_of(place.page())?));
+                }
+                let at = pages.len() - 1;
+                let pin = &pages[at].1;
+                let page = SpinePage::from_opened(pin).map_err(unread)?;
+                let record = (page.record(place.slot()).map_err(unread)?)
+                    .ok_or_else(|| unread("a link names a slot that holds no record"))?;
+                let key = record.key().map_err(unread)?;
+                let right = record.right_child().map_err(unread)?;
+                if behind.is_some_and(|behind| key <= behind) {
+                    // Every key on the left of a key that is not behind
+                    // `behind` is not behind it either.
+                    down = right.map(|right| (right, depth + 1));
+                    continue;
+                }
+                let left = record.left_child().map_err(unread)?;
+                way.push(Waits {
+                    page: at,
+                    slot: place.slot(),
+                    depth,
+                    key_at: offset_in(pin, key)?,
+                    key_len: key.len() as u8,
+                    right,
+                    hosts: !matches!(record.hosting().map_err(unread)?, Hosting::Nothing),
+                });
+                down = left.map(|left| (left, depth + 1));
+            }
+            let Some(waits) = way.pop() else {
+                return Ok((Scan::End, read));
+            };
+            // The pages below the record are passed, and every key from
+            // here on is behind `behind`.
+            pages.truncate(waits.page + 1);
+            behind = None;
+            read += 1;
+            let pin = &pages[waits.page].1;
+            if waits.hosts {
+                let page = SpinePage::from_opened(pin).map_err(unread)?;
+                let record = (page.record(waits.slot).map_err(unread)?)
+                    .ok_or_else(|| unread("a record left its pinned page"))?;
+                let host = SpineNode::read(pin, &record, waits.slot)?;
+                return Ok((Scan::Host(host), read));
+            }
+            if read == most {
+                let key = &pin[usize::from(waits.key_at)..][..usize::from(waits.key_len)];
+                return Ok((Scan::Paused(key.to_vec()), read));
+            }
+            down = waits.right.map(|right| (right, waits.depth + 1));
+        }
+    }
+
+    fn entry(&mut self, prefix: &[u8; 32]) -> Result<Option<Named<SpineMerk>>, Stop> {
+        let entry = self.namespace(prefix)?;
+        Ok(entry.map(|(generation, entry)| named(prefix, generation, &entry)))
+    }
+
+    fn entries(
+        &mut self,
+        behind: Option<&[u8; 32]>,
+        most: usize,
+        visit: &mut dyn FnMut(Named<SpineMerk>) -> Result<(), Stop>,
+    ) -> Result<Option<[u8; 32]>, Stop> {
+        let mut rows = FlatRows::new(self.pages, self.flat_root);
+        let mut from = vec![Column::Namespaces.code()];
+        from.extend_from_slice(behind.map_or(&[][..], |behind| &behind[..]));
+        let mut on = rows.seek(&from).map_err(unread)?;
+        // The rows of `behind` itself, one for each generation under it,
+        // are passed.
+        while on && behind.is_some() && rows.key().is_some_and(|key| key.starts_with(&from)) {
+            on = rows.step().map_err(unread)?;
+        }
+        let (mut shown, mut last) = (0, None);
+        while on {
+            let named = {
+                let Some((column, prefix, generation, _)) = rows.key().and_then(flat::split_name)
+                else {
+                    break;
+                };
+                if column != Column::Namespaces.code() {
+                    break;
+                }
+                // The entries of one prefix are shown together: a pass
+                // that goes on behind a prefix has seen all of them.
+                if shown >= most.max(1) && last != Some(*prefix) {
+                    return Ok(last);
+                }
+                let value = match rows.value().map_err(unread)? {
+                    Some(EntryValue::Whole(value)) => value,
+                    _ => return Err(unread("an entry of a namespace is no whole value")),
+                };
+                let entry = NamespaceEntry::read(value).map_err(unread)?;
+                last = Some(*prefix);
+                named(prefix, generation, &entry)
+            };
+            visit(named)?;
+            shown += 1;
+            on = rows.step().map_err(unread)?;
+        }
+        Ok(None)
     }
 }

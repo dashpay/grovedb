@@ -51,6 +51,7 @@
 //! turn, as before.
 
 mod charge;
+pub mod hosts;
 mod prove;
 mod query;
 #[cfg(test)]
