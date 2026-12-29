@@ -87,6 +87,16 @@
 #                                         one of its points: each sweep at
 #                                         every point, or at no more than
 #                                         POINTS where it samples them
+#   lignin-ci.sh hosts [SEED]             the pages of the new design, made of
+#                                         every grove of the golden corpus of
+#                                         the standard scale: the walk over
+#                                         their hosts whole and in pieces, the
+#                                         Merks by their prefixes and what
+#                                         lies beside each subtree, held to
+#                                         the grove on RocksDB. The subtrees
+#                                         that RocksDB's own cursor is stepped
+#                                         off are drawn from SEED, and from 1
+#                                         where none is given
 #   lignin-ci.sh stress SECONDS           the engine's stress test: readers,
 #                                         writers, write-back, the reclaimer,
 #                                         the cleaner and checkpoints at once
@@ -874,6 +884,23 @@ schedules)
     found=$("${sweeps[@]}" -- --list)
     grep -q ': test$' <<<"$found" || fail "no test of lignindb is a schedule"
     "${sweeps[@]}" -- --nocapture
+    ;;
+
+hosts)
+    seed=${2:-1}
+    [[ $seed =~ ^[0-9]+$ ]] || fail "usage: lignin-ci.sh hosts [SEED]"
+    # The groves of eight traces are open on RocksDB at once.
+    raise_open_files
+    export LIGNIN_HOSTS_SEED=$seed
+    # The test kit's own tests hold one grove in eight whole. This command
+    # holds every grove, unless its caller names another share: the nightly
+    # workflow names one grove in 32 on a pull request that changes it.
+    export LIGNIN_HOSTS_GROVES=${LIGNIN_HOSTS_GROVES:-all}
+    say "the hosts of the pages in the groves of the corpus, seed $seed, LIGNIN_HOSTS_GROVES=$LIGNIN_HOSTS_GROVES"
+    groves=(cargo test -p lignin-testkit --test v2_hosts the_groves_of_the_corpus_are_walked_as_rocksdb_has_them)
+    found=$("${groves[@]}" -- --list)
+    grep -q ': test$' <<<"$found" || fail "no test of v2_hosts is the one of the groves of the corpus"
+    "${groves[@]}" -- --nocapture
     ;;
 
 stress | tsan)

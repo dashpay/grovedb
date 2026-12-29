@@ -23,6 +23,11 @@
 //! base, and for one that goes on from a place whose keys the Merks no
 //! longer hold. Two last tests hold what fails a walk, and that the search
 //! for the hosts of a Merk goes as deep as a Merk can be and no deeper.
+//!
+//! The test of the corpus walks every grove of it. The walk in pieces,
+//! the Merks by their prefixes and what lies beside a subtree, with
+//! RocksDB's own cursor, it holds in one grove in eight, drawn from a
+//! seed, and in every grove in the night's run ([`Sample`]).
 
 // The feeder reads a grove through the `Engine` seam, which the engine
 // the golden corpus is pinned to does not have (`build.rs`).
@@ -35,6 +40,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
     },
+    time::Instant,
 };
 
 use grovedb::{
@@ -61,16 +67,16 @@ use lignin_format::v2::{
 };
 use lignin_store::v2::{Identity, Image, Load, NodePlace, PageNumber, Pages, Places};
 use lignin_testkit::{
-    golden::{plan, run::STACK_BYTES},
+    golden::{plan, record::TraceSpec, run::STACK_BYTES},
     maker::feed::{Fed, ROOT},
-    workload::{Op, Transactions},
+    workload::{rng::Rng, Transactions},
 };
 use lignin_tree::maker::{check, mem::MemStore};
 
 mod v2_grove;
 use v2_grove::{
     by_hand, empty, fed_whole, fed_with_a_fringe, fringe_rows, grove, item, latest, longest,
-    passes, path, put, source, with_rows, Asked, Subtree,
+    passes, path, put, source, with_rows, Asked, Grove, Subtree,
 };
 
 /// A Merk as a walk showed it.
@@ -276,15 +282,42 @@ fn entries_shown<L: Hosts>(lower: &mut L, most: usize) -> (Vec<Entry>, usize) {
     }
 }
 
-/// Holds a walk from the base of the pages that `db` was fed to against
-/// the grove, and answers what it showed with the records it read.
-fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Came>, u64) {
+/// A grove, the pages that it was fed to, and a walk from their base
+/// that was held against it.
+struct Held {
+    /// The grove as RocksDB has it.
+    grove: Grove,
+    store: MemStore,
+    fed: Fed,
+    /// What the walk showed.
+    came: Vec<Came>,
+    /// The records that it read.
+    read: u64,
+}
+
+/// Feeds `db` to the pages of a store and holds a walk from their base
+/// against the grove.
+fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> Held {
     let (store, fed) = fed_whole(db, version);
-    let read = source(db, version);
-    let (subtrees, nodes) = (read.subtrees, read.nodes);
+    let grove = source(db, version);
+    let (came, read) = held_to(&grove, &store, &fed);
+    Held {
+        grove,
+        store,
+        fed,
+        came,
+        read,
+    }
+}
+
+/// Holds a walk from the base of the pages of `store` against `grove`,
+/// which they were fed from, and answers what it showed with the records
+/// it read.
+fn held_to(grove: &Grove, store: &MemStore, fed: &Fed) -> (Vec<Came>, u64) {
+    let nodes = grove.nodes;
     assert_eq!(nodes, fed.counts.nodes);
-    let mut lower = Spine::new(&store, fed.flat_root);
-    let entries = entries_in_the_rows(&store, fed.flat_root);
+    let mut lower = Spine::new(store, fed.flat_root);
+    let entries = entries_in_the_rows(store, fed.flat_root);
     assert_eq!(entries.len() as u64, fed.counts.namespaces);
     assert_eq!(entries_shown(&mut lower, usize::MAX), (entries.clone(), 1));
     let Some(root) = Root::base(&mut lower).expect("the entries are read") else {
@@ -298,7 +331,7 @@ fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Came>, u64)
     let (came, read, _) = walked(&mut lower, root, usize::MAX);
     // 1. The subtrees, with their prefixes, in the walk's order.
     let shown: Vec<Subtree> = came.iter().map(Came::subtree).collect();
-    assert_eq!(shown, subtrees);
+    assert_eq!(shown, grove.subtrees);
     assert_eq!(read, nodes);
     assert!(came.iter().all(|came| !came.under));
     // 2. The generations, as the hosts' records have them, and each
@@ -315,7 +348,7 @@ fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Came>, u64)
         })
         .collect();
     generations.sort_unstable();
-    assert_eq!(generations, hosted_in_the_records(&store, &fed));
+    assert_eq!(generations, hosted_in_the_records(store, fed));
     let own: BTreeSet<u64> = came.iter().map(|came| came.generation).collect();
     assert_eq!(own.len(), came.len());
     assert!(!own.contains(&top[0]));
@@ -375,7 +408,7 @@ fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Came>, u64)
 #[test]
 fn a_walk_shows_every_subtree_with_its_prefix_and_the_generations_above_it() {
     let (_dir, db) = grove();
-    let (came, read) = held(&db, latest());
+    let Held { came, read, .. } = held(&db, latest());
     // The grove has what the test is of.
     let at = |segments: &[&[u8]], position: usize| {
         let path = path(segments);
@@ -1461,28 +1494,119 @@ fn a_grove_of_any_depth_is_walked_and_hosts_that_lead_in_a_round_fail_by_their_g
     assert_eq!(shown, HOSTS + 1);
 }
 
-/// One trace of the corpus: its grove version, its name and its
-/// operations.
+/// One trace of the corpus: its grove version, its name and what gives
+/// its operations.
 struct Trace {
     version: &'static GroveVersion,
     name: String,
-    ops: Vec<Op>,
+    spec: TraceSpec,
 }
 
 fn corpus() -> Vec<Trace> {
     let planned = GROVE_VERSIONS.iter().flat_map(plan::standard);
-    let traces = planned.map(|planned| {
-        let spec = planned.spec;
-        let ops = (spec.segments.iter())
-            .flat_map(|segment| segment.source.ops(spec.seed).collect::<Vec<_>>())
-            .collect();
-        Trace {
-            version: spec.grove_version,
-            name: spec.name,
-            ops,
-        }
+    let traces = planned.map(|planned| Trace {
+        version: planned.spec.grove_version,
+        name: planned.spec.name.clone(),
+        spec: planned.spec,
     });
     traces.collect()
+}
+
+/// How much of the corpus a run of its test holds.
+///
+/// Every grove is fed to the pages of a store, and a walk from their
+/// base is held against it. The rest is held of the groves that are held
+/// whole: the walk in pieces from places, the Merks by their prefixes,
+/// and what lies beside each subtree, with RocksDB's own cursor stepped
+/// off some. A run that is told nothing holds one grove in [`GROVES`]
+/// whole, drawn from the seed 1, so that the tests of a pull request stay
+/// short. `LIGNIN_HOSTS_GROVES=all` holds every grove whole, which is
+/// the night's run (`lignin-ci.sh hosts`, `docs/lignindb/ci.md`), and
+/// `LIGNIN_HOSTS_GROVES=N` one in `N`; `LIGNIN_HOSTS_SEED` is the seed
+/// of the draws.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    seed: u64,
+    /// One grove in so many is held whole.
+    one_in: u64,
+}
+
+/// One grove in so many is held whole where nobody says.
+const GROVES: u64 = 8;
+
+/// The subtrees of a grove that are asked what the rows of a short
+/// fringe do not answer, and that RocksDB's cursor is stepped off: the
+/// root Merk, the first two subtrees, and so many more that are drawn
+/// from the seed. Where every grove is held whole, one in so many of
+/// all of them is.
+const FAR: u64 = 8;
+
+impl Sample {
+    fn asked() -> Self {
+        let number = |name: &str, unsaid: u64| match std::env::var(name) {
+            Err(_) => unsaid,
+            Ok(said) => said
+                .parse()
+                .unwrap_or_else(|_| panic!("{name}={said} is no number")),
+        };
+        let one_in = match std::env::var("LIGNIN_HOSTS_GROVES") {
+            Ok(all) if all == "all" => 1,
+            _ => number("LIGNIN_HOSTS_GROVES", GROVES),
+        };
+        assert!(one_in > 0, "LIGNIN_HOSTS_GROVES=0 holds no grove");
+        Self {
+            seed: number("LIGNIN_HOSTS_SEED", 1),
+            one_in,
+        }
+    }
+
+    /// Whether the grove at `grove` of the corpus is held whole.
+    fn whole(&self, grove: usize) -> bool {
+        Rng::derive(self.seed, u64::MAX, grove as u64).below(self.one_in) == 0
+    }
+
+    /// Which of the `subtrees` subtrees of the grove at `grove`, the
+    /// root Merk counted as the first, are asked what the rows do not
+    /// answer ([`FAR`]).
+    fn far(&self, grove: usize, subtrees: usize) -> BTreeSet<usize> {
+        let mut far: BTreeSet<usize> = (0..subtrees.min(3)).collect();
+        let drawn = |at: u64, of: u64| Rng::derive(self.seed, grove as u64, at).below(of);
+        match self.one_in {
+            1 => far.extend((3..subtrees).filter(|at| drawn(*at as u64, FAR) == 0)),
+            _ if subtrees > 3 => {
+                far.extend((0..FAR).map(|draw| drawn(draw, subtrees as u64) as usize));
+            }
+            _ => {}
+        }
+        far
+    }
+}
+
+/// The milliseconds that the threads of a run spent, by what they did.
+#[derive(Debug, Default, Clone, Copy)]
+struct Spent {
+    /// The groves made on RocksDB, each from the operations of its
+    /// trace.
+    made: u64,
+    /// Each fed, read on RocksDB and held against a walk.
+    held: u64,
+    /// Of the groves held whole: the walk in pieces from places.
+    in_pieces: u64,
+    by_prefix: u64,
+    /// The grove fed with the rows of a fringe, and those held against
+    /// the rows that a walk makes.
+    rows: u64,
+    /// What lies beside the subtrees, RocksDB's cursor among it.
+    beside: u64,
+    /// RocksDB's cursor alone.
+    stepped: u64,
+}
+
+/// The milliseconds since `since`, which becomes now.
+fn lap(since: &mut Instant) -> u64 {
+    let spent = since.elapsed().as_millis() as u64;
+    *since = Instant::now();
+    spent
 }
 
 /// What the walks of some groves came to.
@@ -1492,38 +1616,86 @@ struct Sum {
     records: u64,
     later: usize,
     deepest: usize,
+    /// The groves that were held whole.
+    whole: usize,
     /// The counts of what lies beside a subtree that were asked.
     beside: usize,
     /// The ends of subtrees that RocksDB's own cursor was stepped off.
     stepped: usize,
+    spent: Spent,
 }
 
-/// The grove of a trace, walked whole and in pieces, its Merks by their
-/// prefixes, and what lies beside each of its subtrees.
-fn of_a_trace(trace: &Trace) -> Sum {
+/// The grove of the trace at `at` of the corpus: a walk of it held
+/// against the grove on RocksDB, and the rest where `sample` holds the
+/// grove whole.
+fn of_a_trace(trace: &Trace, at: usize, sample: Sample) -> Sum {
+    let mut since = Instant::now();
     let (_dir, db) = empty();
     {
+        // The operations of a trace are made where they are applied, by
+        // the thread that makes its grove.
+        let spec = &trace.spec;
         let mut transactions = Transactions::new(&db);
-        for op in &trace.ops {
-            drop(transactions.apply(op, trace.version));
+        for segment in &spec.segments {
+            for op in segment.source.ops(spec.seed) {
+                drop(transactions.apply(&op, trace.version));
+            }
         }
     }
-    let (came, read) = held(&db, trace.version);
-    let (store, fed) = fed_whole(&db, trace.version);
-    for most in [1, 64] {
-        let in_pieces = walked_by_places(&store, fed.flat_root, most);
-        assert_eq!(in_pieces, (came.clone(), read));
+    let made = lap(&mut since);
+    let held = held(&db, trace.version);
+    let came = &held.came;
+    let mut sum = Sum {
+        subtrees: came.len(),
+        records: held.read,
+        later: came.iter().filter(|came| came.position > 0).count(),
+        deepest: came.iter().map(|came| came.path.len()).max().unwrap_or(0),
+        ..Sum::default()
+    };
+    sum.spent.made = made;
+    sum.spent.held = lap(&mut since);
+    if sample.whole(at) {
+        sum.whole = 1;
+        let far = sample.far(at, came.len() + 1);
+        the_rest_of(&db, trace.version, &held, &far, &mut sum);
     }
+    sum
+}
+
+/// The rest of a grove that is held whole: the walk in pieces from
+/// places, its Merks by their prefixes, and what lies beside each of its
+/// subtrees, with RocksDB's own cursor stepped off those that `far`
+/// names.
+fn the_rest_of(
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+    held: &Held,
+    far: &BTreeSet<usize>,
+    sum: &mut Sum,
+) {
+    let Held {
+        grove,
+        store,
+        fed,
+        came,
+        read,
+    } = held;
+    let mut since = Instant::now();
+    for most in [1, 64] {
+        let in_pieces = walked_by_places(store, fed.flat_root, most);
+        assert_eq!(in_pieces, (came.clone(), *read));
+    }
+    sum.spent.in_pieces = lap(&mut since);
     // The Merks by their prefixes: each that the walk came to, as it
     // came to it, and the root Merk.
-    let mut lower = Spine::new(&store, fed.flat_root);
+    let mut lower = Spine::new(store, fed.flat_root);
     let merks = by_prefix(&mut lower, &mut GroveNames).expect("the Merks of the state");
     // With the root Merk and the namespace of the pending-drop records.
     assert_eq!(merks.len(), came.len() + 2);
     assert!(merks.get(&ROOT).is_some());
     let namespace = *grovedb_storage::flat::pending_prefix_drops_namespace();
     assert!(merks.get(&namespace).is_some_and(|hung| !hung.has_node));
-    for came in &came {
+    for came in came {
         let hung = merks.get(&came.prefix);
         let hung = hung.unwrap_or_else(|| panic!("no Merk for {came:?}"));
         assert_eq!(
@@ -1548,75 +1720,79 @@ fn of_a_trace(trace: &Trace) -> Sum {
             )
         );
     }
+    sum.spent.by_prefix = lap(&mut since);
     // What lies beside each subtree. The rows of the fringe that the
     // feeder writes are those that the walk makes; a count from them is
     // what the cursors of RocksDB's subtrees pass under the prefixes
     // beyond; and RocksDB's own cursor, stepped off the keys of a
     // subtree, passes as many.
-    let source = source(&db, trace.version);
-    let (made, with_a_fringe) = fed_with_a_fringe(&db, trace.version, 4);
+    let (made, with_a_fringe) = fed_with_a_fringe(db, version, 4);
     let rows = fringe(&mut lower, &mut GroveNames, 4).expect("a fringe");
     assert_eq!(fringe_rows(&made, with_a_fringe.flat_root), rows.rows());
     let mut from_rows = Spine::new(&made, with_a_fringe.flat_root);
-    let (mut beside, mut stepped_off) = (0, 0);
+    sum.spent.rows = lap(&mut since);
     let prefixes = [ROOT]
         .into_iter()
         .chain(came.iter().map(|came| came.prefix));
     for (at, prefix) in prefixes.enumerate() {
         // A count past the four rows reads the records of the store,
         // and RocksDB's cursor is stepped as far as records lie. Both
-        // are asked of the root Merk, of the first subtrees and of every
-        // eighth after them; a count that the rows answer of every one.
-        let far = at < 3 || at % 8 == 0;
+        // are asked of the subtrees that `far` names; a count that the
+        // rows answer of every one.
+        let far = far.contains(&at);
         let limits: &[usize] = match far {
             true => &[1, 2, 5, usize::MAX],
             false => &[1, 2],
         };
         for back in [false, true] {
-            for (line, records) in [(Column::Data, &source.data), (Column::Aux, &source.aux)] {
+            for (line, records) in [(Column::Data, &grove.data), (Column::Aux, &grove.aux)] {
                 let what = format!("{line:?} back {back}, the prefix {prefix:?}");
                 let all = by_hand(records, &prefix, back, usize::MAX);
-                let passed = far.then(|| passes(&db, line, prefix, back, all as u64));
-                if let Some(passed) = passed.flatten() {
-                    assert!(passed, "RocksDB's cursor passes no {all} records: {what}");
-                    stepped_off += 1;
+                if far {
+                    let began = Instant::now();
+                    if let Some(passed) = passes(db, line, prefix, back, all as u64) {
+                        assert!(passed, "RocksDB's cursor passes no {all} records: {what}");
+                        sum.stepped += 1;
+                    }
+                    sum.spent.stepped += began.elapsed().as_millis() as u64;
                 }
                 for &limit in limits {
                     let said = from_rows.beyond(line, &prefix, back, limit, &mut GroveNames);
                     assert_eq!(said.expect("a count"), all.min(limit), "{what}, to {limit}");
-                    beside += 1;
+                    sum.beside += 1;
                 }
             }
         }
     }
-    Sum {
-        subtrees: came.len(),
-        records: read,
-        later: came.iter().filter(|came| came.position > 0).count(),
-        deepest: came.iter().map(|came| came.path.len()).max().unwrap_or(0),
-        beside,
-        stepped: stepped_off,
-    }
+    sum.spent.beside = lap(&mut since);
 }
 
 #[test]
 fn the_groves_of_the_corpus_are_walked_as_rocksdb_has_them() {
+    let sample = Sample::asked();
     let traces = corpus();
     assert!(traces.len() >= GROVE_VERSIONS.len());
+    // The traces of the most streams go first. The grove of a trace that
+    // applies every workload takes several times as long to make as any
+    // other: begun in its turn, it would end long after the rest, on one
+    // core.
+    let mut order: Vec<usize> = (0..traces.len()).collect();
+    order.sort_by_key(|at| std::cmp::Reverse(traces[*at].spec.segments.len()));
     let next = AtomicUsize::new(0);
     let ended = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let Some(trace) = traces.get(at) else {
+                let turn = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&at) = order.get(turn) else {
                     break;
                 };
+                let trace = &traces[at];
                 let came = std::thread::scope(|inner| {
                     std::thread::Builder::new()
                         .stack_size(STACK_BYTES)
-                        .spawn_scoped(inner, || of_a_trace(trace))
+                        .spawn_scoped(inner, || of_a_trace(trace, at, sample))
                         .expect("a thread")
                         .join()
                 });
@@ -1640,15 +1816,31 @@ fn the_groves_of_the_corpus_are_walked_as_rocksdb_has_them() {
         all.records += came.records;
         all.later += came.later;
         all.deepest = all.deepest.max(came.deepest);
+        all.whole += came.whole;
         all.beside += came.beside;
         all.stepped += came.stepped;
+        all.spent.made += came.spent.made;
+        all.spent.held += came.spent.held;
+        all.spent.in_pieces += came.spent.in_pieces;
+        all.spent.by_prefix += came.spent.by_prefix;
+        all.spent.rows += came.spent.rows;
+        all.spent.beside += came.spent.beside;
+        all.spent.stepped += came.spent.stepped;
     }
-    println!("the corpus: {all:?}");
+    println!("the corpus, {} groves, {sample:?}: {all:?}", traces.len());
     // The corpus has what the walk is of: subtrees below subtrees, and
     // hosts of more than one Merk.
     assert!(
         all.subtrees > 100 && all.records > 1_000 && all.later > 0 && all.deepest >= 3,
         "{all:?}"
     );
-    assert!(all.beside > 1_000 && all.stepped > 100, "{all:?}");
+    // And the groves that were held whole have what is asked of them.
+    assert!(
+        all.whole > 0 && all.beside > 0 && all.stepped > 0,
+        "{all:?}"
+    );
+    if sample.one_in == 1 {
+        assert_eq!(all.whole, traces.len());
+        assert!(all.beside > 1_000 && all.stepped > 100, "{all:?}");
+    }
 }
