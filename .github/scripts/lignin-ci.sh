@@ -73,11 +73,14 @@
 #                                         `lignin-crash v2 run`
 #   lignin-ci.sh crash-engine [ARGS]      the engine crash campaign: the
 #                                         defects it must find, lineages that
-#                                         wipe again and again, then the
-#                                         campaign; ARGS follow
-#                                         `lignin-crash engine run`, and a
+#                                         wipe again and again, runs that
+#                                         take the scene of trees that keep
+#                                         flat records, then the campaign;
+#                                         ARGS follow
+#                                         `lignin-crash engine run`; a
 #                                         `--save DIR` among them is given to
-#                                         all three
+#                                         all four, and a `--seed N` to the
+#                                         runs with the scene too
 #   lignin-ci.sh schedules [POINTS]       one step of the engine's background
 #                                         work, a reader or an open of a
 #                                         checkpoint against commits let in at
@@ -806,25 +809,32 @@ crash-v2)
 crash-engine)
     shift
     # A seed gives the streams of a run of this campaign, and not its crash
-    # states, so each of the three commands is told where to keep the files
+    # states, so each of the four commands is told where to keep the files
     # of a crash state in which it finds a violation: a directory of its own
     # under the one the caller names. `planted` keeps only those of a run
     # that has a violation with no defect planted.
     # (An empty array is unset to the bash of macOS under `set -u`, hence
     # the `+` forms below.)
     kept=
+    seed=
     for ((at = 1; at <= $#; at++)); do
+        next=$((at + 1))
         if [ "${!at}" = --save ]; then
-            next=$((at + 1))
             kept=${!next:?"lignin-ci.sh crash-engine: --save needs a directory"}
+        fi
+        if [ "${!at}" = --seed ]; then
+            seed=${!next:?"lignin-ci.sh crash-engine: --seed needs a number"}
         fi
     done
     planted=()
     wiped=()
+    scene=(--flat-records --lineages 1 --runs 12 --jobs 4 --quiet)
     if [ -n "$kept" ]; then
         planted=(--save "$kept/planted")
         wiped=(--save "$kept/wipe")
+        scene+=(--save "$kept/flat-records")
     fi
+    scene+=(--seed "${seed:-110}")
     # As for the store's campaign: what is planted has to be found first.
     # Then the second sentence of the campaign's acceptance test by itself:
     # a crash at any point during a wipe leaves the database as it was or
@@ -833,6 +843,14 @@ crash-engine)
     cargo run --release -p lignin-testkit --bin lignin-crash -- engine planted --jobs 4 ${planted[@]+"${planted[@]}"}
     say "lignin-crash engine wipe"
     cargo run --release -p lignin-testkit --bin lignin-crash -- engine wipe --runs 4 --jobs 4 --quiet ${wiped[@]+"${wiped[@]}"}
+    # Then runs that take the scene of trees that keep flat records, each
+    # with one lineage. The campaign gives the scene to the runs whose seeds
+    # draw it, one in four, and the two runs of a pull request draw none.
+    # They begin at the seed the caller names, so a night has its own, and
+    # at seed 110 where it names none: of the twelve runs from there, a
+    # crash falls inside every act of the scene that writes.
+    say "lignin-crash engine run ${scene[*]}"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${scene[@]}"
     say "lignin-crash engine run $*"
     cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "$@"
     ;;
