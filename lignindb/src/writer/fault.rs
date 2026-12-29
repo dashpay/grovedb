@@ -302,6 +302,12 @@ pub(super) enum Fault {
     /// entered since under the prefix of the Merk that the host was
     /// in: it names the Merk in a node of that other Merk.
     LeftMerkHandedOver,
+    /// A transaction that goes onto the pages of another epoch is not
+    /// answered what those pages hold under a prefix which it asked of
+    /// the pages before, also where the pages hold only what the
+    /// session handed over: its commit behind a hand-over beside it
+    /// fails for a prefix that was not asked.
+    PagesOfAnotherEpochUnasked,
 }
 
 #[cfg(test)]

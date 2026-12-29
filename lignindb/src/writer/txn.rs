@@ -740,7 +740,7 @@ impl State {
             own => own.cloned(),
         };
         let of_pages = || {
-            let asked = session.cached(subtree, self.view.epoch);
+            let asked = session.held_by_pages(subtree, self.view.epoch);
             asked.ok_or_else(|| {
                 WriterError::Base("what the pages hold of a subtree was not asked".to_owned())
             })

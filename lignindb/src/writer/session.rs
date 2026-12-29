@@ -2405,6 +2405,23 @@ impl Session {
         at.ok().map(|at| known.pages[at].1.clone())
     }
 
+    /// [`Self::cached`], and what the session can say of the epoch
+    /// `epoch` with no read where that was not asked: pages that hold
+    /// only what the session handed over hold nothing that a view does
+    /// not say, whichever epoch they are of. A transaction that goes
+    /// onto the pages of another epoch at its commit has asked those
+    /// pages nothing.
+    pub(super) fn held_by_pages(
+        &self,
+        subtree: Subtree,
+        epoch: u64,
+    ) -> Option<Option<Arc<Standing>>> {
+        let views_say = self.made_every_page
+            && !planted(Fault::PagesSayWhatIsEntered)
+            && !planted(Fault::PagesOfAnotherEpochUnasked);
+        self.cached(subtree, epoch).or(views_say.then_some(None))
+    }
+
     /// What the pages hold of the subtree under `subtree`, as the Merk
     /// it is for every transaction of the session. The pages are asked
     /// once for a prefix, through `read`, which answers for the prefix

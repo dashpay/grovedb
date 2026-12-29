@@ -59,7 +59,7 @@ use crate::{
         insert::InsertOptions,
     },
     reference_path::ReferencePathType,
-    Element, GroveDb, PathQuery, Query, SizedQuery,
+    BackwardsReferences, Element, GroveDb, PathQuery, Query, SizedQuery,
 };
 
 struct Seeded(u64);
@@ -1641,4 +1641,176 @@ fn a_tree_deleted_with_a_child_tree_below_it_and_made_again_is_handed_over_as_on
             }
         }
     }
+}
+
+/// A transaction makes the first append to a tree that keeps flat
+/// records, which enters the subtree of that tree. Beside it a record
+/// of the auxiliary column is put, a commit of its own, and that commit
+/// is handed over. Then the transaction commits: over other pages than
+/// it read, of which it never asked what they hold under the prefix it
+/// entered. The same answers, records and root hash on both engines,
+/// and a hand-over after the commit and at the end.
+///
+/// With `two` a pending flat drop is drained beside the transaction as
+/// well, before the record is put: two commits. A writer that hands
+/// each of them over by itself then makes two hand-overs beside the
+/// transaction, and refuses its commit by name where the transaction
+/// holds nodes that it read before them. That refusal is counted, the
+/// engine takes the commit, and the two groves are compared no
+/// further: the answer says whether it came.
+fn appended_behind_a_hand_over(number: usize, at: usize, bulk: bool, two: bool) -> bool {
+    let version = &GROVE_VERSIONS[number - 1];
+    let (_dir, kept, unkept) = two_groves(at);
+    let groves = [&kept, &unkept];
+    let said = format!(
+        "grove version {number}, handed over at {at}, bulk {bulk}, two commits beside {two}"
+    );
+    let (parent, dropped, tree): (&[u8], &[u8], &[u8]) = (b"p", b"d", b"t");
+    let root: [&[u8]; 0] = [];
+    let under: &[&[u8]] = &[parent];
+    let text = |ended: Result<(), crate::Error>| ended.map_err(|error| error.to_string());
+    let alike = |what: &str| {
+        let path = [parent, tree];
+        let held = groves.map(|db| records(db, &path));
+        assert_eq!(held[0], held[1], "{said}: the records {what}");
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+    };
+    let hand_over = |what: &str| {
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        alike(&format!("after {what}"));
+    };
+    let both = |what: &str, step: &dyn Fn(&Grove) -> Result<(), crate::Error>| {
+        let ended = groves.map(|db| text(step(db)));
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        let [ended, _] = ended;
+        ended
+    };
+    let flat = || match bulk {
+        true => Element::empty_bulk_append_tree(2).expect("a tree"),
+        false => Element::empty_mmr_tree(),
+    };
+    let append = |db: &Grove, transaction: Option<&crate::Transaction<'_, LigninEngine>>| {
+        let value = vec![7; 24];
+        match bulk {
+            true => {
+                let appended = db.bulk_append(under, tree, value, transaction, version);
+                appended.unwrap().map(|_| ())
+            }
+            false => {
+                let appended = db.mmr_tree_append(under, tree, value, transaction, version);
+                appended.unwrap().map(|_| ())
+            }
+        }
+    };
+    let made = both("the tree over them", &|db| {
+        let put = db.insert(&root, parent, Element::empty_tree(), None, None, version);
+        put.unwrap()
+    });
+    made.unwrap_or_else(|error| panic!("{said}: the tree over them: {error}"));
+    for (key, element) in [(dropped, Element::empty_tree()), (tree, flat())] {
+        let made = both("a tree", &|db| {
+            let put = db.insert(under, key, element.clone(), None, None, version);
+            put.unwrap()
+        });
+        made.unwrap_or_else(|error| panic!("{said}: a tree: {error}"));
+    }
+    hand_over("the trees");
+    if two {
+        // A flat drop in a transaction leaves its record pending.
+        let _ = both("a flat drop", &|db| {
+            let transaction = db.start_transaction();
+            let unchecked = BackwardsReferences::DontCheck;
+            let drop = db.drop_flat_subtree(under, dropped, unchecked, Some(&transaction), version);
+            drop.unwrap()?;
+            db.commit_transaction(transaction).unwrap()
+        });
+        alike("after a flat drop");
+    }
+    let transactions = groves.map(|db| db.start_transaction());
+    let appended = [0, 1].map(|at| text(append(groves[at], Some(&transactions[at]))));
+    assert_eq!(appended[0], appended[1], "{said}: the append");
+    // The test is of an append that the engine takes.
+    let [appended, _] = appended;
+    appended.unwrap_or_else(|error| panic!("{said}: the append: {error}"));
+    if two {
+        let drained = groves.map(|db| {
+            let report = db.flush_pending_prefix_drops(version);
+            report.map_err(|error| error.to_string())
+        });
+        assert_eq!(drained[0], drained[1], "{said}: the drain beside");
+    }
+    let put = both("a record beside", &|db| {
+        db.put_aux(b"beside", b"a record", None, None).unwrap()
+    });
+    put.unwrap_or_else(|error| panic!("{said}: a record beside: {error}"));
+    let handed = unkept.engine().unkept_hand_over().expect("the writer");
+    handed.unwrap_or_else(|error| panic!("{said}: the hand-over beside: {error:?}"));
+    let [of_kept, of_unkept] = transactions;
+    let committed = [
+        text(kept.commit_transaction(of_kept).unwrap()),
+        text(unkept.commit_transaction(of_unkept).unwrap()),
+    ];
+    let over_two = "the transaction holds nodes that it read before the last two hand-overs";
+    if let [Ok(()), Err(refusal)] = &committed
+        && two
+        && refusal.contains(over_two)
+    {
+        let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+        assert_eq!(refused, [1, 0], "{said}: refused");
+        return true;
+    }
+    assert_eq!(committed[0], committed[1], "{said}: the commit");
+    // The test is of a commit that the engine takes.
+    let [committed, _] = committed;
+    committed.unwrap_or_else(|error| panic!("{said}: the commit: {error}"));
+    hand_over("the commit");
+    let more = both("an append more", &|db| append(db, None));
+    more.unwrap_or_else(|error| panic!("{said}: an append more: {error}"));
+    hand_over("an append more");
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+    false
+}
+
+#[test]
+fn a_first_append_is_committed_behind_a_hand_over_of_a_commit_beside_it_as_on_the_engine() {
+    for number in 1..=GROVE_VERSIONS.len() {
+        for at in SIZES {
+            for bulk in [false, true] {
+                let refused = appended_behind_a_hand_over(number, at, bulk, false);
+                assert!(!refused, "grove version {number}, at {at}, bulk {bulk}");
+            }
+        }
+    }
+}
+
+/// Two commits beside the transaction of a first append
+/// ([`appended_behind_a_hand_over`]): where the writer hands over at
+/// one byte of groups or at 300, each of them is handed over by
+/// itself. On the fourth and the fifth grove version the writer then
+/// refuses the commit of the transaction, which holds nodes that it
+/// read before the two hand-overs: by name and counted, where the
+/// engine takes it. On the first three grove versions, and at the
+/// larger sizes, where the two are handed over as one, the commit is
+/// taken as on the engine.
+#[test]
+fn a_first_append_behind_two_hand_overs_beside_it_is_refused_by_name_where_it_holds_nodes() {
+    let mut refused = Vec::new();
+    for number in 1..=GROVE_VERSIONS.len() {
+        for at in SIZES {
+            for bulk in [false, true] {
+                if appended_behind_a_hand_over(number, at, bulk, true) {
+                    refused.push((number, at, bulk));
+                }
+            }
+        }
+    }
+    let expected: Vec<(usize, usize, bool)> = [4, 5]
+        .into_iter()
+        .flat_map(|number| [1, 300].map(|at| [(number, at, false), (number, at, true)]))
+        .flatten()
+        .collect();
+    assert_eq!(refused, expected);
 }

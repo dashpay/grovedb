@@ -1994,6 +1994,151 @@ fn a_merk_below_one_that_left_is_named_in_no_node_at_the_hand_over() {
     assert!(fails_without_its_rule(Fault::LeftMerkHandedOver, scenario));
 }
 
+/// A transaction enters a subtree if it is absent, under a prefix that
+/// no commit has entered, and writes a flat record, or a node, under
+/// it. A commit beside it is handed over before it commits: the
+/// transaction then commits over other pages than it read, and of
+/// those it never asked what they hold under the prefix. They hold
+/// what the session handed over, so nothing is under a prefix that no
+/// view has entered: the commit is taken, and the hand-over after it.
+#[test]
+fn a_transaction_that_entered_a_subtree_commits_over_a_hand_over_beside_it() {
+    for flat in [true, false] {
+        let scenario = || {
+            // The base Merk: `a` over `h`, which hosts nothing yet.
+            let store = Store::new();
+            let mut top = put(b"a", &ONE, ValuePut::Value(b"top"), None);
+            top.right = link(b"h", &ONE);
+            let nodes = [top, Store::host(&ONE, &[])];
+            let base = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"a")));
+            store.commit(&[base], &[]).expect("a commit");
+            store.hand_over();
+            let (txn, pages) = store.begin();
+            let enter = [SubtreeWrite::EnterIfAbsent {
+                subtree: UNDER,
+                tree_type: &[0],
+                host: Some(HOST),
+            }];
+            let host = Store::host(&TWO, &[UNDER]);
+            let above = merk_of_the_host(&host, &[], RootPut::Keep);
+            let record = [RecordWrite::Put {
+                unit: KEPT,
+                key: b"k",
+                value: b"a flat record",
+            }];
+            let node = put(b"m", &ONE, ValuePut::Value(b"a node"), None);
+            let below = merk(
+                UNDER,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"m")),
+            );
+            let merks = [above, below];
+            let batch = Batch {
+                merks: match flat {
+                    true => &merks[..1],
+                    false => &merks[..],
+                },
+                subtrees: &enter,
+                records: match flat {
+                    true => &record[..],
+                    false => &[],
+                },
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.expect("a batch");
+            // The commit beside it writes other keys of the base Merk.
+            let mut top = put(b"a", &TWO, ValuePut::Value(b"top"), None);
+            top.right = link(b"h", &ONE);
+            top.left = link(b"A", &ONE);
+            let nodes = [put(b"A", &ONE, ValuePut::Value(b"beside"), None), top];
+            let base = merk(ROOT, &nodes, &[], RootPut::Keep);
+            store.commit(&[base], &[]).expect("a commit beside");
+            store.hand_over();
+            txn.commit().expect("a commit behind a hand-over beside it");
+            store.hand_over();
+            assert!(store.in_pages(ROOT, b"h"), "flat {flat}");
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            match flat {
+                true => {
+                    let read = Base::record(&**pages, KEPT, b"k").expect("a read of the pages");
+                    assert_eq!(read.as_deref(), Some(&b"a flat record"[..]));
+                }
+                false => assert!(store.in_pages(UNDER, b"m")),
+            }
+        };
+        assert!(
+            fails_without_its_rule(Fault::PagesOfAnotherEpochUnasked, scenario),
+            "flat {flat}"
+        );
+    }
+}
+
+/// The other side of the rule above: the commit beside the transaction
+/// enters a subtree under the same prefix itself, with a node, and is
+/// handed over. The pages then hold a subtree under the prefix, and
+/// the view says so: the transaction, which entered the subtree if it
+/// was absent and wrote a flat record under it, is held to the one that
+/// is committed there, and the pages have its record beside that
+/// commit's node. It is answered by the view, so the same with the
+/// rule above planted out.
+#[test]
+fn a_transaction_that_entered_a_subtree_meets_the_one_that_a_hand_over_beside_it_brought() {
+    for planted in [None, Some(Fault::PagesOfAnotherEpochUnasked)] {
+        // The base Merk: `a` over `h`, which hosts nothing yet.
+        let store = Store::new();
+        let mut top = put(b"a", &ONE, ValuePut::Value(b"top"), None);
+        top.right = link(b"h", &ONE);
+        let nodes = [top, Store::host(&ONE, &[])];
+        let base = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"a")));
+        store.commit(&[base], &[]).expect("a commit");
+        store.hand_over();
+        plant(planted);
+        let enter = [SubtreeWrite::EnterIfAbsent {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let (txn, pages) = store.begin();
+        let record = [RecordWrite::Put {
+            unit: KEPT,
+            key: b"k",
+            value: b"a flat record",
+        }];
+        let batch = Batch {
+            subtrees: &enter,
+            records: &record,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("a batch");
+        // The commit beside it enters the subtree, with a node.
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Keep);
+        let node = put(b"m", &ONE, ValuePut::Value(b"a node"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"m")),
+        );
+        store
+            .commit(&[above, below], &enter)
+            .expect("a commit beside");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"m"), "{planted:?}");
+        txn.commit().expect("a commit behind a hand-over beside it");
+        store.hand_over();
+        plant(None);
+        assert!(store.in_pages(UNDER, b"m"), "{planted:?}");
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let read = Base::record(&**pages, KEPT, b"k").expect("a read of the pages");
+        assert_eq!(read.as_deref(), Some(&b"a flat record"[..]), "{planted:?}");
+    }
+}
+
 /// The hand-over states a host that no commit stated with the way to
 /// it, and on through the hosts above up to the base Merk. A Merk that
 /// no element hosts, beside the base Merk, has its root in its entry
