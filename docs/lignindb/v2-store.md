@@ -1135,6 +1135,13 @@ the disk. What that did to the figures was not measured apart: over the
 rounds the instructions lie close together and the times do not, as the
 least and the most behind each figure say.
 
+The build of these runs had the store and the file layer of the commit
+`0efe4f60f`, and everything else that the runs use, the maker among it,
+of the commit `2e06788d0`. The maker has changed since. It built and
+aged the state of these runs and ran the cycles of section 12.3, so the
+number of pages of the state, and what the store holds on the device
+above and in 12.3, are those of the maker as it was.
+
 The layer is what the store holds above its pages: nothing; the groups
 of 40 commits that no write-back has written, each of 32 rows of 2,000
 bytes, 2.63 MB of groups, called 2.6 MB here; and those of 159 commits,
