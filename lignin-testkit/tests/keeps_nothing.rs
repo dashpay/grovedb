@@ -4294,9 +4294,12 @@ mod a_record_after_a_child_under_its_key {
     use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
     use grovedb_version::version::GROVE_VERSIONS;
     use lignin_testkit::{
-        diff::{engines::keeping_nothing, run, Case, Reference, Run, Side, Stored},
+        diff::{
+            engines::{keeping_nothing, keeping_nothing_handing_over, Candidate},
+            run, Case, Reference, Run, Side, Stored,
+        },
         golden::run::STACK_BYTES,
-        workload::{AppendEntry, BatchOp, Op, Write},
+        workload::{AppendEntry, BatchOp, Op, TransactionOp, Write},
     };
 
     const ROOT: &[u8] = b"root";
@@ -4409,6 +4412,10 @@ mod a_record_after_a_child_under_its_key {
     }
 
     fn ran(case: &Case) -> Run {
+        ran_on(case, &keeping_nothing())
+    }
+
+    fn ran_on(case: &Case, writer: &Side<Candidate>) -> Run {
         let scratch = tempfile::tempdir().expect("a directory");
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -4417,7 +4424,7 @@ mod a_record_after_a_child_under_its_key {
                     run(
                         case,
                         &Side::<Reference>::of("RocksDB"),
-                        &keeping_nothing(),
+                        writer,
                         scratch.path(),
                         Stored::Every(1),
                         &|| false,
@@ -4435,7 +4442,12 @@ mod a_record_after_a_child_under_its_key {
     /// answer, the cost and the root hash of RocksDB on the writer, and
     /// the two hold the same records after each.
     fn alike(named: &str, case: &Case) -> Run {
-        let run = ran(case);
+        alike_on(named, case, &keeping_nothing())
+    }
+
+    /// [`alike`] on the writer as `writer` opens it.
+    fn alike_on(named: &str, case: &Case, writer: &Side<Candidate>) -> Run {
+        let run = ran_on(case, writer);
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(case, "RocksDB", "the writer");
             panic!("{named}:\n{}", report.join("\n"));
@@ -4474,6 +4486,234 @@ mod a_record_after_a_child_under_its_key {
             taken_whole, 18,
             "the histories that both engines take whole"
         );
+    }
+
+    /// What follows a child tree under the key of the tree's first
+    /// record, with an item below it, and the append that writes that
+    /// record, each with its name and whether both engines take every
+    /// operation of it on the grove versions that take such a child by
+    /// a batch. The record takes the node of the child, and the child
+    /// stays with what it holds, hosted by no element.
+    ///
+    /// - The child and the append in one transaction, and the append
+    ///   in a later commit than the child, so that a writer which hands
+    ///   every commit over has the child in its pages, named in the
+    ///   record of its host, when the record comes; with the tree
+    ///   committed before the child as well, and an append more.
+    /// - A child that has a child tree of its own, with an item.
+    /// - The tree deleted afterwards, with what is in it.
+    /// - The append taken back by a rollback to a savepoint, and by a
+    ///   rollback of its transaction, and made again.
+    /// - An item put under the key again, behind the record: in the
+    ///   transaction of the record and in a later commit, with an
+    ///   append and with the delete of the tree after it.
+    /// - An item put below the child by its path, behind the record.
+    fn histories_after((element, key, entry): &Kind) -> Vec<(&'static str, bool, Vec<Op>)> {
+        let key = key.as_slice();
+        let made = || {
+            vec![
+                insert(&[], ROOT, Element::empty_tree()),
+                Op::Commit,
+                insert(&[ROOT], TREE, element.clone()),
+            ]
+        };
+        let append = |byte: u8| {
+            Op::Write(Write::Append {
+                path: path(&[ROOT, TREE]),
+                entry: entry(byte),
+            })
+        };
+        let item = || Element::new_item(vec![9; 8]);
+        let child = || {
+            Op::Batch(vec![
+                put(&[ROOT, TREE], key, Element::empty_tree()),
+                put(&[ROOT, TREE, key], b"below", item()),
+            ])
+        };
+        let deeper = || {
+            Op::Batch(vec![
+                put(&[ROOT, TREE], key, Element::empty_tree()),
+                put(&[ROOT, TREE, key], b"below", Element::empty_tree()),
+                put(&[ROOT, TREE, key, b"below"], b"last", item()),
+            ])
+        };
+        let delete_tree = || {
+            Op::Batch(vec![BatchOp::DeleteTree {
+                path: path(&[ROOT]),
+                key: TREE.to_vec(),
+                tree_type: element.tree_type().expect("a tree"),
+            }])
+        };
+        let item_again = || Op::Batch(vec![put(&[ROOT, TREE], key, item())]);
+        let step = |step: TransactionOp| Op::Transaction(step);
+        let history = |ops: Vec<Op>| {
+            let mut history = made();
+            history.extend(ops);
+            history
+        };
+        vec![
+            (
+                "the append in a later commit",
+                true,
+                history(vec![child(), Op::Commit, append(7), Op::Commit]),
+            ),
+            (
+                "the tree, the child and two appends, each in a commit of its own",
+                true,
+                history(vec![
+                    Op::Commit,
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "a child with a child tree, in one transaction with the append",
+                true,
+                history(vec![deeper(), append(7), Op::Commit, append(8), Op::Commit]),
+            ),
+            (
+                "a child with a child tree, the append in a later commit",
+                true,
+                history(vec![
+                    deeper(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "one transaction, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the append in a later commit, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the append rolled back to a savepoint, and its transaction rolled back",
+                true,
+                history(vec![
+                    child(),
+                    step(TransactionOp::SetSavepoint),
+                    append(7),
+                    step(TransactionOp::RollbackToSavepoint),
+                    Op::Commit,
+                    append(8),
+                    step(TransactionOp::Rollback),
+                    append(9),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again in the transaction of the record",
+                false,
+                history(vec![
+                    child(),
+                    append(7),
+                    item_again(),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again in a later commit",
+                false,
+                history(vec![
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    item_again(),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    item_again(),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item below the child by its path, behind the record",
+                false,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    Op::Batch(vec![put(&[ROOT, TREE, key], b"more", item())]),
+                    Op::Commit,
+                ]),
+            ),
+        ]
+    }
+
+    /// Every history, the two of [`histories`] that write the record
+    /// among them, is as on RocksDB to its end ([`alike_on`]) on a
+    /// writer that hands its commits over at one byte of groups, which
+    /// is behind every commit, at 300 bytes, at the size that the
+    /// engine has, and never, each with a hand-over tried behind every
+    /// commit between.
+    #[test]
+    fn a_record_written_after_a_child_under_its_key_is_as_on_rocksdb_at_every_size_of_a_hand_over()
+    {
+        let sizes = [Some(1), Some(300), None, Some(usize::MAX)];
+        let (mut ran, mut taken_whole) = (0, 0);
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            for kind in kinds() {
+                let first = histories(&kind)
+                    .into_iter()
+                    .map(|(name, ops)| (name, true, ops));
+                for (name, whole, ops) in first.chain(histories_after(&kind)) {
+                    for at in sizes {
+                        let named = format!(
+                            "grove version {}, {name}, {:?}, handed over at {at:?}",
+                            number + 1,
+                            kind.0
+                        );
+                        let case = Case::of(1, grove_version, ops.clone());
+                        let writer = keeping_nothing_handing_over(at, true);
+                        let run = alike_on(&named, &case, &writer);
+                        ran += 1;
+                        if number < 3 && whole {
+                            assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
+                            taken_whole += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((ran, taken_whole), (5 * 2 * 14 * 4, 3 * 2 * 11 * 4));
     }
 
     /// A child tree made again under the key, after the record of its
