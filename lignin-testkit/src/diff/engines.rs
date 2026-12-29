@@ -58,19 +58,49 @@ pub type Reference = RocksDbEngine;
 /// closed it.
 pub type Candidate = LigninEngine;
 
+/// The variable of the environment that sets at how many bytes of
+/// groups the candidate that keeps nothing hands its commits over
+/// ([`keeping_nothing`]): 1 for a hand-over behind every commit.
+pub const HAND_OVER_AT: &str = "LIGNIN_DIFF_HAND_OVER_AT";
+
+/// The variable of the environment that, where it is set, has the
+/// candidate that keeps nothing try no hand-over behind the commits
+/// that it does not hand over ([`keeping_nothing`]).
+pub const HAND_OVERS_ALONE: &str = "LIGNIN_DIFF_HAND_OVERS_ALONE";
+
+/// How the candidate that keeps nothing hands over in this process: the
+/// size that [`HAND_OVER_AT`] sets, where it sets one, and whether a
+/// hand-over is tried behind every commit that is not handed over.
+pub fn hand_overs() -> (Option<usize>, bool) {
+    let at = std::env::var(HAND_OVER_AT).ok();
+    let at = at.and_then(|bytes| bytes.parse::<usize>().ok());
+    (at, std::env::var_os(HAND_OVERS_ALONE).is_none())
+}
+
 /// The candidate written through the writer that keeps nothing
 /// (`LigninEngine::open_keeping_nothing`), as one of the two engines of a
 /// comparison: every database of a case is opened so. What a case writes
 /// is read through its transactions, and none of it is in the files of
 /// the store when the case has ended.
+///
+/// Its commits are handed over at the size that the engine has, or at
+/// the one that the environment sets ([`HAND_OVER_AT`]), and a
+/// hand-over is tried behind every commit between unless the
+/// environment says otherwise ([`HAND_OVERS_ALONE`]).
 pub fn keeping_nothing() -> Side<Candidate> {
     Side::opened_by("LigninEngine keeping nothing", |dir| {
         let options = lignindb::Options::default();
         let opened = LigninEngine::open_keeping_nothing(dir, &options)?;
+        let (at, tried) = hand_overs();
+        if let Some(at) = at {
+            opened.unkept_hand_over_at(at);
+        }
         // What a hand-over would refuse is answered at the commit that
         // left the group so, also in a build that does not ask by
         // itself.
-        opened.unkept_try_every_commit();
+        if tried {
+            opened.unkept_try_every_commit();
+        }
         Ok(GroveDb::from_engine(opened))
     })
     .keeping_nothing()

@@ -803,6 +803,18 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Fuzz => {
             let fuzzed = fuzz_and_report(&reference, &candidate, settings, out)?;
             if *keeps_nothing {
+                let (at, tried) = super::engines::hand_overs();
+                let at = at.map_or("the engine's size".to_string(), |at| {
+                    format!("{at} bytes of groups ({})", super::engines::HAND_OVER_AT)
+                });
+                let tried = match tried {
+                    true => "a hand-over was tried behind every commit between".to_string(),
+                    false => format!(
+                        "no hand-over was tried between ({})",
+                        super::engines::HAND_OVERS_ALONE
+                    ),
+                };
+                let _ = writeln!(out, "the writer handed its commits over at {at}; {tried}");
                 let met = met.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(
                     out,
