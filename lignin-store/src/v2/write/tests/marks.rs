@@ -5,7 +5,10 @@
 use lignin_io::EntryKind;
 
 use super::{
-    inherit::{checkpoint_dir, covered_store, manifest_at, names, one_pin, open_at, reads_pages},
+    inherit::{
+        checkpoint_dir, covered_store, manifest_at, names, one_pin, open_at, reads_pages,
+        store_with_commits,
+    },
     *,
 };
 use crate::v2::{
@@ -1044,4 +1047,80 @@ fn a_checkpoint_through_the_file_layer_of_the_system_holds_its_pin_until_it_is_g
     let mut after = pages.clone();
     after.extend([(1, 6), (2, 6), (3, 6)]);
     assert_eq!(reads_pages(&store, &after), Ok(()));
+}
+
+#[test]
+fn a_checkpoint_in_a_directory_inside_its_store_s_own_is_held_and_released_as_any_other() {
+    // Where a node makes its checkpoints: in a directory of its own that
+    // lies inside the directory of the store. The store did not make
+    // that directory, and leaves it and whatever lies in it alone.
+    let vfs = sim(97);
+    let (store, pages, last) = store_with_commits(&vfs, in_order());
+    let within = dir().join("checkpoints");
+    vfs.create_dir(&within).expect("the caller's directory");
+    let (first, second) = (within.join("1"), within.join("2"));
+    let named = |at: &Path| -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = (vfs.read_dir(at).expect("a directory"))
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The checkpoint stands on a pin whose marker has two names, and
+    // the caller's directory is no part of it: nothing of that name is
+    // in the checkpoint.
+    let checkpoint = store.checkpoint(&first).expect("a checkpoint");
+    assert_eq!(checkpoint.versions().0, version(last));
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    let pin = one_pin(&store);
+    assert_eq!(pin.marker, Some(first.clone()));
+    assert_eq!(names(&vfs, &dir(), pin.id), 2);
+    assert!(!named(&first).iter().any(|name| name == "checkpoints"));
+
+    // The store goes on and is closed. Its open finds the caller's
+    // directory with a checkpoint in it, and that checkpoint open: it
+    // removes nothing there, and the pin stands.
+    (store.commit(&group(last + 1, &[]), None)).expect("a commit");
+    let (made, _) = write_back(&store, last + 1, &[1, 2, 3], 0, &[], 6).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(one_pin(&store), pin);
+    assert_eq!(named(&within), ["1"]);
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+
+    // A second checkpoint beside the first, of the newer state: each
+    // stands on a pin of its own, and neither lies in the other.
+    let mut newer = pages.clone();
+    newer.extend([(1, 6), (2, 6), (3, 6)]);
+    let other = store.checkpoint(&second).expect("a second checkpoint");
+    assert_eq!(reads_pages(&other, &newer), Ok(()));
+    assert_eq!(store.epoch_pins().len(), 2);
+    assert!(!named(&second).iter().any(|name| name == "checkpoints"));
+    assert_eq!(named(&within), ["1", "2"]);
+
+    // The first is removed under its open handle, and closed: the next
+    // look releases its pin and no other. The caller's directory and
+    // the second checkpoint are as they were.
+    remove_tree(&vfs, &first);
+    store.give_back(0).expect("a look");
+    assert_eq!(store.epoch_pins().len(), 2);
+    assert_eq!(reads_pages(&checkpoint, &pages), Ok(()));
+    drop(checkpoint);
+    store.give_back(usize::MAX).expect("a look, and holes");
+    let left = one_pin(&store);
+    assert_eq!(left.marker, Some(second.clone()));
+    assert_eq!(named(&within), ["2"]);
+    assert_eq!(reads_pages(&other, &newer), Ok(()));
+    drop(other);
+    let other = open_at(&vfs, &second).expect("the second checkpoint");
+    assert_eq!(reads_pages(&other, &newer), Ok(()));
+
+    // The store reads its own state, and an open finds the one pin.
+    assert_eq!(reads_pages(&store, &newer), Ok(()));
+    drop(store);
+    let store = open(&vfs, in_order()).expect("the store");
+    assert_eq!(one_pin(&store), left);
 }
