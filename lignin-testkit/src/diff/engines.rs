@@ -67,6 +67,10 @@ pub fn keeping_nothing() -> Side<Candidate> {
     Side::opened_by("LigninEngine keeping nothing", |dir| {
         let options = lignindb::Options::default();
         let opened = LigninEngine::open_keeping_nothing(dir, &options)?;
+        // What a hand-over would refuse is answered at the commit that
+        // left the group so, also in a build that does not ask by
+        // itself.
+        opened.unkept_try_every_commit();
         Ok(GroveDb::from_engine(opened))
     })
     .keeping_nothing()

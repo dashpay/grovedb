@@ -166,6 +166,10 @@ pub struct LigninEngine {
     /// How many bytes of groups the commits of that writer leave
     /// outstanding before they are handed over to its pages.
     hand_over_at: std::sync::atomic::AtomicUsize,
+    /// Whether a commit of that writer which is not handed over is
+    /// tried, in a build that does not try each by itself
+    /// ([`Self::unkept_try_every_commit`]).
+    tries_every_commit: AtomicBool,
 }
 
 /// The byte that stands, in pages that keep one byte of a tree type, for
@@ -244,6 +248,7 @@ impl LigninEngine {
             unkept: None,
             pages: None,
             hand_over_at: std::sync::atomic::AtomicUsize::new(HAND_OVER_AT),
+            tries_every_commit: AtomicBool::new(false),
         };
         engine.enter_hostless()?;
         Ok(engine)
@@ -420,6 +425,15 @@ impl LigninEngine {
         self.hand_over_at.store(bytes, Ordering::Relaxed);
     }
 
+    /// Has every commit of the writer that keeps nothing tried where it
+    /// is not handed over, as a debug build does by itself
+    /// ([`Self::hand_over_where_due`]). No API of this crate
+    /// ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_try_every_commit(&self) {
+        self.tries_every_commit.store(true, Ordering::Relaxed);
+    }
+
     /// How many pages the store under the writer that keeps nothing
     /// holds, and what that writer refused over them: how many
     /// transactions because they held nodes over two hand-overs, and
@@ -492,12 +506,24 @@ impl LigninEngine {
     /// commit after it asks for the hand-over again and answers with
     /// its refusal. So a caller of this hidden open sees a refused
     /// hand-over at the commit that met it.
+    ///
+    /// A hand-over is refused for its group, and a group is what its
+    /// commits made it: the commit that left it so may lie many commits
+    /// before the hand-over. In a debug build, and where
+    /// [`Self::unkept_try_every_commit`] asked for it, a commit that is
+    /// not handed over is tried: the hand-over is carried out in a copy
+    /// of the pages and let go, and what it would refuse is the answer
+    /// of that commit.
     fn hand_over_where_due(&self) -> Result<(), Error> {
         let (Some((session, ..)), Some(pages)) = (&self.unkept, &self.pages) else {
             return Ok(());
         };
         if session.outstanding_bytes() < self.hand_over_at.load(Ordering::Relaxed) {
-            return Ok(());
+            let tries = cfg!(debug_assertions) || self.tries_every_commit.load(Ordering::Relaxed);
+            return match tries {
+                true => (pages.would_hand_over(session)).map_err(|error| failed(error.to_string())),
+                false => Ok(()),
+            };
         }
         let handed = pages.hand_over(session);
         handed

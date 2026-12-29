@@ -1053,6 +1053,62 @@ fn a_hand_over_that_fails_in_its_write_back_leaves_the_store_as_it_was() {
     ));
 }
 
+/// A hand-over that is only tried answers what the hand-over would,
+/// and leaves the store and the session as they were: the commits are
+/// handed over afterwards to the pages, the numbers and the places that
+/// they would have had with no try before. A group that a hand-over
+/// refuses is refused by the try with the same words, as often as it
+/// is asked.
+#[test]
+fn a_hand_over_that_is_tried_answers_as_the_hand_over_and_changes_nothing() {
+    let scenario = || {
+        let made = |tried: bool| {
+            let store = Store::with_a_hosted_merk();
+            let pages_before = store.pages.len();
+            let hash = [7; 32];
+            let node = put(b"e", &hash, ValuePut::Value(&hash), None);
+            let write = merk(
+                ELSEWHERE,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"e")),
+            );
+            store.commit(&[write], &[]).expect("a commit");
+            if tried {
+                for _ in 0..2 {
+                    let would = store.pages.would_hand_over(&store.session);
+                    assert_eq!(would, Ok(()));
+                    assert_eq!(store.pages.len(), pages_before);
+                    assert!(!store.in_pages(ELSEWHERE, b"e"));
+                }
+            }
+            store.hand_over();
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let found = Base::find(&**pages, ELSEWHERE, b"e").expect("a read of the pages");
+            let (_, record) = found.expect("the node that the commit made");
+            (record.cell, store.pages.len(), store.session.made_whole())
+        };
+        assert_eq!(made(true), made(false));
+    };
+    assert!(fails_without_its_rule(Fault::TrialIntoTheStore, scenario));
+    // A group that the hand-over refuses: a node of a Merk that no
+    // element hosts, told again behind the hand-over of that Merk.
+    let store = Store::new();
+    store.hand_over_elsewhere(1);
+    let again = put(b"e", &TWO, ValuePut::Value(b"told again"), None);
+    let write = merk(ELSEWHERE, std::slice::from_ref(&again), &[], RootPut::Keep);
+    store.commit(&[write], &[]).expect("a commit");
+    let pages_before = store.pages.len();
+    let said = |refused: Result<(), WriterError>| format!("{:?}", refused.expect_err("a refusal"));
+    let first = said(store.pages.would_hand_over(&store.session));
+    assert!(first.contains("is reached from no root"), "{first}");
+    assert_eq!(said(store.pages.would_hand_over(&store.session)), first);
+    let handed = store.pages.hand_over(&store.session).map(|_| ());
+    assert_eq!(said(handed), first);
+    assert_eq!(store.pages.len(), pages_before);
+}
+
 /// The way to a host that no commit states starts at the root of its
 /// Merk as the view has it. A group names a root by its identity alone,
 /// and a commit of the same group may have made that root: a node `z`

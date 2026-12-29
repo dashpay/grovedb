@@ -162,4 +162,39 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
             Ok(self.of(&store, true))
         })
     }
+
+    /// Whether the commits of `session` since its last hand-over can be
+    /// made into pages of this store. The hand-over is carried out in a
+    /// copy of the store, which is then let go, and the session is
+    /// answered as by a hand-over that was refused: it holds its
+    /// commits as before, and the store is as it was
+    /// ([`Session::hand_over`]).
+    ///
+    /// A hand-over that is refused is refused for a group, and a group
+    /// is made by its commits: asked after every commit, this names the
+    /// commit that left the group so, where the hand-over itself names
+    /// only the moment that the group was handed over at.
+    pub fn would_hand_over(&self, session: &Session) -> Result<(), WriterError> {
+        const TRIED: &str = "the hand-over was tried in a copy of the pages and let go";
+        let tried = session.hand_over(&mut |given: &Given<'_>| {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut copy = MemStore::clone(&store);
+            let into: &mut MemStore = match planted(Fault::TrialIntoTheStore) {
+                true => &mut store,
+                false => &mut copy,
+            };
+            let layout = lay_out(&*into, into.flat_root(), given);
+            let written = layout.and_then(|layout| layout.write(&mut *into));
+            let made = written.and_then(|written| written.name_top(&*into));
+            let made = made.map_err(|error| error.to_string())?;
+            let carried = into.carry_out(made.back());
+            carried.map_err(|error| error.to_string())?;
+            Err(TRIED.to_owned())
+        });
+        match tried {
+            Ok(_) => Ok(()),
+            Err(WriterError::HandOver(why)) if why == TRIED => Ok(()),
+            Err(refused) => Err(refused),
+        }
+    }
 }

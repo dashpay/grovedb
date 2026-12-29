@@ -289,6 +289,10 @@ pub(super) enum Fault {
     /// fails after its pages are written leaves the numbers and the
     /// places it was given as given.
     WriteBackIntoTheStore,
+    /// A hand-over that is only tried is carried out in the page store
+    /// itself and not in a copy that is let go: the store holds pages
+    /// of commits that the session still takes for outstanding.
+    TrialIntoTheStore,
 }
 
 #[cfg(test)]
