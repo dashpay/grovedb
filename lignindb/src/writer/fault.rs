@@ -297,6 +297,11 @@ pub(super) enum Fault {
     /// batch puts with what it hosts, keeps what its cell hosts: its
     /// page names the Merk still, beside the node that hosts it now.
     OldHostKeepsItsCell,
+    /// A hand-over takes the node under the key of a host for the host
+    /// of a Merk that stands no more, also where another Merk was
+    /// entered since under the prefix of the Merk that the host was
+    /// in: it names the Merk in a node of that other Merk.
+    LeftMerkHandedOver,
 }
 
 #[cfg(test)]

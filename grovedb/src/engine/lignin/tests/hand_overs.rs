@@ -1500,3 +1500,145 @@ fn two_trees_swapped_by_two_moves_in_one_batch_are_handed_over_as_on_the_engine(
         }
     }
 }
+
+/// One transaction under a tree, on a grove version that takes a keyed
+/// child under a tree that keeps flat records: such a tree; by a batch
+/// a tree as its keyed child, with an item below it; the delete of the
+/// tree by a batch, which leaves what is entered below the child; the
+/// tree again; an item under the key that the child tree had; a record;
+/// the commit. The Merk of the child is below a tree that left, and
+/// nothing hosts it: the item under its host's key does not. Then a
+/// keyed child more. The same answers, records, reads and root hash on
+/// both engines, and a hand-over after the commit and at the end.
+///
+/// With `apart` the child tree and the item below it are committed by
+/// a transaction of their own before the delete: the Merk of the child
+/// is then of an earlier commit of the group, or of the pages, when
+/// the tree over it leaves.
+fn left_child(number: usize, at: usize, bulk: bool, apart: bool) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let (_dir, kept, unkept) = two_groves(at);
+    let groves = [&kept, &unkept];
+    let said = format!("grove version {number}, handed over at {at}, bulk {bulk}, apart {apart}");
+    let (parent, tree, inner): (&[u8], &[u8], &[u8]) = (b"p", b"t", b"m");
+    let root: [&[u8]; 0] = [];
+    let under: &[&[u8]] = &[parent];
+    let alike = |what: &str| {
+        let path = [parent, tree];
+        let held = groves.map(|db| records(db, &path));
+        assert_eq!(held[0], held[1], "{said}: the records {what}");
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+        for name in [inner, b"n"] {
+            let got = groves.map(|db| {
+                let got = db.get(&path, name, None, version).unwrap();
+                got.map_err(|error| error.to_string())
+            });
+            assert_eq!(got[0], got[1], "{said}: the read of {name:?} {what}");
+        }
+        let below = [parent, tree, inner];
+        let got = groves.map(|db| {
+            let got = db.get(&below, b"below", None, version).unwrap();
+            got.map_err(|error| error.to_string())
+        });
+        assert_eq!(got[0], got[1], "{said}: the read below the child {what}");
+    };
+    let hand_over = |what: &str| {
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        alike(&format!("after {what}"));
+    };
+    let flat = || match bulk {
+        true => Element::empty_bulk_append_tree(2).expect("a tree"),
+        false => Element::empty_mmr_tree(),
+    };
+    let path = || vec![parent.to_vec(), tree.to_vec()];
+    let put = groves.map(|db| {
+        let put = db.insert(&root, parent, Element::empty_tree(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    assert_eq!(put[0], put[1], "{said}: the tree over it");
+    hand_over("the tree over it");
+    let answers = groves.map(|db| {
+        let transaction = db.start_transaction();
+        let said = |ended: Result<(), crate::Error>| ended.map_err(|error| error.to_string());
+        let mut answers = Vec::new();
+        let put = db.insert(under, tree, flat(), None, Some(&transaction), version);
+        answers.push(said(put.unwrap()));
+        let mut below = path();
+        below.push(inner.to_vec());
+        let ops = vec![
+            QualifiedGroveDbOp::insert_or_replace_op(path(), inner.to_vec(), Element::empty_tree()),
+            QualifiedGroveDbOp::insert_or_replace_op(
+                below,
+                b"below".to_vec(),
+                Element::new_item(b"below the child tree".to_vec()),
+            ),
+        ];
+        let made = db.apply_batch(ops, None, Some(&transaction), version);
+        answers.push(said(made.unwrap()));
+        let transaction = match apart {
+            true => {
+                answers.push(said(db.commit_transaction(transaction).unwrap()));
+                db.start_transaction()
+            }
+            false => transaction,
+        };
+        let ops = vec![QualifiedGroveDbOp::delete_op(
+            vec![parent.to_vec()],
+            tree.to_vec(),
+        )];
+        let gone = db.apply_batch(ops, None, Some(&transaction), version);
+        answers.push(said(gone.unwrap()));
+        let put = db.insert(under, tree, flat(), None, Some(&transaction), version);
+        answers.push(said(put.unwrap()));
+        let path = [parent, tree];
+        let element = Element::new_item(b"where the child tree was".to_vec());
+        let put = db.insert(&path, inner, element, None, Some(&transaction), version);
+        answers.push(said(put.unwrap()));
+        let value = vec![7; 24];
+        let appended = match bulk {
+            true => {
+                let appended = db.bulk_append(under, tree, value, Some(&transaction), version);
+                appended.unwrap().map(|_| ())
+            }
+            false => {
+                let appended = db.mmr_tree_append(under, tree, value, Some(&transaction), version);
+                appended.unwrap().map(|_| ())
+            }
+        };
+        answers.push(said(appended));
+        answers.push(said(db.commit_transaction(transaction).unwrap()));
+        answers
+    });
+    assert_eq!(answers[0], answers[1], "{said}: the transaction");
+    // The test is of a transaction that the engine takes whole.
+    for (at, answer) in answers[0].iter().enumerate() {
+        assert!(
+            answer.is_ok(),
+            "{said}: step {at} of the transaction: {answer:?}"
+        );
+    }
+    hand_over("the transaction");
+    let put = groves.map(|db| {
+        let path = [parent, tree];
+        let element = Element::new_item(b"a keyed child more".to_vec());
+        let put = db.insert(&path, b"n", element, None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    assert_eq!(put[0], put[1], "{said}: a keyed child more");
+    hand_over("a keyed child more");
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+}
+
+#[test]
+fn a_tree_deleted_with_a_child_tree_below_it_and_made_again_is_handed_over_as_on_the_engine() {
+    for number in 1..=3 {
+        for at in SIZES {
+            for (bulk, apart) in [(false, false), (true, false), (false, true), (true, true)] {
+                left_child(number, at, bulk, apart);
+            }
+        }
+    }
+}

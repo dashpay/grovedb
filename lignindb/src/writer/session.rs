@@ -32,7 +32,7 @@ use super::{
     over::{Epoch, TreeTypes},
     read::Pages,
     set::{holds, Wrote},
-    stands::{PagesEntry, PagesHosted, Standing, Subtrees},
+    stands::{Name, PagesEntry, PagesHosted, Standing, Subtrees},
     txn::{State, Txn},
 };
 use crate::txn::{Column, HostName, Subtree, Unit};
@@ -1069,6 +1069,17 @@ impl Session {
                 }
                 continue;
             };
+            // What is entered under a prefix stays in the view when a
+            // Merk above it leaves, and stands for no reader from then
+            // on. Its host was a node of the Merk it was entered below:
+            // where another Merk was entered since under the prefix of
+            // that one, the node under the key of the host there is no
+            // host of it. It is named in no node then, and nothing is
+            // said of its root.
+            if !stands_in(view, merk) && !Self::host_is_in_the_merk_above(view, under, merk, host)?
+            {
+                continue;
+            }
             // The root of the Merk as the view has it, where no commit
             // of the group stated it in a record: what a commit stated
             // by its key, else what the pages name.
@@ -1365,6 +1376,30 @@ impl Session {
             .map_err(|error| error.to_string())?;
         let counter = given.counter();
         Ok((make(&given)?, counter))
+    }
+
+    /// Whether the Merk that the view has under the prefix of `host`,
+    /// the host of `merk`, is the Merk that `merk` was entered below,
+    /// by its name. Where the view and the pages have none there, the
+    /// answer is yes: nothing else took its place.
+    fn host_is_in_the_merk_above(
+        view: &View,
+        under: &Arc<dyn Epoch>,
+        merk: &Standing,
+        host: &HostName,
+    ) -> Result<bool, String> {
+        if planted(Fault::LeftMerkHandedOver) {
+            return Ok(true);
+        }
+        let there = match view.subtrees.stands.get(host.subtree.as_bytes()) {
+            Some(there) => there.as_ref().map(|there| there.name),
+            None => {
+                let entry = Base::entry(&**under, host.subtree)?;
+                let named = entry.and_then(|entry| entry.merk);
+                named.map(|named| Name::Pages(named.generation.get()))
+            }
+        };
+        Ok(there.is_none_or(|there| merk.above.last() == Some(&there)))
     }
 
     /// States as flat rows the nodes of the Merk `merk`, which stands
@@ -2774,6 +2809,18 @@ impl Session {
         drop((taken_out, before));
         view
     }
+}
+
+/// Whether `merk`, which a view has under a prefix, stands for whoever
+/// reads that view: neither its name nor a name it is below is among
+/// those that were left (`super::stands`).
+fn stands_in(view: &View, merk: &Standing) -> bool {
+    let gone = &view.subtrees.gone;
+    if gone.is_empty() {
+        return true;
+    }
+    let left = |name: &Name| gone.get(&name.bytes()).is_some();
+    !left(&merk.name) && !merk.above.iter().any(left)
 }
 
 /// Whether the pages have the nodes and the flat records of `merk`

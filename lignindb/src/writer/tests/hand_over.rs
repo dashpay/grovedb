@@ -1910,6 +1910,90 @@ fn a_node_written_into_a_merk_that_no_element_hosts_behind_its_first_hand_over_i
     }
 }
 
+/// One transaction enters a Merk under the node `h`, and under a node
+/// `k` of that one a Merk with a node; drops the first and removes its
+/// host, which leaves the second entered below a Merk that left; and
+/// enters a Merk under `h` again, with a node `k` that hosts nothing.
+/// The view has the second Merk under its prefix still, and it stands
+/// for no reader: its host was a node of the Merk that left, and the
+/// hand-over names it in no node of the Merk that was entered there
+/// since. The pages have nothing under its prefix.
+#[test]
+fn a_merk_below_one_that_left_is_named_in_no_node_at_the_hand_over() {
+    const BELOW: Subtree = Subtree::new([7; 32]);
+    let scenario = || {
+        let store = Store::new();
+        let (txn, pages) = store.begin();
+        let enter = |subtree: Subtree, host: HostPut<'static>| SubtreeWrite::EnterIfAbsent {
+            subtree,
+            tree_type: &[0],
+            host: Some(host),
+        };
+        let inner = HostPut {
+            subtree: UNDER,
+            key: b"k",
+            position: 0,
+        };
+        let host = Store::host(&ONE, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        Store::apply(&txn, &pages, &[above], &[enter(UNDER, HOST)]).expect("a batch");
+        let mut child = put(b"k", &ONE, ValuePut::Value(b"a tree"), None);
+        child.hosted = Hosted::Set(&[BELOW]);
+        let middle = merk(
+            UNDER,
+            std::slice::from_ref(&child),
+            &[],
+            RootPut::Set(Some(b"k")),
+        );
+        let node = put(b"b", &ONE, ValuePut::Value(b"below"), None);
+        let below = merk(
+            BELOW,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"b")),
+        );
+        let entered = [enter(BELOW, inner)];
+        Store::apply(&txn, &pages, &[middle, below], &entered).expect("a batch");
+        let dropped = [SubtreeWrite::DropIfEntered {
+            subtree: UNDER,
+            host: crate::txn::HostNode {
+                subtree: ROOT,
+                key: b"h",
+            },
+        }];
+        let above = merk(ROOT, &[], &[b"h"], RootPut::Set(None));
+        Store::apply(&txn, &pages, &[above], &dropped).expect("a batch");
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        let item = put(b"k", &TWO, ValuePut::Value(b"an item"), None);
+        let middle = merk(
+            UNDER,
+            std::slice::from_ref(&item),
+            &[],
+            RootPut::Set(Some(b"k")),
+        );
+        Store::apply(&txn, &pages, &[above, middle], &[enter(UNDER, HOST)]).expect("a batch");
+        txn.commit().expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(ROOT, b"h") && store.in_pages(UNDER, b"k"));
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let entry = Base::entry(&**pages, BELOW).expect("a read of the pages");
+        assert!(entry.is_none(), "{entry:?}");
+        // The next commit is handed over as any other.
+        drop(view);
+        let more = put(b"l", &ONE, ValuePut::Value(b"one more"), None);
+        let mut item = put(b"k", &TWO, ValuePut::Value(b"an item"), None);
+        item.right = link(b"l", &ONE);
+        let nodes = [item, more];
+        let middle = merk(UNDER, &nodes, &[], RootPut::Set(Some(b"k")));
+        store.commit(&[middle], &[]).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"k") && store.in_pages(UNDER, b"l"));
+    };
+    assert!(fails_without_its_rule(Fault::LeftMerkHandedOver, scenario));
+}
+
 /// The hand-over states a host that no commit stated with the way to
 /// it, and on through the hosts above up to the base Merk. A Merk that
 /// no element hosts, beside the base Merk, has its root in its entry
