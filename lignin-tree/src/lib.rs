@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod directory;
 pub mod drop;
 pub mod flat;
+pub mod flat_rows;
 pub mod fragment;
 mod guard;
 pub mod hash;
