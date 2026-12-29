@@ -565,6 +565,16 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
              3 ({share:.1} in a hundred)"
         );
     }
+    if candidate.sets_the_size() {
+        let ended = tally.read_before_two_hand_overs;
+        let cases = summary.progress.cases;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: {ended} of {cases} ended at its \
+             refusal of a commit whose transaction read before the last two hand-overs, which \
+             RocksDB takes; an open difference only where the run sets the size of a hand-over"
+        );
+    }
     let [nothing, places, failed] = tally.reference_checks;
     if nothing + places + failed > 0 {
         let _ = writeln!(
@@ -695,6 +705,16 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             family.name()
         );
     }
+    let over = tally.read_before_two_hand_overs > 0;
+    if over {
+        let _ = writeln!(
+            out,
+            "  the case ended at step {}, at the commit of a transaction that read before the \
+             last two hand-overs, which RocksDB takes and the writer that keeps nothing refuses: \
+             an open difference only where the run sets the size of a hand-over",
+            tally.steps.saturating_sub(1)
+        );
+    }
     if let Some(check) = ran.reference_check {
         let _ = writeln!(
             out,
@@ -744,18 +764,18 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
         || !ran.passed_past_the_last_key.is_empty()
         || !ran.passed_dumps.is_empty();
     let Some(divergence) = ran.divergence else {
-        let _ = match ran.ended_at {
-            None if passed => writeln!(
+        let _ = match (ran.ended_at.is_some() || over, passed) {
+            (false, true) => writeln!(
                 out,
                 "the engines answered the same but for the answers that were passed over"
             ),
-            None => writeln!(out, "the engines answered the same"),
-            Some(_) if passed => writeln!(
+            (false, false) => writeln!(out, "the engines answered the same"),
+            (true, true) => writeln!(
                 out,
                 "the engines answered the same up to that answer but for the answers that were \
                  passed over, and the case was not run further"
             ),
-            Some(_) => writeln!(
+            (true, false) => writeln!(
                 out,
                 "the engines answered the same up to that answer, and the case was not run further"
             ),

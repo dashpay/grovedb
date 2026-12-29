@@ -88,10 +88,19 @@ pub fn hand_overs() -> (Option<usize>, bool) {
 /// hand-over is tried behind every commit between unless the
 /// environment says otherwise ([`HAND_OVERS_ALONE`]).
 pub fn keeping_nothing() -> Side<Candidate> {
-    Side::opened_by("LigninEngine keeping nothing", |dir| {
+    let (at, tried) = hand_overs();
+    keeping_nothing_handing_over(at, tried)
+}
+
+/// [`keeping_nothing`], handing over at `at` bytes of groups, or with
+/// `None` at the size that the engine has, and with a hand-over tried
+/// behind every commit between where `tried` says so. A side that is
+/// given a size is one of a run that sets it
+/// ([`Side::handing_over_at_a_set_size`]).
+pub fn keeping_nothing_handing_over(at: Option<usize>, tried: bool) -> Side<Candidate> {
+    let side = Side::opened_by("LigninEngine keeping nothing", move |dir| {
         let options = lignindb::Options::default();
         let opened = LigninEngine::open_keeping_nothing(dir, &options)?;
-        let (at, tried) = hand_overs();
         if let Some(at) = at {
             opened.unkept_hand_over_at(at);
         }
@@ -102,8 +111,9 @@ pub fn keeping_nothing() -> Side<Candidate> {
             opened.unkept_try_every_commit();
         }
         Ok(GroveDb::from_engine(opened))
-    })
-    .keeping_nothing()
+    });
+    side.keeping_nothing()
+        .handing_over_at_a_set_size(at.is_some())
 }
 
 /// A defect planted in a [`StandIn`].

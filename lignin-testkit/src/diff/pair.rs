@@ -70,6 +70,7 @@ pub struct Side<E: StreamEngine> {
     name: String,
     open: Box<Open<E>>,
     keeps_nothing: bool,
+    sets_the_size: bool,
     both_cursors: bool,
     seen: Option<Box<Shown<E>>>,
     planted: Option<Box<Planted<E>>>,
@@ -92,6 +93,7 @@ impl<E: StreamEngine> Side<E> {
             name: name.to_string(),
             open: Box::new(open),
             keeps_nothing: false,
+            sets_the_size: false,
             both_cursors: false,
             seen: None,
             planted: None,
@@ -119,6 +121,27 @@ impl<E: StreamEngine> Side<E> {
     /// keeps nothing ([`Side::keeping_nothing`]).
     pub fn keeps_nothing(&self) -> bool {
         self.keeps_nothing
+    }
+
+    /// This side, as the writer that keeps nothing in a run that sets
+    /// the size at which it hands its commits over, or with `false` at
+    /// the size that the engine has. Only where the run sets the size
+    /// is the refusal of a commit whose transaction read before the
+    /// last two hand-overs an open difference of the side, at which a
+    /// case ends and is counted
+    /// ([`Tally::read_before_two_hand_overs`]): at the engine's own
+    /// size an answer of it ends the run.
+    #[must_use]
+    pub fn handing_over_at_a_set_size(mut self, set: bool) -> Self {
+        self.sets_the_size = set;
+        self
+    }
+
+    /// Whether this side is the writer that keeps nothing in a run that
+    /// sets the size of its hand-overs
+    /// ([`Side::handing_over_at_a_set_size`]).
+    pub fn sets_the_size(&self) -> bool {
+        self.keeps_nothing && self.sets_the_size
     }
 
     /// This side, with the data of a tree that keeps flat records and
@@ -450,6 +473,13 @@ pub struct Tally {
     /// [`Family::AppendedOverKeptRecords`]), at which the candidate
     /// answered as the copy of the reference that the case keeps.
     pub computed_alike: u64,
+    /// The cases that ended at the commit of a block which the
+    /// reference took and the writer that keeps nothing refused for a
+    /// transaction that read before the last two hand-overs: an open
+    /// difference of that writer in a run that sets the size of a
+    /// hand-over ([`Side::handing_over_at_a_set_size`]), and in no
+    /// other.
+    pub read_before_two_hand_overs: u64,
 }
 
 /// By what the steps of a run were judged: the answer that the
@@ -500,6 +530,7 @@ impl Tally {
         self.copied += other.copied;
         self.reference_ended += other.reference_ended;
         self.computed_alike += other.computed_alike;
+        self.read_before_two_hand_overs += other.read_before_two_hand_overs;
     }
 }
 
@@ -869,7 +900,11 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     let mut run = compared(
         case,
         (&reference_db, &fresh, reference.planted.as_deref()),
-        (&candidate_db, candidate.planted.as_deref()),
+        (
+            &candidate_db,
+            candidate.planted.as_deref(),
+            candidate.sets_the_size(),
+        ),
         (&copy, rule, candidate.held_to_a_copy),
         stored_check,
         interrupted,
@@ -931,18 +966,48 @@ fn the_writer_refuses_a_child_beside(
     grove_version.protocol_version <= 3
 }
 
+/// The words of the refusal of a commit whose transaction read before
+/// the last two hand-overs, by the writer that keeps nothing
+/// (`lignindb::writer::Txn::commit`).
+const READ_BEFORE_TWO_HAND_OVERS: &str =
+    "the transaction holds nodes that it read before the last two hand-overs";
+
+/// Whether the engines answered `op` as RocksDB and the writer that
+/// keeps nothing answer the commit of a block whose transaction read
+/// before the last two hand-overs
+/// ([`Tally::read_before_two_hand_overs`]): `op` is the commit of the
+/// block, `reference` took it, and `candidate` refused it, with the
+/// words of that refusal among its remarks `said`. Only with `sized`:
+/// the candidate is that writer, in a run that sets the size at which
+/// it hands over.
+fn refused_over_two_hand_overs(
+    sized: bool,
+    op: &Op,
+    reference: &Step,
+    candidate: &Step,
+    said: &[String],
+) -> bool {
+    sized
+        && matches!(op, Op::Commit)
+        && !reference.failed()
+        && candidate.failed()
+        && said
+            .iter()
+            .any(|remark| remark.contains(READ_BEFORE_TWO_HAND_OVERS))
+}
+
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
     reference: (&'db GroveDb<A>, &Fresh<'_, A>, Option<&Planted<A>>),
-    candidate: (&'db GroveDb<B>, Option<&Planted<B>>),
+    candidate: (&'db GroveDb<B>, Option<&Planted<B>>, bool),
     copy: (&'db OnceCell<(tempfile::TempDir, GroveDb<A>)>, Rule, bool),
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
     (keeps_nothing, by_both_cursors): (bool, bool),
 ) -> Result<Run, Error> {
     let (mut reference_db, fresh, planted_in_the_reference) = reference;
-    let (candidate_db, planted) = candidate;
+    let (candidate_db, planted, sets_the_size) = candidate;
     let (copy, mut rule, held_to_a_copy) = copy;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
@@ -1619,6 +1684,17 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 }
                 _ => None,
             });
+            // The commit of a block that the reference took and the
+            // writer that keeps nothing refused for a transaction that
+            // read before the last two hand-overs, in a run that sets
+            // the size of a hand-over: the case ends here, counted.
+            let said = is.remarks.as_slice();
+            if family.is_none()
+                && refused_over_two_hand_overs(sets_the_size, op, &was.step, &is.step, said)
+            {
+                tally.read_before_two_hand_overs = 1;
+                return ended(tally, None, None, false);
+            }
             // A read whose cursor stepped back from past the last key of
             // a subtree, where the reference alone had a record behind
             // it, a write that both engines refuse, or a write that the
@@ -2897,6 +2973,7 @@ mod tests {
             copied: 19,
             reference_ended: 20,
             computed_alike: 22,
+            read_before_two_hand_overs: 23,
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -2927,6 +3004,7 @@ mod tests {
                 copied: 38,
                 reference_ended: 40,
                 computed_alike: 44,
+                read_before_two_hand_overs: 46,
             }
         );
     }
@@ -3073,6 +3151,42 @@ mod tests {
         };
         assert_eq!(held.tally.judged, judged);
         assert_eq!((held.tally.copies, held.tally.copied), (1, 3));
+    }
+
+    /// The refusal of a commit whose transaction read before the last
+    /// two hand-overs is the open difference only in a run that sets
+    /// the size of a hand-over, only at the commit of a block that the
+    /// reference took, and only in the words of that refusal.
+    #[test]
+    fn a_commit_refused_over_two_hand_overs_is_the_open_difference_in_a_sized_run_alone() {
+        let step_of = |outcome: Outcome| Step {
+            cost: Default::default(),
+            outcome,
+            root_hash: Some([1; 32]),
+            proof: None,
+        };
+        let taken = || step_of(Outcome::Returned(Value::Nothing));
+        let refused = || step_of(Outcome::Failed("StorageError".to_string()));
+        let said = vec![format!(
+            "commit failed: lignindb: the commit is no group of the log: \
+             {READ_BEFORE_TWO_HAND_OVERS}"
+        )];
+        let other = vec!["commit failed: lignindb: a commit beside it wrote its keys".to_string()];
+        let commit = Op::Commit;
+        let is_it = refused_over_two_hand_overs;
+        assert!(is_it(true, &commit, &taken(), &refused(), &said));
+        // Not at the size that the engine has.
+        assert!(!is_it(false, &commit, &taken(), &refused(), &said));
+        // Not for another refusal, nor where no word is said.
+        assert!(!is_it(true, &commit, &taken(), &refused(), &other));
+        assert!(!is_it(true, &commit, &taken(), &refused(), &[]));
+        // Not where the reference refused the commit too, nor where the
+        // candidate took it.
+        assert!(!is_it(true, &commit, &refused(), &refused(), &said));
+        assert!(!is_it(true, &commit, &taken(), &taken(), &said));
+        // Not at another operation than the commit of the block.
+        let drain = Op::FlushPendingDrops;
+        assert!(!is_it(true, &drain, &taken(), &refused(), &said));
     }
 
     /// The refusal of a child beside a child tree that holds an element

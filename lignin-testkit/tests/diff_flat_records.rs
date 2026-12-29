@@ -21,7 +21,7 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use lignin_testkit::{
     diff::{
-        engines::keeping_nothing,
+        engines::{keeping_nothing, keeping_nothing_handing_over},
         flat_scene::{
             appends_over_kept_records, ends_cases, made_again_and_read, refused_for_its_element,
             refused_the_dump, round_of, round_over_a_cleared_tree, round_with_a_child_beside,
@@ -1781,4 +1781,78 @@ fn what_is_stored_under_a_key_that_a_record_took_is_counted_once_the_tree_is_gon
             "{what}: {found:?}"
         );
     }
+}
+
+/// A block writes over an item that the pages hold, the drain of a
+/// pending flat drop of a tree with an item makes two commits beside
+/// it, and the block
+/// commits. Where the writer that keeps nothing hands over behind every
+/// commit, the transaction of the block read before the last two
+/// hand-overs, and the writer refuses its commit in its own words where
+/// RocksDB takes it. In a run that sets the size of a hand-over the
+/// case ends there, counted, with no divergence. With the same size
+/// and a side that is not of such a run the refusal is a divergence, at
+/// that commit and in those words. At the size that the engine has no
+/// hand-over comes between, and the commit is taken.
+#[test]
+fn a_commit_that_the_writer_refuses_over_two_hand_overs_ends_a_case_where_the_run_sets_the_size() {
+    let words = "the transaction holds nodes that it read before the last two hand-overs";
+    let tree = || vec![b"a".to_vec()];
+    let item = |value: &[u8]| {
+        Op::Write(Write::Insert {
+            path: tree(),
+            key: b"x".to_vec(),
+            element: grovedb::Element::new_item(value.to_vec()),
+        })
+    };
+    let ops = vec![
+        Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: b"a".to_vec(),
+            element: grovedb::Element::empty_tree(),
+        }),
+        Op::Write(Write::Insert {
+            path: tree(),
+            key: b"d".to_vec(),
+            element: grovedb::Element::empty_tree(),
+        }),
+        Op::Write(Write::Insert {
+            path: vec![b"a".to_vec(), b"d".to_vec()],
+            key: b"y".to_vec(),
+            element: grovedb::Element::new_item(b"dropped with its tree".to_vec()),
+        }),
+        item(b"at first"),
+        Op::Write(Write::DropFlat {
+            path: tree(),
+            key: b"d".to_vec(),
+        }),
+        Op::Commit,
+        item(b"written over"),
+        Op::FlushPendingDrops,
+        Op::Commit,
+    ];
+    let last = ops.len() - 1;
+    let case = Case::of(SEED, GroveVersion::latest(), ops);
+
+    let sized = keeping_nothing_handing_over(Some(1), true);
+    let run = sound(&case, &sized, "a run that sets the size");
+    assert_eq!(run.tally.read_before_two_hand_overs, 1);
+    assert_eq!(run.tally.steps as usize, last + 1);
+    assert_eq!(run.ended_at, None);
+
+    let unsized_run = keeping_nothing_handing_over(Some(1), true).handing_over_at_a_set_size(false);
+    let run = ran_on(&case, &unsized_run);
+    let divergence = run.divergence.expect("the refusal is a divergence");
+    assert_eq!(divergence.step, last);
+    assert!(
+        says(&divergence.candidate, words),
+        "{:?}",
+        divergence.candidate
+    );
+    assert_eq!(run.tally.read_before_two_hand_overs, 0);
+
+    let at_the_engines_size = keeping_nothing_handing_over(None, true);
+    let run = sound(&case, &at_the_engines_size, "the size that the engine has");
+    assert_eq!(run.tally.read_before_two_hand_overs, 0);
+    assert_eq!(run.tally.steps as usize, last + 1);
 }
