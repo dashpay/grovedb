@@ -17,6 +17,12 @@
 //! part of the layer that it alone reads, and its commit publishes a
 //! [`View`] that holds them as one group.
 //!
+//! A read that asks its view twice, as the read of a record of the data
+//! column does, which is a flat record or else a node, answers the state
+//! that its call began with: a commit between the two asks has it ask
+//! again, and a hand-over between them moves no transaction off the
+//! pages that it reads.
+//!
 //! # What it does not take yet
 //!
 //! A Merk no element hosts has its entry among the namespaces, and until
