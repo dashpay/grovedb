@@ -121,7 +121,8 @@ pub use self::{
     fuzz::{fuzz, CutShort, Finding, Settings, Summary},
     pair::{
         run, Beside, Divergence, Judged, Part, ReferenceCheck, Run, Side, Stored, Tally,
-        BROKEN_IN_THE_INSTRUMENT, COPY_NOT_KEPT, TWO_VERDICTS, UNREAD_BEFORE_A_QUESTION,
+        BROKEN_IN_THE_INSTRUMENT, COPY_NOT_KEPT, OF_THE_COPY, TWO_VERDICTS,
+        UNREAD_BEFORE_A_QUESTION,
     },
     scenes::{Placing, Scene},
     shrink::{shrink, Budget, Shrunk},

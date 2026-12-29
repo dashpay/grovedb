@@ -1408,6 +1408,40 @@ fn a_tree_made_again_where_one_was_dropped_flat_is_appended_to_in_every_order_of
     assert!(versions > 0);
 }
 
+/// An entry that a commitment tree takes, as a run generated it.
+fn a_commitment() -> lignin_testkit::workload::AppendEntry {
+    use lignin_testkit::workload::AppendEntry;
+
+    AppendEntry::Commitment {
+        cmx: [
+            43, 97, 166, 237, 178, 140, 30, 82, 110, 33, 35, 5, 216, 6, 227, 207, 135, 78, 185,
+            123, 51, 94, 173, 221, 100, 180, 207, 112, 69, 14, 90, 16,
+        ],
+        rho: [
+            171, 2, 14, 122, 210, 122, 27, 78, 162, 30, 20, 162, 145, 19, 200, 64, 104, 34, 62, 76,
+            177, 167, 157, 83, 68, 236, 168, 96, 60, 124, 83, 126,
+        ],
+        cv_net: [
+            96, 18, 110, 14, 232, 229, 1, 81, 98, 141, 68, 78, 106, 41, 204, 36, 158, 50, 94, 254,
+            104, 199, 235, 90, 80, 238, 234, 85, 180, 26, 173, 239,
+        ],
+        payload: vec![
+            230, 177, 229, 129, 11, 72, 13, 48, 139, 27, 108, 201, 2, 5, 196, 141, 191, 134, 155,
+            61, 252, 182, 4, 127, 159, 22, 136, 155, 69, 110, 4, 222, 145, 238, 208, 244, 102, 181,
+            25, 117, 74, 190, 157, 151, 45, 199, 5, 14, 36, 208, 67, 253, 48, 231, 155, 69, 71, 51,
+            255, 246, 36, 106, 132, 144, 173, 75, 242, 171, 83, 21, 231, 107, 49, 16, 137, 52, 248,
+            118, 221, 206, 22, 159, 14, 232, 35, 231, 153, 222, 216, 19, 59, 182, 253, 151, 7, 15,
+            121, 97, 154, 58, 81, 179, 245, 106, 124, 71, 221, 173, 222, 197, 111, 176, 57, 236,
+            70, 54, 163, 31, 161, 183, 155, 218, 251, 187, 123, 129, 160, 127, 13, 137, 71, 107,
+            187, 241, 241, 156, 244, 155, 223, 142, 180, 134, 94, 122, 236, 138, 154, 55, 145, 69,
+            188, 160, 20, 51, 130, 92, 28, 27, 211, 76, 24, 201, 105, 44, 200, 230, 5, 234, 223,
+            178, 2, 123, 115, 170, 79, 76, 184, 108, 71, 151, 194, 233, 113, 184, 124, 154, 166,
+            122, 239, 252, 36, 26, 106, 200, 153, 103, 231, 226, 112, 225, 45, 126, 249, 204, 167,
+            75, 112, 160, 138, 128, 213, 78, 155, 102, 168, 196,
+        ],
+    }
+}
+
 /// Fifty-one operations of a case that a run generated on grove
 /// version 2, with a tree that keeps flat records under a key of the
 /// scene's root: the tree gets an item under a key that it writes a
@@ -1428,7 +1462,7 @@ fn a_tree_made_again_where_one_was_dropped_flat_is_appended_to_in_every_order_of
 fn a_tree_made_again_below_a_plain_delete_and_read_runs_to_its_end() {
     use lignin_testkit::{
         diff::flat_scene::ROOT,
-        workload::{AppendEntry, Fetch, TreeRead},
+        workload::{Fetch, TreeRead},
     };
 
     let at = |segments: &[&[u8]]| -> Path { segments.iter().map(|part| part.to_vec()).collect() };
@@ -1487,35 +1521,7 @@ fn a_tree_made_again_below_a_plain_delete_and_read_runs_to_its_end() {
     let range = TreeRead::CommitmentRange { start: 0, limit: 8 };
     let append = Op::Batch(vec![BatchOp::Append {
         path: at(&[ROOT, tree]),
-        entry: AppendEntry::Commitment {
-            cmx: [
-                43, 97, 166, 237, 178, 140, 30, 82, 110, 33, 35, 5, 216, 6, 227, 207, 135, 78, 185,
-                123, 51, 94, 173, 221, 100, 180, 207, 112, 69, 14, 90, 16,
-            ],
-            rho: [
-                171, 2, 14, 122, 210, 122, 27, 78, 162, 30, 20, 162, 145, 19, 200, 64, 104, 34, 62,
-                76, 177, 167, 157, 83, 68, 236, 168, 96, 60, 124, 83, 126,
-            ],
-            cv_net: [
-                96, 18, 110, 14, 232, 229, 1, 81, 98, 141, 68, 78, 106, 41, 204, 36, 158, 50, 94,
-                254, 104, 199, 235, 90, 80, 238, 234, 85, 180, 26, 173, 239,
-            ],
-            payload: vec![
-                230, 177, 229, 129, 11, 72, 13, 48, 139, 27, 108, 201, 2, 5, 196, 141, 191, 134,
-                155, 61, 252, 182, 4, 127, 159, 22, 136, 155, 69, 110, 4, 222, 145, 238, 208, 244,
-                102, 181, 25, 117, 74, 190, 157, 151, 45, 199, 5, 14, 36, 208, 67, 253, 48, 231,
-                155, 69, 71, 51, 255, 246, 36, 106, 132, 144, 173, 75, 242, 171, 83, 21, 231, 107,
-                49, 16, 137, 52, 248, 118, 221, 206, 22, 159, 14, 232, 35, 231, 153, 222, 216, 19,
-                59, 182, 253, 151, 7, 15, 121, 97, 154, 58, 81, 179, 245, 106, 124, 71, 221, 173,
-                222, 197, 111, 176, 57, 236, 70, 54, 163, 31, 161, 183, 155, 218, 251, 187, 123,
-                129, 160, 127, 13, 137, 71, 107, 187, 241, 241, 156, 244, 155, 223, 142, 180, 134,
-                94, 122, 236, 138, 154, 55, 145, 69, 188, 160, 20, 51, 130, 92, 28, 27, 211, 76,
-                24, 201, 105, 44, 200, 230, 5, 234, 223, 178, 2, 123, 115, 170, 79, 76, 184, 108,
-                71, 151, 194, 233, 113, 184, 124, 154, 166, 122, 239, 252, 36, 26, 106, 200, 153,
-                103, 231, 226, 112, 225, 45, 126, 249, 204, 167, 75, 112, 160, 138, 128, 213, 78,
-                155, 102, 168, 196,
-            ],
-        },
+        entry: a_commitment(),
     }]);
     let ops = vec![
         insert(&[], ROOT, grovedb::Element::empty_tree()),
@@ -1603,4 +1609,164 @@ fn a_tree_made_again_below_a_plain_delete_and_read_runs_to_its_end() {
         .collect();
     println!("FIFTY-ONE: RocksDB alone answered otherwise at {alone:?}");
     assert!(alone.contains(&last), "{alone:?}");
+}
+
+/// A tree that keeps flat records has a child tree, which holds an item,
+/// under a key that the tree writes a record of its own under; the tree
+/// is appended to until it writes that record, and is then removed by a
+/// batch's plain delete. It is the shape of the rounds that the scene
+/// has for a candidate that keeps nothing, with a tree of two kinds, on
+/// grove versions 1 to 3, which take a child tree with its item by one
+/// batch.
+///
+/// Every answer is the reference's. What the copy of the reference and
+/// the candidate store under that key once the tree is gone is of a
+/// family of its own, asked in a case whose scene has such trees: it is
+/// passed over and counted, and the count is not zero as the engines
+/// stand. A change that makes them store the same there fails this
+/// test, and the family goes with it. In a case that is not told of
+/// such trees the same difference stops the run, as any other in what
+/// is stored does.
+///
+/// What is stored is compared after every fourth write here: once while
+/// the child tree stands, and next when the tree is gone. A comparison
+/// between the two would look at the subtree under the key once, find
+/// it alike, and not look there again.
+#[test]
+fn what_is_stored_under_a_key_that_a_record_took_is_counted_once_the_tree_is_gone() {
+    use lignin_testkit::{
+        diff::{flat_scene::ROOT, Part, OF_THE_COPY},
+        workload::AppendEntry,
+    };
+
+    let at = |segments: &[&[u8]]| -> Path { segments.iter().map(|part| part.to_vec()).collect() };
+    let put = |path: &[&[u8]], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
+        path: at(path),
+        key: key.to_vec(),
+        element,
+    };
+    let insert = |path: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at(path),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let ran_every_fourth = |case: &Case, candidate: &Side<Candidate>| -> Run {
+        let scratch = tempfile::tempdir().expect("a directory");
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    run(
+                        case,
+                        &Side::<Reference>::of("RocksDB"),
+                        candidate,
+                        scratch.path(),
+                        Stored::Every(4),
+                        &|| false,
+                    )
+                })
+                .expect("a thread")
+                .join()
+                .expect("the case runs")
+        })
+        .expect("the run")
+    };
+    // The third node of an MMR, which its second append writes, and the
+    // key that a commitment tree keeps what it holds beside its entries
+    // under.
+    let third_node = ((1u64 << 63) | 2).to_be_bytes().to_vec();
+    let mmr = |byte: u8| AppendEntry::Mmr(vec![byte; 40]);
+    let commitment_tree = || grovedb::Element::empty_commitment_tree(2).expect("a chunk power");
+    let rounds: Vec<(usize, grovedb::Element, Vec<u8>, Vec<AppendEntry>)> = vec![
+        (
+            1,
+            grovedb::Element::empty_mmr_tree(),
+            third_node,
+            vec![mmr(1), mmr(2)],
+        ),
+        (
+            2,
+            commitment_tree(),
+            b"__ct_data__".to_vec(),
+            vec![a_commitment()],
+        ),
+        (
+            3,
+            commitment_tree(),
+            b"__ct_data__".to_vec(),
+            vec![a_commitment()],
+        ),
+    ];
+    for (number, tree, key, appends) in rounds {
+        let what = format!("the tree with a child under {key:?}, on {number}");
+        let grove_version = &GROVE_VERSIONS[number - 1];
+        let mut ops = vec![
+            insert(&[], ROOT, grovedb::Element::empty_tree()),
+            insert(&[ROOT], b"t", tree),
+            Op::Batch(vec![
+                put(&[ROOT, b"t"], &key, grovedb::Element::empty_tree()),
+                put(
+                    &[ROOT, b"t", &key],
+                    b"below",
+                    grovedb::Element::new_item(vec![7; 6]),
+                ),
+            ]),
+            Op::Commit,
+        ];
+        ops.extend(appends.into_iter().map(|entry| {
+            Op::Batch(vec![BatchOp::Append {
+                path: at(&[ROOT, b"t"]),
+                entry,
+            }])
+        }));
+        let removed = ops.len();
+        ops.extend([
+            Op::Batch(vec![BatchOp::Delete {
+                path: at(&[ROOT]),
+                key: b"t".to_vec(),
+            }]),
+            Op::Commit,
+        ]);
+        let candidate = keeping_nothing();
+
+        let told = Case {
+            flat_under_record_keys: true,
+            ..Case::of(SEED, grove_version, ops.clone())
+        };
+        let run = ran_every_fourth(&told, &candidate);
+        if let Some(divergence) = &run.divergence {
+            let report = divergence.report(&told, "RocksDB", candidate.name());
+            panic!("{what}:\n{}", report.join("\n"));
+        }
+        assert_eq!((run.ended_at, &run.cut_short), (None, &None), "{what}");
+        assert_eq!(run.tally.steps as usize, told.ops.len(), "{what}");
+        assert!(
+            run.failed_steps.is_empty(),
+            "{what}: {:?}",
+            run.failed_steps
+        );
+        assert_eq!(run.copied_at, Some(removed), "{what}");
+        let families = run.tally.families;
+        assert_eq!(families.stored_of(Family::UnderARecordKey), 1, "{what}");
+        assert_eq!(families.answers_of(Family::UnderARecordKey), 0, "{what}");
+
+        let untold = Case::of(SEED, grove_version, ops);
+        let run = ran_every_fourth(&untold, &candidate);
+        let found = run
+            .divergence
+            .as_ref()
+            .expect("a divergence in what is stored");
+        assert_eq!(found.parts, [Part::Stored], "{what}: {found:?}");
+        assert!(found.step >= removed, "{what}: {found:?}");
+        assert!(
+            found.reference[0].starts_with(OF_THE_COPY),
+            "{what}: {found:?}"
+        );
+        assert!(
+            found.reference[0].contains("left behind"),
+            "{what}: {found:?}"
+        );
+    }
 }

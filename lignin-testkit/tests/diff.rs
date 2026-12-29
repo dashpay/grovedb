@@ -5631,24 +5631,32 @@ fn ran_between(
     reference: &Side<Reference>,
     candidate: &Side<Candidate>,
 ) -> lignin_testkit::diff::Run {
-    use lignin_testkit::{
-        diff::{run, Stored},
-        golden::run::STACK_BYTES,
-    };
+    ran_with(
+        case,
+        reference,
+        candidate,
+        lignin_testkit::diff::Stored::Every(1),
+    )
+}
+
+/// Runs `case` on `reference` and on `candidate`, with what they store
+/// compared as `stored` says.
+fn ran_with(
+    case: &lignin_testkit::diff::Case,
+    reference: &Side<Reference>,
+    candidate: &Side<Candidate>,
+    stored: lignin_testkit::diff::Stored,
+) -> lignin_testkit::diff::Run {
+    use lignin_testkit::{diff::run, golden::run::STACK_BYTES};
 
     let scratch = scratch();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || {
-                run(
-                    case,
-                    reference,
-                    candidate,
-                    scratch.path(),
-                    Stored::Every(1),
-                    &|| false,
-                )
+                run(case, reference, candidate, scratch.path(), stored, &|| {
+                    false
+                })
             })
             .expect("a thread")
             .join()
@@ -5775,9 +5783,11 @@ fn losing(tree: &[Vec<u8>], keys: &[&[u8]], step: usize) -> Side<Candidate> {
 ///   record, answers as RocksDB did, and the step ends the run. Without
 ///   the fault the engines refuse it alike.
 /// - A write into the tree ends the run at its step by the root hash.
-/// - Where nothing reads the tree, the physical checker of LigninDB's
-///   store finds the loss when the case has ended, once the block that
-///   holds it is committed.
+/// - Where nothing reads the tree, the commit of the block that holds
+///   the loss ends the run: LigninDB does not store what the copy of
+///   RocksDB stores. In a run that does not compare what is stored, the
+///   physical checker of LigninDB's store finds the loss when the case
+///   has ended.
 #[test]
 fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
     use lignin_testkit::{
@@ -5853,9 +5863,22 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
             assert!(found.parts.contains(&Part::RootHash), "{:?}", found.parts);
             assert_eq!(run.tally.asked_again, 0, "{what}");
 
-            // Nothing reads the tree: the physical checker at the end.
+            // Nothing reads the tree: what is stored, at the commit.
             let case = then(Op::Commit);
             let run = ran_between(&case, &reference, &losing(&tree, keys, lost_at));
+            let found = run.divergence.as_ref().expect(&what);
+            assert_eq!(found.step, lost_at, "{what}");
+            assert_eq!(found.parts, [Part::Stored], "{what}");
+            assert!(
+                found.reference[0].starts_with(lignin_testkit::diff::OF_THE_COPY),
+                "{what}: {:?}",
+                found.reference
+            );
+
+            // And where what is stored is not compared: the physical
+            // checker at the end.
+            let unseen = lignin_testkit::diff::Stored::Never;
+            let run = ran_with(&case, &reference, &losing(&tree, keys, lost_at), unseen);
             let found = run.divergence.as_ref().expect(&what);
             assert_eq!(found.parts, [Part::Check], "{what}");
             assert!(
@@ -6002,8 +6025,9 @@ fn a_link_of_the_reference_that_cannot_be_followed_ends_the_case_by_name() {
 /// what it finds, and the run still returns what it found at the step.
 ///
 /// LigninDB loses a tree that was made again where a plain delete
-/// removed one (`losing`), the block that holds the loss is committed,
-/// and the next write into the tree ends the run by the root hash.
+/// removed one (`losing`), and the commit of the block that holds the
+/// loss ends the run: LigninDB does not store the records of the tree
+/// that the copy of RocksDB stores.
 #[test]
 fn a_divergence_at_a_step_stands_where_the_candidates_store_is_left_unsound() {
     use lignin_testkit::{
@@ -6026,9 +6050,9 @@ fn a_divergence_at_a_step_stands_where_the_candidates_store_is_left_unsound() {
         let reference = Side::<Reference>::of("RocksDB");
         let run = ran_between(&case, &reference, &losing(&tree, keys, lost_at));
         let found = run.divergence.as_ref().expect("a divergence");
-        assert_eq!(found.step, lost_at + 1, "grove version {number}");
+        assert_eq!(found.step, lost_at, "grove version {number}");
         assert!(
-            found.parts.contains(&Part::RootHash),
+            found.parts.contains(&Part::Stored),
             "grove version {number}: {:?}",
             found.parts
         );
@@ -6255,13 +6279,18 @@ fn a_batch_below_a_kept_record_and_at_it_that_the_candidate_refuses_ends_the_cas
 /// same fault of an engine. Each line is planted wrong here, one at a
 /// time, in a case that comes to it. With the rule as it is the case
 /// runs to its end on RocksDB and LigninDB. With the line wrong the run
-/// stops at the last operation of the case: at a read that the wrong
-/// copy answers otherwise than LigninDB does, or, for the line of a
-/// move, at a batch of moves that the wrong copy cannot tell from a
-/// tree written over a tree and into, where the case ends by that name.
-///
-/// The rows of the secondaries of an indexed tree are in no answer
-/// here; the comparison of what the copy stores holds that line.
+/// stops. Where what is stored is not compared, it stops at the last
+/// operation of the case: at a read that the wrong copy answers
+/// otherwise than LigninDB does, or, for the line of a move, at a batch
+/// of moves that the wrong copy cannot tell from a tree written over a
+/// tree and into, where the case ends by that name. Where what is
+/// stored is compared, it stops no later, and sooner where the wrong
+/// copy stores otherwise than LigninDB does before the read. The rows
+/// of the secondaries of an indexed tree are in no answer here: the
+/// wrong copy stores them where LigninDB stores none, and only the
+/// stored records stop the run, at the batch that puts an item over the
+/// indexed tree, on a grove version on which GroveDB does not remove
+/// them itself.
 #[test]
 fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
     use grovedb::Element;
@@ -6269,7 +6298,7 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
     use grovedb_storage::prefix::build_prefix;
     use lignin_testkit::{
         diff::{leaves::Fault as Wrong, Case, Family},
-        workload::{AppendEntry, BatchOp, Op, Query, QueryItem, Read, Write},
+        workload::{AppendEntry, BatchOp, IndexedTree, Op, Query, QueryItem, Read, Write},
     };
 
     let at = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
@@ -6432,8 +6461,22 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
         insert(&[], b"p", Element::empty_tree()),
         has_raw(&[b"p"], b"x"),
     ]);
+    // An indexed tree with an entry, and an item put over it.
+    let mut rows = a_place();
+    rows.extend([
+        insert(&[], b"i", Element::empty_provable_count_indexed_tree()),
+        Op::Write(Write::IndexedInsert {
+            path: at(&[b"i"]),
+            key: b"entry".to_vec(),
+            element: Element::empty_count_tree(),
+            tree: IndexedTree::Count,
+        }),
+        Op::Commit,
+        Op::Batch(vec![put(&[], b"i", item(9))]),
+    ]);
     let cases: Vec<(Wrong, Vec<Op>)> = vec![
         (Wrong::KeepsUnderAGoneNode, gone),
+        (Wrong::KeepsTheRows, rows),
         (
             Wrong::KeepsWhatNoLinkNames,
             made_anew(has_raw(&[b"t"], b"a")),
@@ -6469,11 +6512,14 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
         ),
         (Wrong::TakesWhatAMoveBrought, moves),
     ];
-    let grove_version = GROVE_VERSIONS.last().expect("a grove version");
     // What does not hold, with the line it is of.
     let mut unlike: Vec<String> = Vec::new();
     for (wrong, ops) in cases {
         let what = format!("{wrong:?}");
+        let grove_version = match wrong {
+            Wrong::KeepsTheRows => &GROVE_VERSIONS[2],
+            _ => GROVE_VERSIONS.last().expect("a grove version"),
+        };
         let last = ops.len() - 1;
         let case = Case::of(61, grove_version, ops);
 
@@ -6495,10 +6541,11 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
             unlike.push(format!("{what}: the case kept no copy"));
         }
 
-        // The line wrong.
+        // The line wrong: by the answers alone, and with what is stored
+        // compared after every write.
         let reference = Side::<Reference>::of("RocksDB").copied_with(wrong);
-        let run = ran_between(&case, &reference, &Side::<Candidate>::of("LigninDB"));
-        let stopped_at = match wrong {
+        let candidate = Side::<Candidate>::of("LigninDB");
+        let stopped_at = |run: &lignin_testkit::diff::Run| match wrong {
             Wrong::TakesWhatAMoveBrought => {
                 let by_name = run.ended_at == Some(Family::WrittenOverAndInto);
                 let ended = run.ended_with.as_ref().filter(|_| by_name);
@@ -6506,13 +6553,33 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
             }
             _ => run.divergence.as_ref().map(|divergence| divergence.step),
         };
-        if stopped_at != Some(last) {
-            unlike.push(format!(
-                "{what}: the run did not stop at its last operation: stopped at {stopped_at:?}, \
-                 diverged {:?}, ended at {:?}, cut short {:?}",
+        let said = |run: &lignin_testkit::diff::Run| {
+            format!(
+                "stopped at {:?}, diverged {:?}, ended at {:?}, cut short {:?}",
+                stopped_at(run),
                 run.divergence.as_ref().map(|divergence| &divergence.parts),
                 run.ended_at,
                 run.cut_short
+            )
+        };
+        let unseen = lignin_testkit::diff::Stored::Never;
+        let answered = ran_with(&case, &reference, &candidate, unseen);
+        let in_an_answer = !matches!(wrong, Wrong::KeepsTheRows);
+        let by_its_answer = match in_an_answer {
+            true => stopped_at(&answered) == Some(last),
+            false => stopped_at(&answered).is_none(),
+        };
+        if !by_its_answer {
+            unlike.push(format!(
+                "{what}, by the answers alone (the last operation is {last}): {}",
+                said(&answered)
+            ));
+        }
+        let run = ran_between(&case, &reference, &candidate);
+        if !stopped_at(&run).is_some_and(|step| step <= last) {
+            unlike.push(format!(
+                "{what}, with what is stored (the last operation is {last}): {}",
+                said(&run)
             ));
         }
         if let Some(divergence) = &run.divergence {
@@ -6520,5 +6587,280 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
             println!("{what}:\n{}", report.join("\n"));
         }
     }
+    assert_eq!(unlike, Vec::<String>::new(), "{}", unlike.join("\n"));
+}
+
+/// LigninDB, made to lose a tree that stands at a place where RocksDB
+/// kept records, is found whatever operation comes next: a read of the
+/// key it lost, of another key, of whether the key or the tree is
+/// there, a write beside the tree, into it, over the key or under it, a
+/// batch, or a commit. A read is found at its own step by its answer
+/// alone, in a run that does not compare what is stored. In a run that
+/// does, a loss that is committed before the operation is found sooner,
+/// at that commit.
+///
+/// The tree is one made again where a batch's plain delete removed a
+/// tree, or one written over a tree below such a place. It holds one
+/// item or two, on a grove version of each sort. LigninDB loses every
+/// node record of the tree before the operation (the element above
+/// still names its root), in the block or with the block that holds the
+/// loss committed first, and the case ends with the operation or goes
+/// on with a write and a commit. Without the loss each case runs to its
+/// end.
+///
+/// What the copy of RocksDB answers and stores is what LigninDB is held
+/// to at such a place, so nothing that LigninDB lost there is passed
+/// over: every case with the loss is reported.
+#[test]
+fn a_candidate_that_lost_a_tree_is_found_at_every_operation() {
+    use grovedb::engine::Engine;
+    use grovedb_merk::store::{NodeChangeSet, NodeStore};
+    use grovedb_path::SubtreePath;
+    use lignin_testkit::{
+        diff::Case,
+        workload::{BatchOp, Op, Read, Write},
+    };
+
+    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
+        segments.iter().map(|segment| segment.to_vec()).collect()
+    };
+    let item = |byte: u8| grovedb::Element::new_item(vec![byte]);
+    let tree = grovedb::Element::empty_tree;
+    let insert = |at: &[Vec<u8>], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at.to_vec(),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let put = |at: &[Vec<u8>], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
+        path: at.to_vec(),
+        key: key.to_vec(),
+        element,
+    };
+    let removed = || {
+        vec![
+            Op::Commit,
+            Op::Batch(vec![BatchOp::Delete {
+                path: path(&[b"p"]),
+                key: b"t".to_vec(),
+            }]),
+            Op::Commit,
+        ]
+    };
+    let (p, pt, ptu) = (
+        path(&[b"p"]),
+        path(&[b"p", b"t"]),
+        path(&[b"p", b"t", b"u"]),
+    );
+    // A tree made again where a plain delete removed one.
+    let made_again = |keys: &[&[u8]]| {
+        let mut ops = vec![
+            insert(&[], b"p", tree()),
+            Op::Batch(vec![
+                put(&p, b"t", tree()),
+                put(&pt, b"a", item(1)),
+                put(&pt, b"b", item(2)),
+            ]),
+        ];
+        ops.extend(removed());
+        ops.push(insert(&p, b"t", tree()));
+        ops.extend(keys.iter().map(|key| insert(&pt, key, item(5))));
+        ops
+    };
+    // A tree written over a tree below such a place.
+    let over_a_tree = |keys: &[&[u8]]| {
+        let mut ops = vec![
+            insert(&[], b"p", tree()),
+            Op::Batch(vec![put(&p, b"t", tree()), put(&pt, b"a", item(1))]),
+        ];
+        ops.extend(removed());
+        ops.extend([
+            insert(&p, b"t", tree()),
+            insert(&pt, b"u", tree()),
+            insert(&ptu, b"x", item(3)),
+            Op::Commit,
+            Op::Batch(vec![put(&pt, b"u", tree())]),
+            Op::Commit,
+        ]);
+        ops.extend(keys.iter().map(|key| insert(&ptu, key, item(5))));
+        ops
+    };
+    let under = |at: &[Vec<u8>], key: &[u8]| {
+        let mut below = at.to_vec();
+        below.push(key.to_vec());
+        below
+    };
+    // What comes after the loss, each with whether it is a read.
+    let next = |at: &[Vec<u8>], lost: &[u8], other: &[u8]| -> Vec<(&'static str, bool, Op)> {
+        let get = |key: &[u8]| {
+            Op::Read(Read::Get {
+                path: at.to_vec(),
+                key: key.to_vec(),
+            })
+        };
+        let has = Op::Read(Read::HasRaw {
+            path: at.to_vec(),
+            key: lost.to_vec(),
+        });
+        let delete = Op::Write(Write::Delete {
+            path: at.to_vec(),
+            key: lost.to_vec(),
+        });
+        let empty = Op::Read(Read::IsEmptyTree { path: at.to_vec() });
+        vec![
+            ("get the key", true, get(lost)),
+            ("get another key", true, get(other)),
+            ("has the key", true, has),
+            ("is the tree empty", true, empty),
+            ("a write elsewhere", false, insert(&[], b"z", item(8))),
+            ("an insert beside", false, insert(at, b"n", item(7))),
+            ("an insert over the key", false, insert(at, lost, item(9))),
+            ("a delete of the key", false, delete),
+            (
+                "a batch beside",
+                false,
+                Op::Batch(vec![put(at, b"n", item(7))]),
+            ),
+            (
+                "an insert under the key",
+                false,
+                insert(&under(at, lost), b"x", item(7)),
+            ),
+            (
+                "a batch under the key",
+                false,
+                Op::Batch(vec![put(&under(at, lost), b"x", item(7))]),
+            ),
+            (
+                "an insert under no key",
+                false,
+                insert(&under(at, b"q"), b"x", item(7)),
+            ),
+            (
+                "a batch under no key",
+                false,
+                Op::Batch(vec![put(&under(at, b"q"), b"x", item(7))]),
+            ),
+            ("a commit", false, Op::Commit),
+        ]
+    };
+    // What does not hold, with the case it is of.
+    let mut unlike: Vec<String> = Vec::new();
+    let (mut controls, mut lost, mut reads) = (0, 0, 0);
+    for number in [3_usize, 5] {
+        let grove_version = &GROVE_VERSIONS[number - 1];
+        for (form, at) in [("made again", &pt), ("over a tree", &ptu)] {
+            for keys in [vec![&b"k"[..]], vec![&b"k"[..], &b"m"[..]]] {
+                let base = match form {
+                    "made again" => made_again(&keys),
+                    _ => over_a_tree(&keys),
+                };
+                for (name, is_a_read, op) in next(at, b"k", b"m") {
+                    // The loss is not planted; planted in the block
+                    // with something after the operation; with nothing
+                    // after it; and committed before the operation.
+                    for (planted, tail, committed) in [
+                        (false, true, false),
+                        (true, true, false),
+                        (true, false, false),
+                        (true, true, true),
+                    ] {
+                        let mut ops = base.clone();
+                        ops.push(Op::Commit);
+                        let plant_at = ops.len();
+                        if committed {
+                            ops.push(Op::Commit);
+                        }
+                        let at_step = ops.len();
+                        ops.push(op.clone());
+                        if tail {
+                            ops.push(insert(&[], b"zz", item(8)));
+                            ops.push(Op::Commit);
+                        }
+                        let what = format!(
+                            "{name} after a tree {form} with {} keys, on {number}, planted \
+                             {planted}, something after {tail}, committed first {committed}",
+                            keys.len()
+                        );
+                        let case = Case::of(31, grove_version, ops);
+                        let (tree_at, gone) = (at.clone(), keys.clone());
+                        let candidate =
+                            Side::<Candidate>::of("LigninDB").planted_by(move |db, block, step| {
+                                if !(planted && step == plant_at) {
+                                    return;
+                                }
+                                let segments: Vec<&[u8]> =
+                                    tree_at.iter().map(Vec::as_slice).collect();
+                                let handle = db
+                                    .engine()
+                                    .immediate_subtree(
+                                        SubtreePath::from(segments.as_slice()),
+                                        block,
+                                    )
+                                    .unwrap();
+                                let mut changes = NodeStore::change_set(&handle);
+                                for key in &gone {
+                                    changes.delete_node(key, None);
+                                }
+                                changes.state_root(None);
+                                NodeStore::commit(&handle, changes)
+                                    .unwrap()
+                                    .expect("the records are taken away");
+                            });
+                        let reference = Side::<Reference>::of("RocksDB");
+                        let run = ran_between(&case, &reference, &candidate);
+                        let found = run.divergence.as_ref().map(|divergence| divergence.step);
+                        match planted {
+                            false => {
+                                controls += 1;
+                                let to_its_end = run.tally.steps as usize == case.ops.len();
+                                if found.is_some() || run.ended_at.is_some() || !to_its_end {
+                                    unlike.push(format!(
+                                        "{what}: found at {found:?}, ended at {:?}, cut short {:?}",
+                                        run.ended_at, run.cut_short
+                                    ));
+                                }
+                            }
+                            true => {
+                                lost += 1;
+                                // What is stored shows a loss at the
+                                // commit of its block.
+                                let expected = match (committed, is_a_read) {
+                                    (true, _) => found == Some(plant_at),
+                                    (false, true) => found == Some(at_step),
+                                    (false, false) => found.is_some(),
+                                };
+                                if !expected {
+                                    unlike.push(format!(
+                                        "{what}: the operation is step {at_step}, found at \
+                                         {found:?}, ended at {:?}, cut short {:?}",
+                                        run.ended_at, run.cut_short
+                                    ));
+                                }
+                                if !is_a_read {
+                                    continue;
+                                }
+                                // The answer of the read alone.
+                                reads += 1;
+                                let unseen = lignin_testkit::diff::Stored::Never;
+                                let run = ran_with(&case, &reference, &candidate, unseen);
+                                let found = run.divergence.as_ref().map(|found| found.step);
+                                if found != Some(at_step) {
+                                    unlike.push(format!(
+                                        "{what}, by the answers alone: the operation is step \
+                                         {at_step}, found at {found:?}, ended at {:?}, cut \
+                                         short {:?}",
+                                        run.ended_at, run.cut_short
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((controls, lost, reads), (112, 336, 96));
     assert_eq!(unlike, Vec::<String>::new(), "{}", unlike.join("\n"));
 }

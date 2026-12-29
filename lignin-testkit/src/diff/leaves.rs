@@ -161,12 +161,18 @@ struct Level {
     trees: BTreeMap<Vec<u8>, Element>,
     /// Whether the tree at the path keeps flat records.
     flat: bool,
+    /// The tags under which the rows of its secondaries are stored,
+    /// where the tree is an indexed one.
+    axes: Vec<u8>,
 }
 
 /// A tree under a key that an operation names, before the operation.
 #[derive(Clone, Debug)]
 struct Stood {
     element: Element,
+    /// The bytes of the record that held the element. Beside the
+    /// element they hold the hash of what the tree held.
+    record: Vec<u8>,
     /// The subtrees at and below its path, the tree's own first and
     /// each before the ones below it.
     below: Vec<Level>,
@@ -380,7 +386,8 @@ enum Under {
     Nothing,
     /// A record that reads as no element.
     NoElement,
-    Element(Element),
+    /// An element, with the bytes of its record.
+    Element(Element, Vec<u8>),
 }
 
 fn data(path: &Path) -> Place {
@@ -413,7 +420,7 @@ fn under<'db, E: StreamEngine>(
     Ok(match held {
         None => Under::Nothing,
         Some(bytes) => match Element::raw_decode(&bytes, grove_version) {
-            Ok(element) => Under::Element(element),
+            Ok(element) => Under::Element(element, bytes),
             Err(_) => Under::NoElement,
         },
     })
@@ -442,17 +449,20 @@ fn records<'db, E: StreamEngine>(
     Ok((records, other))
 }
 
-/// The subtree at `path` as the block holds it, of a tree that keeps
-/// flat records or of one that does not.
+/// The subtree at `path` as the block holds it, under the tree with
+/// the element `tree`, or under one that is not asked for: of that one
+/// no row of a secondary is counted.
 fn level<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
     path: &Path,
-    flat: bool,
+    tree: Option<&Element>,
     grove_version: &GroveVersion,
 ) -> Result<Level, String> {
+    let flat = tree.is_some_and(|tree| tree.uses_non_merk_data_storage());
+    let axes = tree.map(state::secondary_tags).unwrap_or_default();
     let (records, _) = records(db, transaction, path)?;
-    let rows = state::secondary_keys(db, transaction, path)?;
+    let rows = state::secondary_keys(db, transaction, path, &axes)?;
     let mut trees = BTreeMap::new();
     for (key, bytes) in &records {
         if let Ok(element) = Element::raw_decode(bytes, grove_version)
@@ -467,26 +477,24 @@ fn level<'db, E: StreamEngine>(
         rows: rows.len(),
         trees,
         flat,
+        axes,
     })
 }
 
-/// The subtrees at and below `place`, where a tree stands that keeps
-/// flat records or one that does not: the one at the place, the one
-/// under every key there that holds the element of a tree, and so on
-/// down.
+/// The subtrees at and below `place`, where the tree with the element
+/// `tree` stands: the one at the place, the one under every key there
+/// that holds the element of a tree, and so on down.
 fn below<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
-    (place, flat): (&Path, bool),
+    (place, tree): (&Path, &Element),
     grove_version: &GroveVersion,
 ) -> Result<Vec<Level>, String> {
     let mut levels: Vec<Level> = Vec::new();
-    let mut next = vec![(place.clone(), flat)];
-    while let Some((path, flat)) = next.pop() {
-        let level = level(db, transaction, &path, flat, grove_version)?;
-        let under = |(key, element): (&Vec<u8>, &Element)| {
-            (joined(&path, key), element.uses_non_merk_data_storage())
-        };
+    let mut next = vec![(place.clone(), tree.clone())];
+    while let Some((path, tree)) = next.pop() {
+        let level = level(db, transaction, &path, Some(&tree), grove_version)?;
+        let under = |(key, element): (&Vec<u8>, &Element)| (joined(&path, key), element.clone());
         next.extend(level.trees.iter().map(under));
         levels.push(level);
     }
@@ -559,7 +567,7 @@ impl<'db, E: StreamEngine> Pass<'_, 'db, E> {
                     self.left.kept.push(under);
                 }
             }
-            let rows = state::secondary_keys(self.db, self.transaction, &level.path)?;
+            let rows = state::secondary_keys(self.db, self.transaction, &level.path, &level.axes)?;
             self.take_rows(&level.path, rows)?;
             self.take(&level.path, held.into_iter().map(|(key, _)| key).collect())?;
         }
@@ -609,7 +617,13 @@ impl<'db, E: StreamEngine> Pass<'_, 'db, E> {
         let named =
             |tag: Option<u8>, key: &Vec<u8>| !takes_all && led.contains(&(tag, key.clone()));
         let (records, _) = records(db, transaction, place)?;
-        let rows = state::secondary_keys(db, transaction, place)?;
+        // The rows under the axes of the tree that stood, and of the
+        // one that stands.
+        let mut axes = state::secondary_tags(&stood.element);
+        axes.extend(state::secondary_tags(is));
+        axes.sort_unstable();
+        axes.dedup();
+        let rows = state::secondary_keys(db, transaction, place, &axes)?;
         let rows = rows
             .into_iter()
             .filter(|(tag, key)| !named(Some(*tag), key));
@@ -642,7 +656,7 @@ impl<'db, E: StreamEngine> Pass<'_, 'db, E> {
             if !self.named.keyed.contains(&child) {
                 continue;
             }
-            let Under::Element(is) = under(db, transaction, &child, version)? else {
+            let Under::Element(is, _) = under(db, transaction, &child, version)? else {
                 continue;
             };
             let of_its_type = is.is_any_tree()
@@ -694,17 +708,21 @@ impl Rule {
         }
         let mut places: BTreeSet<Path> = named.keyed.difference(&named.moved).cloned().collect();
         for path in &named.cleared {
-            let level = level(db, transaction, path, false, grove_version)?;
+            let level = level(db, transaction, path, None, grove_version)?;
             places.extend(level.trees.keys().map(|key| joined(path, key)));
         }
         let mut stood = BTreeMap::new();
         for place in places {
-            if let Under::Element(element) = under(db, transaction, &place, grove_version)?
+            if let Under::Element(element, record) = under(db, transaction, &place, grove_version)?
                 && element.is_any_tree()
             {
-                let flat = element.uses_non_merk_data_storage();
-                let below = below(db, transaction, (&place, flat), grove_version)?;
-                stood.insert(place, Stood { element, below });
+                let below = below(db, transaction, (&place, &element), grove_version)?;
+                let tree = Stood {
+                    element,
+                    record,
+                    below,
+                };
+                stood.insert(place, tree);
             }
         }
         Ok(Before { named, stood })
@@ -736,7 +754,11 @@ impl Rule {
             match under(db, transaction, place, grove_version)? {
                 // Line 6.
                 Under::NoElement => {}
-                Under::Element(is) if is.is_any_tree() => {
+                // The record is the one that stood. It holds the hash
+                // of what the tree held, so the tree holds that still,
+                // and nothing came to leave with it.
+                Under::Element(_, record) if record == stood.record => {}
+                Under::Element(is, _) if is.is_any_tree() => {
                     if !is.uses_non_merk_data_storage() {
                         // Line 2.
                         if pass.fault != Some(Fault::KeepsWhatNoLinkNames) {
@@ -752,12 +774,12 @@ impl Rule {
                     }
                 }
                 // Line 1.
-                Under::Nothing | Under::Element(_) => {
+                Under::Nothing | Under::Element(..) => {
                     if pass.fault == Some(Fault::KeepsUnderAGoneNode) {
                         continue;
                     }
                     let marks = match before.named.dropped_flat.contains(place) {
-                        true => held_by_prefix(db, transaction, place)?,
+                        true => held_by_prefix(db, transaction, place, &stood.element)?,
                         false => Vec::new(),
                     };
                     pass.leave_all(stood, place)?;
@@ -884,13 +906,14 @@ fn holds_a_record<'db, E: StreamEngine>(
         .any(|record| record.keyspace == Keyspace::Nodes))
 }
 
-/// The marks of a flat drop of the tree at `place`: one for each prefix
-/// of the tree, its own and those of its secondaries, under which the
-/// block holds a record.
+/// The marks of a flat drop of the tree with the element `tree` at
+/// `place`: one for each prefix of the tree, its own and those of its
+/// secondaries, under which the block holds a record.
 fn held_by_prefix<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
     place: &Path,
+    tree: &Element,
 ) -> Result<Vec<Mark>, String> {
     let mut marks = Vec::new();
     let own = Mark {
@@ -900,7 +923,7 @@ fn held_by_prefix<'db, E: StreamEngine>(
     if holds_a_record(db, transaction, &own.marked())? {
         marks.push(own);
     }
-    let rows = state::secondary_keys(db, transaction, place)?;
+    let rows = state::secondary_keys(db, transaction, place, &state::secondary_tags(tree))?;
     let tags: BTreeSet<u8> = rows.into_iter().map(|(tag, _)| tag).collect();
     marks.extend(tags.into_iter().map(|tag| Mark {
         place: place.clone(),
@@ -1105,7 +1128,8 @@ mod tests {
                 applied(rule.as_mut(), &db, &mut runner, op, version);
             }
             let block = runner.transactions().block();
-            let rows = state::secondary_keys(&db, block, &path(&[b"i"])).expect("the rows");
+            let axes = state::secondary_tags(&Element::empty_provable_count_indexed_tree());
+            let rows = state::secondary_keys(&db, block, &path(&[b"i"]), &axes).expect("the rows");
             (rows.len(), held(&db, &runner, &[b"i"]).len())
         };
         let (rows_kept, nodes_kept) = rows(None);

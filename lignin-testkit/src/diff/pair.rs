@@ -1749,7 +1749,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                   step: usize,
                   (reference_db, reference_runner): (&'db GroveDb<A>, &Runner<'db, A>),
                   candidate_runner: &Runner<'db, B>,
-                  under_record_keys: Option<&[Vec<Vec<u8>>]>|
+                  (copy, alone, under_record_keys): OfTheCopy<'_, 'db, A>|
      -> Option<Result<Run, Error>> {
         let before = std::mem::take(places);
         // A candidate that writes through the writer that keeps nothing
@@ -1781,26 +1781,23 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         };
         tally.walks += 1;
         tally.records += was.records.len() as u64;
+        // The copy stands in the reference's place: what it stores is
+        // what the candidate has to store, everywhere.
+        if alone {
+            let (found, there) = against_the_copy(&was.records, &is.records, under_record_keys);
+            if there {
+                known.stored_differs(Family::UnderARecordKey, case.seed);
+            }
+            tally.families = known.counts();
+            if let Some((was, is)) = found {
+                return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+            }
+            *places = was.handed_on();
+            return None;
+        }
         // The records of a subtree of a named open difference are counted
         // where they differ, and not compared.
         let (compared_was, compared_is) = known.passed_over(case.seed, &was.records, &is.records);
-        // Where the reference is its copy: what the two store at and
-        // below a key that a record of its tree took is counted where
-        // it differs, and not compared.
-        let (compared_was, compared_is) = match under_record_keys {
-            Some(kept) if !kept.is_empty() => {
-                let there = |record: &Record| kept.iter().any(|at| record.path.starts_with(at));
-                let (was_there, was): (Vec<Record>, Vec<Record>) =
-                    compared_was.into_iter().partition(there);
-                let (is_there, is): (Vec<Record>, Vec<Record>) =
-                    compared_is.into_iter().partition(there);
-                if was_there != is_there {
-                    known.stored_differs(Family::UnderARecordKey, case.seed);
-                }
-                (was, is)
-            }
-            _ => (compared_was, compared_is),
-        };
         tally.families = known.counts();
         if let Some((was, is)) = first_difference(&compared_was, &compared_is) {
             let text = |record: Option<&Record>| {
@@ -1808,6 +1805,24 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             };
             let (was, is) = (text(was), text(is));
             return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+        }
+        // The copy runs beside the two: what it stores is compared with
+        // what the candidate stores, also in the subtrees that the
+        // comparison with the reference passed over.
+        if let Some((copy_db, copy_runner)) = copy {
+            let held = walk(copy_db, copy_runner, case, &before, by_both_cursors);
+            let Seen::Answered(held) = held else {
+                let why = format!("{COPY_NOT_KEPT}what it stores could not be listed");
+                return Some(broken(*tally, step, why));
+            };
+            let (found, there) = against_the_copy(&held.records, &is.records, under_record_keys);
+            if there {
+                known.stored_differs(Family::UnderARecordKey, case.seed);
+                tally.families = known.counts();
+            }
+            if let Some((was, is)) = found {
+                return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+            }
         }
         *places = was.handed_on();
         None
@@ -1844,7 +1859,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 let last = step + 1 == case.ops.len();
                 if last && !matches!(stored_check, Stored::Never) {
                     let reference = (reference_db, &reference_runner);
-                    let named = by_the_copy_alone && names_record_keys;
+                    let beside = match (copy_runner.as_ref(), copy.get()) {
+                        (Some(runner), Some((_, db))) => Some((db, runner)),
+                        _ => None,
+                    };
+                    let named = names_record_keys.then_some(under_record_keys.as_slice());
                     let at_the_end = walked(
                         &mut tally,
                         &mut known,
@@ -1852,7 +1871,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         step,
                         reference,
                         &candidate_runner,
-                        named.then_some(under_record_keys.as_slice()),
+                        (beside, by_the_copy_alone, named),
                     );
                     if let Some(ended) = at_the_end {
                         return ended;
@@ -1955,7 +1974,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         let may_be_refused = matches!(touch, Some(Touch::Moved | Touch::PutBeside));
         if may_be_refused && !keeps_nothing && !matches!(stored_check, Stored::Never) {
             let reference = (reference_db, &reference_runner);
-            let named = by_the_copy_alone && names_record_keys;
+            let beside = match (copy_runner.as_ref(), copy.get()) {
+                (Some(runner), Some((_, db))) => Some((db, runner)),
+                _ => None,
+            };
+            let named = names_record_keys.then_some(under_record_keys.as_slice());
             let before = walked(
                 &mut tally,
                 &mut known,
@@ -1963,7 +1986,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 step,
                 reference,
                 &candidate_runner,
-                named.then_some(under_record_keys.as_slice()),
+                (beside, by_the_copy_alone, named),
             );
             if let Some(ended) = before {
                 return ended;
@@ -2714,7 +2737,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             continue;
         }
         let reference = (reference_db, &reference_runner);
-        let named = by_the_copy_alone && names_record_keys;
+        let beside = match (copy_runner.as_ref(), copy.get()) {
+            (Some(runner), Some((_, db))) => Some((db, runner)),
+            _ => None,
+        };
+        let named = names_record_keys.then_some(under_record_keys.as_slice());
         if let Some(ended) = walked(
             &mut tally,
             &mut known,
@@ -2722,13 +2749,57 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             step,
             reference,
             &candidate_runner,
-            named.then_some(under_record_keys.as_slice()),
+            (beside, by_the_copy_alone, named),
         ) {
             return ended;
         }
     }
     tally.families = known.counts();
     ended(tally, None, None, false)
+}
+
+/// The copy of the reference at a comparison of what is stored: the
+/// copy where it runs beside the reference, whether it stands in the
+/// reference's place, and the subtrees under a key that a record took
+/// ([`Family::UnderARecordKey`]) where that family is asked.
+type OfTheCopy<'a, 'db, E> = (
+    Option<(&'db GroveDb<E>, &'a Runner<'db, E>)>,
+    bool,
+    Option<&'a [Vec<Vec<u8>>]>,
+);
+
+/// How the line of a record of the copy of the reference begins in a
+/// divergence of what is stored.
+pub const OF_THE_COPY: &str = "in the copy of the reference: ";
+
+/// The lines of a divergence in what is stored: the side of the copy
+/// of the reference, and the candidate's.
+type StoredLines = (Vec<String>, Vec<String>);
+
+/// What the copy of the reference and the candidate store, compared
+/// everywhere, also in the subtrees that the comparison with the
+/// reference passes over: the first record that differs, as the lines
+/// of a divergence. What the two store at and below one of
+/// `under_record_keys` is left out of it, where those are given, and
+/// whether they differ there is said apart.
+fn against_the_copy(
+    copy: &[Record],
+    candidate: &[Record],
+    under_record_keys: Option<&[Vec<Vec<u8>>]>,
+) -> (Option<StoredLines>, bool) {
+    let there = |record: &Record| {
+        under_record_keys.is_some_and(|kept| kept.iter().any(|at| record.path.starts_with(at)))
+    };
+    let apart = |records: &[Record]| -> (Vec<Record>, Vec<Record>) {
+        records.iter().cloned().partition(|record| there(record))
+    };
+    let (copy_there, copy) = apart(copy);
+    let (candidate_there, candidate) = apart(candidate);
+    let text =
+        |record: Option<&Record>| record.map_or("no further record".to_string(), Record::text);
+    let found = first_difference(&copy, &candidate)
+        .map(|(was, is)| (vec![format!("{OF_THE_COPY}{}", text(was))], vec![text(is)]));
+    (found, copy_there != candidate_there)
 }
 
 /// Gives `op` to the copy of the reference behind `runner`, with the
@@ -4330,7 +4401,9 @@ mod tests {
     /// that the old tree held finds the record on RocksDB. Held to the
     /// reference alone, as an engine is that does not say that it drops
     /// with the element, the same candidate runs to the end, and the
-    /// case keeps no copy.
+    /// case keeps no copy. Where what is stored is compared as well,
+    /// the candidate is stopped sooner, at the delete: it stores the
+    /// item, and the copy does not.
     #[test]
     fn a_candidate_that_keeps_what_leaves_with_an_element_is_stopped_by_the_copy() {
         let tree = |key: &[u8]| {
@@ -4367,7 +4440,13 @@ mod tests {
         assert_eq!(alone.tally.judged.against_the_reference, 7);
 
         let kept = rocksdb().held_to_a_copy();
-        let held = compared(&case, &rocksdb(), &kept, Stored::Every(1));
+        let stored = compared(&case, &rocksdb(), &kept, Stored::Every(1));
+        let found = stored.divergence.expect("a divergence");
+        assert_eq!(found.step, 3, "{found:?}");
+        assert!(found.parts.contains(&Part::Stored), "{found:?}");
+        assert!(found.reference[0].starts_with(OF_THE_COPY), "{found:?}");
+
+        let held = compared(&case, &rocksdb(), &kept, Stored::Never);
         let found = held.divergence.expect("a divergence");
         assert_eq!(found.step, 6);
         assert!(found.parts.contains(&Part::Result), "{found:?}");

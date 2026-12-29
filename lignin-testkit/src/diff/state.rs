@@ -910,19 +910,29 @@ pub(super) fn led_to_at<'db, E: StreamEngine>(
     Ok(led_to)
 }
 
-/// The rows that the secondaries under `path` hold as `transaction`
-/// sees `db`, whether or not an element leads to them, each by the tag
-/// under which it is stored and its key.
+/// The tags under which the rows of the secondaries of `element` are
+/// stored: none for an element that is no indexed tree.
+pub(super) fn secondary_tags(element: &Element) -> Vec<u8> {
+    match hosts(element) {
+        Hosts::Merks(hosted) => hosted.secondaries.into_iter().map(|(tag, _)| tag).collect(),
+        Hosts::Nothing | Hosts::FlatRecords => Vec::new(),
+    }
+}
+
+/// The rows that the secondaries under `path` hold under the tags
+/// `tags` as `transaction` sees `db`, whether or not an element leads
+/// to them, each by the tag under which it is stored and its key.
 pub(super) fn secondary_keys<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
     path: &[Vec<u8>],
+    tags: &[u8],
 ) -> Result<Vec<(u8, Vec<u8>)>, String> {
     let mut rows = Vec::new();
-    for axis in AXES {
+    for tag in tags.iter().copied() {
         let place = Place {
             path: path.to_vec(),
-            secondary: Some(axis.tag()),
+            secondary: Some(tag),
             data: Keyspace::Nodes,
         };
         let mut records = Vec::new();
@@ -930,7 +940,7 @@ pub(super) fn secondary_keys<'db, E: StreamEngine>(
         let nodes = records
             .into_iter()
             .filter(|record| record.keyspace == Keyspace::Nodes);
-        rows.extend(nodes.map(|record| (axis.tag(), record.key)));
+        rows.extend(nodes.map(|record| (tag, record.key)));
     }
     Ok(rows)
 }
