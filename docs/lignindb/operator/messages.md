@@ -494,6 +494,7 @@ The tool's own words, besides the engine's above.
 | `this build of lignin has no …: build lignin-tools with the Cargo feature …` | `migrate` was asked of a build without the feature `migrate` | build as [the runbook](migration.md#2-set-the-variables) does | `lignin-tools/src/error.rs` |
 | `the background work failed: …` | `lignin compact`: a turn of write-back or the cleaner failed; its report is written | as the words say | `lignin-tools/src/error.rs` |
 | `the migration: …` | the refusals and failures of `lignin migrate`, [below](#lignin-migrate) | as they say | `lignin-tools/src/error.rs` |
+| `the store of pages: …` | `lignin migrate --trial-page-store`: the store of pages that the run makes refused or failed; the store's words follow. A device that is full ends the run with status 4 | as the words after it say; for a full device make room and run the same command again, which makes the store again from its first page | `lignin-tools/src/error.rs` |
 | `… at byte …: …` | `lignin segments` or `pages`: a file the manifest names is not what the manifest says at that byte. A file the tool may not look at (a directory without the right to search it) is read as one of 0 bytes, as `lignin manifest` then says `MISSING` of a file that is there | check that the user running the tool can read the directories and files first. `lignin segments` reads the manifest and then the files without the database's lock, so the cleaner of a running node can retire a file between the two: run it again on a stopped database, or on a checkpoint that nothing opens. Where it says the same there, it is damage: restore from a backup, and report it | `lignin-tools/src/error.rs` |
 | `a page: …` | a page could not be read; the store's words follow | as they say; damage where they say a page does not decode | `lignin-tools/src/error.rs` |
 | `a read: …` | a record, a node or an entry could not be read | as the words after it say | `lignin-tools/src/error.rs` |
@@ -592,6 +593,53 @@ and the reason: such a source is not migrated, and the report is a
 defect to file with the survey. It is damage of the RocksDB database
 too, which the node is not to go back to before it is restored (the
 runbook's step 11).
+
+### Into a store of pages: not in use yet
+
+`lignin migrate SOURCE TARGET --trial-page-store` makes a store of pages
+at `TARGET` in place of today's store. **No engine opens a store of
+pages yet, and no node is to be started on one**:
+[the runbook](migration.md#6-migrate) says what the option is for. Such
+a run writes these lines beside those above; where it says
+`THE TARGET IS NOT ITS SOURCE`, the lines `DIFFERS:` before it name the
+first hundred differences.
+
+| Message | What it means | Code |
+| --- | --- | --- |
+| `the migration into a store of pages projects a peak of about … MiB of memory: … MiB of any run; … MiB for the builder of the pages, which holds no more than … MiB whatever the source, or … MiB for the pool and the sets of the check behind it, whichever is more; … MiB for the walk of the source, by its largest Merk (…) and its widest (… elements that lead to subtrees); and … MiB for what is kept of each of its … subtrees until the run ends, of which … at most have rows of their own. …` | the projected peak, and the limit held | `lignin-tools/src/migrate/page_run.rs` |
+| `a store of pages of this source takes … pages of 4096 bytes: … nodes in … Merks of … subtrees, and … rows of the flat tree with … entries of namespaces` | what the look found: the load made into nothing, before anything is written | `lignin-tools/src/migrate/page_run.rs` |
+| `the store needs about … MiB on the device of …; …` | the room the store takes, and what is free | `lignin-tools/src/migrate/page_run.rs` |
+| `… holds a store of pages that an earlier run made: it is held to the source` | a run was stopped once its store was whole and before the store had its name: this run makes none, and holds that one to the source | `lignin-tools/src/migrate/page_run.rs` |
+| `the value hash of the tree at … is the one that the delete of a tree left (grove versions 1 to 3): it is carried as it is` | the source holds that hash, and the store holds the source's | `lignin-tools/src/migrate/page_run.rs` |
+| `every node of the source reads the same from the store, through the reader and by the walk of its pages, and every hash is the one Merk makes: … nodes in … subtrees, … rows of the flat tree. The root hash is …` | the store is its source | `lignin-tools/src/migrate/page_run.rs` |
+| `THE TARGET IS NOT SOUND: …. It is left in … and is not to be used` | exit status 3: the store's own check found a rule that does not hold | `lignin-tools/src/migrate/page_run.rs` |
+| `THE DEVICE OF … IS FULL: the migration stopped (…). Make room and run the same command again: it makes the store of pages again from its first page, or holds the one that is whole to the source` | exit status 4 | `lignin-tools/src/migrate/mod.rs` |
+| `… IS A STORE OF PAGES (--trial-page-store): no engine opens it yet, and no node is to be started on it` | the last line of a run that made a store of pages | `lignin-tools/src/migrate/mod.rs` |
+
+Its refusals beside those above, which also follow `the migration: `.
+Nothing was written where a line says so; a run that stops before its
+store is whole leaves no store, and the same command makes the store
+again from its first page.
+
+| Message | What to do | Code |
+| --- | --- | --- |
+| `the source … holds what a store of pages does not take (the lines NOT CARRIED INTO A STORE OF PAGES above): nothing was written by this run` | the lines above it name each, in the words of the next rows | `lignin-tools/src/migrate/page_run.rs` |
+| `… pending-drop records: drops that were not drained. Start the node once on RocksDB, which drains them at its start or after its next block, stop it, and migrate then` | as it says: a store of pages is made with no drop that is pending. The node drains by GroveDB's `flush_pending_prefix_drops`, when it opens its store and again after each block, so a drain that failed at the start is made after the next block | `lignin-tools/src/migrate/page_run.rs` |
+| `… key …: the element is an item, a sum item or an item with a sum, and the value hash its record holds is not the hash of its value: the record is damaged` | the source holds a record that GroveDB does not write: it is damage of the RocksDB database too. Keep the report and report it. Only these three kinds are held to the hash of their value before anything is written: a store of pages keeps no hash for them and makes it from the value. The hash of every other kind is made of more than its record holds (a tree's of the roots of its Merks, a reference's of the element it ends at), so its record keeps the hash the source has, and the comparison behind the making makes a tree's again | `lignin-tools/src/migrate/page_store.rs` |
+| `two elements lead to the prefix …: a store of pages has one subtree under a prefix` | the same | `lignin-tools/src/migrate/page_run.rs` |
+| `the survey found that no element leads to the prefix …, and the walk came to it: something wrote the source` | something wrote the source during the run: stop it, and run again | `lignin-tools/src/migrate/page_store.rs` |
+| `the source … projects a peak of about … MiB of memory, above the limit of … MiB (…). Nothing was written by this run: no setting of a migration into a store of pages makes that less. Only a larger --memory-limit can take it, where there is one and the machine has that memory` | give a larger `--memory-limit` where the machine has the memory | `lignin-tools/src/migrate/page_run.rs` |
+| `the source …: the look came to … nodes and … records that no tree links, and the survey to … and …: something wrote the source` | something wrote the source during the run: stop it, and run again | `lignin-tools/src/migrate/page_run.rs` |
+| `the source …: the load gave other nodes or rows than the look of this run: something wrote the source` | the same | `lignin-tools/src/migrate/page_run.rs` |
+| `the source …: … is not what the survey of this run read (…): something wrote the source` | the same | `lignin-tools/src/migrate/page_store.rs` |
+| `the source …: the record under the key … of the prefix … is gone since this run read it: something wrote the source` | the same | `lignin-tools/src/migrate/page_store.rs` |
+| `the source …: the … record under the key … of the prefix … has a key of … bytes, and a row of a store of pages holds one of … at most` | the source holds a record that a store of pages has no place for: it is not migrated into one. Report it | `lignin-tools/src/migrate/page_store.rs` |
+| `the builder of the pages refused what the source holds: …` | the same; the builder's words follow | `lignin-tools/src/migrate/page_store.rs` |
+| `the source holds more nodes and subtrees than a store of pages has identities` | the same | `lignin-tools/src/migrate/page_store.rs` |
+| `… holds …, which no making of a store of pages leaves: it is the work of a migration that was not told --trial-page-store, or of something else. Remove that directory to migrate anew` | the work directory holds a database of today's store, which a run without the option made, or something else. Give another target, or remove that directory where you know that a run made it and that nothing needs it | `lignin-tools/src/migrate/page_run.rs` |
+| `… holds no store of pages that opens (…): it is the work of a migration that was not told --trial-page-store, or of something else. Remove that directory to migrate anew` | the same | `lignin-tools/src/migrate/page_run.rs` |
+| `… holds a store of pages, or what the making of one left: it is the work of a migration that was told --trial-page-store. Give that option, or remove that directory to migrate anew` | a run without the option found the work of a run with it: as it says | `lignin-tools/src/migrate/mod.rs` |
+| `the walk of the pages of the store found what a reader may not find: …` | the store that the run made is not one a reader may rely on; it has no name. Keep the report and report it as a defect | `lignin-tools/src/migrate/page_check.rs` |
 
 ## At the limit of open files
 

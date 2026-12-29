@@ -45,6 +45,12 @@
 //! is more than [`DEEPEST`] trees deep is refused, in words, where the
 //! stack of the process would end otherwise.
 //!
+//! **A walk that streams** ([`Walk::streamed`]) enters and leaves the same
+//! subtrees in the same order, and hands the nodes of a Merk over one at
+//! a time, in the order of their keys, each after the subtrees its
+//! element hosts were left ([`Stream`]): what a builder takes that lays a
+//! hosted Merk out with its host. It hands over no other record.
+//!
 //! [`Frame`] is one subtree that is entered and not left, with the last
 //! subtree below it that was left. The frames from the root down are the
 //! place of the walk: a walk that is given the frames of an earlier one
@@ -58,6 +64,21 @@
 //! comes back. A Merk with none below is handed over from its first read.
 //! So what is held at once is the nodes of one Merk, and for each Merk
 //! above it eight bytes for a node and the list of its subtrees.
+//!
+//! A walk that streams holds no node. It reads every Merk twice: once
+//! for its tree, of which it keeps a byte for each record and the list of
+//! the subtrees below, and once to hand its records over.
+//!
+//! What the second read costs in time was measured on two groves at
+//! rest, of a release build on a virtual machine of 8 processors with
+//! the source on its disk, three rounds each (the ignored test
+//! `what_the_second_read_of_a_merk_costs`). A grove of 780,962 nodes was
+//! walked in 8.7 to 11.0 s where each Merk is read once and no node is
+//! handed over, in 13.0 to 14.1 s handed over whole, and in 12.5 to
+//! 15.1 s streamed. One of 2,318,719 nodes, whose largest Merk has a
+//! third of them, in 21.5 to 28.0 s, in 22.2 to 32.4 s and in 37.4 to
+//! 38.5 s. So the second read of a node and its second decoding cost 3
+//! to 7 microseconds, and the rounds of one walk differ by up to 4 a node.
 
 use std::{
     collections::BTreeMap,
@@ -245,6 +266,21 @@ pub(crate) trait Visit {
     fn leave(&mut self, place: &Place, at: &[Frame]) -> Result<(), ToolError>;
 }
 
+/// What a walk that streams is made for ([`Walk::streamed`]).
+pub(crate) trait Stream: Visit {
+    /// A node of the tree of the Merk of `place`, with Merk's record of
+    /// it as the source holds it. The nodes of a Merk come in the order
+    /// of their keys, after [`Visit::found`] of the Merk and before its
+    /// [`Visit::leave`], and each after every subtree that its element
+    /// hosts was left.
+    fn node(&mut self, place: &Place, key: &[u8], record: &[u8]) -> Result<(), ToolError>;
+
+    /// A node record under the prefix of the Merk of `place` that its
+    /// tree does not link, at its place among the nodes in the order of
+    /// the keys.
+    fn unlinked(&mut self, place: &Place, key: &[u8], record: &[u8]) -> Result<(), ToolError>;
+}
+
 /// The prefixes that hold a record in the aux or in the meta keyspace,
 /// each with its count.
 #[derive(Debug, Clone, Default)]
@@ -408,12 +444,7 @@ impl<'s, V: Visit> Walk<'s, V> {
     fn subtree(&mut self, place: &Place, resuming: bool) -> Result<(), ToolError> {
         let depth = self.frames.len();
         if depth > DEEPEST {
-            return Err(ToolError::Migrate(format!(
-                "the source {}: the grove is more than {DEEPEST} trees deep at {}: this \
-                 command does not walk it",
-                self.source.dir().display(),
-                place.named()
-            )));
+            return Err(self.too_deep(place));
         }
         let (key, position) = match &place.host {
             Some(host) => (host.key.clone(), host.position),
@@ -490,6 +521,17 @@ impl<'s, V: Visit> Walk<'s, V> {
             above.done = Some((key, position));
         }
         self.visitor.leave(place, &self.frames)
+    }
+
+    /// The refusal of a grove that is deeper at `place` than the walk
+    /// follows.
+    fn too_deep(&self, place: &Place) -> ToolError {
+        ToolError::Migrate(format!(
+            "the source {}: the grove is more than {DEEPEST} trees deep at {}: this command \
+             does not walk it",
+            self.source.dir().display(),
+            place.named()
+        ))
     }
 
     /// The place of the subtree `child` below `place`.
@@ -797,6 +839,104 @@ impl<'s, V: Visit> Walk<'s, V> {
     }
 }
 
+impl<'s, V: Stream> Walk<'s, V> {
+    /// Walks the grove from its beginning as [`Self::run`] does, and
+    /// hands the nodes of each Merk over one at a time ([`Stream`]). The
+    /// visitor is one that takes no records ([`Visit::takes_records`]):
+    /// no flat, aux or meta record is handed over, and no Merk is held.
+    pub(crate) fn streamed(mut self) -> Result<V, ToolError> {
+        let root = Place {
+            prefix: ROOT,
+            path: Vec::new(),
+            tree_type: TreeType::NormalTree,
+            rooted: Some(Rooted::ByRecord(None)),
+            host: None,
+        };
+        self.stream(&root)?;
+        Ok(self.visitor)
+    }
+
+    fn stream(&mut self, place: &Place) -> Result<(), ToolError> {
+        if self.frames.len() > DEEPEST {
+            return Err(self.too_deep(place));
+        }
+        let (key, position) = match &place.host {
+            Some(host) => (host.key.clone(), host.position),
+            None => (Vec::new(), 0),
+        };
+        self.frames.push(Frame {
+            key: key.clone(),
+            position,
+            done: None,
+        });
+        self.visitor.enter(place, &self.frames)?;
+        match &place.rooted {
+            None => self.flat(place)?,
+            Some(rooted) => {
+                let read = self.read(place, rooted)?;
+                self.visitor.found(place, &read.found)?;
+                // Nothing of a Merk that is not carried is handed over.
+                if read.found.faults.is_empty() {
+                    self.nodes(place, read)?;
+                }
+            }
+        }
+        self.frames.pop();
+        if let Some(above) = self.frames.last_mut() {
+            above.done = Some((key, position));
+        }
+        self.visitor.leave(place, &self.frames)
+    }
+
+    /// The second read of the Merk of `place`: its records in the order
+    /// of their keys, each node after the subtrees below it.
+    fn nodes(&mut self, place: &Place, read: Read) -> Result<(), ToolError> {
+        let Read {
+            shape,
+            read_as,
+            children,
+            ..
+        } = read;
+        let mut linked = vec![false; read_as.0];
+        for at in &shape.order {
+            linked[*at] = true;
+        }
+        drop(shape);
+        let source = self.source;
+        let changed = || {
+            ToolError::Migrate(format!(
+                "the source {}: the records of {} are not what they were when the migration \
+                 first read them: something wrote the source",
+                source.dir().display(),
+                place.named()
+            ))
+        };
+        let mut children = children.into_iter().peekable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut at = 0;
+        source.subtree(Keyspace::Data, &place.prefix, |key, record| {
+            key.hash(&mut hasher);
+            let is_linked = *linked.get(at).ok_or_else(changed)?;
+            at += 1;
+            if !is_linked {
+                return self.visitor.unlinked(place, key, record);
+            }
+            while let Some(child) = children.next_if(|child| child.key == key) {
+                let below = self.child(place, child);
+                self.path.push(key.to_vec());
+                let walked = self.stream(&below);
+                self.path.pop();
+                walked?;
+            }
+            self.visitor.node(place, key, record)
+        })?;
+        if (at, hasher.finish()) != read_as || children.next().is_some() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 /// Whether the flat record under `key` is the record of a Merk node of
 /// that key whose value is an element: what a keyed child under a tree of
 /// flat records is on RocksDB (grove versions 1 to 3). Its bytes are
@@ -812,3 +952,7 @@ fn is_keyed_child(key: &[u8], value: &[u8]) -> bool {
         && kv_digest_to_kv_hash(key, decoded.value_hash()).value == *decoded.kv_hash()
         && Element::deserialize(decoded.value_as_slice(), GroveVersion::latest()).is_ok()
 }
+
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod tests;

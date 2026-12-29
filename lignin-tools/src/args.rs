@@ -29,7 +29,7 @@ usage: lignin SUBCOMMAND DIR [OPTIONS]
                                      a subtree with every subtree below it, or every subtree, to FILE
   load      DIR FILE                 a dump, into a database that has none of its subtrees
   migrate   SOURCE TARGET [--batch MIB] [--progress SECS] [--unreachable refuse|leave|carry]
-            [--memory-limit MIB]
+            [--memory-limit MIB] [--trial-page-store]
                                      a RocksDB GroveDB in SOURCE (the directory of a stopped node,
                                      or a checkpoint) into a new LigninDB database at TARGET. The
                                      source is read and never written. The work is done in the
@@ -79,7 +79,18 @@ usage: lignin SUBCOMMAND DIR [OPTIONS]
                                      host's), and none where that file does not state it. A
                                      source whose largest Merk is above the limit needs the
                                      memory: the load of one Merk in parts is not built
+                                     --trial-page-store makes a store of pages at TARGET in
+                                     place of today's store. IT IS NOT READY FOR A NODE: no
+                                     engine opens a store of pages yet, and the last line of
+                                     the run says so. It takes no --batch and no --cache. A
+                                     SOURCE with a pending drop is refused for it (start the
+                                     node once on RocksDB, which drains the drop at its start
+                                     or after its next block, and stop it), and so is one with
+                                     an item whose value hash is not the hash of its value. A
+                                     run that stops before the store is whole leaves no store,
+                                     and the next run makes it again from its first page
   migrate   SOURCE --survey [--unreachable refuse|leave|carry] [--memory-limit MIB]
+            [--trial-page-store]
                                      what SOURCE holds and whether it can be migrated; writes
                                      nothing
   help                               this text
@@ -225,6 +236,9 @@ pub enum Command {
         /// bytes: `None` for half of the machine's where `/proc/meminfo`
         /// states it, and for no limit where it does not.
         memory_limit: Option<u64>,
+        /// Whether the target is a store of pages, which no engine opens
+        /// yet, and not today's store.
+        trial_page_store: bool,
     },
 }
 
@@ -315,6 +329,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, ToolError> {
             "--beside-background" => flags.beside_background = true,
             "--all" => flags.all = true,
             "--survey" => flags.survey = true,
+            "--trial-page-store" => flags.trial_page_store = true,
             "--unreachable" => {
                 let choice = Unreachable::named(value(word)?);
                 let choice =
@@ -361,6 +376,7 @@ struct Flags {
     beside_background: bool,
     all: bool,
     survey: bool,
+    trial_page_store: bool,
     unreachable: Option<Unreachable>,
     memory_limit: Option<u64>,
     batch: Option<usize>,
@@ -386,6 +402,10 @@ impl Flags {
             ),
             ("--all", self.all && name != "dump"),
             ("--survey", self.survey && name != "migrate"),
+            (
+                "--trial-page-store",
+                self.trial_page_store && name != "migrate",
+            ),
             (
                 "--unreachable",
                 self.unreachable.is_some() && name != "migrate",
@@ -482,6 +502,13 @@ impl Flags {
                     }
                     (false, _) => return Err(usage("migrate takes SOURCE and TARGET")),
                 };
+                // A store of pages is made with no commit and no buffer
+                // pool of today's store.
+                if self.trial_page_store && (self.batch.is_some() || self.cache.is_some()) {
+                    return Err(usage(
+                        "migrate --trial-page-store takes no --batch and no --cache",
+                    ));
+                }
                 Command::Migrate {
                     source: PathBuf::from(source),
                     target,
@@ -490,6 +517,7 @@ impl Flags {
                     progress: self.progress.unwrap_or(DEFAULT_MIGRATE_PROGRESS),
                     unreachable: self.unreachable.unwrap_or_default(),
                     memory_limit: self.memory_limit,
+                    trial_page_store: self.trial_page_store,
                 }
             }
             other => return Err(usage(format!("no subcommand {other:?}"))),

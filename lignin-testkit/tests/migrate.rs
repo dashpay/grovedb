@@ -134,6 +134,7 @@ fn migrated(source: &Path, target: &Path, batch_bytes: usize) -> Result<String, 
         progress: Duration::from_secs(5),
         unreachable: Unreachable::Leave,
         memory_limit: None,
+        trial_page_store: false,
     };
     let mut out = Vec::new();
     let outcome = migrate(&migration, &mut out);
@@ -1036,6 +1037,7 @@ fn migration(source: &Path, target: &Path) -> Migration {
         progress: Duration::ZERO,
         unreachable: Unreachable::Refuse,
         memory_limit: None,
+        trial_page_store: false,
     }
 }
 
@@ -2968,6 +2970,7 @@ fn a_database_of_the_environment_is_migrated_and_read_alike() {
         progress: Duration::from_secs(5),
         unreachable,
         memory_limit: None,
+        trial_page_store: false,
     };
     let (outcome, out) = ran(&migration);
     for line in out.lines().filter(|line| line.starts_with("migrate:")) {
