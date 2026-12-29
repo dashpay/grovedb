@@ -60,6 +60,14 @@ fn measure(workload: LargeValues, settings: &EngineSettings) -> serde_json::Valu
     })
 }
 
+/// The values that the commits of the stream wrote again for a carried
+/// cell or flat entry are among the values that their groups carry, and
+/// fewer: the stream writes values out of line of its own, so both bounds
+/// hold where none was written again too. A carried flat entry's value is
+/// written again placed or not, a carried cell's only until write-back
+/// places it, so how many are is the schedule's here. That each is counted
+/// is held in `lignindb`, where write-back takes only the test's turns:
+/// `db::tests::carried::a_carried_value_is_counted_where_it_is_written_again`.
 #[test]
 fn carried_values_are_a_part_of_the_values_logged() {
     let workload = LargeValues {
@@ -68,7 +76,6 @@ fn carried_values_are_a_part_of_the_values_logged() {
     };
     let measured = measure(workload, &EngineSettings::default());
     let count = |key: &str| measured[key].as_u64().unwrap();
-    assert!(count("values_carried") > 0, "{measured}");
     assert!(
         count("values_carried") < count("values_logged"),
         "{measured}"
