@@ -72,6 +72,9 @@ options:
                       each such case that it lists; seeded and case take
                       it with this switch alone
   --no-flat-records   fuzz: no case takes that scene
+  --under-record-keys fuzz, case: with --keeps-nothing, that scene also has
+                      the rounds of a tree whose first child is under a key
+                      that the tree writes a record of its own under
   --stored-every N    compare the records the engines store after every N
                       operations that are not reads, and after the last
                       (default: 32; 0 for after the last only)
@@ -90,9 +93,10 @@ options:
 
 A case is a function of its seed and of --grove-version, --max-ops,
 --keep-the-drop-contract, --no-put-contract, --no-scenes,
---no-plain-delete-scene and --no-undo-scopes, so `case` takes the seven as
-the run had them. A case of fuzz that took the scene of trees that keep flat
-records is the case of its seed with --flat-records. A case
+--no-plain-delete-scene and --no-undo-scopes, and, where it took the scene
+of trees that keep flat records, of --under-record-keys, so `case` takes
+them as the run had them. A case of fuzz that took that scene is the case of
+its seed with --flat-records. A case
 keeps the contract of a put unless --no-put-contract is given: an operation
 that would break it, as the reference's grove stands before it, is left out
 on both engines and counted. fuzz and case exit with 1 when the
@@ -139,6 +143,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut fault = None;
     let mut keeps_nothing = false;
     let mut flat_records = None;
+    let mut under_record_keys = false;
     let mut grove_version = None;
     let mut shrink_time = None;
     while let Some(option) = arguments.next() {
@@ -169,6 +174,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--no-undo-scopes" => settings.shape.scoped = 0,
             "--flat-records" => flat_records = Some(true),
             "--no-flat-records" => flat_records = Some(false),
+            "--under-record-keys" => under_record_keys = true,
             "--no-plain-delete-scene" => {
                 let kinds = &mut settings.shape.scene_kinds;
                 kinds.retain(|scene| *scene != Scene::PlainDelete);
@@ -192,6 +198,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     // fuzz gives the scene of trees that keep flat records to the cases
     // that draw it. A case by itself is the case of its seed as it was
     // before there was the scene, unless the scene is asked for.
+    settings.shape.flat_under_record_keys = under_record_keys;
     settings.shape.flat_scenes = match (flat_records, command) {
         (Some(true), _) => settings.shape.flat_scenes_out_of,
         (Some(false), _) => 0,
@@ -212,6 +219,12 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         }
         Command::Seeded if keeps_nothing => {
             return Err("`--keeps-nothing` is an option of fuzz and case".to_string());
+        }
+        _ if under_record_keys && !keeps_nothing => {
+            return Err(
+                "`--under-record-keys` is an option of fuzz and case with `--keeps-nothing`"
+                    .to_string(),
+            );
         }
         Command::Case if keeps_nothing && fault.is_some() => {
             return Err(
@@ -383,9 +396,13 @@ fn write_again(out: &mut dyn Write, case: &Case) {
         case.seed
     );
     if case.flat_scene.is_some() {
+        let under = match case.flat_under_record_keys {
+            true => " --under-record-keys",
+            false => "",
+        };
         let _ = writeln!(
             out,
-            "the case took the scene of trees that keep flat records: with --flat-records"
+            "the case took the scene of trees that keep flat records: with --flat-records{under}"
         );
     }
 }
@@ -467,9 +484,10 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         let name = family.name();
         let shape = &settings.shape;
         let flat = flat_scene::draw(*seed, shape.flat_scenes, shape.flat_scenes_out_of);
-        let with = match flat {
-            Some(_) => " with --flat-records",
-            None => "",
+        let with = match (flat, shape.flat_under_record_keys) {
+            (Some(_), true) => " with --flat-records --under-record-keys",
+            (Some(_), false) => " with --flat-records",
+            (None, _) => "",
         };
         let _ = writeln!(out, "  {name}: seed {seed:#x}{with}, step {step}{check}");
     }
@@ -850,6 +868,29 @@ mod tests {
         assert!(!exploring.settings.shape.keeps_the_put_contract);
         let again = parse(&arguments("case --seed 9 --no-put-contract")).expect("an invocation");
         assert!(!again.settings.shape.keeps_the_put_contract);
+        // The rounds under a key of a record are taken with the writer
+        // that keeps nothing, where they are asked for.
+        assert!(!fuzz.settings.shape.flat_under_record_keys);
+        let kept = parse(&arguments("fuzz --keeps-nothing")).expect("an invocation");
+        assert!(!kept.settings.shape.flat_under_record_keys);
+        let under =
+            parse(&arguments("fuzz --keeps-nothing --under-record-keys")).expect("an invocation");
+        assert!(under.keeps_nothing && under.settings.shape.flat_under_record_keys);
+        let again = "case --seed 9 --flat-records --under-record-keys --keeps-nothing";
+        let again = parse(&arguments(again)).expect("an invocation");
+        assert!(again.settings.shape.flat_under_record_keys);
+        let shape = &again.settings.shape;
+        assert_eq!(shape.flat_scenes, shape.flat_scenes_out_of);
+        // Without the scene the switch is taken and changes no case.
+        let alone = "case --seed 9 --under-record-keys --keeps-nothing";
+        let alone = parse(&arguments(alone)).expect("an invocation");
+        assert!(alone.settings.shape.flat_under_record_keys);
+        assert_eq!(alone.settings.shape.flat_scenes, 0);
+        let plain = parse(&arguments("case --seed 9 --keeps-nothing")).expect("an invocation");
+        let with = Case::generate(alone.settings.seed, &alone.settings.shape);
+        let without = Case::generate(plain.settings.seed, &plain.settings.shape);
+        assert!(with.flat_scene.is_none() && !with.flat_under_record_keys);
+        assert_eq!(with.ops, without.ops);
     }
 
     #[test]
@@ -869,6 +910,18 @@ mod tests {
             (
                 "fuzz --fault panic:1",
                 "`--fault` is an option of seeded and case: fuzz compares the engines as they are",
+            ),
+            (
+                "fuzz --under-record-keys",
+                "`--under-record-keys` is an option of fuzz and case with `--keeps-nothing`",
+            ),
+            (
+                "case --seed 9 --flat-records --under-record-keys",
+                "`--under-record-keys` is an option of fuzz and case with `--keeps-nothing`",
+            ),
+            (
+                "seeded --under-record-keys",
+                "`--under-record-keys` is an option of fuzz and case with `--keeps-nothing`",
             ),
             ("seeded --cases 3", "`--cases` is an option of fuzz"),
             ("case --cases 3", "`--cases` is an option of fuzz"),

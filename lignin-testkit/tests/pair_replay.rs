@@ -179,6 +179,7 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
                 mutations: Vec::new(),
                 scene: None,
                 flat_scene: None,
+                flat_under_record_keys: false,
                 scopes: 0,
                 keeps_the_put_contract: false,
             };
