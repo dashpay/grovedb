@@ -574,7 +574,13 @@ does and goes on with a pass, by as many pages as its caller states.
   also one that `lay_out` made. A pass holds page numbers and no record:
   the pages it made that are still there, *the pages of the pass*, and
   those of them whose records may still name records that wait, the one
-  made first at the front. It is never written to a file.
+  made first at the front. It is never written to a file. A number can
+  wait twice: one that a write-back gives up leaves the pages of the pass
+  and not the pages that wait, and the store gives the lowest number that
+  is not in use to a new page, so a page that the pass makes later can
+  have that number and wait under it a second time; each turn reads the
+  page that has the number then and takes what waits under its records,
+  so nothing is lost by it and nothing is taken twice.
 - **M66. A pass begins with the record of the root Merk's root, which
   goes into a new page. From then on a record waits** where a record in
   a page of the pass names it, as its left child, its right child or the
