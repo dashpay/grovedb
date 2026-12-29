@@ -443,6 +443,9 @@ pub(super) struct Dropped {
     pub(super) unreached: bool,
     /// Whether an element hosted it.
     pub(super) hosted: bool,
+    /// The node that hosted it, with its place among the Merks of
+    /// that node.
+    pub(super) at: Option<HostName>,
     /// Whether a clear took it: its nodes alone, and not the flat
     /// records of its other columns.
     pub(super) cleared: bool,

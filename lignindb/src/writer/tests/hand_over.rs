@@ -2989,3 +2989,139 @@ fn a_merk_whose_host_a_change_set_removed_with_no_drop_is_handed_over_only_where
         assert_eq!(ends(if_absent, true, true), Ends::NothingInPages);
     }
 }
+
+/// A second subtree under the node `h` of the base Merk, at the place
+/// behind the one of `UNDER`.
+const BESIDE: Subtree = Subtree::new([10; 32]);
+
+impl Store {
+    /// The base Merk with the node `h`, which hosts two Merks: the one
+    /// of `UNDER` at its first place and the one of `BESIDE` behind
+    /// it, each with one node. With `handed_over` the pages have them,
+    /// and the group that follows holds nothing of the node `h`.
+    fn with_two_merks_under_one_node(handed_over: bool) -> Self {
+        let store = Self::new();
+        let second = HostPut {
+            position: 1,
+            ..HOST
+        };
+        let enter = [(UNDER, HOST), (BESIDE, second)].map(|(subtree, host)| SubtreeWrite::Enter {
+            subtree,
+            tree_type: &[0],
+            host: Some(host),
+        });
+        let host = Self::host(&ONE, &[UNDER, BESIDE]);
+        let node = put(b"m", &ONE, ValuePut::Value(b"a node"), None);
+        let merks = [
+            merk_of_the_host(&host, &[], RootPut::Set(Some(b"h"))),
+            merk(
+                UNDER,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"m")),
+            ),
+            merk(
+                BESIDE,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"m")),
+            ),
+        ];
+        store.commit(&merks, &enter).expect("a commit");
+        if handed_over {
+            store.hand_over();
+            assert!(store.in_pages(UNDER, b"m") && store.in_pages(BESIDE, b"m"));
+        }
+        store
+    }
+}
+
+/// The pages find a hosted Merk through the record of its node, by
+/// its place among the Merks of that node. A commit that drops such a
+/// Merk by its prefix alone, while the node stays as it is, would
+/// leave a record that names the Merk still: it is refused at the
+/// commit, by name, and nothing of it is published. So for the Merk at
+/// the first place of its node and for the one at the last, where the
+/// node is of the group that the commit would be in and where the
+/// pages have it. With a write of the node that says what it hosts,
+/// the drop is taken; and so is the drop of a Merk whose host is gone.
+#[test]
+fn a_drop_by_its_prefix_alone_of_a_merk_whose_node_stays_is_refused_at_the_commit() {
+    let named = "is dropped where the node that hosts it stays as it is";
+    for handed_over in [false, true] {
+        for dropped in [UNDER, BESIDE] {
+            let scenario = || {
+                let store = Store::with_two_merks_under_one_node(handed_over);
+                let version = store.session.view().version();
+                let refused = store.commit(&[], &[SubtreeWrite::Drop { subtree: dropped }]);
+                let Err(WriterError::Group(why)) = refused else {
+                    panic!("the drop is not refused: {refused:?}");
+                };
+                assert!(why.contains(named), "{why}");
+                // Nothing of it is published, and the commits go on
+                // into pages.
+                assert_eq!(store.session.view().version(), version);
+                assert!(store.host_of(dropped).is_some());
+                store.hand_over_elsewhere(3);
+                assert!(store.in_pages(UNDER, b"m") && store.in_pages(BESIDE, b"m"));
+            };
+            assert!(
+                fails_without_its_rule(Fault::DropLeavesItsHost, scenario),
+                "handed over before: {handed_over}, {dropped:?}"
+            );
+        }
+    }
+    // Without the rule the commit is taken. Where the node of the host
+    // is of its group, the hand-over cannot state the node with a
+    // Merk behind a place that holds none.
+    let taken = |handed_over: bool| {
+        let store = Store::with_two_merks_under_one_node(handed_over);
+        plant(Some(Fault::DropLeavesItsHost));
+        let taken = store.commit(&[], &[SubtreeWrite::Drop { subtree: UNDER }]);
+        plant(None);
+        taken.expect("the drop is taken with the rule planted out");
+        store
+    };
+    let store = taken(false);
+    let would = store.pages.would_hand_over(&store.session);
+    let why = format!("{:?}", would.expect_err("a refusal"));
+    assert!(
+        why.contains("would host a Merk behind a place that holds none"),
+        "{why}"
+    );
+    // Where the pages have the node, the hand-over is taken, and the
+    // pages go on naming the Merk that was dropped.
+    let store = taken(true);
+    store.hand_over();
+    assert_eq!(
+        store.session.view().subtrees.stands.get(UNDER.as_bytes()),
+        Some(&None)
+    );
+    assert!(store.entered_in_pages(UNDER));
+    // The drop of both with a write of the node that hosts none.
+    for handed_over in [false, true] {
+        let store = Store::with_two_merks_under_one_node(handed_over);
+        let both = [UNDER, BESIDE].map(|subtree| SubtreeWrite::Drop { subtree });
+        let host = Store::host(&TWO, &[]);
+        let above = merk_of_the_host(&host, &[], RootPut::Keep);
+        store.commit(&[above], &both).expect("the drop of both");
+        store.hand_over();
+        assert!(!store.entered_in_pages(UNDER) && !store.entered_in_pages(BESIDE));
+        assert!(store.in_pages(ROOT, b"h"));
+    }
+    // The drop of both where a commit before removed the node.
+    let store = Store::with_two_merks_under_one_node(true);
+    let above = merk(ROOT, &[], &[b"h"], RootPut::Set(None));
+    store
+        .commit(&[above], &[])
+        .expect("the removal of the host");
+    store.hand_over();
+    for subtree in [UNDER, BESIDE] {
+        let dropped = [SubtreeWrite::Drop { subtree }];
+        store
+            .commit(&[], &dropped)
+            .expect("the drop behind the host");
+    }
+    store.hand_over();
+    assert!(!store.in_pages(ROOT, b"h"));
+}

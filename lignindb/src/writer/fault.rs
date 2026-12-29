@@ -312,6 +312,11 @@ pub(super) enum Fault {
     /// is committed as one that the node hosts still: no node names
     /// it, and it has no entry among the namespaces.
     TakenHostKeepsItsMerk,
+    /// A hosted Merk that a commit drops while the node that hosts it
+    /// stays as it is, unwritten by the transaction, is committed: the
+    /// record of the node names the Merk still, with a Merk behind it
+    /// or in a page that the group does not write.
+    DropLeavesItsHost,
 }
 
 #[cfg(test)]

@@ -1905,6 +1905,7 @@ impl State {
                 unreached: self.unreached.contains(&generation)
                     || marked.get(&generation.get().to_be_bytes()).is_some(),
                 hosted: committed.host.is_some(),
+                at: committed.host.clone(),
                 cleared: clear,
             });
         }
@@ -8034,6 +8035,43 @@ impl<'s> Txn<'s> {
         }
         let let_go_of =
             |merk: &Standing| (let_go.iter()).any(|(_, gone)| gone.generation == merk.generation);
+        // The pages find a hosted Merk through the record of its node,
+        // by its place among the Merks of that node. A hosted Merk that
+        // the transaction drops while that node stays as it is, with
+        // no write of its key by the transaction, leaves a record that
+        // names the Merk still: before a Merk at a place behind it,
+        // which no record can state without it, or in a page that no
+        // commit of the group writes. No hand-over could state the
+        // commit as it stands after it, and it is refused here, with
+        // nothing of it published. A drop comes with a write of the
+        // host, or where the host is gone. So over pages that are made
+        // of the commits; a session over other pages hands nothing
+        // over.
+        let mut leaves_its_host = None;
+        if state.view.under.pages().is_some() && !planted(Fault::DropLeavesItsHost) {
+            let dropped = (state.took.iter()).flat_map(|took| &took.dropped);
+            for gone in dropped.filter(|gone| !gone.cleared) {
+                let Some(host) = &gone.at else {
+                    continue;
+                };
+                if state.newest(Unit::data(host.subtree), &host.key).is_some() {
+                    continue;
+                }
+                if self.node_stays(&state, host)? {
+                    leaves_its_host = Some(gone.subtree);
+                    break;
+                }
+            }
+        }
+        if let Some(subtree) = leaves_its_host {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Group(format!(
+                "the Merk under {subtree:?} is dropped where the node that hosts it stays as it \
+                 is: the record of that node names the Merk still, and the pages find a hosted \
+                 Merk by its place there"
+            )));
+        }
         // The flat records of a subtree are committed under the
         // generation that the Merk which stands there keeps them by.
         // A subtree that the transaction stated anew is entered so from
@@ -8914,6 +8952,27 @@ impl<'s> Txn<'s> {
                     found.map_err(WriterError::Base)?.is_some()
                 }
                 (in_pages, _) => in_pages.is_some() && entered.host_in_pages == Some(true),
+            },
+        })
+    }
+
+    /// Whether a node is under the key of `host` for the transaction,
+    /// which wrote nothing under that key: what the layer notes under
+    /// it in the Merk that stands under the host's prefix, else what
+    /// the pages under the view have there. No node where nothing
+    /// stands under the prefix.
+    fn node_stays(&self, state: &State, host: &HostName) -> Result<bool, WriterError> {
+        let Some(under) = state.under(self.session, host.subtree)? else {
+            return Ok(false);
+        };
+        Ok(match Self::noted_in(state, &under, &host.key) {
+            Some(noted) => noted.is_some(),
+            None => match (under.pages, state.view.under.pages()) {
+                (Some(prefix), Some(pages)) => {
+                    let found = Base::find(&**pages, prefix, &host.key);
+                    found.map_err(WriterError::Base)?.is_some()
+                }
+                _ => false,
             },
         })
     }

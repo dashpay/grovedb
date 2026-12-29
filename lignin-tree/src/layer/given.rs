@@ -518,6 +518,10 @@ pub enum GivenError<E> {
     Unrooted(Identity, Generation),
     /// The node hosts more Merks than a record can state.
     Hosted(Identity),
+    /// The node would host a Merk behind a place that holds none: one
+    /// of its Merks goes and one behind it stays, or a Merk is stated
+    /// at a place behind the next that is free.
+    PlaceLeft(Identity),
     /// A root is named with no statement of its Merk's root.
     RootUnsaid(Generation),
     /// No commit stated what names the root Merk, and the epoch below
@@ -549,6 +553,10 @@ impl<E: fmt::Display> fmt::Display for GivenError<E> {
                 "nothing says the root of the Merk {merk} that the node {host} hosts"
             ),
             Self::Hosted(node) => write!(f, "the node {node} hosts more than four Merks"),
+            Self::PlaceLeft(node) => write!(
+                f,
+                "the node {node} would host a Merk behind a place that holds none"
+            ),
             Self::RootUnsaid(merk) => write!(f, "nothing says the root of the Merk {merk}"),
             Self::NoBase => f.write_str("nothing names the root Merk"),
             Self::RootUnnamed(node, merk) => write!(
@@ -756,7 +764,7 @@ impl Stated {
                                 continue;
                             }
                             if gone {
-                                return Err(GivenError::Hosted(identity));
+                                return Err(GivenError::PlaceLeft(identity));
                             }
                             let said = self.rooted.get(&merk.generation);
                             let kind = merk.tree_type.as_ref().and_then(|bytes| bytes.first());
@@ -898,7 +906,7 @@ impl Stated {
                     match place.cmp(&hosted.len()) {
                         std::cmp::Ordering::Less => hosted[place] = by,
                         std::cmp::Ordering::Equal => hosted.push(by),
-                        std::cmp::Ordering::Greater => return Err(GivenError::Hosted(identity)),
+                        std::cmp::Ordering::Greater => return Err(GivenError::PlaceLeft(identity)),
                     }
                 }
                 // A Merk that goes leaves no place between two that
@@ -910,7 +918,7 @@ impl Stated {
                         (false, true) => {
                             hosted.pop();
                         }
-                        (false, false) => return Err(GivenError::Hosted(identity)),
+                        (false, false) => return Err(GivenError::PlaceLeft(identity)),
                     }
                 }
                 if hosted.len() - from > 4 {
@@ -943,7 +951,7 @@ impl Stated {
                             continue;
                         }
                         if gone {
-                            return Err(GivenError::Hosted(identity));
+                            return Err(GivenError::PlaceLeft(identity));
                         }
                         hosted.push(MerkBy {
                             tree_type: known.tree_type,
