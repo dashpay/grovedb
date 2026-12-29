@@ -22,6 +22,7 @@ use lignin_io::{
 
 mod backup;
 mod copied;
+mod file_systems;
 mod flight;
 mod full;
 mod held;

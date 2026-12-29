@@ -11,7 +11,7 @@ use crate::v2::mark::PINS_DIR;
 
 /// Whether a device with no room caused `error`: the file layer's error
 /// is among its sources and says so.
-fn of_a_full_device(error: &Error) -> bool {
+pub(super) fn of_a_full_device(error: &Error) -> bool {
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = next {
         let full = (error.downcast_ref::<std::io::Error>())

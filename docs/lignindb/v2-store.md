@@ -70,7 +70,7 @@ system as holes.
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
 | `Store::backup` | Makes a backup: a checkpoint that is made of copies wherever its directory lies (MK8). It shares no file with the store it is of, stands on no pin and has no marker, so it is an ordinary store that is copied, moved and restored as the directory of a closed store is. In everything else it is `Store::checkpoint`: it is at the last published commit, commits and write-backs go on beside it, and its pin is released once the copy is made. |
-| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too; where that look is refused and the session goes on, it punches what is free without it and answers the look's error behind that (H6): an error of the call does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too; where that look is refused and the session goes on, it punches what is free without it and answers the look's error behind that (H6): an error of the call does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. The places that it counts are places that the store gave up, and no count of bytes that a device has back (section 14.1). |
 | `Store::give_back_spare` | As `Store::give_back`, with the count that the store's rule gives (H5) in place of a count of the caller's: it punches the free places that the next write-backs are not expected to take, the highest first, and leaves the rest. It is the call for whoever gives space back behind each hand-over and has no count of its own. |
 | `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). Where the file system makes no link from the store to that directory, the store of the checkpoint is made of copies of the pages of the state and stands on no pin (MK8); the pin of the call is then released by a look that the call makes before it answers, where the turn is free at that moment, and by the store's next look where it is not. |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
@@ -568,7 +568,10 @@ device whose capacity is what its files hold, and
 has the append of the record refused. The simulated device counts the
 lengths of its files, so a hole gives it no room back and a write over
 bytes that are there needs room: the tests hold the steps and the places
-that were punched, and not the bytes of a device.
+that were punched, and not the bytes of a device. Section 14 has
+those: `on_a_given_device_that_is_full_the_steps_bring_room_back` makes
+the steps by hand on a file system that it fills until no write is
+taken.
 
 ## 6. The tests of today's log beside this store's
 
@@ -1377,3 +1380,168 @@ the pins whose checkpoint is gone or whose marker says that they are
 released. Whether each of the three begins the session or waits for the
 first call that writes is to be said. And what `Store::versions` and
 `Store::sync_log` answer before the session has begun is to be said.
+
+## 14. The file systems it was run on
+
+The tests of this document make their calls through a simulated file
+layer, but for three of `lignin-store` that make them through the file
+layer of the system (`lignin_io::StdVfs`). One of the three runs with
+the others, in the temporary directory:
+`a_checkpoint_through_the_file_layer_of_the_system_holds_its_pin_until_it_is_gone`.
+Two are run by hand, on a directory that whoever runs them names
+(`lignin-store/src/v2/write/tests/file_systems.rs` says how, and what
+the second needs):
+
+- `on_a_given_file_system_a_checkpoint_holds_its_pin_and_its_room_comes_back`
+  first asks the file system, apart from any store, whether it makes a
+  second name for a file and whether the file layer makes a hole there,
+  and holds the store to those answers. It makes a store of 4,096 pages
+  and a checkpoint of it where a node makes one, in a directory of the
+  caller's inside the store's own. It holds the names of the marker and
+  of the page file to their counts and to one file, the marker to the
+  guard of the open checkpoint and to its two names once that is
+  closed, the removal of the checkpoint's directory under its handle,
+  the release, and each of three calls of `Store::give_back` to the
+  places that it was to punch and to the blocks that the system says
+  the page file holds (`st_blocks`).
+- `on_a_given_device_that_is_full_the_steps_bring_room_back` writes a
+  file until the device takes no write more, and makes the steps of
+  section 5.1 as a caller that goes on as the store answers. It probes
+  the device's room by writing a second file until a write is refused,
+  in pieces of 1 MiB, then of 4 KiB, then of one byte, and removing it.
+  What the probe counts are writes that the system took into its cache
+  with room promised for them. It is no count of the device's free
+  blocks, and it does not tell apart what gave the room.
+
+A third that is run by hand,
+`a_checkpoint_across_two_file_systems_of_the_system_is_made_of_copies`
+(`copied.rs`), is given two directories.
+
+They were run on 2026-12-29 on Linux 6.8 on x86-64, as a user that is
+not root. Each file system was made for the run by its tool with that
+tool's defaults (e2fsprogs 1.47.0, xfsprogs 6.6.0, btrfs-progs 6.6.3),
+in a file of its own, and mounted through a loop device: ext4; xfs;
+btrfs; btrfs mounted with `nodatacow`; an overlay whose lower, upper
+and work directories were new directories on ext4, and one whose
+directories were on xfs. The second test ran on four more, of 512 MiB
+and one of each of the first four kinds, which held nothing else. The
+first test was also run on macOS 27 on arm64, on an APFS volume.
+
+| Where | Names, guard, removal, release | The three calls of `give_back`: places punched, and 512-byte blocks that the system counted fewer in the page file | Second test: the release | Second test: what the probe wrote at the end |
+| --- | --- | --- | --- | --- |
+| ext4 | held | 1,024: 8,192; 0: 0; 1,030: 8,240 | at the first look | 8,445,952 bytes |
+| xfs | held | the same. Before the first call the system counted 100,352 blocks where the length of the file comes to 49,264: 51,088 more, of a file that the store had open and had grown. They were still counted behind the second call, and were not behind the close of the checkpoint, which had the same file open. With `allocsize=64k` at the mount they were 16 | at the first look. The device did not take the name of one more file | 8,425,472 bytes |
+| btrfs | held | the same | at the second look. The first was refused, `writing into a marker that its pin is released: No space left on device`, with the pin standing, and had punched 1,024 places all the same (H6) | 4,210,688 bytes; 4,194,304 behind the first look |
+| btrfs, `nodatacow` | held | the same | at the first look | 4,231,168 bytes |
+| overlay, directories on ext4 | held | the same | not run | not run |
+| overlay, directories on xfs | held | as on xfs with its defaults | not run | not run |
+| macOS, APFS | held | the file layer makes no hole on macOS and says so, and the store with it: 0 places and 0 calls each time, 1,024 and then 2,054 places left, the blocks as they were. Nothing was asked of APFS | not run | not run |
+
+**Names, guard, removal, release** is what the first test asserts, in
+this order. The marker and the page file of the checkpoint have two
+names each, and both names of each lead to one file. Nobody takes the
+marker of the open checkpoint alone (`WouldBlock`, by either name),
+and whoever asks for a shared guard beside it is given one. Once the
+checkpoint is closed, the marker is taken alone; it has its two names
+still, and a look leaves the pin. With the checkpoint's directory
+removed under its open handle the marker and the page file have one
+name each, the pin stands through a look, and the checkpoint, whose
+pool holds one image, reads every page from its files and passes
+`Store::verify`; its close makes nothing again. The next look releases
+the pin, the marker is gone, and an open of the store finds no pin,
+the last commit and the store's state. The sync of a directory
+answered on each. What is held is of the files that stay with the
+store, the marker and the page file; the files of a checkpoint's own
+were not looked at.
+
+**The places** of the three calls are, in the store of the test: the
+1,024 that a write-back had written, one behind the other in the file,
+and that the next write-back had freed, with no pin in it; none; and
+what the released pin alone had held, which is the 1,024 places that
+those pages had when the checkpoint was made and the 6 that the pin's
+own table lay in. Every one of them had been written.
+
+**In the second test,** on each of the four devices, the filler was
+refused a write and a new file then took no byte; the removal of the
+checkpoint was not refused; the release was made at the look that the
+table names; 2,054 places were punched in all, 8,413,184 bytes at
+4,096 a place, and the system counted 16,432 blocks fewer in the page
+file. The caller's reserve was not needed, no base was asked for and
+no session ended: the runs show those steps of section 5.1 and no
+others. Behind them the store made a commit and a write-back of four
+pages beside the file that filled the device, and opened. What the
+probe wrote at the end is room of several kinds that it does not tell
+apart: that of the punched places, that of the removed checkpoint's
+own files (12,288 bytes by the system's count), and what else the
+removal and the release freed, less what the release wrote.
+
+**Where the system refuses the first link** as MK8 has it, the
+checkpoint is made of copies and stands on no pin. The third test
+found that between xfs and each of the other file systems of Linux
+above, in both directions, from each overlay onto the file system that
+its directories lay on, and from xfs onto a second mount of itself, a
+directory of it bound to another path: the system makes no link from
+one mount to another. On vfat, which answers a link with "not
+permitted", the first test found a checkpoint of copies beside the
+store. vfat is no file system for a store, and the test of the marker
+that runs with the others, which asks for a pin, does not pass there.
+
+The tests of the file layer itself (`lignin-io`, built with all its
+features) passed with their temporary directory on each of the six of
+Linux and on xfs with `allocsize=64k`: 523 passed and 1 ignored on
+each.
+
+**Not shown here:** whether what a sync made durable, of a file or of
+a directory, is there behind a power cut. No run had a device that
+loses what was not synced: an open behind a close shows what the files
+hold, and not what a crash would keep. The crash campaign (section 7)
+holds the order of the store's syncs on the simulated file layer, and
+the documentation of the file layer's backend over the system's files
+says for which file systems its contract is written.
+
+### 14.1 What a hole gives the device
+
+`GivenBack::places` counts places that the store gave up. It is no
+count of bytes: a place that never held a block gives none, and what
+becomes of the blocks of the others is the file system's. In the runs
+above every punched place had been written, and on each file system
+where holes are made the system counted exactly a place's blocks fewer
+in the page file for each. That is the file's count. What the device
+had back differed.
+
+- **ext4 and xfs gave the blocks back.** With the system's tools (`dd`,
+  `fallocate -p`, `df`): a file of 64 MiB is written and synced, and a
+  hole is made of its first 16 MiB. The bytes that the file system says
+  are used fall by 16,777,216, and are what they were once the range is
+  written again. In the second test the probe wrote 8,445,952 bytes on
+  ext4 and 8,425,472 on xfs behind steps that had punched 2,054 places.
+- **btrfs kept them where the rest of their extent was in use.** With
+  the tools the same hole changes the used bytes by 0, while
+  `st_blocks` of the file falls by 32,768. `compsize` then says of the
+  file that 67,108,864 bytes are on the device and that 50,331,648 of
+  them are referenced. Once the range is written again, the used bytes
+  are 16,809,984 more than before the hole. With `nodatacow` the
+  figures are 0, the same two of `compsize`, and 16,777,216. In the
+  second test the probe wrote 4,210,688 bytes at the end, and 4,231,168
+  with `nodatacow`, behind the same 2,054 places. With copy on write
+  the two halves show apart: behind the first look, which had punched
+  the 1,024 places that were free with no pin in it, the probe wrote
+  4,194,304 bytes; behind the second, which released the pin and
+  punched the 1,030 that it had held, 16,384 more. That fits the
+  tools' figures: the first 1,024 had been written and freed together,
+  and the others were a part of what the making wrote. The runs did
+  not look at the extents of the store's files.
+- **With `nodatacow` a hole cost room when its range was written
+  again.** A range that was written again with no hole before it
+  changed the used bytes by 0 there, and by 16,809,984 with copy on
+  write. With the hole first, the same writing took 16,777,216 bytes
+  more. That is of this file, this range and this mount.
+
+So ext4 and xfs are the file systems to put a store on
+(`disk-full-and-backup.md`, section 10.3). On btrfs the store passed
+every check of the table, and it relies on no byte coming back: a hole
+is made there of a free place, as anywhere (H1). What differs is the
+room on the device. The free places and the holes of this document are
+counts of places, and on btrfs a count of places is no count of the
+device's bytes. How large a store gets on a device there was not
+measured.
