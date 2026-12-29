@@ -66,6 +66,35 @@ fn unread(error: impl std::fmt::Display) -> Stop {
     Stop::Failed(refused(&error.to_string()))
 }
 
+/// The reads of this process that went below a host whose cell names no
+/// root while the subtree directory holds one for the Merk, in a build
+/// that checks itself ([`cells_that_name_no_root_over_one`]).
+#[cfg(debug_assertions)]
+static NO_ROOT_NAMED_OVER_ONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many reads of this process the lower half over pages made below a
+/// host whose cell names no root for a Merk that the subtree directory
+/// holds a root for. `None` in a build that does not check itself, which
+/// does not look.
+///
+/// A cell that names a root names the one the directory holds
+/// (`tree-layout.md` C3), and a build that checks itself asserts it. A
+/// cell that names none over an entry with a root is the one state that
+/// C3 excepts: two writers leave it, where a commit of the one enters the
+/// Merk while a group of the other writes the element over. The read goes
+/// by the cell there, in every build, and is counted here. No run of one
+/// writer makes that state, so such a run holds this count at 0.
+pub fn cells_that_name_no_root_over_one() -> Option<u64> {
+    #[cfg(debug_assertions)]
+    {
+        Some(NO_ROOT_NAMED_OVER_ONE.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
 /// What a node of a tree with no aggregate holds for its feature and for
 /// the aggregate of a link, as a cell has them, and how long Merk's record
 /// has each: the feature, and a link to a child with an empty key.
@@ -429,21 +458,29 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
         path: &[S],
     ) -> Result<PageMerk, Stop> {
         let root = host.0.node().hosted_roots().nth(position).flatten();
-        // In a build that checks itself, the root that the host's cell
+        // In a build that checks itself, a root that the host's cell
         // names is held to the one the subtree directory has for the path
-        // (`tree-layout.md` C3): the two are one in every committed state.
+        // (`tree-layout.md` C3). A cell that names none over an entry
+        // with a root is the state that C3 excepts: it is counted, and
+        // the read goes by the cell as it does in every build.
         #[cfg(debug_assertions)]
         if position == 0 {
             let prefix = build_prefix(path.into()).value;
             let opened = (self.operation.open(Subtree::new(prefix))).map_err(unread)?;
             let entered = opened.as_ref().and_then(|opened| opened.root());
-            assert_eq!(
-                entered,
-                root,
-                "the root that the directory holds for the Merk under {:?} against the one its \
-                 host's cell names",
-                hex::encode(host.key()),
-            );
+            match root {
+                Some(_) => assert_eq!(
+                    entered,
+                    root,
+                    "the root that the directory holds for the Merk under {:?} against the one \
+                     its host's cell names",
+                    hex::encode(host.key()),
+                ),
+                None if entered.is_some() => {
+                    NO_ROOT_NAMED_OVER_ONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => {}
+            }
         }
         let _ = path;
         Ok(PageMerk { root })

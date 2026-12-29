@@ -243,11 +243,31 @@ fn a_partial_batch_under_an_element_that_the_race_left_naming_none_of_its_merks(
     use grovedb_element::indexed::IndexAxis;
     use grovedb_storage::prefix::secondary_prefix_for;
 
+    use grovedb_merk::store::lignin::reader::cells_that_name_no_root_over_one;
+
     use super::indexed::{entry, Count, CountSum, Indexed};
-    use crate::batch::BatchApplyOptions;
+    use crate::{batch::BatchApplyOptions, query_result_type::QueryResultType, PathQuery, Query};
 
     let v = version();
     let u: &[&[u8]] = &[b"u"];
+    // What is read below `t`: whether a get finds the child `y` (and not
+    // a key that the path does not have), how many rows a query over the
+    // tree has, and what `has_raw` says of `y`.
+    fn reads<E: Engine>(db: &crate::GroveDb<E>, v: &GroveVersion) -> (bool, usize, bool) {
+        let found = match db.get(T, b"y", None, v).unwrap() {
+            Ok(_) => true,
+            Err(crate::Error::PathKeyNotFound(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        };
+        let mut all = Query::new();
+        all.insert_all();
+        let rows = PathQuery::new_unsized(vec![b"t".to_vec()], all);
+        let pairs = QueryResultType::QueryKeyElementPairResultType;
+        let rows = db.query_raw(&rows, true, true, true, pairs, None, v);
+        let (rows, _) = rows.unwrap().expect("the rows");
+        let has = db.has_raw(T, b"y", None, v).unwrap().expect("an answer");
+        (found, rows.len(), has)
+    }
     fn trees<E: Engine>(db: &crate::GroveDb<E>, v: &GroveVersion) {
         (db.insert(ROOT, b"t", CountSum::empty(), None, None, v))
             .unwrap()
@@ -309,6 +329,25 @@ fn a_partial_batch_under_an_element_that_the_race_left_naming_none_of_its_merks(
         assert_eq!((host.subtree, host.key.as_slice()), ([0; 32], &b"t"[..]));
         assert_eq!(usize::from(host.position), place);
     }
+    // The reads below that element. The reader goes by the cell, which
+    // names no root: no child and no row, as RocksDB has none below.
+    // A build that checks itself counts each of those reads and lets it
+    // through.
+    let met = cells_that_name_no_root_over_one();
+    db.engine().read_with_the_reader(true);
+    assert_eq!(reads(&*db, v), (false, 0, true));
+    if let (Some(before), Some(after)) = (met, cells_that_name_no_root_over_one()) {
+        assert!(after >= before + 2, "{before} {after}");
+    }
+    // Merk's own path is not one answer there, and its query differs
+    // from RocksDB's: the Merk is opened with no root, so the get finds
+    // no child by the tree, while a cursor walks the nodes that the
+    // directory holds under the prefix and has the other writer's row.
+    // `has_raw` reads the node by its key, with the reader and without.
+    db.engine().read_with_the_reader(false);
+    assert_eq!(reads(&*db, v), (false, 1, true));
+    let off = std::env::var_os("GROVEDB_TEST_READER").is_some_and(|reader| reader == "off");
+    db.engine().read_with_the_reader(!off);
     above(&*db, v);
     assert_eq!(
         entry(&db, build_prefix(u.into()).value).map(|_| ()),
@@ -329,6 +368,9 @@ fn a_partial_batch_under_an_element_that_the_race_left_naming_none_of_its_merks(
         child(&db, v);
         let over = db.apply_batch(vec![insert(&[], b"t", Count::empty())], None, None, v);
         over.unwrap().expect("the batch is applied");
+        // The new tree is empty on RocksDB: the other writer's records
+        // stay under the prefix, and no read comes to them.
+        assert_eq!(reads(&db, v), (false, 0, false));
         above(&db, v);
         assert_eq!(partial(&db, v), on_lignin);
     }
