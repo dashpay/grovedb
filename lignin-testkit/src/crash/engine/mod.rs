@@ -98,7 +98,13 @@
 //! Before the database commits a block, the other one is read through the
 //! transaction that is about to commit there, so the block that a crash
 //! may leave the database at is known before the database's commit
-//! begins. A wipe has no transaction to read through and needs none: it
+//! begins. Where a write beside the block has met a write of the block,
+//! the engine can refuse that read as the conflict that it will refuse
+//! the commit for, as it does for a block that holds a move
+//! (`docs/lignindb/transactions.md`, MV7): the campaign then expects no
+//! block of that commit, and both databases have to refuse it for a
+//! conflict and make no version ([`campaign::MET_BEFORE_A_COMMIT`]).
+//! A wipe has no transaction to read through and needs none: it
 //! publishes the empty grove. A flush of pending drops has none either.
 //! There the files of the other database are copied once more and the
 //! copy is flushed first, under a watcher of its own, which says what the

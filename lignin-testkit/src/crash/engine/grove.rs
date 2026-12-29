@@ -28,7 +28,7 @@ use lignindb::{
 };
 
 use super::model::{Hash, Places, State};
-use crate::diff::state::stored;
+use crate::diff::state::{met_by_a_commit, stored};
 
 /// GroveDB on the LigninDB engine.
 pub type Grove = GroveDb<LigninEngine>;
@@ -243,6 +243,29 @@ pub fn root_of<'db>(
     root.map_err(|error| format!("the root hash is not read: {error}"))
 }
 
+/// Why what a database holds was not read through a transaction
+/// ([`read_or_met`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotRead {
+    /// A read was refused as the conflict of a commit beside the
+    /// transaction (`is_commit_conflict` of GroveDB's error, and of the
+    /// storage's where a cursor of the walk stopped on it): the engine
+    /// refuses so a read that such a commit has met, as it will refuse
+    /// the commit of the transaction (`docs/lignindb/transactions.md`,
+    /// MV7 and CF6, for a transaction that holds a move).
+    Conflict(String),
+    /// Any other failure.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(said) | Self::Failed(said) => f.write_str(said),
+        }
+    }
+}
+
 /// What `db` holds as `through` reads it: the root hash of the grove and
 /// every record a walk from the root tree reaches, with what the subtrees
 /// of `places` left behind that it no longer reaches. Also returns the
@@ -253,12 +276,35 @@ pub fn read<'db>(
     version: &GroveVersion,
     places: &Places,
 ) -> Result<(State, Places), String> {
-    let root = root_of(db, through, version)?;
-    let listing = stored(db, through, version, places)
-        .map_err(|error| format!("the stored records are not read: {error}"))?;
+    read_or_met(db, through, version, places).map_err(|error| error.to_string())
+}
+
+/// [`read`], with the refusal of a read as the conflict of a commit
+/// beside the transaction told apart from every other failure.
+pub fn read_or_met<'db>(
+    db: &'db Grove,
+    through: &Tx<'db>,
+    version: &GroveVersion,
+    places: &Places,
+) -> Result<(State, Places), NotRead> {
+    let root = db.root_hash(Some(through), version).unwrap();
+    let root = root.map_err(|error| {
+        let said = format!("the root hash is not read: {error}");
+        match error.is_commit_conflict() {
+            true => NotRead::Conflict(said),
+            false => NotRead::Failed(said),
+        }
+    })?;
+    let listing = stored(db, through, version, places).map_err(|error| {
+        let said = format!("the stored records are not read: {error}");
+        match met_by_a_commit(&error) {
+            true => NotRead::Conflict(said),
+            false => NotRead::Failed(said),
+        }
+    })?;
     let marked = db
         .has_incomplete_restore()
-        .map_err(|error| format!("the mark of a restore is not read: {error}"))?;
+        .map_err(|error| NotRead::Failed(format!("the mark of a restore is not read: {error}")))?;
     let state = State::new(root, listing.clone(), marked);
     Ok((state, listing.handed_on()))
 }

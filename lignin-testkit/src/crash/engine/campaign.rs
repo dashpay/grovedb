@@ -46,7 +46,7 @@ use super::{
     check::{
         behind_in_a_flush, check_again, check_state, not_the_block, Held, Recovered, Rules, Wrong,
     },
-    grove::{self, checkpoint_dir, db_dir, Grove, Tuning, BESIDE_KEY, CHECKPOINTS},
+    grove::{self, checkpoint_dir, db_dir, Grove, NotRead, Tuning, BESIDE_KEY, CHECKPOINTS},
     model::{
         Block, Checkpoint, Doing, Expect, Hash, History, Landing, Made, Places, Position, Standing,
         State,
@@ -519,6 +519,9 @@ struct Session<'s> {
     shadow: Transactions<'s, LigninEngine>,
     /// Whether the block that is open has written.
     dirty: bool,
+    /// Whether a write beside the block that is open was published since
+    /// the block began.
+    beside: bool,
     /// Whether the planted defect has kept a write of this block from the
     /// database that is not crashed.
     forgotten: bool,
@@ -602,6 +605,12 @@ pub const WIPE_EMPTY: &str = "crash plans of a crash during a wipe that leave th
 /// database sound and names one in it, so a hash that stays is counted
 /// in every state it is recovered in. They are no violations.
 pub const LEFT_HASHES: &str = "value hashes a delete left, as the checks named them";
+
+/// The count of the blocks whose look before the commit was refused as
+/// the conflict of a write beside the block, and whose commit was then
+/// held to its refusal ([`NotRead::Conflict`]).
+pub const MET_BEFORE_A_COMMIT: &str =
+    "looks at a block before its commit that were refused as the conflict of a write beside it";
 
 /// The count of the records that a walk listed as left behind and as
 /// records it reached, and that the states which were recovered for the
@@ -1137,6 +1146,7 @@ impl Run {
                 live: Transactions::new(&db),
                 shadow: Transactions::new(&twin),
                 dirty: false,
+                beside: false,
                 forgotten: false,
                 tuning,
             };
@@ -1488,6 +1498,7 @@ impl Run {
         let _ = session.live.apply(&abandon, version).unwrap();
         let _ = session.shadow.apply(&abandon, version).unwrap();
         session.dirty = false;
+        session.beside = false;
         session.forgotten = false;
         lineage.attempt += 1;
         lineage.position = lineage.block_start;
@@ -1615,6 +1626,7 @@ impl Run {
         lineage.position.op += 1;
         if op.ends_transaction() {
             session.dirty = false;
+            session.beside = false;
             session.forgotten = false;
             lineage.attempt += 1;
             lineage.block_start = lineage.position;
@@ -1644,7 +1656,7 @@ impl Run {
         trail(lineage, "commit");
         let version = self.plan.grove_version;
         let before = grove::version_of(session.db);
-        let previewed = grove::read(
+        let previewed = grove::read_or_met(
             session.twin,
             session.shadow.block(),
             version,
@@ -1652,6 +1664,9 @@ impl Run {
         );
         let (state, places) = match previewed {
             Ok(previewed) => previewed,
+            Err(error) if met_by_a_write_beside(&error, session.beside) => {
+                return self.met_before_its_commit(lineage, session, &error.to_string());
+            }
             Err(error) => return self.fatal(lineage, format!("before a commit: {error}")),
         };
         let root = match grove::root_of(session.db, session.live.block(), version) {
@@ -1701,6 +1716,7 @@ impl Run {
             lineage.refused += 1;
         };
         session.dirty = false;
+        session.beside = false;
         session.forgotten = false;
         // A commit that is refused for a conflict is what a block asks for
         // that wrote what a write beside it met: no failure, with a fault
@@ -1811,6 +1827,69 @@ impl Run {
         match after > before {
             true => self.published_as_shown(lineage, session, &attempt),
             false => Flow::On,
+        }
+    }
+
+    /// The commit of a block whose look, right before it, was refused as
+    /// the conflict of a write beside the block (`said`): the engine
+    /// refuses a read so that a commit outside the transaction has met,
+    /// as it does where the block holds a move
+    /// (`docs/lignindb/transactions.md`, MV7), and then refuses the
+    /// commit as well. No block is expected: the commit has to be refused
+    /// for a conflict in the database and in the one that is not
+    /// crashed, and neither may make a version ([`not_refused`]). The
+    /// look is the last thing before the commit, so no rollback to a
+    /// savepoint can have taken the met write out of the block between
+    /// the two. The block is made again from its beginning.
+    fn met_before_its_commit(
+        &mut self,
+        lineage: &mut Lineage,
+        session: &mut Session<'_>,
+        said: &str,
+    ) -> Flow {
+        let version = self.plan.grove_version;
+        self.tally.count(MET_BEFORE_A_COMMIT, 1);
+        let before = grove::version_of(session.db);
+        let twin_before = grove::version_of(session.twin);
+        // A crash during this commit may leave no block but the last.
+        lineage
+            .watcher
+            .expecting(|expect| expect.doing = Doing::Commit);
+        let committed = session.live.apply(&Op::Commit, version).unwrap();
+        let twin = session.shadow.apply(&Op::Commit, version).unwrap();
+        lineage.idle();
+        let answered = |answer: &Result<Applied, grovedb::Error>, moved: bool| Refusal {
+            conflict: (answer.as_ref()).is_err_and(grovedb::Error::is_commit_conflict),
+            failed: answer.is_err(),
+            moved,
+        };
+        let live = answered(&committed, grove::version_of(session.db) != before);
+        let other = answered(&twin, grove::version_of(session.twin) != twin_before);
+        // The block is made again from its beginning.
+        session.dirty = false;
+        session.beside = false;
+        session.forgotten = false;
+        lineage.position = lineage.block_start;
+        lineage.refused += 1;
+        let faulted = lineage.faulted();
+        let Some(wrong) = not_refused(live, other, faulted) else {
+            if !live.conflict && session.ended() {
+                return self.refused(lineage);
+            }
+            let name = match live.conflict {
+                true => "blocks whose commit was refused",
+                false => "commits that a fault failed",
+            };
+            self.tally.count(name, 1);
+            return Flow::On;
+        };
+        let said = format!(
+            "the look at a block before its commit was refused as the conflict of a write \
+             beside the block ({said}), and {wrong}"
+        );
+        match live == other {
+            true => self.fatal(lineage, said),
+            false => self.differing(lineage, said),
         }
     }
 
@@ -2255,6 +2334,7 @@ impl Run {
         }
         lineage.landed(attempt.clone(), session.syncs() && written.is_ok());
         self.tally.count("writes beside a block made", 1);
+        session.beside = true;
         let committed = session.twin.commit_transaction(own).unwrap();
         if committed.is_err() || grove::version_of(session.twin) != after {
             let said = format!(
@@ -2768,6 +2848,59 @@ fn name_of(op: &Op) -> String {
     }
 }
 
+/// Whether the campaign takes the failure of its look at a block before
+/// the block's commit as the engine's refusal of a block that a write
+/// beside it has met: where the look was refused as that conflict and as
+/// nothing else, and a write beside the block was published since the
+/// block began (`beside`). Every other failure of the look is a
+/// violation.
+fn met_by_a_write_beside(not_read: &NotRead, beside: bool) -> bool {
+    beside && matches!(not_read, NotRead::Conflict(_))
+}
+
+/// What a commit answered, of a block whose look was refused as the
+/// conflict of a write beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Refusal {
+    /// Whether it was refused for a conflict.
+    conflict: bool,
+    /// Whether it failed, for a conflict or otherwise.
+    failed: bool,
+    /// Whether the database made a version.
+    moved: bool,
+}
+
+/// How the commit of a block that a write beside it had met is not what
+/// the engine's rule asks, in the database (`live`) and in the one that
+/// is not crashed (`twin`): nothing where both refused it for a conflict
+/// and neither made a version. A commit that is taken after the look was
+/// refused is a violation. In a session into whose file system a fault
+/// was injected (`faulted`), a commit of the database that failed
+/// otherwise and made no version is the fault's.
+fn not_refused(live: Refusal, twin: Refusal, faulted: bool) -> Option<String> {
+    let says = |refusal: Refusal| {
+        let answer = match (refusal.conflict, refusal.failed) {
+            (true, _) => "was refused for a conflict",
+            (false, true) => "failed otherwise",
+            (false, false) => "was taken",
+        };
+        match refusal.moved {
+            true => format!("{answer} and made a version"),
+            false => answer.to_string(),
+        }
+    };
+    let as_asked = |refusal: Refusal| refusal.conflict && !refusal.moved;
+    let of_the_fault = faulted && live.failed && !live.moved;
+    if (as_asked(live) || of_the_fault) && as_asked(twin) {
+        return None;
+    }
+    Some(format!(
+        "the commit {} in the database and {} in the one that is not crashed",
+        says(live),
+        says(twin)
+    ))
+}
+
 fn boundaries_by(actor: Actor) -> &'static str {
     match actor {
         Actor::Caller => "write boundaries made by the caller's thread",
@@ -3214,6 +3347,73 @@ impl Taking {
 mod tests {
     use super::*;
     use crate::diff::state::{Keyspace, Listing, Record};
+
+    /// The look at a block before its commit is taken as the refusal of
+    /// a block that was met only where it was refused as the conflict
+    /// and a write beside the block was published since the block began.
+    /// Its commit has then to be refused for a conflict in both
+    /// databases with no version made: a commit that is taken, one that
+    /// fails otherwise and one that makes a version are violations, and
+    /// in a session with a fault a commit of the database that failed
+    /// otherwise is the fault's.
+    #[test]
+    fn a_block_that_a_write_beside_it_met_has_its_commit_refused_in_both() {
+        let met = NotRead::Conflict("met".to_string());
+        let broken = NotRead::Failed("broken".to_string());
+        assert!(met_by_a_write_beside(&met, true));
+        assert!(!met_by_a_write_beside(&met, false));
+        assert!(!met_by_a_write_beside(&broken, true));
+        assert!(!met_by_a_write_beside(&broken, false));
+
+        let refused = Refusal {
+            conflict: true,
+            failed: true,
+            moved: false,
+        };
+        let taken = Refusal {
+            conflict: false,
+            failed: false,
+            moved: true,
+        };
+        let answered_ok = Refusal {
+            moved: false,
+            ..taken
+        };
+        let failed = Refusal {
+            conflict: false,
+            ..refused
+        };
+        let moved = Refusal {
+            moved: true,
+            ..refused
+        };
+        assert_eq!(not_refused(refused, refused, false), None);
+        assert_eq!(not_refused(refused, refused, true), None);
+        for (live, twin) in [
+            (taken, refused),
+            (refused, taken),
+            (taken, taken),
+            (answered_ok, refused),
+            (moved, refused),
+            (refused, moved),
+            (failed, refused),
+            (refused, failed),
+        ] {
+            let said = not_refused(live, twin, false).expect("a violation");
+            assert!(said.starts_with("the commit "), "{said}");
+        }
+        let said = not_refused(taken, refused, false).expect("a violation");
+        assert_eq!(
+            said,
+            "the commit was taken and made a version in the database and was refused for a \
+             conflict in the one that is not crashed"
+        );
+        // With a fault in the session's file system.
+        assert_eq!(not_refused(failed, refused, true), None);
+        assert!(not_refused(refused, failed, true).is_some());
+        assert!(not_refused(taken, refused, true).is_some());
+        assert!(not_refused(answered_ok, refused, true).is_some());
+    }
 
     /// An image of one file with thirty unsynced writes of a few sectors.
     fn image() -> CrashImage {
