@@ -868,6 +868,101 @@ fn led_to_below<'db, E: StreamEngine>(
     Ok(led_to)
 }
 
+/// The nodes that an element leads to in the Merks it hosts: each by
+/// its key, and a row of a secondary of an indexed tree by the tag
+/// under which its rows are stored as well.
+pub(super) type LedToAt = BTreeSet<(Option<u8>, Vec<u8>)>;
+
+/// The nodes of the Merks that `element`, the element of the tree at
+/// `at`, hosts, as `transaction` sees `db`: those that the links of
+/// each Merk name from its root key, each by its key, and for a row of
+/// a secondary of an indexed tree by the tag under which its rows are
+/// stored as well. It goes into no Merk below. None for an element
+/// that hosts no Merk. An error where a link cannot be followed, as
+/// [`nodes_led_to_below`] has it.
+pub(super) fn led_to_at<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    at: &[Vec<u8>],
+    element: &Element,
+    grove_version: &GroveVersion,
+) -> Result<LedToAt, String> {
+    let Hosts::Merks(hosted) = hosts(element) else {
+        return Ok(BTreeSet::new());
+    };
+    let mut led_to = BTreeSet::new();
+    for (tag, root) in hosted.secondaries {
+        let rows = Place {
+            path: at.to_vec(),
+            secondary: Some(tag),
+            data: Keyspace::Nodes,
+        };
+        let rows = linked(db, transaction, &rows, root, false, grove_version)?;
+        led_to.extend(rows.into_keys().map(|key| (Some(tag), key)));
+    }
+    let nodes = Place {
+        path: at.to_vec(),
+        secondary: None,
+        data: Keyspace::Nodes,
+    };
+    let nodes = linked(db, transaction, &nodes, hosted.root, true, grove_version)?;
+    led_to.extend(nodes.into_keys().map(|key| (None, key)));
+    Ok(led_to)
+}
+
+/// The rows that the secondaries under `path` hold as `transaction`
+/// sees `db`, whether or not an element leads to them, each by the tag
+/// under which it is stored and its key.
+pub(super) fn secondary_keys<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    let mut rows = Vec::new();
+    for axis in AXES {
+        let place = Place {
+            path: path.to_vec(),
+            secondary: Some(axis.tag()),
+            data: Keyspace::Nodes,
+        };
+        let mut records = Vec::new();
+        list(db.engine(), transaction, &place, true, &mut records)?;
+        let nodes = records
+            .into_iter()
+            .filter(|record| record.keyspace == Keyspace::Nodes);
+        rows.extend(nodes.map(|record| (axis.tag(), record.key)));
+    }
+    Ok(rows)
+}
+
+/// Removes the rows `rows` of the secondaries under `path` from `db`
+/// inside `transaction`, each by the tag under which it is stored and
+/// its key, as [`take_away`] removes node records.
+pub(super) fn take_away_rows<'db, E: StreamEngine>(
+    db: &'db Db<E>,
+    transaction: &Tx<'db, E>,
+    path: &[Vec<u8>],
+    rows: &[(u8, Vec<u8>)],
+) -> Result<(), String> {
+    for (tag, key) in rows {
+        let place = Place {
+            path: path.to_vec(),
+            secondary: Some(*tag),
+            data: Keyspace::Nodes,
+        };
+        let handle = db
+            .engine()
+            .immediate_subtree_by_prefix(prefix(&place), transaction)
+            .unwrap();
+        let mut changes = NodeStore::change_set(&handle);
+        changes.delete_node(key, None);
+        NodeStore::commit(&handle, changes)
+            .unwrap()
+            .map_err(|error| format!("removing a row of a secondary: {error}"))?;
+    }
+    Ok(())
+}
+
 /// The Merks that the element of a tree hosts: the key of the root of
 /// its own Merk, and for an indexed tree the key of the root of each
 /// secondary by the tag under which its rows are stored. A Merk with no
@@ -1046,7 +1141,7 @@ pub fn pending_drop_paths<'db, E: StreamEngine>(
 }
 
 /// The prefix the storage of `place` is under.
-fn prefix(place: &Place) -> SubtreePrefix {
+pub(super) fn prefix(place: &Place) -> SubtreePrefix {
     let primary = build_prefix(SubtreePath::from(place.path.as_slice())).unwrap();
     match place.secondary {
         None => primary,
@@ -1055,7 +1150,7 @@ fn prefix(place: &Place) -> SubtreePrefix {
 }
 
 /// Opens the subtree at `place` and lists its keyspaces.
-fn list<'db, E: Engine>(
+pub(super) fn list<'db, E: Engine>(
     engine: &'db E,
     transaction: &E::Transaction<'db>,
     place: &Place,
