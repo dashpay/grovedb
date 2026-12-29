@@ -574,7 +574,13 @@ does and goes on with a pass, by as many pages as its caller states.
   also one that `lay_out` made. A pass holds page numbers and no record:
   the pages it made that are still there, *the pages of the pass*, and
   those of them whose records may still name records that wait, the one
-  made first at the front. It is never written to a file.
+  made first at the front. It is never written to a file. A number can
+  wait twice: one that a write-back gives up leaves the pages of the pass
+  and not the pages that wait, and the store gives the lowest number that
+  is not in use to a new page, so a page that the pass makes later can
+  have that number and wait under it a second time; each turn reads the
+  page that has the number then and takes what waits under its records,
+  so nothing is lost by it and nothing is taken twice.
 - **M66. A pass begins with the record of the root Merk's root, which
   goes into a new page. From then on a record waits** where a record in
   a page of the pass names it, as its left child, its right child or the
@@ -1617,6 +1623,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
+| The migrator into a store of pages, which gives a RocksDB grove at rest to the two builders | `lignin-tools/src/migrate/{page_store, page_run, page_check}` | `lignin-testkit/tests/migrate_pages.rs`: `a_grove_becomes_a_store_of_pages_under_the_name_of_the_target`, `every_grove_of_the_corpus_becomes_a_store_of_pages_that_is_its_source`, `a_power_cut_at_every_change_of_the_run_leaves_no_store_or_a_whole_one` |
 
 M22 and M26 state what the builder does not do; no test holds them.
 

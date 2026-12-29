@@ -1,0 +1,1738 @@
+//! `lignin migrate --trial-page-store`: a RocksDB grove into a store of
+//! pages, which no engine opens yet (LigninDB task PERF-12-U8).
+//!
+//! What a RocksDB grove can hold, by keyspace and by the form of the key,
+//! what becomes of it in a store of pages, where the engine looks for
+//! it, and the test here that shows it. A prefix is the 32 bytes of a
+//! subtree, and the namespace is the one of the pending-drop records
+//! (`grovedb_storage::flat::pending_prefix_drops_namespace`).
+//!
+//! | Keyspace: the key | What becomes of it | Where the engine looks | The test |
+//! | --- | --- | --- | --- |
+//! | data: the prefix of a subtree that an element leads to, and the key of a node of its Merk | a record of the spine | from the entry of the root Merk's namespace down, through the record of each host (`Spine::base`, `hosted`, `find`) | `a_grove_becomes_a_store_of_pages_under_the_name_of_the_target`, `every_carried_record_lies_where_the_engine_looks_for_it` |
+//! | data: such a node whose element is an item, a sum item or an item with a sum, with another value hash than its value's | the source is refused | | `an_item_with_another_value_hash_than_its_values_refuses_the_source_by_its_path` |
+//! | data: the prefix of a Merk and the key of a node record that its tree does not link, also of a Merk with no node | a row of the data column, under the generation that the host's record states | the host's record says that the Merk holds such a record, and a miss by key is passed on to Merk; the row lies under the stated generation | `a_record_that_no_tree_links_is_a_row_of_the_data_column`, `every_carried_record_lies_where_the_engine_looks_for_it` |
+//! | data: the prefix of a tree that keeps flat records, and the key of one | a row of the data column, under the generation that the host's record states | under that generation | `every_carried_record_lies_where_the_engine_looks_for_it` |
+//! | aux, meta: the prefix of a subtree that an element leads to, or of the root Merk, and a key | a row of its column, under the generation of the subtree | under the generation that the host's record states, or the root Merk's entry | `every_carried_record_lies_where_the_engine_looks_for_it` |
+//! | roots: the prefix of the root Merk and `r` | a row of the roots column of the root Merk's namespace | there (`Spine::base_root_key`) | `every_carried_record_lies_where_the_engine_looks_for_it` |
+//! | roots: any other prefix and `r`, whatever lies under the prefix | a row of the roots column of the namespace, under the prefix and then `r`; the namespace's own under `r` alone | there (`kept_root_key`; `engine.md`, "The root-key record of a subtree") | `every_carried_record_lies_where_the_engine_looks_for_it`; what an open is charged, once the engine opens such a store: `after_a_migration_the_open_of_a_secondary_whose_element_names_no_root_costs_what_on_rocksdb`, ignored |
+//! | meta: the prefix of the namespace and the key of a pending-drop record | the source is refused: the store is made with no drop record and no mark | | `a_pending_drop_refuses_the_source_by_name_until_it_is_drained` |
+//! | data, aux, meta: a prefix that no element leads to, and a key | left behind, carried as a row of a namespace that no element hosts (a data record as one that no node links), or the source is refused, as the run is told | by the entry of that namespace, which is found by its prefix | `records_that_no_element_leads_to_are_left_refused_or_carried` |
+//!
+//! Every other record refuses the source for this store as it does for
+//! today's, by the survey, and `tests/migrate.rs` shows each: a record
+//! that Merk does not decode or encodes otherwise, the node of a keyed
+//! child among the flat records of a tree (grove versions 1 to 3), a
+//! record of the roots keyspace under another key than `r`, a data or an
+//! aux record under the prefix of the namespace, a meta record there
+//! that is no pending-drop record, the mark of a restore that did not
+//! finish, an aux record of the root under the key of the migrator's
+//! journal, and a key that is shorter than a prefix.
+
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use grovedb::{
+    batch::QualifiedGroveDbOp, engine::lignin::NO_TREE_TYPE, reference_path::ReferencePathType,
+    BackwardsReferences, Element, GroveDb, LigninEngine, RocksDbEngine,
+};
+use grovedb_merk::{
+    store::lignin::{
+        kept_root_key,
+        reader::{Lower, Record as _, Spine, Stop},
+    },
+    tree::{kv::ValueDefinedCostType, TreeNode},
+};
+use grovedb_storage::{
+    flat::pending_prefix_drops_namespace, prefix::build_prefix, Storage, StorageContext,
+};
+use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
+use lignin_format::{
+    v2::{
+        flat,
+        rows::{Column, NamespaceEntry, Row, Unhosted},
+        spine::{
+            Heights, HostedMerk, HostedMerks, Hosting, SpineBuilder, SpinePage, Value, ValueKind,
+        },
+        EntryValue, FlatLeaf, FlatLeafBuilder, Generation,
+    },
+    CommitVersion,
+};
+use lignin_io::{
+    sim::{CrashPoint, SimConfig, SimVfs},
+    StdVfs, Vfs,
+};
+use lignin_store::v2::{
+    Error as StoreError, First, Image, Load, Options as StoreOptions, PageNumber, Place, Places,
+    Store,
+};
+use lignin_testkit::{
+    golden::{
+        plan,
+        run::{Runner, STACK_BYTES},
+    },
+    maker::feed::feed,
+    workload::Op,
+};
+use lignin_tools::{
+    migrate::{migrate, work_dir, Migration, Unreachable, WORK_DATABASE},
+    Outcome,
+};
+use lignin_tree::maker::{check::Walk as PageWalk, BulkParams};
+use lignindb::{txn::Subtree, Options};
+
+type Rocks = GroveDb<RocksDbEngine>;
+
+const ROOT: &[&[u8]] = &[];
+
+fn rocks(dir: &Path) -> Rocks {
+    Rocks::open_with_engine(dir).expect("a grove on RocksDB")
+}
+
+fn root_of(db: &Rocks) -> [u8; 32] {
+    let root = db.root_hash(None, GroveVersion::latest());
+    root.unwrap().expect("a root hash")
+}
+
+fn put(db: &Rocks, path: &[&[u8]], key: &[u8], element: Element) {
+    let inserted = db.insert(path, key, element, None, None, GroveVersion::latest());
+    inserted.unwrap().expect("an element");
+}
+
+/// Fills a grove: trees three deep, of items short and long and of sums,
+/// a reference, a tree with one item, a tree with none, a tree of flat
+/// records, and aux records.
+fn fill(db: &Rocks) {
+    let v = GroveVersion::latest();
+    for name in [b"a", b"c", b"e", b"n"] {
+        put(db, ROOT, name, Element::empty_tree());
+    }
+    put(db, ROOT, b"m", Element::empty_mmr_tree());
+    for n in 0..5u8 {
+        let appended = db.mmr_tree_append(ROOT, b"m", vec![n; 60], None, v);
+        appended.unwrap().expect("an append");
+    }
+    put(db, ROOT, b"b", Element::empty_sum_tree());
+    for n in 0..40u8 {
+        put(db, &[b"a"], &[b'k', n], Element::new_item(vec![n; 50]));
+    }
+    for n in 0..12u8 {
+        put(db, &[b"b"], &[b's', n], Element::new_sum_item(i64::from(n)));
+    }
+    put(db, &[b"c"], b"in", Element::empty_tree());
+    put(db, &[b"c", b"in"], b"deep", Element::empty_tree());
+    for n in 0..9u8 {
+        let item = Element::new_item(vec![n; 300]);
+        put(db, &[b"c", b"in", b"deep"], &[n], item);
+    }
+    let to = ReferencePathType::AbsolutePathReference(vec![b"a".to_vec(), vec![b'k', 3]]);
+    put(db, &[b"c"], b"ref", Element::new_reference(to));
+    put(
+        db,
+        &[b"e"],
+        b"only",
+        Element::new_item(b"one item".to_vec()),
+    );
+    for n in 0..5u8 {
+        let aux = db.put_aux([b'x', n], &[n; 30], None, None);
+        aux.unwrap().expect("an aux record");
+    }
+}
+
+/// The nodes of the Merks of a grove of [`fill`]: six trees at the root,
+/// and what five of them hold.
+const NODES: u64 = 6 + 40 + 12 + 2 + 1 + 9 + 1;
+
+/// The nodes of [`fill`] whose record goes without its value hash: the
+/// items and the sum items whose value lies in its record.
+const HASH_LEFT_OUT: u64 = 40 + 12 + 1;
+
+/// A grove of [`fill`] on RocksDB in `dir`, closed. Returns its root hash.
+fn small(dir: &Path) -> [u8; 32] {
+    let db = rocks(dir);
+    fill(&db);
+    root_of(&db)
+}
+
+/// Writes one record beside GroveDB into the RocksDB grove in `dir`,
+/// under `prefix`: into the data (`d`), the aux (`a`), the roots (`r`) or
+/// the meta (`m`) keyspace.
+fn raw(dir: &Path, prefix: [u8; 32], keyspace: char, key: &[u8], value: &[u8]) {
+    let db = rocks(dir);
+    let storage = db.engine().storage();
+    let transaction = storage.start_transaction();
+    {
+        let context = storage
+            .get_immediate_storage_context_by_subtree_prefix(prefix, &transaction)
+            .value;
+        let written = match keyspace {
+            'd' => context.put(key, value, None, None),
+            'a' => context.put_aux(key, value, None),
+            'r' => context.put_root(key, value, None),
+            'm' => context.put_meta(key, value, None),
+            other => panic!("no raw write {other:?}"),
+        };
+        written.unwrap().expect("a raw write");
+    }
+    let committed = storage.commit_transaction(transaction);
+    committed.unwrap().expect("a raw commit");
+}
+
+/// The data record under `key` of `prefix` in the RocksDB grove in `dir`.
+fn raw_record(dir: &Path, prefix: [u8; 32], key: &[u8]) -> Vec<u8> {
+    let db = rocks(dir);
+    let storage = db.engine().storage();
+    let transaction = storage.start_transaction();
+    let context = storage
+        .get_immediate_storage_context_by_subtree_prefix(prefix, &transaction)
+        .value;
+    let record = context.get(key).unwrap().expect("a raw read");
+    record.expect("the record is there")
+}
+
+fn prefix_of(path: &[&[u8]]) -> [u8; 32] {
+    build_prefix(path.into()).value
+}
+
+/// A migration of `source` into a store of pages at `target`.
+fn migration(source: &Path, target: &Path) -> Migration {
+    Migration {
+        source: source.to_path_buf(),
+        target: Some(target.to_path_buf()),
+        options: Options::default(),
+        batch_bytes: 1,
+        progress: Duration::ZERO,
+        unreachable: Unreachable::Leave,
+        memory_limit: None,
+        trial_page_store: true,
+    }
+}
+
+/// Runs `migration`: how it ended, and what it wrote.
+fn ran(migration: &Migration) -> (Result<Outcome, String>, String) {
+    let mut out = Vec::new();
+    let outcome = migrate(migration, &mut out).map_err(|error| error.to_string());
+    (outcome, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The value of the word `name=` on the line of `out` that begins with
+/// `line`.
+fn word(out: &str, line: &str, name: &str) -> u64 {
+    let line = out.lines().find(|found| found.starts_with(line));
+    let line = line.unwrap_or_else(|| panic!("no line {line:?} in:\n{out}"));
+    let word = line.split_whitespace().find_map(|word| {
+        let value = word.strip_prefix(name)?.strip_prefix('=')?;
+        value.parse().ok()
+    });
+    word.unwrap_or_else(|| panic!("no word {name} in {line:?}"))
+}
+
+/// The store of pages at `dir` on the disk, opened and verified.
+fn verified(dir: &Path) -> Store {
+    let store = Store::open(Arc::new(StdVfs), dir, StoreOptions::default());
+    let store = store.unwrap_or_else(|error| panic!("{} opens as a store: {error}", dir.display()));
+    store.verify().expect("the store verifies");
+    store
+}
+
+/// The names of everything in `dir`, at any depth, with the length of
+/// each file.
+fn listing(dir: &Path) -> Vec<(String, u64)> {
+    let mut listed = Vec::new();
+    let mut to_list = vec![dir.to_path_buf()];
+    while let Some(at) = to_list.pop() {
+        for entry in std::fs::read_dir(&at).expect("a directory") {
+            let entry = entry.expect("an entry");
+            let file = entry.metadata().expect("what it is");
+            listed.push((entry.path().to_string_lossy().into_owned(), file.len()));
+            if file.is_dir() {
+                to_list.push(entry.path());
+            }
+        }
+    }
+    listed.sort();
+    listed
+}
+
+/// A grove of every kind of subtree is made into a store of pages that
+/// has the name of the target, opens and verifies; every node was read
+/// back and every hash made again; the work directory is gone, and the
+/// last line says that no engine opens the store.
+#[test]
+fn a_grove_becomes_a_store_of_pages_under_the_name_of_the_target() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    let root = small(&source);
+    let before = listing(&source);
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert_eq!(listing(&source), before, "the source is as it was");
+    for line in ["migrate: survey", "migrate: looked", "migrate: loaded"] {
+        assert_eq!(word(&out, line, "nodes"), NODES, "{line}\n{out}");
+    }
+    let flat = word(&out, "migrate: survey", "flat");
+    assert!(flat >= 5, "{out}");
+    let loaded = |name| word(&out, "migrate: loaded", name);
+    assert_eq!(loaded("flat_and_unlinked"), flat, "{out}");
+    assert_eq!(loaded("aux"), 5, "{out}");
+    assert_eq!(loaded("root_keys"), 1, "{out}");
+    assert_eq!(loaded("meta"), 0, "{out}");
+    // The root Merk, with its aux records and its root key, the tree of
+    // flat records, and the namespace of the pending-drop records, which
+    // every store has.
+    assert_eq!(loaded("namespaces"), 3, "{out}");
+    assert_eq!(loaded("root_keys_in_the_namespace"), 0, "{out}");
+    // An item or a sum item whose value lies in its record goes without
+    // its value hash, and every other node keeps it.
+    assert_eq!(loaded("hash_left_out"), HASH_LEFT_OUT, "{out}");
+    assert_eq!(loaded("hash_kept"), NODES - HASH_LEFT_OUT, "{out}");
+    // The kinds that keep the hash their record has, each by its name:
+    // the seven trees of nodes, the tree of flat records, the reference,
+    // and the nine items whose value lies outside its record.
+    let hashes = |name| word(&out, "migrate: value_hashes", name);
+    assert_eq!(hashes("left_out"), HASH_LEFT_OUT, "{out}");
+    assert_eq!(hashes("kept"), NODES - HASH_LEFT_OUT, "{out}");
+    let by_kind = [
+        "trees",
+        "flat_trees",
+        "references",
+        "other_elements",
+        "no_element",
+        "outside_their_record",
+    ];
+    assert_eq!(by_kind.map(hashes), [7, 1, 1, 0, 0, 9], "{out}");
+
+    // What was held behind the making.
+    let compared = |name| word(&out, "migrate: compared", name);
+    assert_eq!(compared("nodes"), NODES, "{out}");
+    assert_eq!(compared("records"), NODES, "{out}");
+    assert_eq!(compared("data_rows"), flat, "{out}");
+    assert_eq!(compared("aux"), 5, "{out}");
+    assert_eq!(compared("root_keys"), 1, "{out}");
+    assert_eq!(compared("namespaces"), 3, "{out}");
+    assert_eq!(compared("differing"), 0, "{out}");
+    // The hash of a reference and of a tree of flat records is its
+    // writer's to state: each is carried and counted. Every other value
+    // hash is the one Merk's rules make.
+    assert_eq!(compared("stated_references"), 1, "{out}");
+    assert_eq!(compared("stated_flat_trees"), 1, "{out}");
+    assert_eq!(compared("stated_no_element"), 0, "{out}");
+    assert_eq!(compared("value_hashes_made"), NODES - 2, "{out}");
+    assert_eq!(compared("left_hashes") + compared("at_insert"), 0, "{out}");
+    assert!(
+        out.contains(&format!("root_hash={}", hex::encode(root))),
+        "{out}"
+    );
+
+    let last = out.lines().last().expect("a last line");
+    assert!(
+        last.contains("IS A STORE OF PAGES") && last.contains("no engine opens it yet"),
+        "{out}"
+    );
+    assert!(
+        !work_dir(&target).expect("a work directory").exists(),
+        "the work directory is gone"
+    );
+    let store = verified(&target);
+    let pages = store.view().table().head();
+    assert!(pages.flat_root.is_some(), "the store has a flat tree");
+    drop(store);
+    // The engine of today does not open it.
+    let opened = GroveDb::<LigninEngine>::open_with_engine(&target);
+    assert!(opened.is_err(), "today's engine opens no store of pages");
+    // A target that is there is refused, as for today's store.
+    let (outcome, out) = ran(&migration(&source, &target));
+    let refused = outcome.expect_err("a target that is there");
+    assert!(
+        refused.contains("is there and is not empty"),
+        "{refused}\n{out}"
+    );
+}
+
+/// A drop that was not drained refuses the source by name, with what to
+/// do, before anything is made; the survey with the option says the
+/// same, and the survey for today's store takes the source. Once the
+/// drop is drained the source is migrated.
+#[test]
+fn a_pending_drop_refuses_the_source_by_name_until_it_is_drained() {
+    let v = GroveVersion::latest();
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    {
+        let db = rocks(&source);
+        fill(&db);
+        put(&db, ROOT, b"d", Element::empty_tree());
+        for n in 0..6u8 {
+            put(&db, &[b"d"], &[n], Element::new_item(vec![n; 20]));
+        }
+        let unchecked = BackwardsReferences::DontCheck;
+        let transaction = db.start_transaction();
+        let dropped = db.drop_flat_subtree(ROOT, b"d", unchecked, Some(&transaction), v);
+        dropped.unwrap().expect("a flat drop");
+        let committed = db.commit_transaction(transaction);
+        committed.unwrap().expect("the commit of the flat drop");
+    }
+    let work = work_dir(&target).expect("a work directory");
+    let survey = |trial_page_store| Migration {
+        target: None,
+        trial_page_store,
+        ..migration(&source, &target)
+    };
+    for telling in [migration(&source, &target), survey(true)] {
+        let (outcome, out) = ran(&telling);
+        let refused = outcome.expect_err("a source with a pending drop");
+        assert!(refused.contains("does not take"), "{refused}\n{out}");
+        assert!(
+            out.contains("NOT CARRIED INTO A STORE OF PAGES: 1 pending-drop records"),
+            "{out}"
+        );
+        assert!(
+            out.contains("which drains them at its start or after its next block"),
+            "{out}"
+        );
+        assert!(!work.exists() && !target.exists(), "nothing was made");
+    }
+    // Today's store carries a pending drop.
+    let (outcome, out) = ran(&survey(false));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+
+    let drained = rocks(&source).flush_pending_prefix_drops(v);
+    assert_eq!(drained.expect("a drain").reclaimed_records, 1);
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert_eq!(word(&out, "migrate: compared", "nodes"), NODES, "{out}");
+    verified(&target);
+}
+
+/// An item and a sum item whose record holds another value hash than the
+/// hash of its value are damage: the source is refused by the path and
+/// the key of each, before anything is made.
+#[test]
+fn an_item_with_another_value_hash_than_its_values_refuses_the_source_by_its_path() {
+    type NoCost = fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>;
+    let v = GroveVersion::latest();
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    for (path, key) in [(b"a", [b'k', 7]), (b"b", [b's', 3])] {
+        let prefix = prefix_of(&[path.as_slice()]);
+        let mut record = raw_record(&source, prefix, &key);
+        let node = TreeNode::decode_raw(&record, key.to_vec(), None::<NoCost>, v);
+        let value_len = node.expect("a node").value_as_slice().len();
+        // Merk's record ends with the value hash and the value.
+        let hash_at = record.len() - value_len - 32;
+        record[hash_at] ^= 1;
+        raw(&source, prefix, 'd', &key, &record);
+    }
+    let (outcome, out) = ran(&migration(&source, &target));
+    let refused = outcome.expect_err("a source with a damaged item");
+    assert!(refused.contains("does not take"), "{refused}\n{out}");
+    for at in ["/a key 6b07", "/b key 7303"] {
+        let line = format!("NOT CARRIED INTO A STORE OF PAGES: {at}: the element is an item");
+        assert!(out.contains(&line), "{line}\n{out}");
+    }
+    assert!(out.contains("the record is damaged"), "{out}");
+    let work = work_dir(&target).expect("a work directory");
+    assert!(!work.exists() && !target.exists(), "nothing was made");
+}
+
+/// A node record under the prefix of a Merk that its tree does not link
+/// is carried as a row of the data column: beside the nodes of a Merk,
+/// and in a Merk that has no node.
+#[test]
+fn a_record_that_no_tree_links_is_a_row_of_the_data_column() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let node = raw_record(&source, prefix_of(&[b"a"]), &[b'k', 7]);
+    raw(&source, prefix_of(&[b"a"]), 'd', b"left behind", &node);
+    raw(
+        &source,
+        prefix_of(&[b"a"]),
+        'd',
+        b"\x00 before every node",
+        &node,
+    );
+    // The tree at `n` has no node: its element names no root.
+    raw(
+        &source,
+        prefix_of(&[b"n"]),
+        'd',
+        b"in a Merk with no node",
+        &node,
+    );
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let flat = word(&out, "migrate: survey", "flat");
+    assert_eq!(word(&out, "migrate: survey", "unlinked"), 3, "{out}");
+    assert_eq!(word(&out, "migrate: loaded", "unlinked"), 3, "{out}");
+    assert_eq!(word(&out, "migrate: loaded", "nodes"), NODES, "{out}");
+    assert_eq!(
+        word(&out, "migrate: compared", "data_rows"),
+        flat + 3,
+        "{out}"
+    );
+    // Each of the two Merks has an entry among the namespaces for its
+    // rows, beside the root Merk, the tree of flat records and the
+    // namespace of the pending-drop records.
+    assert_eq!(word(&out, "migrate: compared", "namespaces"), 5, "{out}");
+    assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+    verified(&target);
+}
+
+/// The path of the tree that [`with_orphans`] deletes with what it holds.
+const GONE: &[&[u8]] = &[b"c", b"gone"];
+
+/// A grove of [`fill`] in `dir` with records that nothing leads to: the
+/// tree at [`GONE`] is deleted by a batch while it holds one element, and
+/// RocksDB keeps that node; a record of the tree's root key is written
+/// beside it, and an aux record under a prefix of no path.
+fn with_orphans(dir: &Path) {
+    let v = GroveVersion::latest();
+    {
+        let db = rocks(dir);
+        fill(&db);
+        put(&db, &[b"c"], b"gone", Element::empty_tree());
+        put(&db, GONE, &[1], Element::empty_sum_tree());
+        let delete = QualifiedGroveDbOp::delete_op(vec![b"c".to_vec()], b"gone".to_vec());
+        let deleted = db.apply_batch(vec![delete], None, None, v);
+        deleted.unwrap().expect("the batch that deletes the tree");
+    }
+    raw(dir, prefix_of(GONE), 'r', b"r", &[1]);
+    raw(dir, [0xAB; 32], 'a', b"an aux record", b"of no tree");
+}
+
+/// The records under a prefix that no element leads to are left behind
+/// unless the run is told: refused, or carried as rows of a namespace
+/// that no element hosts, the data records as records that no node
+/// links. The record of a root key under such a prefix is carried
+/// whatever the run is told.
+#[test]
+fn records_that_no_element_leads_to_are_left_refused_or_carried() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    with_orphans(&source);
+    let told = |unreachable, target: &Path| Migration {
+        unreachable,
+        ..migration(&source, target)
+    };
+    let target = dir.path().join("refused");
+    let work = work_dir(&target).expect("a work directory");
+    let (outcome, out) = ran(&told(Unreachable::Refuse, &target));
+    let refused = outcome.expect_err("a source with records that nothing leads to");
+    assert!(refused.contains("does not carry"), "{refused}\n{out}");
+    assert!(!work.exists() && !target.exists(), "nothing was made");
+
+    let target = dir.path().join("left");
+    let (outcome, out) = ran(&told(Unreachable::Leave, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert!(
+        out.contains("LEFT BEHIND, AS --unreachable leave SAYS"),
+        "{out}"
+    );
+    assert_eq!(word(&out, "migrate: survey", "orphan_prefixes"), 2, "{out}");
+    let flat = word(&out, "migrate: survey", "flat");
+    let compared = |name| word(&out, "migrate: compared", name);
+    assert_eq!(compared("nodes"), NODES, "{out}");
+    // The node of the deleted tree and the aux record of no tree are
+    // left, and the root key under the prefix of the deleted tree is
+    // carried beside the root Merk's.
+    assert_eq!(compared("data_rows"), flat, "{out}");
+    assert_eq!(compared("aux"), 5, "{out}");
+    assert_eq!(compared("root_keys"), 2, "{out}");
+    // The root Merk, the tree of flat records, and the namespace of the
+    // pending-drop records, which keeps that root key.
+    assert_eq!(compared("namespaces"), 3, "{out}");
+    assert_eq!(
+        word(&out, "migrate: loaded", "root_keys_in_the_namespace"),
+        1,
+        "{out}"
+    );
+    assert_eq!(compared("differing"), 0, "{out}");
+    verified(&target);
+
+    let target = dir.path().join("carried");
+    let (outcome, out) = ran(&told(Unreachable::Carry, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert!(out.contains("CARRIED AS RECORDS NO TREE LINKS"), "{out}");
+    let compared = |name| word(&out, "migrate: compared", name);
+    assert_eq!(compared("nodes"), NODES, "{out}");
+    assert_eq!(compared("data_rows"), flat + 1, "{out}");
+    assert_eq!(compared("aux"), 5 + 1, "{out}");
+    assert_eq!(compared("root_keys"), 2, "{out}");
+    // The prefix of the deleted tree and the prefix of the aux record of
+    // no tree have each an entry as well.
+    assert_eq!(compared("namespaces"), 5, "{out}");
+    assert_eq!(compared("differing"), 0, "{out}");
+    verified(&target);
+}
+
+/// The record of the root key under `prefix` in the RocksDB grove in
+/// `dir`.
+fn raw_root_key(dir: &Path, prefix: [u8; 32]) -> Option<Vec<u8>> {
+    let db = rocks(dir);
+    let storage = db.engine().storage();
+    let transaction = storage.start_transaction();
+    let context = storage
+        .get_immediate_storage_context_by_subtree_prefix(prefix, &transaction)
+        .value;
+    context.get_root(b"r").unwrap().expect("a raw read")
+}
+
+/// The bytes that today's engine enters the namespace of the
+/// pending-drop records with, as the type of its tree. They are read
+/// from a database that the engine made.
+fn namespace_tree_type_of_the_engine(dir: &Path) -> Vec<u8> {
+    let grove = GroveDb::<LigninEngine>::open_with_engine(dir).expect("a grove on LigninDB");
+    let snapshot = grove.engine().database().snapshot();
+    let operation = snapshot.operation();
+    let namespace = Subtree::new(*pending_prefix_drops_namespace());
+    let entered = operation.open(namespace).expect("a read of the directory");
+    let entered = entered.expect("the engine enters the namespace at its making");
+    entered.entry().tree_type().to_vec()
+}
+
+/// Every sort of record that a migration carries lies where the engine
+/// looks for it. The root Merk is found by the entry of its namespace and
+/// its root key under the same prefix, as the reader's lower half finds
+/// them. Every other root-key record lies in the roots column of the
+/// namespace of the pending-drop records, under the key the engine keeps
+/// it by, whatever stands under its prefix; and that namespace stands as
+/// the engine enters it. A Merk and a tree of flat records are found
+/// from the record of their host, and their aux and meta records, their
+/// flat records and the records that no node links lie under the
+/// generation that the host's record states.
+///
+/// The namespace, the key of a root-key record that is kept there and
+/// every read of the spine are the engine's own
+/// (`pending_prefix_drops_namespace`, `kept_root_key`, `Spine`). The name
+/// of a row and the entry of a namespace are made and read with the
+/// functions of the format (`flat::name_head`, `Row`, `NamespaceEntry`),
+/// which are what the reader's lower half finds them with: the engine
+/// has no function of its own for them over a store of pages yet.
+#[test]
+fn every_carried_record_lies_where_the_engine_looks_for_it() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let root = [0; 32];
+    let (a, m, n) = (prefix_of(&[b"a"]), prefix_of(&[b"m"]), prefix_of(&[b"n"]));
+    let deep = prefix_of(&[b"c", b"in", b"deep"]);
+    let namespace = *pending_prefix_drops_namespace();
+    let node = raw_record(&source, a, &[b'k', 7]);
+    raw(&source, a, 'a', b"an aux record", b"of a Merk");
+    raw(&source, a, 'm', b"a meta record", b"of a Merk");
+    raw(&source, a, 'd', b"left behind", &node);
+    raw(&source, m, 'm', b"a meta record", b"of flat records");
+    raw(&source, deep, 'a', b"", b"under no key");
+    // Root-key records: under a Merk with nodes, under a tree that holds
+    // nothing else, under a prefix of no tree, and the namespace's own.
+    let kept: [([u8; 32], &[u8]); 3] = [
+        (a, b"k\x07"),
+        (n, b"a root key that names no node"),
+        ([0xCD; 32], b"a root key of no tree"),
+    ];
+    for (prefix, value) in kept {
+        raw(&source, prefix, 'r', b"r", value);
+    }
+    raw(&source, namespace, 'r', b"r", b"the namespace's own");
+    let of_the_root = raw_root_key(&source, root).expect("the root Merk has a root key");
+
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let compared = |name| word(&out, "migrate: compared", name);
+    assert_eq!(compared("aux"), 5 + 2, "{out}");
+    assert_eq!(compared("meta"), 2, "{out}");
+    assert_eq!(compared("root_keys"), 5, "{out}");
+    assert_eq!(
+        word(&out, "migrate: loaded", "root_keys_in_the_namespace"),
+        4,
+        "{out}"
+    );
+    // The root Merk, the trees at `a`, `m` and `c/in/deep`, and the
+    // namespace of the pending-drop records: no namespace is made for a
+    // root-key record.
+    assert_eq!(compared("namespaces"), 5, "{out}");
+    assert_eq!(compared("differing"), 0, "{out}");
+
+    let store = verified(&target);
+    let view = store.view();
+    let flat_root = view.table().head().flat_root;
+    let mut walk = PageWalk::new(&view);
+    let mut rows = BTreeMap::new();
+    walk.flat(flat_root.expect("a flat tree"), &mut |key, value| {
+        rows.insert(key.to_vec(), value.to_vec());
+    })
+    .expect("the flat tree is walked");
+    // The entry of a namespace is found by its prefix: the first row at
+    // or above the head of that prefix among the namespaces.
+    let entry_of = |prefix: &[u8; 32]| -> Option<(Generation, NamespaceEntry)> {
+        let from = [&[Column::Namespaces.code()][..], prefix].concat();
+        let (key, value) = rows.range(from..).next()?;
+        match Row::of(key) {
+            Ok(Row::Namespace {
+                prefix: found,
+                generation,
+            }) if found == prefix => {
+                Some((generation, NamespaceEntry::read(value).expect("an entry")))
+            }
+            _ => None,
+        }
+    };
+    let row = |column: Column, prefix: &[u8; 32], generation, key: &[u8]| {
+        let name = [&flat::name_head(column.code(), prefix, generation)[..], key].concat();
+        rows.get(&name).cloned()
+    };
+    let rows_under = |column: Column, prefix: &[u8; 32]| {
+        let head = [&[column.code()][..], prefix].concat();
+        rows.keys().filter(|key| key.starts_with(&head)).count()
+    };
+
+    // The root Merk, as the reader's lower half finds it.
+    let mut spine = Spine::new(&view, flat_root);
+    let base = spine.base().expect("the root Merk");
+    assert_eq!(
+        spine.base_root_key().expect("a root key"),
+        Some(of_the_root.clone())
+    );
+    let (root_generation, root_entry) = entry_of(&root).expect("the root Merk's entry");
+    let of_the_base = root_entry.unhosted.expect("no element hosts the root Merk");
+    assert_eq!(
+        row(Column::Roots, &root, root_generation, b"r"),
+        Some(of_the_root)
+    );
+    assert_eq!(
+        row(Column::Aux, &root, root_generation, &[b'x', 2]),
+        Some(vec![2; 30])
+    );
+
+    // The namespace of the pending-drop records, as the engine enters
+    // it, with every other root-key record under the engine's own key.
+    let (kept_generation, kept_entry) = entry_of(&namespace).expect("the namespace stands");
+    let hostless = Unhosted {
+        root: None,
+        own_value_pages: false,
+    };
+    assert_eq!(kept_entry.unhosted, Some(hostless));
+    assert!(!kept_entry.unlinked);
+    // The engine enters it with no tree type, and a store of pages has
+    // a byte of its own for that: zero would be a normal tree.
+    let engine_dir = dir.path().join("made-by-the-engine");
+    assert!(namespace_tree_type_of_the_engine(&engine_dir).is_empty());
+    assert_eq!(kept_entry.tree_type, NO_TREE_TYPE);
+    assert_ne!(NO_TREE_TYPE, 0);
+    for (prefix, value) in kept {
+        assert_eq!(
+            row(
+                Column::Roots,
+                &namespace,
+                kept_generation,
+                &kept_root_key(&prefix)
+            ),
+            Some(value.to_vec()),
+            "the root key of the prefix {}",
+            hex::encode(prefix)
+        );
+        assert_eq!(rows_under(Column::Roots, &prefix), 0);
+    }
+    assert_eq!(
+        row(Column::Roots, &namespace, kept_generation, b"r"),
+        Some(b"the namespace's own".to_vec())
+    );
+    assert_eq!(rows_under(Column::Roots, &namespace), 4);
+    assert!(entry_of(&n).is_none() && entry_of(&[0xCD; 32]).is_none());
+
+    // What the record of each host states of the subtree it hosts, by
+    // the key of the host in the root Merk.
+    let mut stated = BTreeMap::new();
+    let base_root = of_the_base.root.expect("the root Merk has a root");
+    walk.merk(base_root, of_the_base.own_value_pages, &mut |seen| {
+        if let (None, Hosting::Merks(merks)) = (seen.host, &seen.node.hosting) {
+            let first = merks.get(0).expect("a host names a subtree");
+            stated.insert(seen.node.key.to_vec(), (first.generation, first.unlinked));
+        }
+    })
+    .expect("the spine is walked");
+
+    // A Merk, found from the record of its host, with its rows under the
+    // generation that the record states.
+    let none: [Vec<u8>; 0] = [];
+    let at_a = [b"a".to_vec()];
+    let host = spine.find(&base, &none, b"a").expect("a read");
+    let merk = spine.hosted(&host.expect("the host of `a`"), 0, &at_a);
+    let merk = merk.expect("the Merk at `a`");
+    let read = spine.find(&merk, &at_a, &[b'k', 7]).expect("a read");
+    let read = read.expect("a node of the Merk");
+    assert_eq!(read.record_len().expect("a length"), node.len());
+    let (a_generation, a_entry) = entry_of(&a).expect("the entry of the rows of `a`");
+    assert_eq!(stated.get(b"a".as_slice()), Some(&(a_generation, true)));
+    assert!(a_entry.unhosted.is_none() && a_entry.unlinked);
+    let row_of_a = |column, key: &[u8]| row(column, &a, a_generation, key);
+    assert_eq!(
+        row_of_a(Column::Aux, b"an aux record"),
+        Some(b"of a Merk".to_vec())
+    );
+    assert_eq!(
+        row_of_a(Column::Meta, b"a meta record"),
+        Some(b"of a Merk".to_vec())
+    );
+    assert_eq!(row_of_a(Column::Data, b"left behind"), Some(node));
+    // A miss by key in a Merk that holds a record which no node links
+    // is passed on to Merk, which finds such a record among the nodes;
+    // in a Merk that holds none the reader answers the miss itself.
+    let missed = spine.find(&merk, &at_a, b"no such key");
+    assert!(matches!(missed, Err(Stop::Passed(_))), "{missed:?}");
+    let at_e = [b"e".to_vec()];
+    let host = spine.find(&base, &none, b"e").expect("a read");
+    let merk = spine.hosted(&host.expect("the host of `e`"), 0, &at_e);
+    let missed = spine.find(&merk.expect("the Merk at `e`"), &at_e, b"no such key");
+    assert!(matches!(missed, Ok(None)), "{missed:?}");
+
+    // A tree of flat records: its records and its meta record under the
+    // generation that its host states.
+    let (m_generation, m_entry) = entry_of(&m).expect("the entry of the rows of `m`");
+    assert_eq!(stated.get(b"m".as_slice()), Some(&(m_generation, false)));
+    assert!(m_entry.unhosted.is_none() && !m_entry.unlinked);
+    assert_eq!(
+        rows_under(Column::Data, &m) as u64,
+        word(&out, "migrate: survey", "flat"),
+        "{out}"
+    );
+    assert_eq!(
+        row(Column::Meta, &m, m_generation, b"a meta record"),
+        Some(b"of flat records".to_vec())
+    );
+    // An aux record under a key of no byte, three trees down.
+    let (deep_generation, _) = entry_of(&deep).expect("the entry of the rows of `c/in/deep`");
+    assert_eq!(
+        row(Column::Aux, &deep, deep_generation, b""),
+        Some(b"under no key".to_vec())
+    );
+}
+
+/// What only an open of the engine over the pages can show, for when
+/// there is one: after a migration, the open of a secondary whose
+/// element names no root costs what it costs on RocksDB. On RocksDB
+/// that open reads the root-key record under the secondary's prefix,
+/// which a row that was deleted leaves there, and is charged the bytes
+/// of its key and the fetch of the node it names; the store of pages
+/// keeps that record in the namespace of the pending-drop records, where
+/// the engine reads it.
+#[test]
+#[ignore = "waits for the engine's open over a store of pages (LigninDB task PERF-12-U6b)"]
+fn after_a_migration_the_open_of_a_secondary_whose_element_names_no_root_costs_what_on_rocksdb() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    {
+        let db = rocks(&source);
+        fill(&db);
+        // An indexed tree whose row is put and deleted again: the
+        // element names no root for its axis then, and the record of
+        // the secondary's root key stays.
+        put(
+            &db,
+            ROOT,
+            b"ranked",
+            Element::empty_provable_count_indexed_tree(),
+        );
+        put(&db, &[b"ranked"], b"row", Element::new_item(vec![1; 8]));
+        let v = GroveVersion::latest();
+        let deleted = db.delete(&[b"ranked".as_slice()], b"row", None, None, v);
+        deleted.unwrap().expect("the delete of the row");
+    }
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert!(
+        word(&out, "migrate: loaded", "root_keys_in_the_namespace") > 0,
+        "{out}"
+    );
+    unimplemented!(
+        "open the store of pages at {} with the engine, open the secondary of `ranked` on both \
+         engines with no root key given, and hold the two costs equal",
+        target.display()
+    );
+}
+
+/// A run says what peak of memory it projects before its look, and a
+/// source that projects more than the limit is refused there, by a run
+/// and by a survey alike: nothing is looked at, and nothing is made. The
+/// projection of a store of pages has no part that a setting makes
+/// less.
+#[test]
+fn a_source_that_projects_more_memory_than_the_limit_is_refused_before_the_look() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let work = work_dir(&target).expect("a work directory");
+    let limited = |memory_limit, to: Option<&Path>| Migration {
+        memory_limit: Some(memory_limit),
+        target: to.map(Path::to_path_buf),
+        ..migration(&source, &target)
+    };
+    for telling in [limited(1 << 20, Some(&target)), limited(1 << 20, None)] {
+        let (outcome, out) = ran(&telling);
+        let refused = outcome.expect_err("a limit of one MiB");
+        assert!(
+            refused.contains("above the limit of 1 MiB (as --memory-limit says)"),
+            "{refused}\n{out}"
+        );
+        assert!(
+            refused.contains("no setting of a migration into a store of pages makes that less"),
+            "{refused}"
+        );
+        assert!(
+            out.contains("migrate: memory projected_peak_bytes="),
+            "{out}"
+        );
+        assert!(!out.contains("migrate: looked"), "{out}");
+        assert!(!work.exists() && !target.exists(), "nothing was made");
+    }
+    // What a small source projects is what any run holds and what its
+    // records take: far below the budget of the builder.
+    let (outcome, out) = ran(&limited(200 << 20, Some(&target)));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let projected = word(&out, "migrate: memory", "projected_peak_bytes");
+    assert!((96 << 20..200 << 20).contains(&projected), "{out}");
+    assert_eq!(word(&out, "migrate: memory", "limit_bytes"), 200 << 20);
+    verified(&target);
+}
+
+/// The projection counts what a run keeps of every subtree until it
+/// ends. A prefix that no element leads to is kept as a subtree with
+/// rows of its own is: each one that the source gains adds the same to
+/// the projected peak, and is one more among those the report counts.
+#[test]
+fn the_projection_counts_what_is_kept_of_each_subtree() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    small(&source);
+    let survey = Migration {
+        target: None,
+        ..migration(&source, &dir.path().join("pages"))
+    };
+    let projected = |out: &str| word(out, "migrate: memory", "projected_peak_bytes");
+    let with_rows = |out: &str| -> u64 {
+        let counted = out.split("subtrees until the run ends, of which ").nth(1);
+        let counted = counted.unwrap_or_else(|| panic!("no count of them in:\n{out}"));
+        let count = counted.split(' ').next().expect("a word");
+        count.parse().expect("a count")
+    };
+    let (outcome, before) = ran(&survey);
+    outcome.unwrap_or_else(|error| panic!("the survey: {error}\n{before}"));
+    for n in 0..3u8 {
+        raw(&source, [0xA0 + n; 32], 'a', b"k", b"v");
+    }
+    let (outcome, after) = ran(&survey);
+    outcome.unwrap_or_else(|error| panic!("the survey: {error}\n{after}"));
+    assert_eq!(with_rows(&after), with_rows(&before) + 3, "{after}");
+    let more = projected(&after) - projected(&before);
+    assert!(
+        more >= 3 * 64 && more % 3 == 0,
+        "{more} bytes more:\n{after}"
+    );
+}
+
+/// What a migration writes, which fails once a line that begins with
+/// `at` is written: the run ends there, as a stop of the process would
+/// end it.
+struct StopAt {
+    at: &'static str,
+    out: Vec<u8>,
+}
+
+impl Write for StopAt {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(bytes).starts_with(self.at) {
+            return Err(io::Error::other("the run is stopped here"));
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `migration` until it writes a line that begins with `at`, and
+/// returns what it wrote before.
+fn stopped(migration: &Migration, at: &'static str) -> String {
+    let mut out = StopAt {
+        at,
+        out: Vec::new(),
+    };
+    let outcome = migrate(migration, &mut out);
+    let said = String::from_utf8_lossy(&out.out).into_owned();
+    assert!(outcome.is_err(), "the run was stopped at {at:?}:\n{said}");
+    said
+}
+
+/// A run that stops once the store is made and before it has its name
+/// leaves a whole store in the work directory. The next run makes none:
+/// it holds that store to the source as one it made, and names it.
+#[test]
+fn a_store_that_a_run_left_whole_is_held_to_the_source_before_it_is_named() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    stopped(&migration(&source, &target), "migrate: loaded");
+    let work = work_dir(&target).expect("a work directory");
+    assert!(!target.exists());
+    drop(verified(&work.join(WORK_DATABASE)));
+
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert!(
+        out.contains("holds a store of pages that an earlier run made"),
+        "{out}"
+    );
+    assert!(!out.contains("migrate: loaded"), "{out}");
+    assert_eq!(word(&out, "migrate: compared", "nodes"), NODES, "{out}");
+    assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+    assert!(!work.exists());
+    verified(&target);
+}
+
+/// A store that is not its source is not named: the store of an earlier
+/// run is held to a source that was changed since, in each of several
+/// ways, and each is found by what it is. An item that has another value
+/// is found twice: by the read of its node through the reader, and by
+/// Merk's record of it, made again from the pages.
+#[test]
+fn a_store_that_differs_from_its_source_is_found_and_not_named() {
+    let item = |byte: u8| Element::new_item(vec![byte; 50]);
+    type Change = Box<dyn Fn(&Path)>;
+    let changes: Vec<(&str, Change, &[&str])> = vec![
+        (
+            "an aux record has another value",
+            Box::new(|source| raw(source, [0; 32], 'a', &[b'x', 2], b"another value")),
+            &["the aux row under the key 7802"],
+        ),
+        (
+            "an aux record more",
+            Box::new(|source| raw(source, [0; 32], 'a', b"one more", b"record")),
+            &["the store has 5 aux rows, and the survey counted 6"],
+        ),
+        (
+            "an item has another value",
+            Box::new(move |source| put(&rocks(source), &[b"a"], &[b'k', 3], item(99))),
+            &[
+                "/a key 6b03: the value is not the source's",
+                "/a key 6b03: Merk's record, made again from the pages, is not the record of \
+                 the source",
+            ],
+        ),
+        (
+            "an item more",
+            Box::new(move |source| put(&rocks(source), &[b"a"], b"one more", item(7))),
+            &["/a key 6f6e65206d6f7265: the store holds no such node"],
+        ),
+        (
+            "a record more that no tree links",
+            Box::new(|source| {
+                let node = raw_record(source, prefix_of(&[b"e"]), b"only");
+                raw(source, prefix_of(&[b"e"]), 'd', b"unlinked", &node);
+            }),
+            &["data rows, and the survey counted"],
+        ),
+        (
+            "a root key more",
+            Box::new(|source| raw(source, [0xCD; 32], 'r', b"r", b"of no tree")),
+            &["the store has 1 roots rows, and the survey counted 2"],
+        ),
+        (
+            "a meta record more",
+            Box::new(|source| raw(source, prefix_of(&[b"a"]), 'm', b"meta", b"record")),
+            &["the store has 0 meta rows, and the survey counted 1"],
+        ),
+    ];
+    for (what, change, found) in &changes {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+        small(&source);
+        stopped(&migration(&source, &target), "migrate: loaded");
+        change(&source);
+        let (outcome, out) = ran(&migration(&source, &target));
+        assert_eq!(outcome, Ok(Outcome::NotSound), "{what}:\n{out}");
+        assert!(
+            out.contains("THE TARGET IS NOT ITS SOURCE"),
+            "{what}:\n{out}"
+        );
+        for found in *found {
+            assert!(
+                differs(&out, found),
+                "{what}: no difference {found:?} in:\n{out}"
+            );
+        }
+        let work = work_dir(&target).expect("a work directory");
+        assert!(work.exists() && !target.exists(), "{what}");
+    }
+    assert_eq!(Outcome::NotSound.status(), 3);
+}
+
+/// Whether `out` names a difference with the words `found`.
+fn differs(out: &str, found: &str) -> bool {
+    (out.lines()).any(|line| line.contains("DIFFERS:") && line.contains(found))
+}
+
+/// A load that hands every page on to the load it is over, some of them
+/// with one thing changed. The first record of the spine it meets whose
+/// value lies outside it states another kind of that value; the first
+/// that hosts a Merk states another type of tree for the first Merk it
+/// hosts; and the first that has a left child states other heights
+/// under that child, each one more. And the entry of the root Merk among
+/// the namespaces states the type of a tree that sums.
+struct Changed<'a, L> {
+    load: &'a mut L,
+    kinds: usize,
+    types: usize,
+    heights: usize,
+    entries: usize,
+}
+
+impl<L: Load> Changed<'_, L> {
+    /// The leaf of the flat tree in `image`, with the entry of the root
+    /// Merk changed where the leaf holds it.
+    fn leaf(&mut self, page: PageNumber, place: Place, leaf: &FlatLeaf<'_>) -> Image {
+        let mut builder = FlatLeafBuilder::new(page, leaf.prefix()).expect("a leaf");
+        let mut stated = Vec::new();
+        for entry in leaf.entries() {
+            let entry = entry.expect("an entry of a leaf that a builder made");
+            let key = [leaf.prefix(), entry.suffix].concat();
+            let of_the_root = matches!(
+                Row::of(&key),
+                Ok(Row::Namespace { prefix, .. }) if *prefix == [0; 32]
+            );
+            let value = match (of_the_root, entry.value) {
+                (true, EntryValue::Whole(value)) => {
+                    let mut entry = NamespaceEntry::read(value).expect("an entry");
+                    entry.tree_type = 1;
+                    stated.clear();
+                    entry.write(&mut stated).expect("an entry");
+                    self.entries += 1;
+                    EntryValue::Whole(&stated)
+                }
+                (_, value) => value,
+            };
+            let pushed = builder.push_suffix(entry.suffix, &value);
+            pushed.expect("the entry fits as before");
+        }
+        builder.finish(place).expect("the leaf is whole")
+    }
+}
+
+impl<L: Load> Places for Changed<'_, L> {
+    fn number(&mut self) -> Result<PageNumber, StoreError> {
+        self.load.number()
+    }
+
+    fn place(&mut self) -> Result<Place, StoreError> {
+        self.load.place()
+    }
+
+    fn places(&mut self, count: usize) -> Result<Vec<Place>, StoreError> {
+        self.load.places(count)
+    }
+}
+
+impl<L: Load> Load for Changed<'_, L> {
+    fn write(&mut self, page: PageNumber, place: Place, image: &Image) -> Result<(), StoreError> {
+        if let Ok(leaf) = FlatLeaf::from_opened(image) {
+            let image = self.leaf(page, place, &leaf);
+            return self.load.write(page, place, &image);
+        }
+        let Ok(spine) = SpinePage::from_opened(image) else {
+            return self.load.write(page, place, image);
+        };
+        let mut builder = SpineBuilder::new(page);
+        for node in spine.nodes() {
+            let (slot, mut node) = node.expect("a record of a page that a builder made");
+            if let (0, Value::Outside { page, len, kind }) = (self.kinds, node.value) {
+                let kind = ValueKind([kind.0[0], !kind.0[1]]);
+                node.value = Value::Outside { page, len, kind };
+                self.kinds += 1;
+            }
+            if let (0, Some(mut left)) = (self.heights, node.left) {
+                left.heights = Heights {
+                    left: left.heights.left + 1,
+                    right: left.heights.right + 1,
+                };
+                node.left = Some(left);
+                self.heights += 1;
+            }
+            let mut merks: Vec<HostedMerk> = Vec::new();
+            if let (0, Hosting::Merks(hosted)) = (self.types, node.hosting) {
+                merks = hosted.iter().collect();
+                merks[0].tree_type = u8::from(merks[0].tree_type == 0);
+                self.types += 1;
+            }
+            if let Some(merks) = HostedMerks::new(&merks) {
+                node.hosting = Hosting::Merks(merks);
+            }
+            builder
+                .push(slot, &node)
+                .expect("the record fits as before");
+        }
+        let image = builder.finish(place).expect("the page is whole");
+        self.load.write(page, place, &image)
+    }
+}
+
+/// A whole store in the work directory is held to what the engine reads
+/// of it, whoever made it. The feeder of the test kit makes a store of
+/// pages of the same grove that is no migration's: it leaves the record
+/// of a root key under the generation of its own subtree, and it enters
+/// no namespace of the pending-drop records. Here some of its pages are
+/// changed on their way into the store as well: a record states another
+/// kind of its value, which lies outside it, a record states another
+/// type of tree for a Merk it hosts, a record states other heights under
+/// its left child, which no read through the reader shows, and the entry
+/// of the root Merk states another type of tree. A run that finds that
+/// store in its work directory names each of the six and does not give
+/// the store its name.
+#[test]
+fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let a = prefix_of(&[b"a"]);
+    raw(&source, a, 'r', b"r", b"k\x07");
+    // The work directory of a run, with the other store in the place of
+    // the one that the run made.
+    stopped(&migration(&source, &target), "migrate: loaded");
+    let work = work_dir(&target).expect("a work directory");
+    let database = work.join(WORK_DATABASE);
+    std::fs::remove_dir_all(&database).expect("the store of the run is removed");
+    {
+        let db = rocks(&source);
+        let making = Store::make(Arc::new(StdVfs), &database, StoreOptions::default());
+        let mut making = making.expect("a making");
+        let mut changed = Changed {
+            load: &mut making,
+            kinds: 0,
+            types: 0,
+            heights: 0,
+            entries: 0,
+        };
+        let fed = feed(
+            &db,
+            GroveVersion::latest(),
+            &mut changed,
+            BulkParams::DEFAULT,
+            90,
+        );
+        let fed = fed.expect("the grove is fed");
+        let changes = [
+            changed.kinds,
+            changed.types,
+            changed.heights,
+            changed.entries,
+        ];
+        assert_eq!(changes, [1; 4]);
+        let first = First {
+            covers: CommitVersion::EMPTY,
+            counter: fed.counter,
+            flat_root: fed.flat_root,
+        };
+        drop(making.finish(first).expect("the store is made"));
+    }
+
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::NotSound), "{out}");
+    assert!(
+        out.contains("holds a store of pages that an earlier run made"),
+        "{out}"
+    );
+    let under_its_own = format!(
+        "the roots row under the key 72 of the prefix {} lies where the engine keeps no \
+         root-key record",
+        hex::encode(a)
+    );
+    for found in [
+        under_its_own.as_str(),
+        "the namespace of the pending-drop records has no entry",
+        "the kind that the record states of its value is not the first two bytes of the value",
+        "is not what the element and the rows of the subtree say",
+        "the entry of the root Merk does not state the type of its tree",
+        "Merk's record, made again from the pages, is not the record of the source",
+    ] {
+        assert!(differs(&out, found), "no difference {found:?} in:\n{out}");
+    }
+    assert!(work.exists() && !target.exists());
+}
+
+/// A work directory that holds the database of the other kind of target
+/// is refused by name, and nothing in it is changed: today's database by
+/// a run that makes a store of pages, and a store of pages by a run that
+/// makes today's database.
+#[test]
+fn a_work_directory_of_the_other_kind_of_target_is_refused_by_name() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    small(&source);
+    let today = |target: &Path| Migration {
+        trial_page_store: false,
+        ..migration(&source, target)
+    };
+
+    let target = dir.path().join("first-today");
+    stopped(&today(&target), "migrate: loaded");
+    let work = work_dir(&target).expect("a work directory");
+    let before = listing(&work);
+    let (outcome, out) = ran(&migration(&source, &target));
+    let refused = outcome.expect_err("today's database in the work directory");
+    assert!(refused.contains("--trial-page-store"), "{refused}\n{out}");
+    assert!(
+        refused.contains("Remove that directory"),
+        "{refused}\n{out}"
+    );
+    assert_eq!(listing(&work), before, "the work directory is as it was");
+    assert!(!target.exists());
+
+    let target = dir.path().join("first-pages");
+    stopped(&migration(&source, &target), "migrate: loaded");
+    let work = work_dir(&target).expect("a work directory");
+    let before = listing(&work);
+    let (outcome, out) = ran(&today(&target));
+    let refused = outcome.expect_err("a store of pages in the work directory");
+    assert!(
+        refused.contains("holds a store of pages"),
+        "{refused}\n{out}"
+    );
+    assert_eq!(listing(&work), before, "the work directory is as it was");
+    assert!(!target.exists());
+}
+
+/// A LigninDB database is no source: today's database and a store of
+/// pages are each refused by name, with nothing made.
+#[test]
+fn a_lignindb_database_as_the_source_is_refused_by_name() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, pages) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let (outcome, out) = ran(&migration(&source, &pages));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let today = dir.path().join("today");
+    let made = Migration {
+        trial_page_store: false,
+        ..migration(&source, &today)
+    };
+    let (outcome, out) = ran(&made);
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+
+    for old in [&today, &pages] {
+        let target = dir.path().join("again");
+        let (outcome, out) = ran(&migration(old, &target));
+        let refused = outcome.expect_err("a LigninDB database as the source");
+        assert!(
+            refused.contains("this command reads a RocksDB database alone"),
+            "{}: {refused}\n{out}",
+            old.display()
+        );
+        let work = work_dir(&target).expect("a work directory");
+        assert!(!work.exists() && !target.exists(), "nothing was made");
+    }
+}
+
+/// The directory of the target on a simulated device.
+const ON_DEVICE: &str = "/pages";
+
+/// A migration of `source` into a store of pages on `device`.
+fn on(device: &SimVfs, source: &Path) -> Migration {
+    let options = Options {
+        vfs: Arc::new(device.clone()),
+        ..Options::default()
+    };
+    Migration {
+        options,
+        ..migration(source, Path::new(ON_DEVICE))
+    }
+}
+
+/// What `dir` on `device` is: a store of pages that opens and verifies,
+/// or no store.
+fn whole_or_none(device: &SimVfs, dir: &Path) -> bool {
+    let vfs: Arc<dyn Vfs> = Arc::new(device.clone());
+    match Store::open(vfs, dir, StoreOptions::default()) {
+        Ok(store) => {
+            store.verify().expect("a store that opens verifies");
+            true
+        }
+        Err(StoreError::NoStore | StoreError::Unfinished) => false,
+        Err(other) => panic!("{} is neither a store nor none: {other}", dir.display()),
+    }
+}
+
+/// The power goes off after every change that the run makes on the
+/// device of the target, one run for each. What it leaves is no store or
+/// a whole one, in the work directory and at the target, and the same
+/// command then makes the store, or finds it at its name.
+#[test]
+fn a_power_cut_at_every_change_of_the_run_leaves_no_store_or_a_whole_one() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    small(&source);
+    let target = Path::new(ON_DEVICE);
+    let work = work_dir(target).expect("a work directory");
+    let database = work.join(WORK_DATABASE);
+
+    let whole = SimVfs::new(SimConfig::new(0));
+    let (outcome, out) = ran(&on(&whole, &source));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    // The changes of the run alone: an open of the store makes changes
+    // of its own.
+    let changes = whole.stats().changes;
+    assert!(changes > 20, "{changes} changes");
+    assert!(whole_or_none(&whole, target), "the target is a store");
+
+    let (mut none, mut unnamed, mut named, mut made_again, mut held) = (0, 0, 0, 0, 0);
+    for after in 1..=changes {
+        let device = SimVfs::new(SimConfig::new(after));
+        device.crash_at(CrashPoint::AfterChange(after));
+        let (outcome, out) = ran(&on(&device, &source));
+        // Every run makes the same changes, so each is cut: the last
+        // one after its last change, which is the removal of the work
+        // directory.
+        assert!(
+            device.is_powered_off(),
+            "after {after} of {changes}: {outcome:?}\n{out}"
+        );
+        let cut = device.crash(after);
+        // What the cut left: a store at one of the two places, or none.
+        // It is looked at on a copy of the device, since an open of a
+        // store changes what it opens.
+        let seen = cut.crash(after);
+        let at_target = whole_or_none(&seen, target);
+        let in_work = whole_or_none(&seen, &database);
+        assert!(!(at_target && in_work), "after {after}: two stores");
+        match (at_target, in_work) {
+            (true, _) => named += 1,
+            (_, true) => unnamed += 1,
+            _ => none += 1,
+        }
+        // The same command, once more.
+        let (outcome, out) = ran(&on(&cut, &source));
+        match outcome {
+            Ok(Outcome::Done) => {
+                assert!(!at_target, "after {after}:\n{out}");
+                assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+                made_again += u64::from(out.contains("migrate: loaded"));
+                held += u64::from(out.contains("that an earlier run made"));
+                // A store that was whole is held to the source, and none
+                // is made in its place.
+                assert_eq!(
+                    in_work,
+                    !out.contains("migrate: loaded"),
+                    "after {after}:\n{out}"
+                );
+            }
+            Err(refused) => {
+                let there = "a database that a migration left at the target is whole";
+                assert!(
+                    at_target && refused.contains(there),
+                    "after {after}: {refused}\n{out}"
+                );
+            }
+            other => panic!("after {after}: {other:?}\n{out}"),
+        }
+        assert!(
+            whole_or_none(&cut, target),
+            "after {after}: the target is a store"
+        );
+        assert!(!whole_or_none(&cut, &database), "after {after}: one store");
+    }
+    println!(
+        "{changes} changes, a cut after each: {none} left no store, {unnamed} a whole store \
+         with no name, {named} the store at its name; {made_again} second runs made the store \
+         again, {held} held the store that was there"
+    );
+    assert!(
+        none > 0 && unnamed > 0 && named > 0,
+        "every kind of state was met"
+    );
+    assert!(made_again > 0 && held > 0);
+}
+
+/// A device that is full ends the run with the status of a migration
+/// that is not complete, at whichever step it fills, and leaves no store
+/// or a whole one. Once there is room the same command ends with the
+/// store at the target.
+#[test]
+fn a_full_device_stops_the_run_and_the_same_command_ends_it_once_there_is_room() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    small(&source);
+    let target = Path::new(ON_DEVICE);
+    let database = work_dir(target)
+        .expect("a work directory")
+        .join(WORK_DATABASE);
+    let whole = SimVfs::new(SimConfig::new(0));
+    let (outcome, out) = ran(&on(&whole, &source));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let used = whole.used_bytes();
+    assert_eq!(Outcome::IncompleteMigration.status(), 4);
+
+    let (mut stopped, mut made_again, mut held) = (0, 0, 0);
+    for capacity in (0..=used).step_by((used / 64).max(1) as usize) {
+        let device = SimVfs::new(SimConfig::new(capacity));
+        device.set_capacity(Some(capacity));
+        let (outcome, out) = ran(&on(&device, &source));
+        match outcome {
+            Ok(Outcome::IncompleteMigration) => {
+                assert!(out.contains("IS FULL"), "{out}");
+                assert!(
+                    out.contains("it makes the store of pages again from its first page"),
+                    "{out}"
+                );
+                stopped += 1;
+            }
+            // The device had room for all of it.
+            Ok(Outcome::Done) => {}
+            // The store has its name, and the name was not made durable.
+            Err(named) if named.contains("could not be made durable") => {}
+            other => panic!("a device of {capacity} bytes: {other:?}\n{out}"),
+        }
+        let seen = device.crash(capacity);
+        let stores = [target, database.as_path()].map(|dir| whole_or_none(&seen, dir));
+        assert!(
+            stores != [true, true],
+            "a device of {capacity} bytes: two stores"
+        );
+
+        device.set_capacity(None);
+        let (outcome, out) = ran(&on(&device, &source));
+        let there = "a database that a migration left at the target is whole";
+        match outcome {
+            Ok(Outcome::Done) => {
+                made_again += u64::from(out.contains("migrate: loaded"));
+                held += u64::from(out.contains("that an earlier run made"));
+                assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+            }
+            Err(refused) if refused.contains(there) => {}
+            other => panic!("after a device of {capacity} bytes: {other:?}\n{out}"),
+        }
+        assert!(
+            whole_or_none(&device, target),
+            "{capacity}: the target is a store"
+        );
+    }
+    println!(
+        "{stopped} devices of up to {used} bytes were full: {made_again} second runs made the \
+         store again, {held} held the store that was there"
+    );
+    assert!(
+        stopped >= 8 && made_again > 0,
+        "{stopped} devices were full"
+    );
+}
+
+/// One trace of the corpus: its grove version, its name and its
+/// operations.
+struct Trace {
+    version: &'static GroveVersion,
+    name: String,
+    ops: Vec<Op>,
+}
+
+fn corpus() -> Vec<Trace> {
+    let planned = GROVE_VERSIONS.iter().flat_map(plan::standard);
+    let traces = planned.map(|planned| {
+        let spec = planned.spec;
+        let ops = (spec.segments.iter())
+            .flat_map(|segment| segment.source.ops(spec.seed).collect::<Vec<_>>())
+            .collect();
+        Trace {
+            version: spec.grove_version,
+            name: spec.name,
+            ops,
+        }
+    });
+    traces.collect()
+}
+
+/// What the migrations of the corpus' groves came to, summed.
+#[derive(Debug, Default)]
+struct Went {
+    migrated: u64,
+    refused_by_the_survey: u64,
+    nodes: u64,
+    rows: u64,
+    unlinked: u64,
+    root_keys: u64,
+    drained: u64,
+    left_hashes: u64,
+    at_insert: u64,
+    stated: u64,
+    orphan_prefixes: u64,
+}
+
+impl Went {
+    fn add(&mut self, other: &Went) {
+        self.migrated += other.migrated;
+        self.refused_by_the_survey += other.refused_by_the_survey;
+        self.nodes += other.nodes;
+        self.rows += other.rows;
+        self.unlinked += other.unlinked;
+        self.root_keys += other.root_keys;
+        self.drained += other.drained;
+        self.left_hashes += other.left_hashes;
+        self.at_insert += other.at_insert;
+        self.stated += other.stated;
+        self.orphan_prefixes += other.orphan_prefixes;
+    }
+}
+
+/// Runs the first `cut` operations of `trace` on RocksDB, drains what is
+/// pending, and migrates the grove into a store of pages. `None` says
+/// that the grove is not at rest there.
+fn grove_of(
+    trace: &Trace,
+    cut: usize,
+    scratch: &Path,
+    went: &mut Went,
+) -> Result<Option<()>, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("lignin-migrate-pages-")
+        .tempdir_in(scratch)
+        .map_err(|error| error.to_string())?;
+    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    let version = trace.version;
+    {
+        let db = Rocks::open_with_engine(&source).map_err(|error| error.to_string())?;
+        let mut runner = Runner::new(&db, version).map_err(|error| error.to_string())?;
+        for (step, op) in trace.ops[..cut].iter().enumerate() {
+            (runner.step(op)).map_err(|error| format!("step {step} on RocksDB: {error}"))?;
+        }
+        if runner.transactions().snapshot().is_some() {
+            return Ok(None);
+        }
+        drop(runner);
+        let drained = db.flush_pending_prefix_drops(version);
+        let drained = drained.map_err(|error| format!("the drain: {error}"))?;
+        went.drained += drained.reclaimed_records;
+        if drained.skipped_live + drained.unresolved_records > 0 {
+            return Err(format!("a drop was not drained: {drained:?}"));
+        }
+    }
+    let (outcome, out) = ran(&migration(&source, &target));
+    match outcome {
+        Ok(Outcome::Done) => {}
+        // What refuses the source for today's store refuses it here.
+        Err(refused) if refused.contains("holds what a migration does not carry") => {
+            went.refused_by_the_survey += 1;
+            return Ok(Some(()));
+        }
+        other => return Err(format!("{other:?}\n{out}")),
+    }
+    let compared = |name| word(&out, "migrate: compared", name);
+    if compared("differing") != 0 || compared("nodes") != word(&out, "migrate: survey", "nodes") {
+        return Err(out);
+    }
+    went.migrated += 1;
+    went.nodes += compared("nodes");
+    went.rows += ["data_rows", "aux", "root_keys", "meta"]
+        .map(compared)
+        .iter()
+        .sum::<u64>();
+    went.root_keys += compared("root_keys");
+    went.unlinked += word(&out, "migrate: loaded", "unlinked");
+    went.left_hashes += compared("left_hashes");
+    went.at_insert += compared("at_insert");
+    went.stated += [
+        "stated_references",
+        "stated_flat_trees",
+        "stated_no_element",
+    ]
+    .map(compared)
+    .iter()
+    .sum::<u64>();
+    went.orphan_prefixes += word(&out, "migrate: survey", "orphan_prefixes");
+    let store = Store::open(Arc::new(StdVfs), &target, StoreOptions::default());
+    let store = store.map_err(|error| format!("the target does not open: {error}"))?;
+    store
+        .verify()
+        .map_err(|error| format!("the target does not verify: {error}"))?;
+    Ok(Some(()))
+}
+
+/// Every trace of the corpus on every grove version, at its middle and
+/// at its end: the grove that RocksDB holds there, with what was pending
+/// drained, is made into a store of pages that is its source, record by
+/// record and hash by hash, with its root hash.
+#[test]
+fn every_grove_of_the_corpus_becomes_a_store_of_pages_that_is_its_source() {
+    let traces = corpus();
+    assert!(!traces.is_empty());
+    let scratch = tempfile::tempdir().expect("a directory");
+    let plan: Vec<(usize, usize)> = (0..traces.len())
+        .flat_map(|trace| [(trace, traces[trace].ops.len() / 2), (trace, usize::MAX)])
+        .collect();
+    let next = AtomicUsize::new(0);
+    let ended = Mutex::new((Went::default(), Vec::new()));
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = || loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some((trace, wanted)) = plan.get(at) else {
+                    break;
+                };
+                let trace = &traces[*trace];
+                let commits = trace.ops.iter().enumerate();
+                let commits = commits.filter(|(_, op)| matches!(op, Op::Commit));
+                let places: Vec<usize> = commits.map(|(at, _)| at + 1).collect();
+                // The first place at or after the wanted one where the
+                // grove is at rest, or the last before it.
+                let after = places.iter().filter(|place| **place >= *wanted);
+                let before = places.iter().rev().filter(|place| **place < *wanted);
+                let mut went = Went::default();
+                let mut failed = None;
+                let mut done = false;
+                for cut in after.chain(before).copied() {
+                    let version = trace.version.protocol_version;
+                    let name = format!("v{version} {} at {cut}", trace.name);
+                    match grove_of(trace, cut, scratch.path(), &mut went) {
+                        Ok(None) => continue,
+                        Ok(Some(())) => {}
+                        Err(what) => failed = Some(format!("{name}: {what}")),
+                    }
+                    done = true;
+                    break;
+                }
+                if !done {
+                    failed = Some(format!(
+                        "{}: no place where its grove is at rest",
+                        trace.name
+                    ));
+                }
+                let mut ended = ended.lock().expect("no worker panics");
+                ended.0.add(&went);
+                ended.1.extend(failed);
+            };
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, worker)
+                .expect("a thread");
+        }
+    });
+    let (went, failed) = ended.into_inner().expect("no worker panics");
+    println!(
+        "{} groves of {} traces: {went:?}; {} failed",
+        plan.len(),
+        traces.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        went.migrated > 0 && went.nodes > 0 && went.rows > 0,
+        "{went:?}"
+    );
+}

@@ -63,6 +63,8 @@ pub enum ToolError {
         /// The Cargo feature that compiles it.
         feature: &'static str,
     },
+    /// The store of pages that a migration makes refused, or failed.
+    PageStore(lignin_store::v2::Error),
     /// The file layer failed: writing the report, or a dump.
     Io(io::Error),
 }
@@ -107,6 +109,7 @@ impl fmt::Display for ToolError {
                 "this build of lignin has no {subcommand}: build lignin-tools with the Cargo \
                  feature {feature}"
             ),
+            Self::PageStore(error) => write!(f, "the store of pages: {error}"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -129,6 +132,7 @@ impl Error for ToolError {
             Self::Txn(error) => Some(error),
             Self::Write(error) => Some(error),
             Self::Db(error) => Some(error),
+            Self::PageStore(error) => Some(error),
             Self::Io(error) => Some(error),
         }
     }

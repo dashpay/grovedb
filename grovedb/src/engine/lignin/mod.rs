@@ -160,6 +160,12 @@ pub struct LigninEngine {
     )>,
 }
 
+/// The byte that stands, in pages that keep one byte of a tree type, for
+/// a subtree which is entered with no tree type: the namespace of the
+/// pending-drop records, which keeps no tree. No tree type begins with
+/// it.
+pub const NO_TREE_TYPE: u8 = 0xEE;
+
 impl LigninEngine {
     /// The engine on an open LigninDB database. The root Merk of the grove
     /// is entered in the subtree directory if it is not.

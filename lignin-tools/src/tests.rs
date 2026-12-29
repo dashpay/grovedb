@@ -519,6 +519,7 @@ fn the_arguments_of_migrate() {
             progress: Duration::ZERO,
             unreachable: Unreachable::Carry,
             memory_limit: None,
+            trial_page_store: false,
         }
     );
     assert_eq!(
@@ -531,8 +532,34 @@ fn the_arguments_of_migrate() {
             progress: args::DEFAULT_MIGRATE_PROGRESS,
             unreachable: Unreachable::Leave,
             memory_limit: Some(7 << 20),
+            trial_page_store: false,
         }
     );
+    // A store of pages is made only where the run is told, and with no
+    // setting of today's store.
+    assert!(matches!(
+        parse("migrate s t --trial-page-store --progress 1 --memory-limit 9").unwrap(),
+        Command::Migrate {
+            trial_page_store: true,
+            memory_limit: Some(limit),
+            ..
+        } if limit == 9 << 20
+    ));
+    assert!(matches!(
+        parse("migrate s --survey --trial-page-store").unwrap(),
+        Command::Migrate {
+            target: None,
+            trial_page_store: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse("migrate s t").unwrap(),
+        Command::Migrate {
+            trial_page_store: false,
+            ..
+        }
+    ));
     assert!(matches!(
         parse("migrate s t --memory-limit 5").unwrap(),
         Command::Migrate {
@@ -592,6 +619,18 @@ fn the_arguments_of_migrate() {
             "--unreachable takes refuse, leave or carry",
         ),
         ("migrate s t --unreachable", "--unreachable takes a value"),
+        (
+            "migrate s t --trial-page-store --batch 2",
+            "migrate --trial-page-store takes no --batch and no --cache",
+        ),
+        (
+            "migrate s t --trial-page-store --cache 2",
+            "migrate --trial-page-store takes no --batch and no --cache",
+        ),
+        (
+            "stats d --trial-page-store",
+            "stats takes no --trial-page-store",
+        ),
         ("stats d --survey", "stats takes no --survey"),
         ("stats d --batch 1", "stats takes no --batch"),
         ("stats d --progress 1", "stats takes no --progress"),

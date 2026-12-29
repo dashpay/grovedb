@@ -616,6 +616,27 @@ made, it refuses another and says so; a run stopped before that commit
 holds no choice yet, and where the source has no such prefix, the choice
 changes nothing and is not held.
 
+**A store of pages: not in use yet.** `--trial-page-store` makes at
+`TARGET` a store of pages in place of today's store. **Do not give it
+for a node: no engine opens a store of pages yet**, the last line of
+such a run says so, and none of the steps below is for one. It is there
+so that the making of such a store can be held to whole states before
+the engine reads them. The run surveys the source as every run does,
+makes the whole load once into nothing to find what such a store does
+not take, makes the store in `TARGET.migrating/database`, reads every
+node of the source back from it, makes every hash again by Merk's rules,
+walks every page and row of it against the source, lets the store check
+itself, and gives it the name `TARGET` then. It takes no `--batch` and
+no `--cache`, and its exit statuses are those of the table above. It
+refuses a source with a drop that was not drained (start the node once
+on RocksDB, which drains it at its start or after its next block, and
+stop it), and one with an item whose value hash is not the hash of its
+value, each by name and before anything is written. A run that stops
+before the store is whole leaves no store, and the same command makes
+it again from its first page: there is no load to go on with.
+[The messages](messages.md#into-a-store-of-pages-not-in-use-yet) has
+each of its lines.
+
 ## 7. Verify
 
 The migration has checked its own work. Three things in its report say

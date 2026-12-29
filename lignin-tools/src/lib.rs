@@ -176,6 +176,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> Result<Outcome, ToolError>
             progress,
             unreachable,
             memory_limit,
+            trial_page_store,
         } => {
             let migration = migrate::Migration {
                 source,
@@ -188,6 +189,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> Result<Outcome, ToolError>
                 progress,
                 unreachable,
                 memory_limit,
+                trial_page_store,
             };
             migrate::migrate(&migration, out)
         }

@@ -179,6 +179,45 @@
 //! `--batch` and `--cache`, which smaller ones answer where the least
 //! the command takes for them (1 MiB each) is not above the limit too.
 //!
+//! # Into a store of pages
+//!
+//! With `--trial-page-store` the run makes a store of pages at `TARGET`
+//! (`lignin_store::v2`) in place of today's store. **No engine opens
+//! such a store yet**: the option is there so that the making, the
+//! format and the checks are held to whole states before the engine
+//! reads them, and the last line of the run says so. Unless the option
+//! is given, nothing of this section applies.
+//!
+//! The steps are those above with three differences (`page_run`):
+//!
+//! - **What refuses the source** is what refuses it for today's store,
+//!   and what a store of pages does not take: a drop that was not
+//!   drained, and an item whose value hash is not the hash of its value.
+//!   Before anything is written the whole load is made once into
+//!   nothing, so every refusal of the builders of the pages is met there.
+//! - **The load** gives the grove to the bulk builder of the pages
+//!   through a walk that streams (`walk`, `page_store`), and the store is
+//!   made by the making of a store: nothing is a store until its end.
+//!   There is no journal and no commit. A run that stops in the load
+//!   leaves no store, and the next run makes the store again from its
+//!   first page; a run that stops behind the making leaves a whole store
+//!   in the work directory, which the next run holds to the source and
+//!   names. The store is made with no row of the fringe and no bound of
+//!   one: the first question that needs them makes them in memory, until
+//!   the making writes them (LigninDB task PERF-12-U8).
+//! - **The comparison** (`page_check`) reads every node of the source
+//!   back through the reader's lower half, makes every hash again by
+//!   Merk's functions, and walks every page and row of the store against
+//!   the source. The store then checks itself (`Store::verify`).
+//!
+//! The work directory, the name, the syncs and the exit statuses are the
+//! same. A work directory that holds the database of the other kind of
+//! target is refused by name, whichever of the two the run makes.
+//!
+//! What it projects to hold is another sum (`page_run::within_memory`):
+//! the builder holds no more than its budget whatever the source, and no
+//! Merk is held whole.
+//!
 //! # Exit status
 //!
 //! | Status | |
@@ -193,6 +232,9 @@ mod compare;
 mod grove;
 mod journal;
 mod load;
+mod page_check;
+mod page_run;
+mod page_store;
 mod source;
 mod survey;
 mod walk;
@@ -279,6 +321,9 @@ pub struct Migration {
     /// `/proc/meminfo` states it, and no limit where that file does not
     /// state it.
     pub memory_limit: Option<u64>,
+    /// Whether the target is a store of pages, which no engine opens yet
+    /// (`--trial-page-store`), and not today's store.
+    pub trial_page_store: bool,
 }
 
 /// What a migration holds beside a commit, the buffer pool and the
@@ -675,6 +720,8 @@ struct Run<'r> {
     target: &'r Path,
     work: &'r Path,
     began: Instant,
+    /// What the look found, where the target is a store of pages.
+    looked: Option<&'r page_run::Looked>,
 }
 
 impl Run<'_> {
@@ -688,7 +735,8 @@ impl Run<'_> {
             survey,
             target,
             work,
-            began,
+            looked,
+            ..
         } = *self;
         let vfs = migration.options.vfs.as_ref();
         // The directory that the target and the work directory are in
@@ -800,6 +848,20 @@ impl Run<'_> {
         // the directory and this.
         vfs.sync_dir(above)?;
         let database = work.join(WORK_DATABASE);
+        if let Some(looked) = looked {
+            let Some(elements) = page_run::made(self, looked, &database, out)? else {
+                return Ok(Outcome::NotSound);
+            };
+            return self.named(&database, above, elements, true, out);
+        }
+        if page_run::holds_pages(vfs, &database)? {
+            return Err(refused(format!(
+                "{} holds a store of pages, or what the making of one left: it is the work of \
+                 a migration that was told --trial-page-store. Give that option, or remove \
+                 that directory to migrate anew",
+                database.display()
+            )));
+        }
         let options = Options {
             create_if_missing: true,
             ..migration.options.clone()
@@ -1029,11 +1091,38 @@ impl Run<'_> {
             verifying.elapsed().as_secs_f64()
         )?;
 
+        // The records of the data keyspaces: nodes, records no tree links
+        // and flat records.
+        self.named(&database, above, compared.data, whole, out)
+    }
+
+    /// Gives the database in `database`, which is loaded, compared and
+    /// verified, the name of the target, makes the name durable and
+    /// says so. `elements` are the records of the data keyspaces it
+    /// carries, and `whole` says that this run made all of it.
+    fn named(
+        &self,
+        database: &Path,
+        above: &Path,
+        elements: u64,
+        whole: bool,
+        out: &mut dyn Write,
+    ) -> Result<Outcome, ToolError> {
+        let Self {
+            migration,
+            source,
+            target,
+            work,
+            began,
+            looked,
+            ..
+        } = *self;
+        let vfs = migration.options.vfs.as_ref();
         // An empty directory at the target makes room for the database.
         if vfs.read_dir(target).is_ok() {
             vfs.remove_dir(target)?;
         }
-        vfs.rename(&database, target)?;
+        vfs.rename(database, target)?;
         // The database has its name. The two directories the name moved
         // between make it durable; where they do not, the error says what
         // is at the target, and is no error of a full device that a load
@@ -1060,9 +1149,7 @@ impl Run<'_> {
                 work.display()
             ));
         }
-        // The records of the data keyspaces: nodes, records no tree links
-        // and flat records.
-        let (elements, seconds) = (compared.data, began.elapsed().as_secs_f64());
+        let seconds = began.elapsed().as_secs_f64();
         last.push_str(&format!(
             "migrate: done target={} seconds={seconds:.1} peak_memory_bytes={} \
              elements={elements}{}\n",
@@ -1080,6 +1167,13 @@ impl Run<'_> {
             source.dir().display(),
             target.display()
         ));
+        if looked.is_some() {
+            last.push_str(&format!(
+                "{} IS A STORE OF PAGES (--trial-page-store): no engine opens it yet, and no \
+                 node is to be started on it\n",
+                target.display()
+            ));
+        }
         let _ = out.write_all(last.as_bytes());
         Ok(Outcome::Done)
     }
@@ -1173,80 +1267,12 @@ pub fn migrate(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, To
     })
 }
 
-/// [`migrate`], on the thread it runs on.
-fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError> {
-    let began = Instant::now();
-    // Where the database is made is apart from the source: that is known
-    // before anything is opened.
-    let work = match &migration.target {
-        Some(target) => Some(placed(&migration.source, target)?),
-        None => None,
-    };
-    let source = Source::open(&migration.source)?;
-    let fingerprint = source.fingerprint()?;
-    writeln!(
-        out,
-        "the source {}: RocksDB identity {}, last write {}; {}",
-        source.dir().display(),
-        String::from_utf8_lossy(&fingerprint.identity).trim(),
-        fingerprint.sequence,
-        match source.is_locked() {
-            true => "no process has it open for writing, and none can open it while this runs",
-            false => {
-                "it has no LOCK file, so nothing keeps a process from opening it for writing \
-                 while this runs: a file that such a process makes or changes before the \
-                 target was compared is found then, and what it does later is not seen"
-            }
-        }
-    )?;
-    let side = Side::read(&source)?;
-
-    // Every run surveys its source, also one that goes on with a load or
-    // finds one complete: what refuses a source is looked for in the
-    // source as it is now.
-    let surveying = Instant::now();
-    // The paths of the prefixes that nothing leads to cost a walk of the
-    // grove: a run that only surveys looks for them.
-    let survey = survey::survey(&source, &side, migration.target.is_none())?;
-    write_survey(&survey, migration.unreachable, out)?;
-    writeln!(
-        out,
-        "migrate: surveyed seconds={:.1}",
-        surveying.elapsed().as_secs_f64()
-    )?;
-    if !survey.is_taken(migration.unreachable) {
-        return Err(refused(format!(
-            "the source {} holds what a migration does not carry (the lines NOT CARRIED \
-             above): nothing was written by this run",
-            source.dir().display()
-        )));
-    }
-    let unreachable: u64 = (survey.orphans.iter())
-        .map(|orphan| orphan.counts.records())
-        .sum();
-    if unreachable > 0 {
-        writeln!(
-            out,
-            "{}, AS --unreachable {} SAYS: {unreachable} records under {} prefixes that no \
-             element leads to",
-            match migration.unreachable {
-                Unreachable::Carry => "CARRIED AS RECORDS NO TREE LINKS",
-                _ => "LEFT BEHIND",
-            },
-            migration.unreachable.name(),
-            survey.orphans.len()
-        )?;
-    }
-    // What the run holds at its peak is known before it writes anything.
-    // The sums are made in a width that holds each of them: one that no
-    // number of the limit's width holds is above every limit.
-    let heaviest = survey.heaviest(migration.unreachable);
-    // What the run's own settings add, and what no setting makes less.
-    let settings = migration.batch_bytes as u128 + migration.options.cache_size as u128;
-    let whole = u128::from(PEAK_FLOOR) + u128::from(heaviest.peak());
-    let projected = whole + settings;
-    let floor = u128::from(PEAK_FLOOR) + settings;
-    let (limit, whose) = match (migration.memory_limit, machine_memory()) {
+/// The most memory that `migration` may project to hold, and whose
+/// limit that is, in words: what the run is told, half of the machine's
+/// memory where it is told nothing, and none where the machine's is not
+/// read.
+fn limit_of(migration: &Migration) -> (Option<u64>, String) {
+    match (migration.memory_limit, machine_memory()) {
         (Some(limit), _) => (Some(limit), "as --memory-limit says".to_owned()),
         (None, Some(machine)) => (
             Some(machine / 2),
@@ -1256,7 +1282,27 @@ fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError>
             ),
         ),
         (None, None) => (None, String::new()),
-    };
+    }
+}
+
+/// Says what peak of memory a migration of `source` into today's store
+/// projects, and refuses the source where that is above the limit.
+fn within_memory(
+    migration: &Migration,
+    source: &Source,
+    survey: &Survey,
+    out: &mut dyn Write,
+) -> Result<(), ToolError> {
+    // What the run holds at its peak is known before it writes anything.
+    // The sums are made in a width that holds each of them: one that no
+    // number of the limit's width holds is above every limit.
+    let heaviest = survey.heaviest(migration.unreachable);
+    // What the run's own settings add, and what no setting makes less.
+    let settings = migration.batch_bytes as u128 + migration.options.cache_size as u128;
+    let whole = u128::from(PEAK_FLOOR) + u128::from(heaviest.peak());
+    let projected = whole + settings;
+    let floor = u128::from(PEAK_FLOOR) + settings;
+    let (limit, whose) = limit_of(migration);
     writeln!(
         out,
         "the migration projects a peak of about {} MiB of memory: {} MiB for a commit and the \
@@ -1331,6 +1377,86 @@ fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError>
             limit >> 20
         )));
     }
+    Ok(())
+}
+
+/// [`migrate`], on the thread it runs on.
+fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError> {
+    let began = Instant::now();
+    // Where the database is made is apart from the source: that is known
+    // before anything is opened.
+    let work = match &migration.target {
+        Some(target) => Some(placed(&migration.source, target)?),
+        None => None,
+    };
+    let source = Source::open(&migration.source)?;
+    let fingerprint = source.fingerprint()?;
+    writeln!(
+        out,
+        "the source {}: RocksDB identity {}, last write {}; {}",
+        source.dir().display(),
+        String::from_utf8_lossy(&fingerprint.identity).trim(),
+        fingerprint.sequence,
+        match source.is_locked() {
+            true => "no process has it open for writing, and none can open it while this runs",
+            false => {
+                "it has no LOCK file, so nothing keeps a process from opening it for writing \
+                 while this runs: a file that such a process makes or changes before the \
+                 target was compared is found then, and what it does later is not seen"
+            }
+        }
+    )?;
+    let side = Side::read(&source)?;
+
+    // Every run surveys its source, also one that goes on with a load or
+    // finds one complete: what refuses a source is looked for in the
+    // source as it is now.
+    let surveying = Instant::now();
+    // The paths of the prefixes that nothing leads to cost a walk of the
+    // grove: a run that only surveys looks for them.
+    let survey = survey::survey(&source, &side, migration.target.is_none())?;
+    write_survey(&survey, migration.unreachable, out)?;
+    writeln!(
+        out,
+        "migrate: surveyed seconds={:.1}",
+        surveying.elapsed().as_secs_f64()
+    )?;
+    if !survey.is_taken(migration.unreachable) {
+        return Err(refused(format!(
+            "the source {} holds what a migration does not carry (the lines NOT CARRIED \
+             above): nothing was written by this run",
+            source.dir().display()
+        )));
+    }
+    let unreachable: u64 = (survey.orphans.iter())
+        .map(|orphan| orphan.counts.records())
+        .sum();
+    if unreachable > 0 {
+        writeln!(
+            out,
+            "{}, AS --unreachable {} SAYS: {unreachable} records under {} prefixes that no \
+             element leads to",
+            match migration.unreachable {
+                Unreachable::Carry => "CARRIED AS RECORDS NO TREE LINKS",
+                _ => "LEFT BEHIND",
+            },
+            migration.unreachable.name(),
+            survey.orphans.len()
+        )?;
+    }
+    // What the run holds at its peak is known before it writes anything,
+    // and before the look of a store of pages, which holds what its
+    // load holds.
+    match migration.trial_page_store {
+        true => page_run::within_memory(migration, &source, &survey, out)?,
+        false => within_memory(migration, &source, &survey, out)?,
+    }
+    // What a store of pages does not take refuses the source here, by
+    // name, and the look says what the load will make.
+    let looked = match migration.trial_page_store {
+        true => Some(page_run::looked(migration, &source, &side, &survey, out)?),
+        false => None,
+    };
     let (Some(target), Some(work)) = (&migration.target, &work) else {
         source.unchanged()?;
         writeln!(out, "the source can be migrated")?;
@@ -1345,6 +1471,7 @@ fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError>
         target,
         work,
         began,
+        looked: looked.as_ref(),
     };
     let mut report = Report {
         to: &mut *out,
@@ -1357,13 +1484,24 @@ fn run(migration: &Migration, out: &mut dyn Write) -> Result<Outcome, ToolError>
         // directory is what the next run goes on from. An error of the
         // report is none of that device.
         Err(error) if reported && lignindb::space::out_of_space(&error) => {
-            // The status says it, also where the report takes no line.
-            let _ = writeln!(
-                out,
-                "THE DEVICE OF {} IS FULL: the migration stopped ({error}). Make room and run \
-                 the same command again: it goes on from where this run stood",
-                work.display()
-            );
+            // The status says it, also where the report takes no line. A
+            // store of pages has no load to go on with: what its making
+            // left is cleared, and the store is made again.
+            let _ = match migration.trial_page_store {
+                false => writeln!(
+                    out,
+                    "THE DEVICE OF {} IS FULL: the migration stopped ({error}). Make room and \
+                     run the same command again: it goes on from where this run stood",
+                    work.display()
+                ),
+                true => writeln!(
+                    out,
+                    "THE DEVICE OF {} IS FULL: the migration stopped ({error}). Make room and \
+                     run the same command again: it makes the store of pages again from its \
+                     first page, or holds the one that is whole to the source",
+                    work.display()
+                ),
+            };
             Ok(Outcome::IncompleteMigration)
         }
         ended => ended,

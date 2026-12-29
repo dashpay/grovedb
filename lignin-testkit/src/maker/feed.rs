@@ -52,8 +52,14 @@
 //!
 //! # What is not carried
 //!
-//! The feeder is for measurements of a store at rest. It is no migrator
-//! (`lignin migrate` is, for today's store).
+//! The feeder is for measurements of a store at rest. It is no migrator:
+//! `lignin migrate` is, for today's store and, with `--trial-page-store`,
+//! for a store of pages. That one places each record where the engine
+//! keeps it, which for the record of a root key is not where the feeder
+//! puts it: the engine keeps every such record but the root Merk's in
+//! the namespace of the pending-drop records (`engine.md`, "The
+//! root-key record of a subtree"), and the feeder leaves each under the
+//! generation of its own subtree.
 //!
 //! - **The meta records,** which the storage context of the RocksDB
 //!   engine has no cursor for.
