@@ -554,6 +554,17 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
          end), {} ended at an answer of one, {} with something of one passed over",
         tally.clean, tally.ended, tally.passed
     );
+    if candidate.keeps_nothing() {
+        let ended = tally.families.answers_of(Family::ChildBesideAChildTree);
+        let cases = summary.progress.cases;
+        let share = 100.0 * ended as f64 / cases.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: {ended} of {cases} ended at its \
+             refusal of a child beside a child tree that holds an element, grove versions 1 to \
+             3 ({share:.1} in a hundred)"
+        );
+    }
     let [nothing, places, failed] = tally.reference_checks;
     if nothing + places + failed > 0 {
         let _ = writeln!(

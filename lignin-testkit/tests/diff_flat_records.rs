@@ -746,7 +746,9 @@ fn an_item_put_at_the_key_of_a_child_tree_that_holds_an_item_is_passed_over_as_w
 /// whatever the round goes on to. On a grove version that takes no
 /// batch below such a tree there is no such child tree: the child is
 /// taken by both and the case goes on. The writer that keeps nothing
-/// takes the child as RocksDB does on every grove version.
+/// answers the same on every grove version: it refuses the child in
+/// the same words on the grove versions 1 to 3, where the case ends as
+/// one of that difference, and takes it on the later ones.
 #[test]
 fn a_second_child_beside_a_child_tree_that_holds_an_item_ends_a_case_on_lignindb_as_it_writes_today(
 ) {
@@ -761,22 +763,31 @@ fn a_second_child_beside_a_child_tree_that_holds_an_item_ends_a_case_on_lignindb
                 let ops = round_with_a_child_beside(SEED, &features, (act, standing), true);
                 let case = Case::of(SEED, grove_version, ops.expect("the act"));
                 let what = format!("{act:?} {standing:?} on {number}");
-                let run = sound(&case, &today, &what);
-                assert_eq!(run.ended_at, refused, "{what}");
-                if refused.is_some() {
-                    let ended = run.ended_with.expect("the answer the case ended at");
-                    assert!(
-                        says(
-                            &ended.candidate,
-                            "that its tree does not reach hosts a Merk"
-                        ),
-                        "{what}: {:?}",
-                        ended.candidate
-                    );
-                }
-                if act != Act::Clear {
-                    let run = sound(&case, &keeps_nothing, &what);
-                    assert_eq!(run.ended_at, None, "{what} with {}", keeps_nothing.name());
+                assert_eq!(refused.is_some(), number <= 3, "{what}");
+                for candidate in [&today, &keeps_nothing] {
+                    if act == Act::Clear && candidate.keeps_nothing() {
+                        continue;
+                    }
+                    let what = format!("{what} with {}", candidate.name());
+                    let run = sound(&case, candidate, &what);
+                    assert_eq!(run.ended_at, refused, "{what}");
+                    if refused.is_some() {
+                        let ended = run.ended_with.expect("the answer the case ended at");
+                        assert!(
+                            says(
+                                &ended.candidate,
+                                "that its tree does not reach hosts a Merk"
+                            ),
+                            "{what}: {:?}",
+                            ended.candidate
+                        );
+                        let families = &run.tally.families;
+                        assert_eq!(
+                            families.answers_of(Family::ChildBesideAChildTree),
+                            1,
+                            "{what}"
+                        );
+                    }
                 }
             }
         }

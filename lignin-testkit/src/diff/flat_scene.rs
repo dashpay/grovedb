@@ -4218,4 +4218,45 @@ mod tests {
             assert_eq!(direct, 0, "seed {seed}");
         }
     }
+
+    /// A child put beside a child tree that holds an element is
+    /// answered as the two engines do where the reference took it and
+    /// the candidate refused it in the words of a node that hosts a
+    /// Merk and that its tree does not reach, with the root hash that
+    /// it had. Not so where the candidate refused it in other words,
+    /// where the reference refused it too, where the candidate took
+    /// it, has another root hash, or had none.
+    #[test]
+    fn a_refused_child_is_one_in_its_words_with_the_root_it_had() {
+        let taken = || Outcome::Returned(Value::Nothing);
+        let refused = || Outcome::Failed("StorageError".to_string());
+        let (before, after) = (Some([1; 32]), Some([2; 32]));
+        let said = vec![format!(
+            "failed: lignindb: batch: a node of the Merk 0e7a3223..{HOSTS_A_MERK_UNREACHED}"
+        )];
+        let others = [
+            "failed: lignindb: the commits were not made into pages: no group",
+            "failed: lignindb: batch: a node of the Merk 0e7a3223.. that its tree does not \
+             reach leaves a hash to be made",
+        ];
+
+        let reference = step_of(taken(), after);
+        let candidate = step_of(refused(), before);
+        assert!(refused_the_child(&reference, &candidate, &said, before));
+
+        for other in others {
+            let other = vec![other.to_string()];
+            assert!(!refused_the_child(&reference, &candidate, &other, before));
+        }
+        assert!(!refused_the_child(&reference, &candidate, &[], before));
+        let both_refused = step_of(refused(), before);
+        assert!(!refused_the_child(&both_refused, &candidate, &said, before));
+        let took = step_of(taken(), after);
+        assert!(!refused_the_child(&reference, &took, &said, before));
+        let moved = step_of(refused(), after);
+        assert!(!refused_the_child(&reference, &moved, &said, before));
+        let rootless = step_of(refused(), None);
+        assert!(!refused_the_child(&reference, &rootless, &said, before));
+        assert!(!refused_the_child(&reference, &rootless, &said, None));
+    }
 }

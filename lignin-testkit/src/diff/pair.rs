@@ -105,11 +105,20 @@ impl<E: StreamEngine> Side<E> {
     /// writes today are none of such a candidate
     /// ([`Family::MovedFlatHost`], [`Family::DumpedBesideNodes`],
     /// [`Family::LoadedBesideNodes`]): an answer of one ends the run.
+    /// One it has as well, on the grove versions 1 to 3: it refuses a
+    /// child put beside a child tree that holds an element
+    /// ([`Family::ChildBesideAChildTree`]).
     /// Its stored records are listed by both cursors
     /// ([`Side::listed_by_both_cursors`]).
     pub fn keeping_nothing(mut self) -> Self {
         self.keeps_nothing = true;
         self.listed_by_both_cursors()
+    }
+
+    /// Whether this side is LigninDB written through the writer that
+    /// keeps nothing ([`Side::keeping_nothing`]).
+    pub fn keeps_nothing(&self) -> bool {
+        self.keeps_nothing
     }
 
     /// This side, with the data of a tree that keeps flat records and
@@ -911,6 +920,17 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     Ok(run)
 }
 
+/// Whether the writer that keeps nothing has, on `grove_version`, the
+/// open difference of a child put beside a child tree that holds an
+/// element ([`Family::ChildBesideAChildTree`]): on the grove versions
+/// 1 to 3, which take a keyed child under a tree that keeps flat
+/// records.
+fn the_writer_refuses_a_child_beside(
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> bool {
+    grove_version.protocol_version <= 3
+}
+
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
@@ -1257,7 +1277,14 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // engines store are compared: what differs there ends the run.
         let mut alike_before = false;
         let may_be_refused = matches!(touch, Some(Touch::Moved | Touch::PutBeside));
-        if may_be_refused && !keeps_nothing && !matches!(stored_check, Stored::Never) {
+        // The writer that keeps nothing refuses such a child as
+        // LigninDB does today, on the grove versions it is the
+        // writer's on, and nothing else of the two.
+        let the_writers_too = keeps_nothing
+            && matches!(touch, Some(Touch::PutBeside))
+            && the_writer_refuses_a_child_beside(case.grove_version);
+        let looked_for = !keeps_nothing || the_writers_too;
+        if may_be_refused && looked_for && !matches!(stored_check, Stored::Never) {
             let reference = (reference_db, &reference_runner);
             let beside = match (copy_runner.as_ref(), copy.get()) {
                 (Some(runner), Some((_, db))) => Some((db, runner)),
@@ -1560,7 +1587,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         flat_scene::refused_the_move(&was.step, &is.step, &is.remarks, roots.1);
                     (alike && refused).then_some(Family::MovedFlatHost)
                 }
-                Some(Touch::PutBeside) if !keeps_nothing => {
+                Some(Touch::PutBeside) if !keeps_nothing || the_writers_too => {
                     let alike = alike_before && roots.0.is_some() && roots.0 == roots.1;
                     let refused =
                         flat_scene::refused_the_child(&was.step, &is.step, &is.remarks, roots.1);
@@ -3046,5 +3073,19 @@ mod tests {
         };
         assert_eq!(held.tally.judged, judged);
         assert_eq!((held.tally.copies, held.tally.copied), (1, 3));
+    }
+
+    /// The refusal of a child beside a child tree that holds an element
+    /// is the writer's on the grove versions 1 to 3 and on no later
+    /// one.
+    #[test]
+    fn the_writer_has_the_refusal_of_a_child_beside_on_grove_versions_1_to_3_alone() {
+        let versions = grovedb_version::version::GROVE_VERSIONS;
+        assert!(versions.len() >= 5);
+        for grove_version in versions.iter() {
+            let number = grove_version.protocol_version;
+            let the_writers = the_writer_refuses_a_child_beside(grove_version);
+            assert_eq!(the_writers, (1..=3).contains(&number), "{number}");
+        }
     }
 }
