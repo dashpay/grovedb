@@ -43,8 +43,8 @@ use super::{
     Lignin, LigninEngine,
 };
 use crate::{
-    engine::Engine, operations::delete::DeleteOptions, reference_path::ReferencePathType, Element,
-    Error, GroveDb, TransactionArg,
+    engine::Engine, operations::delete::DeleteOptions, query_result_type::QueryResultType,
+    reference_path::ReferencePathType, Element, Error, GroveDb, PathQuery, Query, TransactionArg,
 };
 
 fn rename(at: &[&[u8]], key: &[u8], new_key: &[u8]) -> Op {
@@ -1198,6 +1198,8 @@ fn a_tree_changes_places_with_an_emptied_indexed_tree() {
 }
 
 /// What a mover is answered after a commit beside it met its move: a
+/// query over the rows of the tree that it moved, at the tree's new
+/// path, a
 /// write into a tree that the move does not name, an item over a tree
 /// with elements, which drops a subtree on LigninDB, the clear of a tree
 /// with elements, the delete of a tree with its elements, which drops a
@@ -1229,6 +1231,12 @@ fn a_met_mover<E: Engine>(
     (db.insert(tree, b"late", item(), None, None, version)
         .unwrap())
     .expect("a commit beside it");
+    let mut all = Query::new();
+    all.insert_all();
+    let rows = PathQuery::new_unsized(path(&[b"met", b"u"]), all);
+    let pairs = QueryResultType::QueryKeyElementPairResultType;
+    let read = db.query_raw(&rows, true, true, true, pairs, Some(&mover), version);
+    answered("the rows of the moved tree", read.unwrap().map(|_| ()));
     let beside: &[&[u8]] = &[b"met", b"c"];
     let written = db.insert(beside, b"y", item(), None, Some(&mover), version);
     answered("a write into another tree", written.unwrap());
@@ -1260,13 +1268,17 @@ fn a_met_mover<E: Engine>(
 /// key, and while it holds a move it is refused every drop of a subtree
 /// (`transactions.md`, MV7): the item over a tree and the delete of a
 /// tree with its elements, each of which drops a subtree, are refused as
-/// conflicts before the commit is. The writes that drop nothing, into
+/// conflicts before the commit is. So is a read of the tree that the
+/// move names: a query over its rows ends on a cursor that the
+/// transaction refuses, and the caller is answered the conflict, not a
+/// storage error of another kind. The writes that drop nothing, into
 /// trees that the move does not name, are taken as on RocksDB: the
 /// write of an item, and the clear of a tree, which removes the tree's
 /// nodes by their keys and states no clear to the transaction.
 #[test]
 fn a_mover_that_a_commit_met_is_refused_a_drop_before_its_commit_is() {
     let on_lignindb = [
+        ("the rows of the moved tree", false, true),
         ("a write into another tree", true, false),
         ("an item over a tree", false, true),
         ("a clear of a tree", true, false),
@@ -1281,6 +1293,7 @@ fn a_mover_that_a_commit_met_is_refused_a_drop_before_its_commit_is() {
         #[cfg(feature = "rocksdb_storage")]
         {
             let on_rocksdb = [
+                ("the rows of the moved tree", true, false),
                 ("a write into another tree", true, false),
                 ("an item over a tree", true, false),
                 ("a clear of a tree", true, false),
