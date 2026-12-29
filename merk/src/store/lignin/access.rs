@@ -391,12 +391,17 @@ pub(super) trait Walk: Send {
 }
 
 /// Why a cursor stands on nothing, kept so that its status gives the error
-/// again, with the class it had: a refusal of a write scope and a limit of
-/// the engine as what they are, and anything else by its words.
+/// again, with the class it had: a refusal of a write scope, a limit of
+/// the engine and the error of a commit as what they are, and anything
+/// else by its words. A transaction refuses a read that a commit outside
+/// it has met as the conflict of a commit ([`fault`]), and a caller that
+/// repeats its transaction on a conflict has to be told one by a cursor
+/// as by any other call (`transactions.md`, CF6).
 #[derive(Clone, Debug)]
 pub(super) enum Failure {
     Scope(WriteScopeError),
     NotSupported(String),
+    Commit(CommitError),
     Words(String),
 }
 
@@ -407,6 +412,7 @@ impl From<Error> for Failure {
             Error::StorageError(StorageError::NotSupported(what)) | Error::NotSupported(what) => {
                 Self::NotSupported(what)
             }
+            Error::StorageError(StorageError::Commit(error)) => Self::Commit(error),
             error => Self::Words(error.to_string()),
         }
     }
@@ -417,6 +423,7 @@ impl Failure {
         match self {
             Self::Scope(error) => StorageError::WriteScope(*error),
             Self::NotSupported(what) => StorageError::NotSupported(what.clone()),
+            Self::Commit(error) => StorageError::Commit(*error),
             Self::Words(words) => StorageError::StorageError(words.clone()),
         }
     }

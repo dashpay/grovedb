@@ -1173,6 +1173,10 @@ fn a_node_whose_hash_is_not_made_yet_has_no_record_under_the_cursor() {
 /// at the read of a node.
 struct Failing<'a> {
     under: &'a dyn Access,
+    /// Whether a cursor that is not opened, of nodes or of flat records,
+    /// is refused as the conflict of a commit: what a transaction
+    /// answers a read that a commit outside it has met.
+    met: bool,
     opens: bool,
     /// How many moves a cursor makes before one fails.
     moves: usize,
@@ -1230,6 +1234,7 @@ impl Access for Failing<'_> {
                 moves: self.moves,
                 reads: self.reads,
             })),
+            false if self.met => Err(met_by_a_commit()),
             false => Err(Error::StorageError(grovedb_storage::Error::StorageError(
                 "the cursor was refused".to_owned(),
             ))),
@@ -1304,7 +1309,64 @@ impl FlatAccess for Failing<'_> {
         keyspace: Keyspace,
         subtree: &Prefix,
     ) -> Result<Box<dyn FlatWalk + 'a>, Error> {
-        self.under.records(keyspace, subtree)
+        match self.met {
+            true => Err(met_by_a_commit()),
+            false => self.under.records(keyspace, subtree),
+        }
+    }
+}
+
+/// The refusal of a read that a commit outside the transaction has met,
+/// as the transaction's errors come to the store (`access::fault`).
+fn met_by_a_commit() -> Error {
+    let conflict = grovedb_storage::error::CommitError::Conflict;
+    Error::StorageError(grovedb_storage::Error::Commit(conflict))
+}
+
+/// A cursor that is refused as the conflict of a commit says that
+/// conflict in its status, with its class: a cursor of nodes, and a
+/// cursor of flat records over the subtree's data, over its auxiliary
+/// records and over its metadata. A caller that repeats its transaction
+/// on a conflict is told one, and no storage error of another kind.
+#[test]
+fn a_cursor_that_a_commit_met_says_the_conflict_in_its_status() {
+    let lignin = Lignin::new();
+    let path = lignin.path();
+    let transaction = path.begin();
+    let writer = LigninWriter::new(transaction.scope().unwrap());
+    let mut root = None;
+    let nodes: Vec<_> = (0..4).map(|n| basic(n, b"kept")).collect();
+    commit(&writer, &ROOT, &mut root, &nodes);
+    let met = Failing {
+        under: &writer,
+        met: true,
+        opens: false,
+        moves: 0,
+        reads: true,
+    };
+    let staged = LigninBatch::new();
+    let store = LigninNodeStore::new(&met, ROOT, Mode::Deferred(Some(&staged)));
+    let conflict = grovedb_storage::error::CommitError::Conflict;
+
+    let mut nodes = store.cursor();
+    nodes.seek_to_first().unwrap();
+    assert!(!nodes.valid().unwrap());
+    let status = nodes.status().expect_err("the cursor was refused");
+    assert!(status.is_commit_conflict(), "{status}");
+    assert_eq!(status.commit_error(), Some(conflict));
+    drop(nodes);
+
+    let flat = [
+        grovedb_storage::FlatStore::cursor(&store),
+        grovedb_storage::FlatStore::cursor(&store.aux()),
+        grovedb_storage::FlatStore::cursor(&store.meta()),
+    ];
+    for mut records in flat {
+        records.seek_to_first().unwrap();
+        assert!(!records.valid().unwrap());
+        let status = records.status().expect_err("the cursor was refused");
+        assert!(status.is_commit_conflict(), "{status}");
+        assert_eq!(status.commit_error(), Some(conflict));
     }
 }
 
@@ -1322,6 +1384,7 @@ fn a_walk_that_fails_is_not_taken_for_the_end_of_the_nodes() {
     commit(&writer, &ROOT, &mut root, &nodes);
     let failing = |opens: bool, moves: usize, reads: bool| Failing {
         under: &writer,
+        met: false,
         opens,
         moves,
         reads,
