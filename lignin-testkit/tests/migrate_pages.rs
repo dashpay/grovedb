@@ -1313,6 +1313,7 @@ fn fed_through(source: &Path, database: &Path, change: Change) {
         &mut changed,
         BulkParams::DEFAULT,
         90,
+        None,
     );
     let fed = fed.expect("the grove is fed");
     // The namespace goes with its entry and the one row it has.

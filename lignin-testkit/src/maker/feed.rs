@@ -41,6 +41,18 @@
 //! The rows are kept in memory, in the order of their keys, until the
 //! last Merk is given, and go to the builder of the flat tree then.
 //!
+//! # The fringe
+//!
+//! Whoever makes a store writes the rows of its fringe
+//! (`v2-flat-page.md`, 8.3), from which a reader answers what lies
+//! beside a subtree with no walk. The feeder knows every subtree where
+//! it comes to it: its prefix, the generations of the subtrees above
+//! it, and the columns that hold a record of it. It says each to the
+//! one function that makes those rows (`lignin_tree::fringe::Fringe`),
+//! with the length that its caller gives, and writes them with the
+//! other rows. A caller that gives no length gets a store with no such
+//! rows, as a store that lost them.
+//!
 //! # A secondary whose element names no root
 //!
 //! GroveDB opens the secondary of an axis whose root its element does
@@ -121,9 +133,12 @@ use lignin_format::v2::{
     Counter, Generation, Identity, PageNumber,
 };
 use lignin_store::v2::Load;
-use lignin_tree::maker::{
-    mem::MemStore, Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn, LinkIn,
-    MakeError, MerkIn, NodeIn, Placed,
+use lignin_tree::{
+    fringe::{Fringe, OnLines},
+    maker::{
+        mem::MemStore, Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn,
+        LinkIn, MakeError, MerkIn, NodeIn, Placed,
+    },
 };
 
 /// The prefix of the root Merk: the one of the empty path.
@@ -216,6 +231,9 @@ pub struct FeedCounts {
     pub row_bytes: u64,
     /// The entries among the namespaces.
     pub namespaces: u64,
+    /// The rows of the fringe, and the bytes of their keys and values.
+    pub fringe_rows: u64,
+    pub fringe_bytes: u64,
     /// The elements that host more than one subtree.
     pub hosts_of_several: u64,
     /// The Merks after the first of their host that have a node, the
@@ -306,6 +324,11 @@ struct Feeder<'a, L: Load> {
     spent: Duration,
     /// No node and no row is given to a builder.
     walk_only: bool,
+    /// The fringe of the state, where its rows are written.
+    fringe: Option<Fringe>,
+    /// The generations of the Merks on the way down to the one that is
+    /// walked, the root Merk's first.
+    above: Vec<Generation>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -395,6 +418,15 @@ impl<L: Load> Feeder<'_, L> {
         self.rows.insert(name, value);
         self.counts.namespaces += 1;
         Ok(())
+    }
+
+    /// Says the subtree under `prefix` to the fringe: the Merk that holds
+    /// its host is the last on the way, and it has a record on the lines
+    /// of `columns`, and with `has_node` on the data line.
+    fn see(&mut self, prefix: &[u8; 32], columns: Columns, has_node: bool) {
+        if let Some(fringe) = &mut self.fringe {
+            fringe.see(prefix, &self.above, OnLines::of(columns, has_node));
+        }
     }
 
     /// The aux records and the record of the root key under `prefix`, as
@@ -491,6 +523,7 @@ impl<L: Load> Feeder<'_, L> {
         data.status().map_err(source)?;
         let tree_type = tree_type.discriminant();
         self.namespace(prefix, generation, tree_type, columns, false, None)?;
+        self.see(prefix, columns, false);
         self.counts.flat_trees += 1;
         Ok(Walked {
             hosted: HostedIn {
@@ -578,6 +611,7 @@ impl<L: Load> Feeder<'_, L> {
         let mut nodes = 0u64;
         let mut stack: Vec<Waiting> = Vec::new();
         let mut down = root_key;
+        self.above.push(generation);
         loop {
             while let Some(key) = down.take() {
                 let waiting = fetch(&key)?;
@@ -672,6 +706,7 @@ impl<L: Load> Feeder<'_, L> {
         }
         pass(&mut every, None, &mut unlinked)?;
         drop(every);
+        self.above.pop();
         let began = Instant::now();
         let built = self.bulk.end(self.load, id)?;
         self.spent += began.elapsed();
@@ -710,6 +745,7 @@ impl<L: Load> Feeder<'_, L> {
         if !base {
             self.namespace(prefix, generation, tree_type, columns, has_unlinked, None)?;
         }
+        self.see(prefix, columns, nodes > 0);
         // A Merk with no node is placed nowhere, and in a walk alone the
         // builder has no node of any Merk. The root Merk is placed by the
         // caller, which states its entry.
@@ -784,14 +820,20 @@ fn pass<I: RawIterator>(
 /// Walks the grove `db` and gives every Merk of it to a bulk builder with
 /// `params`, and its flat records to a builder of the flat tree whose
 /// pages are `flat_fill` percent full. The pages go to `load`.
+///
+/// With `fringe` the rows of the fringe of the state are among the flat
+/// records, each end of a line keeping that many prefixes. With `None`
+/// the store has no such rows, as a store that lost them: a reader then
+/// walks it for what lies beside a subtree.
 pub fn feed<L: Load>(
     db: &GroveDb<RocksDbEngine>,
     grove_version: &GroveVersion,
     load: &mut L,
     params: BulkParams,
     flat_fill: u8,
+    fringe: Option<usize>,
 ) -> Result<Fed, FeedError> {
-    walk(db, grove_version, load, params, flat_fill, false)
+    walk(db, grove_version, load, params, flat_fill, fringe, false)
 }
 
 /// Walks the grove `db` as [`feed`] does: reads, checks and counts what
@@ -814,6 +856,7 @@ pub fn walk_only(
         &mut store,
         BulkParams::DEFAULT,
         100,
+        None,
         true,
     )?;
     if !store.is_empty() {
@@ -828,6 +871,7 @@ fn walk<L: Load>(
     load: &mut L,
     params: BulkParams,
     flat_fill: u8,
+    fringe: Option<usize>,
     walk_only: bool,
 ) -> Result<Fed, FeedError> {
     let transaction = db.start_transaction();
@@ -843,6 +887,8 @@ fn walk<L: Load>(
         counts: FeedCounts::default(),
         spent: Duration::ZERO,
         walk_only,
+        fringe: fringe.map(Fringe::new),
+        above: Vec::new(),
     };
     let mut path = Vec::new();
     let walked = feeder.merk(
@@ -860,6 +906,7 @@ fn walk<L: Load>(
         mut counts,
         given,
         mut spent,
+        fringe,
         ..
     } = feeder;
     let MerkIn::Built(built) = walked.hosted.merk else {
@@ -886,6 +933,11 @@ fn walk<L: Load>(
     let name = flat::name_head(Column::Namespaces.code(), &ROOT, walked.hosted.generation);
     rows.insert(name.to_vec(), value);
     counts.namespaces += 1;
+    for (key, value) in fringe.iter().flat_map(Fringe::rows) {
+        counts.fringe_rows += 1;
+        counts.fringe_bytes += (key.len() + value.len()) as u64;
+        rows.insert(key, value);
+    }
     let began = Instant::now();
     let mut flat_bulk = FlatBulk::new(flat_fill);
     if !walk_only {

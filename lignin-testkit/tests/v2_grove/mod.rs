@@ -2,12 +2,13 @@
 //! (`v2_hosts.rs`, `v2_fringe.rs`): a grove on RocksDB with subtrees of
 //! several kinds, the pages that the bulk builder makes of a grove, pages
 //! that note what they are asked for, and a reading of the grove on
-//! RocksDB that is none of the reader's.
+//! RocksDB that is none of the reader's, with RocksDB's own cursor
+//! stepped off the keys of a subtree.
 
 // Each of the two tests uses a part of this.
 #![allow(dead_code)]
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, ops::Bound};
 
 use grovedb::{
     element::indexed::IndexAxis, engine::lignin::hosted_by_element, Element, GroveDb,
@@ -17,6 +18,7 @@ use grovedb_merk::tree::{kv::ValueDefinedCostType, TreeNode};
 use grovedb_path::SubtreePath;
 use grovedb_storage::{prefix::build_prefix, RawIterator, Storage, StorageContext};
 use grovedb_version::version::GroveVersion;
+use lignin_format::v2::rows::Column;
 use lignin_store::v2::{Epoch, Error as StoreError, Identity, Image, NodePlace, PageNumber, Pages};
 use lignin_testkit::maker::feed::{feed, Fed, ROOT};
 use lignin_tree::maker::{check, mem::MemStore, BulkParams, FlatBulk};
@@ -147,9 +149,45 @@ pub fn grove() -> (tempfile::TempDir, GroveDb<RocksDbEngine>) {
     (dir, db)
 }
 
+/// Writes one data record into the store of `db` beside GroveDB, under
+/// `prefix`: where no element leads to that prefix, a record that no
+/// element leads to.
+pub fn beside_the_grove(db: &GroveDb<RocksDbEngine>, prefix: [u8; 32], key: &[u8], value: &[u8]) {
+    let storage = db.raw_storage();
+    let transaction = storage.start_transaction();
+    {
+        let context = storage
+            .get_immediate_storage_context_by_subtree_prefix(prefix, &transaction)
+            .value;
+        let written = context.put(key, value, None, None);
+        written.unwrap().expect("a raw write");
+    }
+    let committed = storage.commit_transaction(transaction);
+    committed.unwrap().expect("a raw commit");
+}
+
 pub fn fed_whole(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (MemStore, Fed) {
     let mut store = MemStore::new();
-    let fed = feed(db, version, &mut store, BulkParams::DEFAULT, 90);
+    let fed = feed(db, version, &mut store, BulkParams::DEFAULT, 90, None);
+    (store, fed.expect("the grove is fed"))
+}
+
+/// The pages of `db` as the feeder makes them with the rows of a fringe
+/// each of whose ends keeps `length` prefixes.
+pub fn fed_with_a_fringe(
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+    length: usize,
+) -> (MemStore, Fed) {
+    let mut store = MemStore::new();
+    let fed = feed(
+        db,
+        version,
+        &mut store,
+        BulkParams::DEFAULT,
+        90,
+        Some(length),
+    );
     (store, fed.expect("the grove is fed"))
 }
 
@@ -174,6 +212,136 @@ pub fn with_rows(
     }
     let (root, _) = bulk.finish(store).expect("a tree");
     root
+}
+
+/// How many records lie beyond `prefix` on a line whose prefixes hold
+/// `records`, counted up to `limit`: behind it, or with `back` before it.
+pub fn by_hand(
+    records: &BTreeMap<[u8; 32], u64>,
+    prefix: &[u8; 32],
+    back: bool,
+    limit: usize,
+) -> usize {
+    let beyond: u64 = match back {
+        true => records.range(..*prefix).map(|(_, records)| records).sum(),
+        false => {
+            let behind = (Bound::Excluded(*prefix), Bound::Unbounded);
+            records.range(behind).map(|(_, records)| records).sum()
+        }
+    };
+    usize::try_from(beyond).map_or(limit, |beyond| beyond.min(limit))
+}
+
+/// The rows of the fringe in the flat tree of `store` under `root`.
+pub fn fringe_rows(store: &MemStore, root: Option<PageNumber>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows = Vec::new();
+    if let Some(root) = root {
+        let mut walk = check::Walk::new(store);
+        let walked = walk.flat(root, &mut |key, value| {
+            if key.first() == Some(&Column::Fringe.code()) {
+                rows.push((key.to_vec(), value.to_vec()));
+            }
+        });
+        walked.expect("the flat tree is walked");
+    }
+    rows
+}
+
+/// Asks RocksDB's own cursor of `column` for the subtree under `prefix`
+/// by round trips: `ask` is given what says whether the cursor, set at
+/// the last key of the subtree, or with `back` at the first, comes back
+/// to that key after a number of steps off the subtree's keys and as
+/// many back. `None` for a subtree with no record in the column, whose
+/// cursor has no key to begin at.
+///
+/// The cursor is the one that the storage gives a subtree: the iterator
+/// of the whole column, which shows a record of another subtree as no
+/// record. A cursor that has stepped past the end of its column takes
+/// no further step, so it comes back exactly where that many records
+/// lie beyond the subtree's keys.
+fn round_trips<T>(
+    db: &GroveDb<RocksDbEngine>,
+    column: Column,
+    prefix: [u8; 32],
+    back: bool,
+    ask: impl FnOnce(&dyn Fn(u64) -> bool) -> T,
+) -> Option<T> {
+    let transaction = db.start_transaction();
+    let storage = db.raw_storage();
+    let context = storage
+        .get_transactional_storage_context_by_subtree_prefix(prefix, None, &transaction)
+        .unwrap();
+    let cursor = || {
+        let mut cursor = match column {
+            Column::Data => context.raw_iter(),
+            Column::Aux => context.raw_iter_aux(),
+            other => panic!("no cursor of {other:?} is stepped here"),
+        };
+        match back {
+            true => cursor.seek_to_first().unwrap(),
+            false => cursor.seek_to_last().unwrap(),
+        }
+        cursor
+    };
+    let began_at = cursor().key().unwrap().map(<[u8]>::to_vec)?;
+    let comes_back = |steps: u64| {
+        let mut cursor = cursor();
+        for outwards in [true, false] {
+            for _ in 0..steps {
+                match outwards == back {
+                    true => cursor.prev().unwrap(),
+                    false => cursor.next().unwrap(),
+                }
+            }
+        }
+        cursor.key().unwrap() == Some(&began_at[..])
+    };
+    assert!(comes_back(0));
+    Some(ask(&comes_back))
+}
+
+/// How many records RocksDB's own cursor of `column` passes beyond the
+/// keys of the subtree under `prefix` before it comes to the end of the
+/// column: behind them, or with `back` before them ([`round_trips`]).
+/// The most steps that come back are found by doubling and then by
+/// halving.
+pub fn stepped(
+    db: &GroveDb<RocksDbEngine>,
+    column: Column,
+    prefix: [u8; 32],
+    back: bool,
+) -> Option<u64> {
+    round_trips(db, column, prefix, back, |comes_back| {
+        let (mut most, mut too_many) = (0, 1);
+        while comes_back(too_many) {
+            most = too_many;
+            too_many *= 2;
+        }
+        while too_many - most > 1 {
+            let between = most + (too_many - most) / 2;
+            match comes_back(between) {
+                true => most = between,
+                false => too_many = between,
+            }
+        }
+        most
+    })
+}
+
+/// Whether RocksDB's own cursor of `column` passes `records` records
+/// beyond the keys of the subtree under `prefix`, and no more: it comes
+/// back from that many steps, and from one more it does not
+/// ([`round_trips`]).
+pub fn passes(
+    db: &GroveDb<RocksDbEngine>,
+    column: Column,
+    prefix: [u8; 32],
+    back: bool,
+    records: u64,
+) -> Option<bool> {
+    round_trips(db, column, prefix, back, |comes_back| {
+        comes_back(records) && !comes_back(records + 1)
+    })
 }
 
 /// The pages of a store in memory, which note each page that they are

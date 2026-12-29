@@ -329,7 +329,8 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
     }
 
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     assert!(lower.reads_one_state());
@@ -563,7 +564,8 @@ fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
     put(&db, &nearly, b"short", item(20, 1));
     others.push(b"short".to_vec());
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -754,7 +756,8 @@ fn a_walk_goes_back_through_value_pages_whose_hints_do_not_hold() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let rows: Rows = (names.iter())
         .map(|name| (name.clone(), Some(kept(&db, &docs, name))))
         .collect();
@@ -922,7 +925,8 @@ fn a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let merk = {
         let mut lower = Spine::new(&counted, fed.flat_root);
@@ -1066,7 +1070,8 @@ fn a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended() {
 fn a_root_merk_with_no_node_is_read_and_a_store_with_none_is_passed_on() {
     let (_dir, db) = empty();
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
     assert!(lower.root(&base).expect("a root").is_none());
@@ -1101,7 +1106,8 @@ fn a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1276,7 +1282,8 @@ fn a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold
     put(&db, &mixed, b"b", item(441, 2));
     put(&db, &mixed, b"c", item(441, 3));
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let chain = own_pages(&store);
     assert!(chain.len() > 3, "{} value pages", chain.len());
 
@@ -1561,7 +1568,8 @@ fn no_walk_goes_deeper_than_a_merk_is_and_links_that_lead_in_a_round_fail_the_re
     put(&db, &[], b"deep", Element::empty_tree());
     put(&db, &[b"deep".to_vec()], b"one", item(8, 0));
     let mut fed_to = MemStore::new();
-    let fed = feed(&db, version(), &mut fed_to, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut fed_to, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     // A store whose element `deep` hosts a Merk that is one way down.
     let with = |nodes: usize, round: bool, of_its_own: bool| {
         let mut store = fed_to.clone();
@@ -1723,7 +1731,8 @@ fn a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on() 
 
     planted(&db, &e, b"ghost", b"one");
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     assert_eq!(fed.counts.unlinked, 1);
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1759,7 +1768,8 @@ fn a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on() 
     // The same in the root Merk.
     planted(&db, &[], b"ghost", b"e");
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     assert_eq!(fed.counts.unlinked, 2);
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1932,7 +1942,10 @@ fn store_of(
         fill: 90,
         budget: usize::MAX,
     };
-    let fed = feed(db, version, &mut making, params, 90).expect("the grove is fed");
+    // A fringe of four prefixes an end: a count beside a subtree is
+    // answered from the rows that the making wrote, and past them from
+    // the records.
+    let fed = feed(db, version, &mut making, params, 90, Some(4)).expect("the grove is fed");
     let first = First {
         covers: CommitVersion::EMPTY,
         counter: fed.counter,

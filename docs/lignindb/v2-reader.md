@@ -18,6 +18,7 @@ section "The redesign"):
 - how every subtree of a state is walked, with its prefix (section 10)
 - how it counts what lies beside a subtree (section 11)
 - how a Merk is found by its prefix alone (section 13)
+- what lies beside each subtree of two large states (section 14)
 
 It builds on the formats ([`v2-spine-page.md`](v2-spine-page.md),
 [`v2-value-page.md`](v2-value-page.md),
@@ -750,6 +751,11 @@ fringe, and `reader::walked`.
   that keeps none of a line that has records, a fringe of no length, has
   it at the end itself, where no prefix lies beyond: it answers for no
   other subtree, and every count there is left to the records (Q35).
+  The feeder of the test kit says each subtree to it where it comes to
+  it, and writes the rows with the other rows of the flat tree
+  (`lignin_testkit::maker::feed`), with the length that its caller
+  gives. The example `v2_bulk` gives 4,096 unless it is told otherwise,
+  and a caller that gives none makes a store with no such rows.
 
 What this lower half does not hold, since no store that it reads has
 them yet: a mark that a drop wrote, and a fringe that commits kept. The
@@ -799,6 +805,20 @@ instructions a read, in either direction. The rows of the first table
 are of their short windows, and a sitting with the windows of the
 second makes the others.
 
+**The counts are held to RocksDB in two ways.** The first is the
+records that the cursor of each subtree passes under its own prefix,
+summed by hand over the prefixes beyond. The second is RocksDB's own
+cursor, stepped off the keys of a subtree. The cursor that the storage
+gives a subtree is the iterator of the whole column, which shows a
+record of another subtree as no record (`flat-store.md`, "A step from no
+key"). Stepped off the keys of its subtree it passes whatever lies
+there, the records under a prefix that no element leads to among them,
+and once it has stepped past the end of its column it takes no further
+step. So it comes back to the key it began at, after a number of steps
+out and as many back, exactly where that many records lie beyond
+(`v2_grove::stepped`). It has a key to begin at only where the subtree
+has a record on the line.
+
 The tests of the lower half are in `lignin-testkit/tests/v2_fringe.rs`,
 on a store in memory that the bulk builder made from a grove on RocksDB;
 those of the fringe itself are in `lignin-tree/src/fringe/tests.rs`.
@@ -806,9 +826,9 @@ those of the fringe itself are in `lignin-tree/src/fringe/tests.rs`.
 | Rule | Code | Tests |
 | --- | --- | --- |
 | Q33 | `lignin_tree::fringe::LINES`, `OnLines::of` | `the_lines_of_a_namespace_are_those_of_its_columns_and_of_its_merk`; `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (the data line and the aux line against RocksDB's cursors of the two columns; a count on the roots column fails) |
-| Q34 | `fringe::beyond_in_rows`, `fringe::marks_beyond`, `walked::fringe`, `Spine::in_memory` | `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (every subtree, the root Merk, prefixes beside each and prefixes of no subtree, both sides, counts from 0 to all; a fringe of 4,096, of 4 and of 1, in memory and as rows; the outermost prefixes of each end; a count of one asks for no page of the spine); `a_fringe_in_memory_is_made_once_for_the_lower_halves_that_share_a_state`; in `lignin-tree`: `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one`, `a_namespace_said_again_is_kept_once_and_as_it_was_said_last`, `the_marks_of_a_line_are_counted_beyond_a_prefix_each_once`, `rows_with_no_bound_hold_no_fringe_and_a_bound_that_is_no_prefix_fails_the_read` |
+| Q34 | `fringe::beyond_in_rows`, `fringe::marks_beyond`, `walked::fringe`, `Spine::in_memory` | `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (every subtree, the root Merk, prefixes beside each and prefixes of no subtree, both sides, counts from 0 to all; a fringe of 4,096, of 4 and of 1, in memory and as rows; the outermost prefixes of each end; a count of one asks for no page of the spine); `a_fringe_in_memory_is_made_once_for_the_lower_halves_that_share_a_state`; in `lignin-tree`: `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one`, `a_namespace_said_again_is_kept_once_and_as_it_was_said_last`, `the_marks_of_a_line_are_counted_beyond_a_prefix_each_once`, `rows_with_no_bound_hold_no_fringe_and_a_bound_that_is_no_prefix_fails_the_read`; against RocksDB's own cursor: `rocksdb_s_own_cursor_stepped_off_a_subtree_passes_what_is_counted` (each end of every subtree with a record on a line: what the cursor passes is what was summed by hand, and the lower half answers it up to every count), `a_record_that_no_element_leads_to_is_passed_by_rocksdb_s_cursor_and_counted_by_no_page` (two records written beside the grove, each under a prefix of its own: RocksDB's cursor passes them with the grove's, the lower half counts the grove's, and the two differ exactly where one of the two records lies within the count; section 14), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (every grove of the corpus, with the rows of a fringe of four: both lines and both ends of every subtree up to counts of 1 and 2; of the root Merk, the first subtrees and every eighth after them also up to 5 and to all, which read the records, and with the cursor stepped off each end) |
 | Q35 | `Spine::records_beyond`, `Spine::nodes_of` | `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (a count past a fringe of 4 and of 1, which asks for pages of the spine), `the_marks_of_flat_drops_count_beside_a_subtree_each_as_one_record` (four marks on the data line and one on the aux line, among the records of three subtrees and the root Merk, each record by its name) |
-| Q36 | `Fringe::see`, `Fringe::rows` | `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one` (every row is a row of the format, each end has its bound, the generations read back); the rows of each test above are made by it |
+| Q36 | `Fringe::see`, `Fringe::rows` | `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one` (every row is a row of the format, each end has its bound, the generations read back); `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (the rows that the feeder writes at the making are those that the walk makes of the store, for 4,096, four and one prefixes an end, and the counts are asked of the feeder's store too), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (the same rows in every grove of the corpus); the reads of the corpus (section 9) are answered from stores with the rows of a fringe of four |
 
 ## 12. The walk, measured
 
@@ -905,3 +925,103 @@ The tests are in `lignin-testkit/tests/v2_hosts.rs`.
 | --- | --- | --- |
 | Q37 | `walked::by_prefix`, `ByPrefix::get` | `the_merks_of_a_state_are_found_by_their_prefixes` (every subtree of the grove, the root Merk and the namespace of the pending-drop records, each once and in the order of the prefixes; the nodes of each, with their values, against the Merk that RocksDB has under the prefix; no Merk under a prefix beside one; names that give two Merks one prefix fail the making), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (every Merk that the walk comes to, the root Merk and the namespace of the pending-drop records, in each grove), `a_subtree_under_an_element_that_is_no_tree_is_walked_and_found_by_its_entry` (a record that says a subtree is under it and an entry that names the Merk: the walk shows it and goes down into it, and it is held once) |
 | Q38 | `Spine::by_prefix` | `the_merks_of_a_state_are_found_by_their_prefixes` (the root Merk with no page of a Merk asked for; a Merk that an element hosts with every spine page asked for once, and every prefix after it under another lower half of the state with none; a lower half that shares nothing walks for each question), `a_subtree_under_an_element_that_is_no_tree_is_walked_and_found_by_its_entry` (found by its entry, with no walk) |
+
+## 14. What lies beside a subtree, on two large states
+
+The test kit's example `v2_beside` feeds a grove on RocksDB to the bulk
+builder with the rows of a fringe, and holds what the lower half counts
+beside every subtree to RocksDB in the two ways of section 11: to the
+records that the cursor of each subtree passes under its own prefix,
+summed over the prefixes beyond, and to RocksDB's own cursor stepped off
+the keys of a subtree and back. The cursor has a key to begin at only
+where the subtree has a record on the line. Of such a subtree, wherever
+the pages hold fewer records beyond it than the largest count that is
+asked, the count as RocksDB has it is searched, by round trips of the
+cursor up to that count; for every 64th subtree otherwise the cursor is
+stepped that count once. The counts of a subtree with no record on the
+line are held to the records by their prefixes alone.
+
+**Records that no element leads to.** A database on RocksDB can hold
+records under a prefix that no element leads to: what is left of trees
+that are gone. RocksDB's cursor passes them where it is stepped off a
+subtree. A store of pages holds the records of the grove: a migration
+leaves the others behind unless it is told to carry them, and its survey
+names their prefixes (`operator/migration.md`, "Survey the source"). The
+example takes those names (`--named`) and counts their records with the
+others as RocksDB's. A count that differs by them is one that they
+touch: it is counted apart and named on a line of its own, with the path
+of its subtree, the line, the end, the count, the store's answer and
+RocksDB's, and it is no failure. Any other difference fails the run.
+
+It was run on the kept states of section 12 with every name that the
+survey gives, each end of a line keeping 4,096 prefixes, for every
+subtree and the root Merk, both lines, both ends, and counts of 1, 2, 3,
+7, 50 and 400: a release build by rustc 1.101.0 on the machine of
+section 12, with other work beside it.
+
+| | The smaller state | The larger state |
+| --- | --- | --- |
+| subtrees, the root Merk among them | 452,346 | 728,009 |
+| rows of the fringe; bytes of their keys and values | 8,200; 570,070 | 8,200; 595,060 |
+| pages of the store with those rows; with none (section 12) | 25,689; 25,530 | 175,304; 175,140 |
+| the data line: prefixes of the grove with a record; records | 333,438; 784,121 | 680,199; 2,322,819 |
+| the aux line: prefixes of the grove with a record; records | 1; 3,029 | 1; 440 |
+| prefixes that no element leads to; their records, all on the data line | 1,556; 1,556 | 2,119; 2,119 |
+| counts asked on the data line; of them counted from the records; not the records under the grove's prefixes | 5,428,152; 1,213; 0 | 8,736,108; 977; 0 |
+| counts asked on the aux line; not the records under the grove's prefixes | 5,428,152; 0 | 8,736,108; 0 |
+| ends of subtrees on the data line at which RocksDB's count was searched; at which the cursor was stepped once | 292; 10,448 | 406; 21,339 |
+| counts held to RocksDB's cursor on the data line; not the records under every prefix, the named ones with the others | 64,440; 0 | 130,470; 0 |
+| counts that the named prefixes touch | 232 | 116 |
+
+- **The rows are few.** Six bounds, 4,096 prefixes at each end of the
+  data line, and the one prefix with aux records at both ends of its
+  line: 159 and 164 pages more, 0.6% of the smaller store and 0.09% of
+  the larger.
+- **The rows answer all but the counts near an end.** A count is counted
+  from the records where fewer prefixes than the count lie beyond the
+  subtree and at least one does (Q16): 1,213 and 977 of the counts on
+  the data line, those of subtrees that lie among the outermost 400
+  prefixes of an end. Each of them reads the records of every Merk
+  (Q35), which is the walk of section 12.
+- **The store counts the records that it holds.** No count differs from
+  the records under the prefixes of the grove, and none that was held to
+  RocksDB's cursor differs from the records under every prefix. A
+  database on RocksDB that kept records of trees that are gone counts
+  those too, and so two databases on RocksDB differ, one of which was
+  synced from a snapshot: a state sync finds a subtree by its element
+  (`grovedb/src/replication`) and carries no record that no element
+  leads to. The counts that such records touch here:
+
+  | | The smaller state | The larger state |
+  | --- | --- | --- |
+  | touched counts; line; end; count | 232; data; behind the subtree; 400 | 116; data; before the subtree; 400 |
+  | what the store answers there | 110 to 399 | 89 to 262 |
+  | records more that lie there in RocksDB | 1 at 43 of them, 2 at 189 | 1 |
+  | the prefixes that they are under | the two highest of the named | the lowest of the named |
+  | of them at a subtree that has a record on the line, where the cursor passed that many | 171 | 110 |
+
+  No count of 50 or fewer is touched on either state, at either end.
+- **A read of a grove asks for one record, behind its subtree.** The one
+  move of a query that asks is the step back of a descending range whose
+  end is not included (`Range`, `RangeTo`, `RangeAfterTo`), where the
+  seek to its end found no key of the subtree: it asks for one record
+  behind the subtree (Q16; `grovedb-query`, `seek_for_iter`). Every
+  other step of a query is from a key and asks nothing, so no call that
+  GroveDB makes for a caller asks for a count above one: the counts of
+  up to 400 here hold the rule of Q16, and are of no read. A read is
+  touched where the grove has no record behind its subtree and RocksDB
+  has one there that no element leads to. Neither of these states has
+  such a subtree. A later state can have one. A store of pages then
+  answers such a range as a database on RocksDB does that never had the
+  record, with no row, where the database that kept it answers the rows
+  of the range.
+- **With a name left out, the run fails.** Run once more on the smaller
+  state without the highest of its names, the example ended with a
+  failure: 170 counts of RocksDB's cursor were not the records under the
+  prefixes it was given.
+- **A count past the rows of the aux line passes every entry beyond the
+  subtree** (Q35). These states have four and three entries among the
+  namespaces and one prefix with aux records: a count of two or more
+  there passes those entries for each subtree that it is asked of. The
+  pass is as long as the entries are many: each namespace that holds
+  flat records has one, and so has each Merk that no element hosts.

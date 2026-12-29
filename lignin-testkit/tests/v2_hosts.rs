@@ -44,7 +44,7 @@ use grovedb::{
 use grovedb_merk::{
     store::lignin::reader::{
         hosts::{Place, Root, Shown, Step, Walk, ROUND},
-        walked::{by_prefix, TWICE},
+        walked::{by_prefix, fringe, TWICE},
         Hosts, Hung, Lower, Named, Names, Span, Spine, SpineBase, SpineMerk, Stop,
     },
     TreeType,
@@ -69,7 +69,8 @@ use lignin_tree::maker::{check, mem::MemStore};
 
 mod v2_grove;
 use v2_grove::{
-    empty, fed_whole, grove, item, latest, longest, path, put, source, with_rows, Asked, Subtree,
+    by_hand, empty, fed_whole, fed_with_a_fringe, fringe_rows, grove, item, latest, longest,
+    passes, path, put, source, with_rows, Asked, Subtree,
 };
 
 /// A Merk as a walk showed it.
@@ -1491,10 +1492,14 @@ struct Sum {
     records: u64,
     later: usize,
     deepest: usize,
+    /// The counts of what lies beside a subtree that were asked.
+    beside: usize,
+    /// The ends of subtrees that RocksDB's own cursor was stepped off.
+    stepped: usize,
 }
 
-/// The grove of a trace, walked whole and in pieces, and its Merks by
-/// their prefixes.
+/// The grove of a trace, walked whole and in pieces, its Merks by their
+/// prefixes, and what lies beside each of its subtrees.
 fn of_a_trace(trace: &Trace) -> Sum {
     let (_dir, db) = empty();
     {
@@ -1543,11 +1548,54 @@ fn of_a_trace(trace: &Trace) -> Sum {
             )
         );
     }
+    // What lies beside each subtree. The rows of the fringe that the
+    // feeder writes are those that the walk makes; a count from them is
+    // what the cursors of RocksDB's subtrees pass under the prefixes
+    // beyond; and RocksDB's own cursor, stepped off the keys of a
+    // subtree, passes as many.
+    let source = source(&db, trace.version);
+    let (made, with_a_fringe) = fed_with_a_fringe(&db, trace.version, 4);
+    let rows = fringe(&mut lower, &mut GroveNames, 4).expect("a fringe");
+    assert_eq!(fringe_rows(&made, with_a_fringe.flat_root), rows.rows());
+    let mut from_rows = Spine::new(&made, with_a_fringe.flat_root);
+    let (mut beside, mut stepped_off) = (0, 0);
+    let prefixes = [ROOT]
+        .into_iter()
+        .chain(came.iter().map(|came| came.prefix));
+    for (at, prefix) in prefixes.enumerate() {
+        // A count past the four rows reads the records of the store,
+        // and RocksDB's cursor is stepped as far as records lie. Both
+        // are asked of the root Merk, of the first subtrees and of every
+        // eighth after them; a count that the rows answer of every one.
+        let far = at < 3 || at % 8 == 0;
+        let limits: &[usize] = match far {
+            true => &[1, 2, 5, usize::MAX],
+            false => &[1, 2],
+        };
+        for back in [false, true] {
+            for (line, records) in [(Column::Data, &source.data), (Column::Aux, &source.aux)] {
+                let what = format!("{line:?} back {back}, the prefix {prefix:?}");
+                let all = by_hand(records, &prefix, back, usize::MAX);
+                let passed = far.then(|| passes(&db, line, prefix, back, all as u64));
+                if let Some(passed) = passed.flatten() {
+                    assert!(passed, "RocksDB's cursor passes no {all} records: {what}");
+                    stepped_off += 1;
+                }
+                for &limit in limits {
+                    let said = from_rows.beyond(line, &prefix, back, limit, &mut GroveNames);
+                    assert_eq!(said.expect("a count"), all.min(limit), "{what}, to {limit}");
+                    beside += 1;
+                }
+            }
+        }
+    }
     Sum {
         subtrees: came.len(),
         records: read,
         later: came.iter().filter(|came| came.position > 0).count(),
         deepest: came.iter().map(|came| came.path.len()).max().unwrap_or(0),
+        beside,
+        stepped: stepped_off,
     }
 }
 
@@ -1592,6 +1640,8 @@ fn the_groves_of_the_corpus_are_walked_as_rocksdb_has_them() {
         all.records += came.records;
         all.later += came.later;
         all.deepest = all.deepest.max(came.deepest);
+        all.beside += came.beside;
+        all.stepped += came.stepped;
     }
     println!("the corpus: {all:?}");
     // The corpus has what the walk is of: subtrees below subtrees, and
@@ -1600,4 +1650,5 @@ fn the_groves_of_the_corpus_are_walked_as_rocksdb_has_them() {
         all.subtrees > 100 && all.records > 1_000 && all.later > 0 && all.deepest >= 3,
         "{all:?}"
     );
+    assert!(all.beside > 1_000 && all.stepped > 100, "{all:?}");
 }

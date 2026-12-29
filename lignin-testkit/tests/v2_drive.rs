@@ -222,7 +222,8 @@ fn differ(pages: &Trees, grove: &Trees) -> String {
 fn fed_into_memory(db: &GroveDb<RocksDbEngine>) -> (MemStore, Fed) {
     let mut store = MemStore::new();
     let version = GroveVersion::latest();
-    let fed = feed(db, version, &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(db, version, &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     (store, fed)
 }
 
@@ -401,7 +402,7 @@ fn the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it() {
             let disk = || Arc::new(StdVfs);
             let version = GroveVersion::latest();
             let mut making = Store::make(disk(), at.path(), Options::default()).expect("a making");
-            let fed = feed(&db, version, &mut making, BulkParams::DEFAULT, 90).expect("fed");
+            let fed = feed(&db, version, &mut making, BulkParams::DEFAULT, 90, None).expect("fed");
             let first = First {
                 covers: CommitVersion::EMPTY,
                 counter: fed.counter,
