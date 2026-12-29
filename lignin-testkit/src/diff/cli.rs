@@ -454,6 +454,7 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     for line in summary.progress.tally.flat.lines() {
         let _ = writeln!(out, "  {line}");
     }
+    let _ = writeln!(out, "  {}", summary.progress.tally.flat_over.line());
     if let Some(line) = summary.progress.tally.closes.line() {
         let _ = writeln!(out, "  {line}");
     }
@@ -582,6 +583,9 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     }
     for line in tally.flat.lines() {
         let _ = writeln!(out, "  {line}");
+    }
+    if !tally.flat_over.is_empty() {
+        let _ = writeln!(out, "  {}", tally.flat_over.line());
     }
     if let Some(line) = tally.closes.line() {
         let _ = writeln!(out, "  {line}");

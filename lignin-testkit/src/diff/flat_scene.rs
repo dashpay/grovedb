@@ -29,10 +29,13 @@
 //! - **One act** of [`Act`] follows: an append with the typed reads of
 //!   the tree; a clear; a move by a batch, of the tree and of the tree
 //!   above it; a flat drop;
-//!   an item, a tree or a tree of its own kind written over it; a delete
-//!   by a batch; a dump; a dump that is loaded into an empty tree of its
-//!   kind beside it. One time in six the act is made after a savepoint
-//!   or inside an undo scope, rolled back, looked at, and made again.
+//!   an item, a tree or a tree of its own kind written over it; a tree
+//!   of another type that keeps flat records written over it, which is
+//!   one of another kind or one of its own kind with another parameter;
+//!   a delete by a batch; a dump; a dump that is loaded into an empty
+//!   tree of its kind beside it. One time in six the act is made after
+//!   a savepoint or inside an undo scope, rolled back, looked at, and
+//!   made again.
 //! - **Afterwards** come looks at the tree (`looks`), an append where
 //!   a tree stands, and where the tree is gone, sometimes, a tree at
 //!   the key again with a child and an append; then a commit and the
@@ -40,8 +43,31 @@
 //!   after the drain of the drop.
 //!
 //! A stream has one round for every act with every state of the
-//! children, in an order of its own. A range of the children is read
-//! as rows ([`Read::Rows`]), which GroveDB proves nothing of.
+//! children, in an order of its own; the rounds of a tree of another
+//! type written over the tree are in a stream that is the last of its
+//! case alone, and are dealt apart from the others ([`stream`]). A
+//! range of the children is read as rows ([`Read::Rows`]), which
+//! GroveDB proves nothing of.
+//!
+//! A tree of another type is written over the tree by a batch. A
+//! direct insert replaces no tree as the workload applies it
+//! ([`INSERT_OPTIONS`](crate::workload::apply::INSERT_OPTIONS)):
+//! GroveDB refuses it on both engines, and nothing is written. In a
+//! round whose tree is not cleared at the end of its set-up, one time
+//! in three such an insert of the tree comes right before the batch.
+//!
+//! A case that keeps the contract of a put
+//! ([`Shape::keeps_the_put_contract`](super::case::Shape)) leaves out
+//! a put over a tree that holds elements, and a tree that keeps flat
+//! records holds elements where its element counts a record or where
+//! it has a keyed child. Such a case makes the put over a tree that
+//! was never written into. So each of the two acts has one more round
+//! in such a stream, over a tree with no child whose records are
+//! cleared as the last operation of its set-up: on grove versions 4
+//! and 5 a clear resets the count in the tree's element, and the case
+//! makes the put. On grove versions 1 to 3 a clear writes nothing
+//! above the tree, the element keeps its count, and the put is left
+//! out.
 //!
 //! The rounds at which a case can end come last, and only in a stream
 //! that is the last of its case ([`Placing::Last`]): a flat drop, whose
@@ -75,11 +101,10 @@
 //! operations that were taken and not by a read of the tree.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::{discriminant, Discriminant};
 
 use grovedb::Element;
 use grovedb_costs::OperationCost;
-use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
+use grovedb_merk::{element::tree_type::ElementTreeTypeExtensions, TreeType};
 
 use grovedb_version::version::GroveVersion;
 
@@ -95,7 +120,9 @@ use crate::{
     },
     workload::{
         zoo::{
-            append_entry, append_reads, append_tree_kinds, appends_by_a_batch_alone, AppendKind,
+            append_entry, append_reads, append_tree_kinds,
+            append_tree_kinds_with_another_parameter, appends_by_a_batch_alone, is_made_once,
+            AppendKind,
         },
         BatchOp, Db, Features, Fetch, Op, Path, Query, QueryItem, Read, Rng, StreamEngine,
         TransactionOp, TreeRead, Tx, Write,
@@ -142,11 +169,17 @@ pub enum Act {
     Dump,
     /// A dump of the tree that is loaded into a tree beside it.
     Load,
+    /// A tree of another kind that keeps flat records written over the
+    /// tree.
+    OtherKindOver,
+    /// A tree of its own kind with another parameter written over the
+    /// tree.
+    OtherParameterOver,
 }
 
 impl Act {
     /// Every act.
-    pub const ALL: [Act; 11] = [
+    pub const ALL: [Act; 13] = [
         Act::Append,
         Act::Clear,
         Act::Move,
@@ -158,7 +191,14 @@ impl Act {
         Act::BatchDelete,
         Act::Dump,
         Act::Load,
+        Act::OtherKindOver,
+        Act::OtherParameterOver,
     ];
+
+    /// The acts that write a tree which keeps flat records over a tree
+    /// of another type. A stream deals them apart from the others
+    /// ([`stream`]).
+    pub const OVER_ANOTHER_TYPE: [Act; 2] = [Act::OtherKindOver, Act::OtherParameterOver];
 
     /// The name of the act in a report.
     pub fn name(self) -> &'static str {
@@ -174,6 +214,8 @@ impl Act {
             Act::BatchDelete => "delete by a batch",
             Act::Dump => "dump",
             Act::Load => "dump and load",
+            Act::OtherKindOver => "another kind that keeps flat records over it",
+            Act::OtherParameterOver => "its own kind with another parameter over it",
         }
     }
 
@@ -477,6 +519,7 @@ fn rolled_back(ops: &[Op], rng: &mut Rng) -> Vec<Op> {
 pub fn ends_cases(act: Act, state: Children) -> bool {
     match act {
         Act::Drop | Act::ItemOver | Act::TreeOver | Act::SameKindOver | Act::BatchDelete => true,
+        Act::OtherKindOver | Act::OtherParameterOver => true,
         Act::Move | Act::Load => state != Children::None,
         Act::Append | Act::Clear | Act::MoveAbove | Act::Dump => false,
     }
@@ -500,8 +543,9 @@ pub fn round_of(
         with_records: Some(with_records),
         beside: false,
         over: false,
+        cleared: false,
     };
-    round_alone(seed, features, set_up)
+    round_alone(seed, features, set_up, None)
 }
 
 /// For each kind of tree that keeps flat records which `features` has:
@@ -554,8 +598,9 @@ pub fn round_with_a_child_beside(
         with_records: Some(with_records),
         beside: true,
         over: false,
+        cleared: false,
     };
-    round_alone(seed, features, set_up)
+    round_alone(seed, features, set_up, None)
 }
 
 /// The stream of one round alone, as [`round_of`] makes it for a tree
@@ -576,23 +621,184 @@ pub fn round_with_an_item_over_the_child_tree(
         with_records: Some(with_records),
         beside: false,
         over: true,
+        cleared: false,
     };
-    round_alone(seed, features, set_up)
+    round_alone(seed, features, set_up, None)
+}
+
+/// The stream of one round alone, as [`round_of`] makes it for one of
+/// the acts that write a tree of another type over the tree
+/// ([`Act::OVER_ANOTHER_TYPE`]), on a tree with no child and with
+/// records of its own that is cleared at the end of its set-up: the act
+/// is made by a batch. None for another act.
+pub fn round_over_a_cleared_tree(
+    seed: u64,
+    features: &Features,
+    (act, standing): (Act, Standing),
+) -> Option<Vec<Op>> {
+    let set_up = SetUp {
+        act,
+        state: Children::None,
+        standing: Some(standing),
+        with_records: Some(true),
+        beside: false,
+        over: false,
+        cleared: true,
+    };
+    match Act::OVER_ANOTHER_TYPE.contains(&act) {
+        true => round_alone(seed, features, set_up, None),
+        false => None,
+    }
+}
+
+/// The stream of [`round_of`] for one of the acts that write a tree of
+/// another type over the tree ([`Act::OVER_ANOTHER_TYPE`]), with the
+/// trees of pair `pair` of the act ([`pairs_of_another_type`]) in place
+/// of the pair that the seed draws. None for another act, and for a
+/// pair that the act does not have.
+pub fn round_of_a_pair(
+    seed: u64,
+    features: &Features,
+    (act, state, standing): (Act, Children, Standing),
+    with_records: bool,
+    pair: usize,
+) -> Option<Vec<Op>> {
+    let set_up = SetUp {
+        act,
+        state,
+        standing: Some(standing),
+        with_records: Some(with_records),
+        beside: false,
+        over: false,
+        cleared: false,
+    };
+    match Act::OVER_ANOTHER_TYPE.contains(&act) {
+        true => round_alone(seed, features, set_up, Some(pair)),
+        false => None,
+    }
+}
+
+/// The stream of [`round_over_a_cleared_tree`] with the trees of pair
+/// `pair` of the act ([`pairs_of_another_type`]) in place of the pair
+/// that the seed draws. None for another act, and for a pair that the
+/// act does not have.
+pub fn round_over_a_cleared_tree_of_a_pair(
+    seed: u64,
+    features: &Features,
+    (act, standing): (Act, Standing),
+    pair: usize,
+) -> Option<Vec<Op>> {
+    let set_up = SetUp {
+        act,
+        state: Children::None,
+        standing: Some(standing),
+        with_records: Some(true),
+        beside: false,
+        over: false,
+        cleared: true,
+    };
+    match Act::OVER_ANOTHER_TYPE.contains(&act) {
+        true => round_alone(seed, features, set_up, Some(pair)),
+        false => None,
+    }
 }
 
 /// The stream of the one round of `set_up`, after the root key of the
-/// scene. None for an act that a grove version with `features` does not
-/// have.
-fn round_alone(seed: u64, features: &Features, set_up: SetUp) -> Option<Vec<Op>> {
+/// scene. An act that writes a tree of another type over the tree has
+/// the trees of pair `pair` of the act where one is named, and the pair
+/// that the seed draws where none is. Either way the pair is drawn, so
+/// the generator stands after the choice of the trees where it stands
+/// with the drawn pair; what the round draws from there on goes by the
+/// kinds of its trees. None for an act that a grove version with
+/// `features` does not have, and for a pair that the act does not have.
+fn round_alone(
+    seed: u64,
+    features: &Features,
+    set_up: SetUp,
+    pair: Option<usize>,
+) -> Option<Vec<Op>> {
     if !set_up.act.is_for(features) {
         return None;
     }
     let mut rng = Rng::derive(seed, FLAT, 3);
-    let kinds = append_tree_kinds(features.private_document_store);
-    let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
+    let (element, kind, other) = match Act::OVER_ANOTHER_TYPE.contains(&set_up.act) {
+        true => {
+            let drawn = of_another_type(&mut rng, features, set_up.act);
+            let (element, kind, other) = match pair {
+                Some(pair) => (trees_of_another_type(features, set_up.act).get(pair)).cloned()?,
+                None => drawn,
+            };
+            (element, kind, Some(other))
+        }
+        false => {
+            let kinds = append_tree_kinds(features.private_document_store);
+            let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
+            (element, kind, None)
+        }
+    };
     let mut ops = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
-    round(&mut ops, &mut rng, 0, set_up, element, kind);
+    round(&mut ops, &mut rng, 0, set_up, element, kind, other);
     Some(ops)
+}
+
+/// A tree that keeps flat records with its kind, and the tree that an
+/// act writes over it with its kind.
+type Pair = (Element, AppendKind, (Element, AppendKind));
+
+/// The pairs of trees that an act which writes a tree of another type
+/// over the tree has on a grove version with `features`
+/// ([`Act::OVER_ANOTHER_TYPE`]), every one once. The tree that the act
+/// writes is of another kind that keeps flat records, or of the first
+/// tree's kind with another parameter; the first tree is then of a kind
+/// whose type has a parameter. A tree of a kind that GroveDB makes once
+/// (`zoo::is_made_once`) is written over no tree: both engines refuse
+/// the batch, so it is the second tree of no pair. Another act has
+/// none.
+fn trees_of_another_type(features: &Features, act: Act) -> Vec<Pair> {
+    let mut pairs = match act {
+        Act::OtherParameterOver => {
+            let kinds = append_tree_kinds_with_another_parameter(features.private_document_store);
+            let pair = |(element, other, kind): (Element, Element, AppendKind)| {
+                (element, kind, (other, kind))
+            };
+            kinds.into_iter().map(pair).collect()
+        }
+        Act::OtherKindOver => {
+            let kinds = append_tree_kinds(features.private_document_store);
+            let mut pairs = Vec::new();
+            for (at, (_, element, kind)) in kinds.iter().enumerate() {
+                for step in 1..kinds.len() {
+                    let (_, other, other_kind) = kinds[(at + step) % kinds.len()].clone();
+                    pairs.push((element.clone(), *kind, (other, other_kind)));
+                }
+            }
+            pairs
+        }
+        _ => Vec::new(),
+    };
+    pairs.retain(|(_, _, (_, written))| !is_made_once(*written));
+    pairs
+}
+
+/// What the workload calls the kinds of each of those pairs, in their
+/// order: the kind of the tree, and the kind of the tree that the act
+/// writes over it.
+pub fn pairs_of_another_type(features: &Features, act: Act) -> Vec<(&'static str, &'static str)> {
+    let kinds = append_tree_kinds(features.private_document_store);
+    let name = |kind: AppendKind| {
+        let named = kinds.iter().find(|(_, _, its)| *its == kind);
+        named.map_or("", |(name, ..)| *name)
+    };
+    trees_of_another_type(features, act)
+        .into_iter()
+        .map(|(_, kind, (_, other))| (name(kind), name(other)))
+        .collect()
+}
+
+/// One of those pairs, drawn from `rng`.
+fn of_another_type(rng: &mut Rng, features: &Features, act: Act) -> Pair {
+    let pairs = trees_of_another_type(features, act);
+    pairs[rng.index(pairs.len())].clone()
 }
 
 /// The stream of the scene for `seed` on a grove version with
@@ -613,11 +819,68 @@ struct Dealt {
 }
 
 /// The stream of [`stream`], with what it dealt of the two.
+///
+/// The rounds of the first deal ([`first_deal`]) are the rounds that
+/// the seed gave before there were acts that write a tree of another
+/// type over the tree ([`Act::OVER_ANOTHER_TYPE`]), in their order and
+/// under their keys. A stream that is the last of its case has the
+/// rounds of those acts as well: one for each state of the children,
+/// and one over a tree with no child whose records are cleared at the
+/// end of its set-up, which a case that keeps the contract of a put
+/// can put an element over on grove versions 4 and 5 (the module's
+/// statement says why). They are dealt apart, from the seed, and each
+/// goes to a place among the rounds at which a case can end.
 fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) {
+    let (mut rounds, ending, dealt) = first_deal(seed, features, last);
+    if last {
+        let mut rng = Rng::derive(seed, FLAT, 6);
+        let mut over = Vec::new();
+        for act in Act::OVER_ANOTHER_TYPE {
+            over.extend(Children::ALL.map(|state| (act, state, false)));
+            over.push((act, Children::None, true));
+        }
+        rng.shuffle(&mut over);
+        let first = rounds.len();
+        for (at, (act, state, cleared)) in over.into_iter().enumerate() {
+            let (element, kind, other) = of_another_type(&mut rng, features, act);
+            let set_up = SetUp {
+                act,
+                state,
+                standing: None,
+                with_records: cleared.then_some(true),
+                beside: false,
+                over: false,
+                cleared,
+            };
+            let mut made = Vec::new();
+            let number = (first + at) as u16;
+            round(
+                &mut made,
+                &mut rng,
+                number,
+                set_up,
+                element,
+                kind,
+                Some(other),
+            );
+            let place = ending + rng.index(rounds.len() - ending + 1);
+            rounds.insert(place, made);
+        }
+    }
+    let mut ops = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
+    ops.extend(rounds.into_iter().flatten());
+    (ops, dealt)
+}
+
+/// The rounds of every act but those that write a tree of another type
+/// over the tree, each with its operations; the first of the rounds at
+/// which a case can end; and what the rounds dealt of the two.
+fn first_deal(seed: u64, features: &Features, last: bool) -> (Vec<Vec<Op>>, usize, Dealt) {
     let mut rng = Rng::derive(seed, FLAT, 2);
     let kinds = append_tree_kinds(features.private_document_store);
     let (mut early, mut late) = (Vec::new(), Vec::new());
-    for act in Act::ALL.into_iter().filter(|act| act.is_for(features)) {
+    let dealt_first = |act: &Act| act.is_for(features) && !Act::OVER_ANOTHER_TYPE.contains(act);
+    for act in Act::ALL.into_iter().filter(dealt_first) {
         for state in Children::ALL {
             match ends_cases(act, state) {
                 true => late.push((act, state)),
@@ -632,7 +895,7 @@ fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) 
     if last {
         early.extend(late);
     }
-    let mut ops = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
+    let mut rounds = Vec::new();
     let mut dealt = Dealt::default();
     for (number, (act, state)) in early.into_iter().enumerate() {
         let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
@@ -653,10 +916,21 @@ fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) 
             with_records: None,
             beside,
             over,
+            cleared: false,
         };
-        round(&mut ops, &mut rng, number as u16, set_up, element, kind);
+        let mut made = Vec::new();
+        round(
+            &mut made,
+            &mut rng,
+            number as u16,
+            set_up,
+            element,
+            kind,
+            None,
+        );
+        rounds.push(made);
     }
-    (ops, dealt)
+    (rounds, ending, dealt)
 }
 
 /// Of the rounds at which a case can end and whose tree has a child
@@ -685,6 +959,9 @@ struct SetUp {
     /// Whether an item is put at the key of a child tree with an item,
     /// after an act that leaves the tree standing.
     over: bool,
+    /// Whether the tree is cleared at the end of its set-up. The act is
+    /// then made by a batch.
+    cleared: bool,
 }
 
 /// One round of the stream: the tree under the key of round `number`,
@@ -693,7 +970,10 @@ struct SetUp {
 /// under a key of the round, and every other tree right under the root
 /// key of the scene. The set-up stands as `standing` says and the tree
 /// has records of its own as `with_records` says, or as the round draws
-/// them.
+/// them. An act that writes a tree of another type over the tree writes
+/// `other` by a batch, and in a round whose tree is not cleared one
+/// time in three after a direct insert of it that GroveDB refuses; what
+/// comes afterwards is appended to a tree of its kind.
 fn round(
     ops: &mut Vec<Op>,
     rng: &mut Rng,
@@ -701,6 +981,7 @@ fn round(
     set_up: SetUp,
     element: Element,
     kind: AppendKind,
+    other: Option<(Element, AppendKind)>,
 ) {
     let SetUp {
         act,
@@ -709,6 +990,7 @@ fn round(
         with_records,
         beside,
         over: over_the_child,
+        cleared,
     } = set_up;
     let [high, low] = number.to_be_bytes();
     let key = vec![b't', high, low];
@@ -737,6 +1019,9 @@ fn round(
     } else {
         appends(&mut made, rng, kind, &tree, records);
         children(&mut made, rng, &tree, state, beside);
+    }
+    if cleared {
+        made.push(Op::Write(Write::ClearSubtree { path: tree.clone() }));
     }
     let standing = standing.unwrap_or_else(|| Standing::ALL[rng.index(Standing::ALL.len())]);
     match standing {
@@ -798,6 +1083,19 @@ fn round(
         }
         Act::TreeOver => acted.push(over(rng, Element::empty_tree())),
         Act::SameKindOver => acted.push(over(rng, element.clone())),
+        // A direct insert replaces no tree as the workload applies it:
+        // it is refused, and the batch writes the tree.
+        Act::OtherKindOver | Act::OtherParameterOver => {
+            let (element, _) = other.clone().expect("the act has the tree that it writes");
+            if rng.chance(1, 3) && !cleared {
+                acted.push(insert(&above, &key, element.clone()));
+            }
+            acted.push(Op::Batch(vec![BatchOp::InsertOrReplace {
+                path: above.clone(),
+                key: key.clone(),
+                element,
+            }]));
+        }
         Act::BatchDelete => acted.push(Op::Batch(vec![
             match (rng.chance(1, 3), element.tree_type()) {
                 (true, Some(tree_type)) => BatchOp::DeleteTree {
@@ -830,7 +1128,9 @@ fn round(
     }
     ops.extend(acted);
 
-    // Afterwards.
+    // Afterwards. Where a tree of another type was written over the
+    // tree, the tree at the key is of that tree's kind.
+    let kind = other.as_ref().map_or(kind, |(_, kind)| *kind);
     looks(ops, rng, kind, &above, &key);
     let again = |ops: &mut Vec<Op>, rng: &mut Rng| {
         ops.push(insert(&above, &key, element.clone()));
@@ -851,6 +1151,11 @@ fn round(
                 ops.push(insert(&tree, CHILDREN[0], Element::new_item(rng.bytes(6))));
             }
             appends(ops, rng, kind, &tree, 1);
+            ops.extend(append_reads(kind, &tree));
+        }
+        Act::OtherKindOver | Act::OtherParameterOver => {
+            let count = rng.between(1, 2);
+            appends(ops, rng, kind, &tree, count);
             ops.extend(append_reads(kind, &tree));
         }
         Act::Move | Act::MoveAbove => {
@@ -897,8 +1202,9 @@ fn round(
 /// it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Tree {
-    /// The kind of the tree that stands at the key.
-    kind: Option<Discriminant<Element>>,
+    /// The type of the tree that stands at the key, where it keeps
+    /// flat records.
+    kind: Option<TreeType>,
     /// The keys under which a child was put.
     put: BTreeSet<Vec<u8>>,
     /// Those of them whose delete was taken since.
@@ -929,11 +1235,10 @@ impl Tree {
 /// The trees of the scene, each by its path.
 type Trees = BTreeMap<Path, Tree>;
 
-/// The kind of a tree that keeps flat records.
-fn flat(element: &Element) -> Option<Discriminant<Element>> {
-    element
-        .uses_non_merk_data_storage()
-        .then(|| discriminant(element.underlying()))
+/// The type of a tree that keeps flat records.
+pub(super) fn flat(element: &Element) -> Option<TreeType> {
+    let keeps_flat_records = element.uses_non_merk_data_storage();
+    (element.underlying().tree_type()).filter(|_| keeps_flat_records)
 }
 
 /// Whether `path` is the root key of the scene or the path of a tree
@@ -973,8 +1278,11 @@ impl Watch {
         let stands = |place: &Path| self.now.get(place).is_some_and(|tree| tree.kind.is_some());
         let over = |place: &Path, element: &Element| {
             let kind = self.now.get(place)?.kind?;
+            let of_its_kind = |other: &TreeType| other.discriminant() == kind.discriminant();
             Some(match flat(element) {
                 Some(same) if same == kind => Act::SameKindOver,
+                Some(other) if of_its_kind(&other) => Act::OtherParameterOver,
+                Some(_) => Act::OtherKindOver,
                 _ if element.is_any_tree() => Act::TreeOver,
                 _ => Act::ItemOver,
             })
@@ -1277,6 +1585,125 @@ impl Counts {
             lines.push(format!("  {}: {by_children}; {by_standing}", act.name()));
         }
         lines
+    }
+}
+
+/// The tree that stands where a tree that keeps flat records and is of
+/// another type is put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stood {
+    /// A tree that keeps a Merk.
+    Merk,
+    /// A tree of another kind that keeps flat records.
+    OtherKind,
+    /// A tree of the kind of the tree that is put, with another
+    /// parameter.
+    OtherParameter,
+}
+
+impl Stood {
+    /// Every tree that can stand there.
+    pub const ALL: [Stood; 3] = [Stood::Merk, Stood::OtherKind, Stood::OtherParameter];
+
+    /// The tree in a report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stood::Merk => "a tree that keeps a Merk",
+            Stood::OtherKind => "a tree of another kind that keeps flat records",
+            Stood::OtherParameter => "a tree of its own kind with another parameter",
+        }
+    }
+
+    /// What the element `stood` is to a tree of the type `put`, which
+    /// keeps flat records and is put over it. None where `stood` is no
+    /// tree, and where it is a tree of the type `put`.
+    pub fn under(stood: &Element, put: TreeType) -> Option<Stood> {
+        let was = stood.underlying().tree_type()?;
+        if was == put {
+            return None;
+        }
+        Some(if !stood.uses_non_merk_data_storage() {
+            Stood::Merk
+        } else if was.discriminant() == put.discriminant() {
+            Stood::OtherParameter
+        } else {
+            Stood::OtherKind
+        })
+    }
+}
+
+/// How often an operation that the candidate took put a tree that keeps
+/// flat records over a tree of another type, as the candidate's block
+/// read the place before the operation
+/// ([`Known::flat_over_another_type`](super::families::Known)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverAnotherType {
+    /// By the tree that stood there, in the order of [`Stood::ALL`].
+    pub puts: [u64; Stood::ALL.len()],
+    /// Those of them over a tree under whose path a record was stored.
+    pub over_records: [u64; Stood::ALL.len()],
+    /// Those of them over a tree that a clear had emptied of its
+    /// records ([`ClearedOfRecords`](super::families::ClearedOfRecords)).
+    pub over_cleared: [u64; Stood::ALL.len()],
+}
+
+impl OverAnotherType {
+    /// Counts a put over `stood`: one under whose path a record was
+    /// stored (`over_records`), one that a clear had emptied of its
+    /// records (`over_cleared`), or neither.
+    pub fn count(&mut self, stood: Stood, over_records: bool, over_cleared: bool) {
+        self.puts[stood as usize] += 1;
+        self.over_records[stood as usize] += u64::from(over_records);
+        self.over_cleared[stood as usize] += u64::from(over_cleared);
+    }
+
+    /// Adds what another run counted.
+    pub fn add(&mut self, other: &OverAnotherType) {
+        for stood in 0..Stood::ALL.len() {
+            self.puts[stood] += other.puts[stood];
+            self.over_records[stood] += other.over_records[stood];
+            self.over_cleared[stood] += other.over_cleared[stood];
+        }
+    }
+
+    /// How many puts stood over `stood`.
+    pub fn of(&self, stood: Stood) -> u64 {
+        self.puts[stood as usize]
+    }
+
+    /// How many of them stood over one under whose path a record was
+    /// stored.
+    pub fn over_records_of(&self, stood: Stood) -> u64 {
+        self.over_records[stood as usize]
+    }
+
+    /// How many of them stood over one that a clear had emptied of its
+    /// records.
+    pub fn over_cleared_of(&self, stood: Stood) -> u64 {
+        self.over_cleared[stood as usize]
+    }
+
+    /// Whether nothing was counted.
+    pub fn is_empty(&self) -> bool {
+        self.puts.iter().all(|count| *count == 0)
+    }
+
+    /// The counts as a line of a report.
+    pub fn line(&self) -> String {
+        let each = Stood::ALL.map(|stood| {
+            format!(
+                "{} over {} ({} of them over one that held a record, {} over one that was \
+                 cleared of its records)",
+                self.of(stood),
+                stood.name(),
+                self.over_records_of(stood),
+                self.over_cleared_of(stood)
+            )
+        });
+        format!(
+            "a tree that keeps flat records put over a tree of another type: {}",
+            each.join(", ")
+        )
     }
 }
 
@@ -1835,7 +2262,7 @@ mod tests {
     use grovedb_version::version::GROVE_VERSIONS;
 
     use super::*;
-    use crate::workload::scopes::commits_beside_an_open_scope;
+    use crate::workload::{scopes::commits_beside_an_open_scope, StreamDigest};
 
     /// A case takes the scene by its seed alone: one case in four where
     /// the shape says so, every case where it says every one, none
@@ -1917,7 +2344,9 @@ mod tests {
     /// every state of the children, but for the moves and the loads of
     /// a tree with children, which a stream has only as the last of
     /// its case; and among the streams every act meets every standing
-    /// of the set-up. No read of a stream is one that GroveDB proves,
+    /// of the set-up. The rounds at which a case can end come last,
+    /// and a clear among them ends the set-up of a round over a cleared
+    /// tree. No read of a stream is one that GroveDB proves,
     /// no operation commits beside an open undo scope, and the pending
     /// drops are flushed right after a commit alone.
     #[test]
@@ -1945,17 +2374,36 @@ mod tests {
                         }
                     }
                     // The rounds at which a case can end come after
-                    // every other round.
+                    // every other round. A clear among them ends the
+                    // set-up of a round over a cleared tree: until a
+                    // tree of another type is written over the tree
+                    // that was cleared, every act is an append to that
+                    // tree or a clear of it.
                     let mut ending = false;
+                    let mut cleared: Option<Path> = None;
                     let mut watch = Watch::default();
                     for op in &ops {
                         if let Some((act, state, _)) = watch.met(op) {
                             let ends = ends_cases(act, state);
-                            assert!(ends || !ending || act == Act::Append, "{what}: {op:?}");
+                            let of_a_set_up = ending && act == Act::Clear;
+                            let follows = act == Act::Append || of_a_set_up;
+                            assert!(ends || !ending || follows, "{what}: {op:?}");
+                            if let Some(tree) = &cleared {
+                                let over = Act::OVER_ANOTHER_TYPE.contains(&act);
+                                assert!(follows || over, "{what}: after a clear: {op:?}");
+                                assert_eq!(tree_of(op).as_ref(), Some(tree), "{what}: {op:?}");
+                                if over {
+                                    cleared = None;
+                                }
+                            }
+                            if of_a_set_up {
+                                cleared = tree_of(op);
+                            }
                             ending |= ends;
                         }
                         watch.saw(op, Answer::Taken);
                     }
+                    assert_eq!(cleared, None, "{what}: a clear that no act follows");
                     for (at, op) in ops.iter().enumerate().skip(1) {
                         let under_the_root = match op {
                             Op::Write(Write::Insert { path, .. })
@@ -1986,6 +2434,39 @@ mod tests {
                     assert!(met > 0, "grove version {number}: {act:?} {standing:?}");
                 }
             }
+        }
+    }
+
+    /// The tree of the scene that `op` appends to, clears, or puts an
+    /// element at the key of.
+    fn tree_of(op: &Op) -> Option<Path> {
+        match op {
+            Op::Write(Write::Append { path, .. }) | Op::Write(Write::ClearSubtree { path }) => {
+                Some(path.clone())
+            }
+            Op::Write(Write::Insert { path, key, .. }) => Some(joined(path, key)),
+            Op::Batch(ops) => match ops.as_slice() {
+                [BatchOp::Append { path, .. }] => Some(path.clone()),
+                [BatchOp::InsertOrReplace { path, key, .. }] => Some(joined(path, key)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `op` is a direct insert at the key of a tree of the scene
+    /// that stands, as `watch` has it: GroveDB refuses it, since an
+    /// insert replaces no tree as the workload applies it.
+    fn replaces_no_tree(watch: &Watch, op: &Op) -> bool {
+        matches!(op, Op::Write(Write::Insert { .. })) && watch.met(op).is_some()
+    }
+
+    /// What the reference answers `op` where it takes every operation
+    /// but a direct insert that replaces no tree.
+    fn answered(watch: &Watch, op: &Op) -> Answer {
+        match replaces_no_tree(watch, op) {
+            true => Answer::Refused,
+            false => Answer::Taken,
         }
     }
 
@@ -2177,7 +2658,7 @@ mod tests {
             (batch(put(Element::empty_tree())), Act::TreeOver),
             (batch(put(Element::empty_sum_tree())), Act::TreeOver),
             (batch(put(tree())), Act::SameKindOver),
-            (batch(put(kinds()[1].0.clone())), Act::TreeOver),
+            (batch(put(kinds()[1].0.clone())), Act::OtherKindOver),
             (
                 batch(BatchOp::Delete {
                     path: path.clone(),
@@ -2908,5 +3389,441 @@ mod tests {
             &said,
             None
         ));
+    }
+
+    /// A tree that keeps flat records written over a tree of another
+    /// type is an act of its own: over a tree of its own kind with
+    /// another parameter, and over a tree of another kind that keeps
+    /// flat records. A tree of the type of the tree that stands is its
+    /// own kind over it. Each pair of trees with another parameter is of
+    /// one kind and of two types.
+    #[test]
+    fn a_tree_of_another_type_over_a_tree_is_an_act_of_its_own() {
+        let key = b"t".as_slice();
+        let met = |watch: &Watch, element: &Element| {
+            let met = watch.met(&insert(&root(), key, element.clone()));
+            met.map(|(act, ..)| act)
+        };
+        let pairs = append_tree_kinds_with_another_parameter(true);
+        assert!(pairs.len() >= 3, "{}", pairs.len());
+        for (element, other, _) in pairs {
+            let was = flat(&element).expect("a type");
+            let is = flat(&other).expect("a type");
+            assert_ne!(was, is);
+            assert_eq!(was.discriminant(), is.discriminant());
+            let mut watch = Watch::default();
+            watch.saw(&insert(&root(), key, element.clone()), Answer::Taken);
+            assert_eq!(met(&watch, &element), Some(Act::SameKindOver));
+            assert_eq!(met(&watch, &other), Some(Act::OtherParameterOver));
+            for (_, another, _) in append_tree_kinds(true) {
+                let expected = match flat(&another) == Some(was) {
+                    true => Act::SameKindOver,
+                    false => Act::OtherKindOver,
+                };
+                assert_eq!(met(&watch, &another), Some(expected), "{another:?}");
+            }
+            watch.saw(&insert(&root(), key, other.clone()), Answer::Taken);
+            assert_eq!(met(&watch, &other), Some(Act::SameKindOver));
+            assert_eq!(met(&watch, &element), Some(Act::OtherParameterOver));
+        }
+    }
+
+    /// What an act that writes a tree of another type is given: two
+    /// trees that keep flat records, of two kinds for the one act and of
+    /// one kind with two parameters for the other.
+    #[test]
+    fn an_act_of_another_type_is_given_two_trees_of_two_types() {
+        for grove_version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(grove_version);
+            let mut rng = Rng::derive(3, FLAT, 9);
+            for _ in 0..64 {
+                for act in Act::OVER_ANOTHER_TYPE {
+                    let (element, kind, (other, other_kind)) =
+                        of_another_type(&mut rng, &features, act);
+                    let was = flat(&element).expect("a type");
+                    let is = flat(&other).expect("a type");
+                    assert_ne!(was, is, "{act:?}");
+                    let one_kind = was.discriminant() == is.discriminant();
+                    assert_eq!(one_kind, act == Act::OtherParameterOver, "{act:?}");
+                    assert_eq!(one_kind, kind == other_kind, "{act:?}");
+                }
+            }
+        }
+    }
+
+    /// The pairs of trees of the two acts, on every grove version: for
+    /// the one act every tree that keeps flat records with every tree of
+    /// another such kind, and for the other every tree whose type has a
+    /// parameter with one of its kind and another parameter, each pair
+    /// once, but for the pairs whose second tree is of a kind that
+    /// GroveDB makes once. A round draws each of them over seeds, and a
+    /// round of a named pair has its two trees: the tree is made as the
+    /// first of the pair, and the batch of the act writes the second.
+    #[test]
+    fn every_pair_of_trees_of_another_type_is_listed_once_and_drawn() {
+        for grove_version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(grove_version);
+            let kinds = append_tree_kinds(features.private_document_store);
+            let with_a_parameter =
+                append_tree_kinds_with_another_parameter(features.private_document_store);
+            for act in Act::OVER_ANOTHER_TYPE {
+                let pairs = trees_of_another_type(&features, act);
+                let names = pairs_of_another_type(&features, act);
+                assert_eq!(names.len(), pairs.len(), "{act:?}");
+                let made_once = |kind: &AppendKind| is_made_once(*kind);
+                let written_over_a_tree =
+                    kinds.iter().filter(|(_, _, kind)| !made_once(kind)).count();
+                let expected = match act {
+                    Act::OtherKindOver => written_over_a_tree * (kinds.len() - 1),
+                    _ => (with_a_parameter.iter())
+                        .filter(|(_, _, kind)| !made_once(kind))
+                        .count(),
+                };
+                assert_eq!(pairs.len(), expected, "{act:?}");
+                assert!(!pairs.is_empty(), "{act:?}");
+                assert!(
+                    pairs.iter().all(|(_, _, (_, written))| !made_once(written)),
+                    "{act:?}"
+                );
+                let types = |(element, _, (other, _)): &Pair| {
+                    (flat(element).expect("a type"), flat(other).expect("a type"))
+                };
+                let listed: Vec<_> = pairs.iter().map(types).collect();
+                for (at, pair) in listed.iter().enumerate() {
+                    assert_ne!(pair.0, pair.1, "{act:?}");
+                    assert!(
+                        !listed[..at].contains(pair),
+                        "{act:?}: {pair:?} is listed twice"
+                    );
+                }
+                for (name, (_, kind, (_, other_kind))) in names.iter().zip(&pairs) {
+                    assert_eq!(name.0 == name.1, kind == other_kind, "{act:?}");
+                    assert_eq!(name.0 == name.1, act == Act::OtherParameterOver, "{act:?}");
+                    assert!(!name.0.is_empty() && !name.1.is_empty(), "{act:?}");
+                }
+                let mut rng = Rng::derive(5, FLAT, 9);
+                let mut drawn = BTreeSet::new();
+                for _ in 0..400 {
+                    let pair = types(&of_another_type(&mut rng, &features, act));
+                    let at = listed.iter().position(|listed| *listed == pair);
+                    drawn.insert(at.expect("a pair of the list"));
+                }
+                assert_eq!(drawn.len(), pairs.len(), "{act:?}");
+                assert_eq!(trees_of_another_type(&features, Act::Append).len(), 0);
+                for (at, (element, _, (other, _))) in pairs.iter().enumerate() {
+                    let cell = (act, Children::None, Standing::Committed);
+                    let ops = round_of_a_pair(3, &features, cell, true, at).expect("the pair");
+                    let made = |op: &Op| match op {
+                        Op::Write(Write::Insert { element, .. }) => flat(element).is_some(),
+                        _ => false,
+                    };
+                    let first = ops.iter().find(|op| made(op)).expect("the tree is made");
+                    let Op::Write(Write::Insert { element: made, .. }) = first else {
+                        unreachable!("the operation is an insert");
+                    };
+                    assert_eq!(made, element, "{act:?} pair {at}");
+                    let put = |op: &Op| match op {
+                        Op::Batch(ops) => match ops.as_slice() {
+                            [BatchOp::InsertOrReplace { element, .. }] => Some(element.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let written: Vec<Element> = ops.iter().filter_map(put).collect();
+                    assert_eq!(written, std::slice::from_ref(other), "{act:?} pair {at}");
+                    let cleared = (act, Standing::Committed);
+                    let ops = round_over_a_cleared_tree_of_a_pair(3, &features, cleared, at);
+                    let written: Vec<Element> =
+                        ops.expect("the pair").iter().filter_map(put).collect();
+                    assert_eq!(written, std::slice::from_ref(other), "{act:?} pair {at}");
+                }
+                let cell = (act, Children::None, Standing::Committed);
+                assert!(round_of_a_pair(3, &features, cell, true, pairs.len()).is_none());
+            }
+            let cell = (Act::Append, Children::None, Standing::Committed);
+            assert!(round_of_a_pair(3, &features, cell, true, 0).is_none());
+        }
+    }
+
+    /// The rounds of the two acts alone, over seeds, on the newest grove
+    /// version: the tree of another type is written over the tree by a
+    /// batch, on a tree with records of its own and on a tree with none.
+    /// In some rounds a direct insert of that tree comes right before
+    /// the batch: it replaces no tree as the workload applies an insert,
+    /// and the test answers it as refused where it follows the trees.
+    /// What it holds of the insert is the operation, that it stands
+    /// right before the batch, and that both write the same tree. An
+    /// append to the tree that was written follows the batch.
+    #[test]
+    fn a_tree_of_another_type_is_written_by_a_batch_sometimes_after_an_insert_that_is_refused() {
+        let grove_version = GROVE_VERSIONS.iter().last().expect("a grove version");
+        let features = Features::for_grove_version(grove_version);
+        let puts = |op: &Op| match op {
+            Op::Write(Write::Insert { path, key, element }) => {
+                Some((path.clone(), key.clone(), element.clone()))
+            }
+            Op::Batch(ops) => match ops.as_slice() {
+                [BatchOp::InsertOrReplace { path, key, element }] => {
+                    Some((path.clone(), key.clone(), element.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        for act in Act::OVER_ANOTHER_TYPE {
+            let mut ways = BTreeSet::new();
+            for seed in 0..32u64 {
+                for records in [false, true] {
+                    let what = format!("{act:?}, seed {seed}, records {records}");
+                    let cell = (act, Children::None, Standing::Committed);
+                    let ops = round_of(seed, &features, cell, records).expect("the act");
+                    let mut watch = Watch::default();
+                    let mut appended = None;
+                    let mut before: Option<&Op> = None;
+                    for op in &ops {
+                        let met = watch.met(op).map(|(met, ..)| met);
+                        let refused = replaces_no_tree(&watch, op);
+                        if refused {
+                            assert_eq!(met, Some(act), "{what}: {op:?}");
+                        } else if met == Some(act) {
+                            assert!(matches!(op, Op::Batch(_)), "{what}: {op:?}");
+                            let insert = before.filter(|before| replaces_no_tree(&watch, before));
+                            let after_an_insert = insert.is_some();
+                            if let Some(insert) = insert {
+                                assert_eq!(puts(insert), puts(op), "{what}");
+                            }
+                            ways.insert((after_an_insert, records));
+                            appended = Some(0);
+                        } else if let (Some(Act::Append), Some(appended)) = (met, &mut appended) {
+                            *appended += 1;
+                        }
+                        watch.saw(op, answered(&watch, op));
+                        before = Some(op);
+                    }
+                    assert!(appended.is_some_and(|appended| appended >= 1), "{what}");
+                }
+            }
+            assert_eq!(ways.len(), 4, "{act:?}: {ways:?}");
+        }
+    }
+
+    /// The rounds that a seed gave before there were acts that write a
+    /// tree of another type over the tree, pinned on the first and on
+    /// the last grove version. A stream that is not the last of its case
+    /// is those rounds and nothing else. One that is the last has them
+    /// in their order: the rounds at which no case can end first, as
+    /// they were, and then the others, each whole, with the rounds of
+    /// the two acts among them.
+    #[test]
+    fn a_stream_keeps_the_rounds_its_seed_gave_before_trees_of_another_type() {
+        let newest = GROVE_VERSIONS.len() - 1;
+        let pinned = [
+            (
+                7u64,
+                0usize,
+                false,
+                703usize,
+                "dbe5e54cba0e891201d64711b8f1185f27152d61cdaf41dbbe4952103f7cb84a",
+            ),
+            (
+                7,
+                0,
+                true,
+                1726,
+                "ab0ba48e8dadc82c738689a49b147584a139db72c8001d0f615ed37aa67c45ae",
+            ),
+            (
+                21,
+                newest,
+                false,
+                985,
+                "b5949aad626f5bd723810242cc1bf0654e447390574919dd95d8bedf8630bbaa",
+            ),
+            (
+                21,
+                newest,
+                true,
+                2417,
+                "10dc11657376a048eac8458c68fdad53fe16e695b5b05ff98973efdcccdd0833",
+            ),
+        ];
+        for (seed, version, last, count, digest) in pinned {
+            let what = format!("seed {seed}, grove version {}, last {last}", version + 1);
+            let grove_version = GROVE_VERSIONS.get(version).expect("a grove version");
+            let features = Features::for_grove_version(grove_version);
+            let (rounds, ending, _) = first_deal(seed, &features, last);
+            let mut first = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
+            first.extend(rounds.iter().flatten().cloned());
+            assert_eq!(first.len(), count, "{what}");
+            assert_eq!(StreamDigest::of(&first).hex(), digest, "{what}");
+            let whole = stream(seed, &features, last);
+            if !last {
+                assert_eq!(whole, first, "{what}");
+                continue;
+            }
+            assert!(whole.len() > first.len(), "{what}");
+            let lead = 2 + rounds[..ending].iter().map(Vec::len).sum::<usize>();
+            assert_eq!(whole[..lead], first[..lead], "{what}");
+            let mut at = lead;
+            for round in &rounds[ending..] {
+                let found = whole[at..]
+                    .windows(round.len())
+                    .position(|ops| ops == round.as_slice());
+                let found = found.unwrap_or_else(|| panic!("{what}: a round is not whole"));
+                at += found + round.len();
+            }
+        }
+    }
+
+    /// What stands under a tree that keeps flat records which is put
+    /// over it: an item and a tree of its type are nothing; a tree that
+    /// keeps a Merk, a tree of another kind that keeps flat records and
+    /// a tree of its own kind with another parameter are told apart. A
+    /// tree in a wrapper is what the tree in it is. The counts add, and
+    /// their line names the three.
+    #[test]
+    fn what_stood_under_a_tree_of_another_type_is_told_apart_and_counted() {
+        let (element, other, _) = append_tree_kinds_with_another_parameter(false)[0].clone();
+        let put = flat(&element).expect("a type");
+        let of_another_kind = |another: &Element| {
+            flat(another).is_some_and(|kind| kind.discriminant() != put.discriminant())
+        };
+        let kinds = append_tree_kinds(false).into_iter();
+        let another = kinds.map(|(_, another, _)| another).find(of_another_kind);
+        let another = another.expect("another kind");
+        assert_eq!(Stood::under(&Element::new_item(vec![1]), put), None);
+        assert_eq!(Stood::under(&element, put), None);
+        assert_eq!(Stood::under(&Element::empty_tree(), put), Some(Stood::Merk));
+        assert_eq!(
+            Stood::under(&Element::empty_sum_tree(), put),
+            Some(Stood::Merk)
+        );
+        assert_eq!(Stood::under(&other, put), Some(Stood::OtherParameter));
+        assert_eq!(Stood::under(&another, put), Some(Stood::OtherKind));
+        let wrapped =
+            |tree: &Element| Element::new_non_counted(tree.clone()).expect("a tree can be wrapped");
+        assert_eq!(Stood::under(&wrapped(&element), put), None);
+        let merk = wrapped(&Element::empty_tree());
+        assert_eq!(Stood::under(&merk, put), Some(Stood::Merk));
+        let parameter = Some(Stood::OtherParameter);
+        assert_eq!(Stood::under(&wrapped(&other), put), parameter);
+        assert_eq!(
+            Stood::under(&wrapped(&another), put),
+            Some(Stood::OtherKind)
+        );
+
+        let mut counts = OverAnotherType::default();
+        assert!(counts.is_empty());
+        counts.count(Stood::Merk, false, true);
+        counts.count(Stood::OtherKind, true, false);
+        counts.count(Stood::OtherKind, false, false);
+        let mut sum = counts;
+        sum.add(&counts);
+        assert!(!sum.is_empty());
+        assert_eq!(sum.of(Stood::Merk), 2);
+        assert_eq!(sum.over_records_of(Stood::Merk), 0);
+        assert_eq!(sum.over_cleared_of(Stood::Merk), 2);
+        assert_eq!(sum.over_cleared_of(Stood::OtherKind), 0);
+        assert_eq!(sum.of(Stood::OtherKind), 4);
+        assert_eq!(sum.over_records_of(Stood::OtherKind), 2);
+        assert_eq!(sum.of(Stood::OtherParameter), 0);
+        assert_eq!(
+            sum.line(),
+            "a tree that keeps flat records put over a tree of another type: 2 over a tree that \
+             keeps a Merk (0 of them over one that held a record, 2 over one that was cleared of \
+             its records), 4 over a tree of another kind that keeps flat records (2 of them over \
+             one that held a record, 0 over one that was cleared of its records), 0 over a tree \
+             of its own kind with another parameter (0 of them over one that held a record, 0 \
+             over one that was cleared of its records)"
+        );
+    }
+
+    /// A round over a cleared tree, for each of the two acts that write
+    /// a tree of another type, over seeds and standings: one tree is
+    /// appended to and then cleared, once, and twice where the set-up
+    /// is rolled back and made again, and the tree of another type is
+    /// written over that same tree by a batch, with no append and no
+    /// other act between and no direct insert before it. There is no
+    /// such round of another act.
+    /// A stream that is the last of its case has such a round for one
+    /// tree of each of the two acts, and a stream that is not has none.
+    #[test]
+    fn a_round_over_a_cleared_tree_clears_it_and_acts_by_a_batch() {
+        let grove_version = GROVE_VERSIONS.last().expect("a grove version");
+        let features = Features::for_grove_version(grove_version);
+        // The trees of `ops` that were appended to, then cleared, and
+        // then, with no append and no other act between, written over
+        // by a batch with a tree of another type, each with its act;
+        // how many direct inserts of a tree of another type `ops`
+        // have; and the trees that were cleared after an append, one
+        // for each such clear.
+        let cleared_and_written_over = |ops: &[Op]| {
+            let mut watch = Watch::default();
+            let mut appended: BTreeSet<Path> = BTreeSet::new();
+            let mut cleared: BTreeSet<Path> = BTreeSet::new();
+            let mut found: Vec<(Act, Path)> = Vec::new();
+            let mut clears: Vec<Path> = Vec::new();
+            let mut direct = 0;
+            for op in ops {
+                let refused = replaces_no_tree(&watch, op);
+                let met = watch.met(op).map(|(act, ..)| act);
+                let over = met.filter(|act| Act::OVER_ANOTHER_TYPE.contains(act));
+                direct += usize::from(refused && over.is_some());
+                if let (Some(act), Some(tree), false) = (met, tree_of(op), refused) {
+                    match act {
+                        Act::Append => {
+                            appended.insert(tree.clone());
+                            cleared.remove(&tree);
+                        }
+                        Act::Clear => {
+                            if appended.contains(&tree) {
+                                clears.push(tree.clone());
+                                cleared.insert(tree);
+                            }
+                        }
+                        _ => {
+                            let by_a_batch = matches!(op, Op::Batch(_));
+                            if over.is_some() && by_a_batch && cleared.contains(&tree) {
+                                found.push((act, tree.clone()));
+                            }
+                            appended.remove(&tree);
+                            cleared.remove(&tree);
+                        }
+                    }
+                }
+                watch.saw(op, answered(&watch, op));
+            }
+            (found, direct, clears)
+        };
+        for act in Act::OVER_ANOTHER_TYPE {
+            for standing in Standing::ALL {
+                for seed in 0..16u64 {
+                    let what = format!("{act:?} {standing:?}, seed {seed}");
+                    let ops = round_over_a_cleared_tree(seed, &features, (act, standing));
+                    let ops = ops.expect("the act");
+                    let (found, direct, clears) = cleared_and_written_over(&ops);
+                    let tree = joined(&root(), &[b't', 0, 0]);
+                    assert_eq!(found, [(act, tree.clone())], "{what}");
+                    assert_eq!(direct, 0, "{what}");
+                    let set_ups = match standing {
+                        Standing::MadeAgain => 2,
+                        _ => 1,
+                    };
+                    assert_eq!(clears, vec![tree; set_ups], "{what}");
+                }
+            }
+        }
+        let other = (Act::Clear, Standing::Committed);
+        assert_eq!(round_over_a_cleared_tree(1, &features, other), None);
+        for seed in 0..8u64 {
+            let (mut last, ..) = cleared_and_written_over(&stream(seed, &features, true));
+            last.sort();
+            let acts: Vec<Act> = last.iter().map(|(act, _)| *act).collect();
+            assert_eq!(acts, Act::OVER_ANOTHER_TYPE, "seed {seed}: {last:?}");
+            assert_ne!(last[0].1, last[1].1, "seed {seed}");
+            let (not_last, direct, _) = cleared_and_written_over(&stream(seed, &features, false));
+            assert_eq!(not_last, Vec::new(), "seed {seed}");
+            assert_eq!(direct, 0, "seed {seed}");
+        }
     }
 }

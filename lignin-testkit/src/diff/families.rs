@@ -304,6 +304,7 @@ use grovedb_version::version::GroveVersion;
 use grovedb::{Element, GroveDb, SubqueryBranch};
 
 use super::batch_reads::{self, walk_of, Held, Looked, Previous, Reads};
+use super::flat_scene::{flat, OverAnotherType, Stood};
 use super::pair::Part;
 use super::state::Record;
 use super::state::{
@@ -971,6 +972,77 @@ pub fn breaks_the_put_contract<'db, E: StreamEngine>(
     (over.iter()).any(|place| holds_elements(db, transaction, place, grove_version))
 }
 
+/// The trees that a clear emptied of the records which the candidate's
+/// block read under them, as a run follows them for the count of
+/// [`Known::flat_over_another_type`]: from a clear that the candidate
+/// took, until the candidate takes another write into the tree's
+/// subtree, into a subtree above it or into one below it, or the block
+/// takes writes back: a rollback of the block, of a savepoint or of an
+/// undo scope, a block that is abandoned, a commit that is refused. So
+/// a tree is among them only while what was cleared stands as it was
+/// cleared, at the path it was cleared at. A clear is such a write
+/// too: one of a subtree above the tree or below it ends it, and one
+/// of the tree itself leaves it among them. A run can count fewer puts
+/// over such a tree than it made, and never more.
+#[derive(Clone, Debug, Default)]
+pub struct ClearedOfRecords {
+    trees: BTreeSet<Path>,
+}
+
+impl ClearedOfRecords {
+    /// Whether `op` clears a tree under whose path `transaction` reads a
+    /// record in `db`: asked before the operation is applied.
+    pub fn held_before<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        transaction: &Tx<'db, E>,
+        op: &Op,
+    ) -> bool {
+        match op {
+            Op::Write(Write::ClearSubtree { path }) => {
+                a_record_is_under(db, transaction, path).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// The candidate answered `op`: it took it (`taken`) or refused it.
+    /// `held` says whether its block read a record under the tree that
+    /// `op` clears ([`ClearedOfRecords::held_before`]), before the
+    /// operation.
+    pub fn saw(&mut self, op: &Op, taken: bool, held: bool) {
+        match op {
+            Op::Transaction(
+                TransactionOp::Rollback
+                | TransactionOp::Abandon
+                | TransactionOp::RollbackToSavepoint
+                | TransactionOp::RollbackUndoScope,
+            ) => self.trees.clear(),
+            Op::Commit if !taken => self.trees.clear(),
+            _ if !taken => {}
+            Op::Write(Write::ClearSubtree { path }) => {
+                let cleared = held || self.trees.contains(path);
+                (self.trees).retain(|tree| !tree.starts_with(path) && !path.starts_with(tree));
+                if cleared {
+                    self.trees.insert(path.clone());
+                }
+            }
+            _ => {
+                let written = written_subtrees(op, true);
+                self.trees.retain(|tree| {
+                    let at_above_or_below =
+                        |subtree: &Path| subtree.starts_with(tree) || tree.starts_with(subtree);
+                    !written.iter().any(at_above_or_below)
+                });
+            }
+        }
+    }
+
+    /// Whether the tree at `place` is one of them.
+    pub fn holds(&self, place: &Path) -> bool {
+        self.trees.contains(place)
+    }
+}
+
 /// Whether `op` is a write of elements: a direct write other than of an
 /// aux record, or a batch of any kind.
 fn writes_elements(op: &Op) -> bool {
@@ -1585,6 +1657,51 @@ impl Known {
                 || holds_records_as_a_keyed_child(db, transaction, place, grove_version)
         });
         trees
+    }
+
+    /// The trees that keep flat records which `op` puts over a tree of
+    /// another type, as `transaction` reads `db` at their places before
+    /// the operation is applied: each counted by the tree that stands
+    /// there, a tree that keeps a Merk, a tree of another kind that
+    /// keeps flat records or a tree of its own kind with another
+    /// parameter, and by whether a record is stored under that tree's
+    /// path, or none is and the tree is one of `cleared`. A place that
+    /// holds no tree, or a tree of the type of the one that is put, is
+    /// none. The puts are those that the families take (`put_elements`): a
+    /// place that the batch names twice is none, whichever of its
+    /// operations the batch applies there, so the count can be less
+    /// than the puts that were made.
+    pub fn flat_over_another_type<'db, E: StreamEngine>(
+        db: &'db Db<E>,
+        transaction: &Tx<'db, E>,
+        op: &Op,
+        cleared: &ClearedOfRecords,
+        grove_version: &GroveVersion,
+    ) -> OverAnotherType {
+        let mut found = OverAnotherType::default();
+        for (place, element) in put_elements(op) {
+            let Some(put) = flat(element) else {
+                continue;
+            };
+            let Some((key, above)) = place.split_last() else {
+                continue;
+            };
+            let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+            let stood = db
+                .get_raw(
+                    above.as_slice().into(),
+                    key,
+                    Some(transaction),
+                    grove_version,
+                )
+                .value;
+            let Some(stood) = stood.ok().and_then(|stood| Stood::under(&stood, put)) else {
+                continue;
+            };
+            let over_records = a_record_is_under(db, transaction, &place).unwrap_or(false);
+            found.count(stood, over_records, !over_records && cleared.holds(&place));
+        }
+        found
     }
 
     /// The trees that hold elements, as `transaction` reads `db`, among
@@ -6614,5 +6731,252 @@ mod tests {
             still.forgets(&op, Answer::Taken, true);
             assert!(remembers(&still), "{op:?}");
         }
+    }
+
+    /// What an operation puts of trees that keep flat records over a
+    /// tree of another type, read before it: over a tree that keeps a
+    /// Merk, with an item in it and with none; over a tree of its own
+    /// kind with another parameter that has a record; over a tree of
+    /// another kind that keeps flat records and has none. A place that
+    /// holds an item, a tree of the type that is put, or nothing is
+    /// none, and so is a tree that keeps a Merk put over a tree. A direct
+    /// insert is read as a batch is, and a batch that puts two such
+    /// trees counts both. An insert that is made only where the key
+    /// holds nothing counts none, and neither does a place that a batch
+    /// names twice.
+    #[test]
+    fn a_tree_that_keeps_flat_records_put_over_a_tree_of_another_type_is_read_before_the_write() {
+        use crate::workload::{
+            zoo::{append_entry, append_tree_kinds, append_tree_kinds_with_another_parameter},
+            Rng,
+        };
+
+        let dir = scratch();
+        let db: GroveDb<RocksDbEngine> = GroveDb::open_with_engine(dir.path()).expect("a database");
+        let version = GroveVersion::latest();
+        let (flat_tree, other_parameter, kind) =
+            append_tree_kinds_with_another_parameter(false)[0].clone();
+        let put_type = flat(&flat_tree).expect("a type");
+        let of_another_kind = |another: &Element| {
+            flat(another).is_some_and(|kind| kind.discriminant() != put_type.discriminant())
+        };
+        let kinds = append_tree_kinds(false).into_iter();
+        let another_kind = kinds.map(|(_, another, _)| another).find(of_another_kind);
+        let another_kind = another_kind.expect("another kind");
+        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let item = || Element::new_item(vec![1]);
+        let mut transactions = Transactions::new(&db);
+        for op in [
+            insert(&[], b"p", Element::empty_tree()),
+            insert(&[b"p"], b"merk", Element::empty_tree()),
+            insert(&[b"p", b"merk"], b"a", item()),
+            insert(&[b"p"], b"bare", Element::empty_tree()),
+            insert(&[b"p"], b"same", flat_tree.clone()),
+            insert(&[b"p"], b"param", other_parameter.clone()),
+            Op::Batch(vec![BatchOp::Append {
+                path: path(&[b"p", b"param"]),
+                entry: append_entry(kind, &mut Rng::derive(1, 2, 3)),
+            }]),
+            insert(&[b"p"], b"kind", another_kind.clone()),
+            insert(&[b"p"], b"item", item()),
+        ] {
+            transactions
+                .apply(&op, version)
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{op:?}: {error}"));
+        }
+        let no_clear = ClearedOfRecords::default();
+        let read = |op: &Op| {
+            Known::flat_over_another_type(&db, transactions.block(), op, &no_clear, version)
+        };
+        let put = |key: &[u8], element: &Element| BatchOp::InsertOrReplace {
+            path: path(&[b"p"]),
+            key: key.to_vec(),
+            element: element.clone(),
+        };
+        let one = |key: &[u8], element: &Element| Op::Batch(vec![put(key, element)]);
+        let counted = |stood: Stood, over_records: bool| {
+            let mut counts = OverAnotherType::default();
+            counts.count(stood, over_records, false);
+            counts
+        };
+        let none = OverAnotherType::default();
+        assert_eq!(read(&one(b"merk", &flat_tree)), counted(Stood::Merk, true));
+        assert_eq!(read(&one(b"bare", &flat_tree)), counted(Stood::Merk, false));
+        let over_a_parameter = counted(Stood::OtherParameter, true);
+        assert_eq!(read(&one(b"param", &flat_tree)), over_a_parameter);
+        assert_eq!(
+            read(&one(b"kind", &flat_tree)),
+            counted(Stood::OtherKind, false)
+        );
+        for key in [b"same".as_slice(), b"item", b"absent"] {
+            assert_eq!(read(&one(key, &flat_tree)), none, "{}", hex::encode(key));
+        }
+        assert_eq!(read(&one(b"merk", &Element::empty_sum_tree())), none);
+        let direct = insert(&[b"p"], b"kind", flat_tree.clone());
+        assert_eq!(read(&direct), counted(Stood::OtherKind, false));
+        let two = Op::Batch(vec![put(b"merk", &flat_tree), put(b"param", &flat_tree)]);
+        let mut both = counted(Stood::Merk, true);
+        both.add(&over_a_parameter);
+        assert_eq!(read(&two), both);
+        let where_nothing_is = Op::Write(Write::InsertIfNotExists {
+            path: path(&[b"p"]),
+            key: b"kind".to_vec(),
+            element: flat_tree.clone(),
+            return_existing: false,
+        });
+        assert_eq!(read(&where_nothing_is), none);
+        let named_twice = Op::Batch(vec![put(b"kind", &flat_tree), put(b"kind", &flat_tree)]);
+        assert_eq!(read(&named_twice), none);
+        let once_beside = Op::Batch(vec![
+            put(b"kind", &flat_tree),
+            put(b"kind", &flat_tree),
+            put(b"param", &flat_tree),
+        ]);
+        assert_eq!(read(&once_beside), over_a_parameter);
+
+        // The tree with a record is cleared: a put over it is one over
+        // a tree that was cleared of its records for a run that saw the
+        // clear, and one over a tree that holds no record for a run
+        // that did not.
+        let cleared_tree = path(&[b"p", b"param"]);
+        let clear = Op::Write(Write::ClearSubtree {
+            path: cleared_tree.clone(),
+        });
+        let held = ClearedOfRecords::held_before(&db, transactions.block(), &clear);
+        assert!(held);
+        transactions
+            .apply(&clear, version)
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the clear: {error}"));
+        assert!(!ClearedOfRecords::held_before(
+            &db,
+            transactions.block(),
+            &clear
+        ));
+        let mut cleared = ClearedOfRecords::default();
+        cleared.saw(&clear, true, held);
+        assert!(cleared.holds(&cleared_tree));
+        let read_with = |cleared: &ClearedOfRecords| {
+            let op = one(b"param", &flat_tree);
+            Known::flat_over_another_type(&db, transactions.block(), &op, cleared, version)
+        };
+        let mut over_a_cleared_tree = OverAnotherType::default();
+        over_a_cleared_tree.count(Stood::OtherParameter, false, true);
+        assert_eq!(read_with(&cleared), over_a_cleared_tree);
+        let mut over_an_empty_tree = OverAnotherType::default();
+        over_an_empty_tree.count(Stood::OtherParameter, false, false);
+        assert_eq!(read_with(&ClearedOfRecords::default()), over_an_empty_tree);
+    }
+
+    /// A tree is one that was cleared of its records from a clear that
+    /// the candidate took while its block read a record under the tree,
+    /// through reads, a commit, a mark and a write elsewhere, until the
+    /// candidate takes a write into the tree's subtree, into a subtree
+    /// above it or into one below it, or the block takes writes back. A
+    /// clear that the candidate refused, and one of a tree with no
+    /// record, make none; a write that the candidate refused ends
+    /// nothing. A clear of a subtree above the tree or below it ends it
+    /// as any write there does, with or without a record under what it
+    /// clears, and a clear of the tree itself or of a tree beside it
+    /// does not.
+    #[test]
+    fn a_tree_is_cleared_of_its_records_until_it_is_written_or_the_block_takes_writes_back() {
+        use crate::workload::AppendEntry;
+
+        let tree = path(&[b"p", b"t"]);
+        let clear = Op::Write(Write::ClearSubtree { path: tree.clone() });
+        let insert = |at: &[&[u8]], key: &[u8]| {
+            Op::Write(Write::Insert {
+                path: path(at),
+                key: key.to_vec(),
+                element: Element::new_item(vec![1]),
+            })
+        };
+        let clear_of = |at: &[&[u8]]| Op::Write(Write::ClearSubtree { path: path(at) });
+        let seen_with = |op: &Op, taken: bool, held: bool| {
+            let mut cleared = ClearedOfRecords::default();
+            cleared.saw(&clear, true, true);
+            assert!(cleared.holds(&tree));
+            cleared.saw(op, taken, held);
+            cleared.holds(&tree)
+        };
+        let seen = |op: &Op, taken: bool| seen_with(op, taken, false);
+        let mut none = ClearedOfRecords::default();
+        none.saw(&clear, false, true);
+        assert!(!none.holds(&tree));
+        none.saw(&clear, true, false);
+        assert!(!none.holds(&tree));
+
+        let stays = [
+            Op::Commit,
+            Op::Transaction(TransactionOp::SetSavepoint),
+            Op::Transaction(TransactionOp::BeginUndoScope),
+            Op::Transaction(TransactionOp::FinishUndoScope),
+            Op::Read(Read::IsEmptyTree { path: tree.clone() }),
+            insert(&[b"q"], b"k"),
+            insert(&[b"q", b"t"], b"k"),
+            clear.clone(),
+            clear_of(&[b"q"]),
+            clear_of(&[b"p", b"beside"]),
+        ];
+        for op in &stays {
+            assert!(seen(op, true), "{op:?}");
+            assert!(seen_with(op, true, true), "{op:?}");
+        }
+        let clears_above_or_below = [
+            clear_of(&[b"p"]),
+            clear_of(&[]),
+            clear_of(&[b"p", b"t", b"child"]),
+        ];
+        for op in &clears_above_or_below {
+            assert!(!seen(op, true), "{op:?}");
+            assert!(!seen_with(op, true, true), "{op:?}");
+            assert!(seen_with(op, false, true), "{op:?}");
+        }
+        let mut both = ClearedOfRecords::default();
+        both.saw(&clear, true, true);
+        both.saw(&clear_of(&[b"p"]), true, true);
+        assert!(!both.holds(&tree));
+        assert!(both.holds(&path(&[b"p"])));
+        both.saw(&clear, true, false);
+        assert!(!both.holds(&tree));
+        assert!(!both.holds(&path(&[b"p"])));
+        let ends = [
+            insert(&[b"p", b"t"], b"k"),
+            insert(&[b"p", b"t", b"child"], b"k"),
+            insert(&[b"p"], b"t"),
+            insert(&[b"p"], b"beside"),
+            insert(&[], b"q"),
+            Op::Batch(vec![BatchOp::Delete {
+                path: path(&[b"p"]),
+                key: b"t".to_vec(),
+            }]),
+            Op::Batch(vec![BatchOp::Move {
+                path: Vec::new(),
+                key: b"p".to_vec(),
+                new_key: b"moved".to_vec(),
+            }]),
+            Op::Write(Write::Append {
+                path: tree.clone(),
+                entry: AppendEntry::Mmr(vec![1]),
+            }),
+            Op::Transaction(TransactionOp::Rollback),
+            Op::Transaction(TransactionOp::Abandon),
+            Op::Transaction(TransactionOp::RollbackToSavepoint),
+            Op::Transaction(TransactionOp::RollbackUndoScope),
+        ];
+        for op in &ends {
+            assert!(!seen(op, true), "{op:?}");
+        }
+        assert!(!seen(&Op::Commit, false));
+        assert!(seen(&insert(&[b"p"], b"t"), false));
+        assert!(seen(&insert(&[b"p", b"t"], b"k"), false));
     }
 }

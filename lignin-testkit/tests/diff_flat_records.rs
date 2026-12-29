@@ -24,13 +24,13 @@ use lignin_testkit::{
         engines::keeping_nothing,
         flat_scene::{
             appends_over_kept_records, ends_cases, made_again_and_read, refused_for_its_element,
-            refused_the_dump, round_of, round_with_a_child_beside,
+            refused_the_dump, round_of, round_over_a_cleared_tree, round_with_a_child_beside,
             round_with_an_item_over_the_child_tree, Act, Children, Counts, Standing,
         },
-        run, Candidate, Case, Family, Reference, Run, Side, Stored,
+        run, Candidate, Case, Divergence, Family, Reference, Run, Side, Stored,
     },
     golden::run::{Runner, STACK_BYTES},
-    workload::{BatchOp, Features, Op, StreamEngine},
+    workload::{BatchOp, Features, Op, Path, Read, StreamEngine, TransactionOp, Write},
 };
 
 /// The seed of every round.
@@ -777,4 +777,516 @@ fn a_second_child_beside_a_child_tree_that_holds_an_item_ends_a_case_on_lignindb
             }
         }
     }
+}
+
+/// How often a run met `act` and RocksDB took it, whatever children
+/// the tree had.
+fn taken(run: &Run, act: Act) -> u64 {
+    let met = |state: Children| run.tally.flat.of(act, state);
+    Children::ALL.into_iter().map(met).sum()
+}
+
+/// The batches among `ops` that put one tree which keeps flat records,
+/// each by the place of that tree: in a round of one of the two acts
+/// that write a tree of another type, the batches of the act.
+fn puts_of_the_act(ops: &[Op]) -> Vec<Path> {
+    let put = |op: &Op| match op {
+        Op::Batch(ops) => match ops.as_slice() {
+            [BatchOp::InsertOrReplace { path, key, element }]
+                if element.uses_non_merk_data_storage() =>
+            {
+                let mut place = path.clone();
+                place.push(key.clone());
+                Some(place)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    ops.iter().filter_map(put).collect()
+}
+
+/// How many batches of the act are among the operations of `case` that
+/// `run` gave to the engines, in a case that leaves out none.
+fn acts_come_to(case: &Case, run: &Run) -> u64 {
+    let steps = usize::try_from(run.tally.steps).expect("a count of steps");
+    puts_of_the_act(&case.ops[..steps.min(case.ops.len())]).len() as u64
+}
+
+/// One round alone for each of the two acts that write a tree which
+/// keeps flat records over a tree of another type, with every state of
+/// the children and every standing of the set-up, on a tree with records
+/// of its own and on a tree with none: a case each, on LigninDB as it
+/// writes today and on the writer that keeps nothing. The two trees of
+/// an act are the pair that the seed of the rounds draws for it;
+/// `every_pair_of_trees_of_another_type_is_written_over_a_tree` has a
+/// round for every pair.
+///
+/// No case diverges and none is cut short, and a case that ends early
+/// ends for the family of an element put over a tree that held
+/// elements. In every round RocksDB takes every batch of the act that
+/// the round comes to, one, or two where the round rolls the act back
+/// and makes it again, and the run has counted as many puts by the tree
+/// that stood there, also where the case ends after them: a tree of
+/// another kind that keeps flat records for the one act, a tree of its
+/// own kind with another parameter for the other; and where the tree
+/// had records of its own, each as a put over a tree that held a
+/// record.
+///
+/// The engines differ at such a write, by the open difference of an
+/// element written over a tree that held elements: RocksDB keeps what
+/// was under the tree, LigninDB drops it. So among the rounds of each
+/// act, on every grove version and on either writer, some end for that
+/// family, at a read below the tree. A candidate that kept what was
+/// under the tree would answer as RocksDB does, and none would end.
+/// That is all this holds of the candidate's write: one that drops
+/// what was under the tree and states the subtree's entry wrongly
+/// differs in no answer here, and the engine's own tests hold the
+/// entry (`grovedb/src/engine/lignin/tests/kinds.rs`).
+///
+/// A round over a tree whose records were cleared is run in a case that
+/// keeps the contract of a put. On grove versions 4 and 5 every batch
+/// of the act is taken and counted, and one put of the round as one
+/// over a tree that was cleared of its records. On grove versions 1 to
+/// 3 the reference still reads the cleared tree as holding elements:
+/// every batch of the act is left out, RocksDB takes none, and nothing
+/// is counted.
+#[test]
+fn a_tree_of_another_type_over_a_tree_is_counted_by_what_stood_there() {
+    use lignin_testkit::diff::flat_scene::Stood;
+
+    let mut diverged = Vec::new();
+    for grove_version in GROVE_VERSIONS.iter() {
+        let number = grove_version.protocol_version;
+        let features = Features::for_grove_version(grove_version);
+        for writer in ["LigninDB", "the writer that keeps nothing"] {
+            let candidate = match writer {
+                "LigninDB" => Side::<Candidate>::of("LigninDB"),
+                _ => keeping_nothing(),
+            };
+            for act in Act::OVER_ANOTHER_TYPE {
+                let stood = match act {
+                    Act::OtherKindOver => Stood::OtherKind,
+                    _ => Stood::OtherParameter,
+                };
+                let mut ended_for_the_family = 0;
+                for state in Children::ALL {
+                    for standing in Standing::ALL {
+                        for records in [false, true] {
+                            let what = format!(
+                                "{act:?} {state:?} {standing:?} records {records} on {number} \
+                                 with {writer}"
+                            );
+                            let cell = (act, state, standing);
+                            let ops = round_of(SEED, &features, cell, records).expect("the act");
+                            let case = Case::of(SEED, grove_version, ops);
+                            let run = ran_on(&case, &candidate);
+                            let over = run.tally.flat_over;
+                            let met = taken(&run, act);
+                            println!(
+                                "OVER v{number} {writer}: {act:?} {state:?} {standing:?} records \
+                                 {records}: steps {} of {} ended {:?} met {met} puts {:?} over \
+                                 records {:?} diverged {:?}",
+                                run.tally.steps,
+                                case.ops.len(),
+                                run.ended_at,
+                                over.puts,
+                                over.over_records,
+                                run.divergence.as_ref().map(|divergence| divergence.step),
+                            );
+                            if let Some(divergence) = &run.divergence {
+                                let report = divergence.report(&case, "RocksDB", writer);
+                                println!("DIVERGED {what}:\n{}", report.join("\n"));
+                                diverged.push(what);
+                                continue;
+                            }
+                            assert_eq!(run.cut_short, None, "{what}");
+                            let ended = run.ended_at;
+                            assert!(matches!(ended, None | Some(Family::WrittenOver)), "{what}");
+                            assert!((1..=2).contains(&met), "{what}: taken {met} times");
+                            assert_eq!(met, acts_come_to(&case, &run), "{what}");
+                            assert_eq!(over.of(stood), met, "{what}: {over:?}");
+                            if records {
+                                assert_eq!(over.over_records_of(stood), met, "{what}: {over:?}");
+                            }
+                            assert_eq!(over.over_cleared_of(stood), 0, "{what}: {over:?}");
+                            ended_for_the_family += u64::from(ended.is_some());
+                        }
+                    }
+                }
+                assert!(
+                    ended_for_the_family > 0,
+                    "{act:?} on {number} with {writer}: no round ended for the family"
+                );
+                for standing in Standing::ALL {
+                    let what = format!(
+                        "{act:?} over a cleared tree, {standing:?}, on {number} with {writer}"
+                    );
+                    let ops = round_over_a_cleared_tree(SEED, &features, (act, standing));
+                    let ops = ops.expect("the act");
+                    let case = Case::of(SEED, grove_version, ops).keeping_the_put_contract(true);
+                    let run = sound(&case, &candidate, &what);
+                    let over = run.tally.flat_over;
+                    println!(
+                        "CLEARED v{number} {writer}: {act:?} {standing:?}: steps {} of {} left \
+                         out {} ended {:?} puts {:?} over records {:?} over cleared {:?}",
+                        run.tally.steps,
+                        case.ops.len(),
+                        run.tally.left_out,
+                        run.ended_at,
+                        over.puts,
+                        over.over_records,
+                        over.over_cleared,
+                    );
+                    assert_eq!(run.ended_at, None, "{what}");
+                    assert_eq!(over.over_records_of(stood), 0, "{what}: {over:?}");
+                    let batches = puts_of_the_act(&case.ops).len() as u64;
+                    let met = taken(&run, act);
+                    assert!((1..=2).contains(&batches), "{what}");
+                    if number >= 4 {
+                        assert_eq!(run.tally.left_out, 0, "{what}");
+                        assert_eq!(met, batches, "{what}");
+                        assert_eq!(over.of(stood), batches, "{what}: {over:?}");
+                        assert_eq!(over.over_cleared_of(stood), 1, "{what}: {over:?}");
+                    } else {
+                        assert_eq!(run.tally.left_out, batches, "{what}");
+                        assert_eq!(met, 0, "{what}");
+                        assert_eq!(over.of(stood), 0, "{what}: {over:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(diverged, Vec::<String>::new());
+}
+
+/// The one pair of the kinds of which a round is reported in a case
+/// that keeps no contract of a put, by the act it is of and by what the
+/// workload calls the tree and the tree written over it.
+const REPORTED: (Act, (&str, &str)) = (Act::OtherParameterOver, ("commitment", "commitment"));
+
+/// Whether `divergence` is as a round of [`REPORTED`] is reported, in
+/// `case`: at an append into the tree that the act wrote, or at a typed
+/// read of that tree whose result is a hash, RocksDB refused the
+/// operation for a store that does not fit the element of its tree and
+/// the candidate took it, at a place of the family of an element put
+/// over a tree that held elements.
+fn over_a_kept_store(case: &Case, divergence: &Divergence) -> bool {
+    let Some(tree) = puts_of_the_act(&case.ops).into_iter().next() else {
+        return false;
+    };
+    let at_the_tree = match &case.ops[divergence.step] {
+        Op::Read(Read::Tree { path, .. }) => {
+            *path == tree && says(&divergence.candidate, "result hash")
+        }
+        Op::Write(Write::Append { path, .. }) => *path == tree,
+        Op::Batch(ops) => {
+            matches!(ops.as_slice(), [BatchOp::Append { path, .. }] if *path == tree)
+        }
+        _ => false,
+    };
+    at_the_tree
+        && divergence.family == Some(Family::WrittenOver)
+        && says(&divergence.reference, "invalid frontier data")
+        && !says(&divergence.candidate, "failed")
+}
+
+/// The operations of `ops` through its first batch that puts one
+/// element, with a mark before that batch, then a rollback to the mark,
+/// the batch again and a commit.
+fn with_the_put_rolled_back_and_made_again(ops: &[Op]) -> Vec<Op> {
+    let puts = |op: &Op| match op {
+        Op::Batch(ops) => matches!(ops.as_slice(), [BatchOp::InsertOrReplace { .. }]),
+        _ => false,
+    };
+    let at = ops.iter().position(puts).expect("the batch of the act");
+    let mut again = ops[..at].to_vec();
+    again.push(Op::Transaction(TransactionOp::SetSavepoint));
+    again.push(ops[at].clone());
+    again.push(Op::Transaction(TransactionOp::RollbackToSavepoint));
+    again.push(ops[at].clone());
+    again.push(Op::Commit);
+    again
+}
+
+/// One round alone for every pair of trees that the two acts have on a
+/// grove version: for the one act a tree of every kind that keeps flat
+/// records over a tree of every other such kind, and for the other a
+/// tree over one of its own kind with another parameter, of every kind
+/// whose type has one. A tree of the kind that GroveDB makes once is
+/// written over no tree and is the second of no pair. The tree has no
+/// child. A pair has a round with every standing of the set-up, on a
+/// tree with records of its own and on a tree with none, and one with
+/// every standing over a tree whose records were cleared: a case each,
+/// on LigninDB as it writes today and on the writer that keeps nothing.
+///
+/// In every round RocksDB takes every batch of the act that the round
+/// comes to, one, or two where the round rolls the act back and makes
+/// it again, and the run counts as many puts by the tree that stood
+/// there: where the tree had records of its own each as a put over a
+/// tree that held a record, and where it had none as no such put. A
+/// case that is made here of a round, in which the put is rolled back
+/// to a mark and made again, counts two.
+///
+/// The rounds with a standing keep no contract of a put. None is cut
+/// short, and a round that ends early ends for the family of an element
+/// put over a tree that held elements. One pair of the kinds is
+/// reported, on a tree with records, and no round of another pair
+/// diverges ([`REPORTED`]). A round of that pair on a tree with records
+/// ends for that family or is reported as [`over_a_kept_store`] says,
+/// and none of them runs to its end.
+///
+/// The rounds over a cleared tree keep the contract of a put. On grove
+/// versions 4 and 5 every batch of the act is taken and counted, none
+/// as a put over a tree that held a record and one of the round as a
+/// put over a tree that was cleared of its records, and the case runs
+/// to its end without a divergence, for every pair. On grove versions 1
+/// to 3 the reference still reads the cleared tree as holding elements:
+/// every batch of the act is left out, RocksDB takes none, and nothing
+/// is counted. A case that is made here of such a round, in which the
+/// put is rolled back to a mark and made again, counts two puts on
+/// grove versions 4 and 5 and one of them as a put over a cleared tree,
+/// since the run follows a cleared tree no further than a rollback; on
+/// grove versions 1 to 3 both are left out.
+#[test]
+fn every_pair_of_trees_of_another_type_is_written_over_a_tree() {
+    use lignin_testkit::diff::flat_scene::{
+        pairs_of_another_type, round_of_a_pair, round_over_a_cleared_tree_of_a_pair, Stood,
+    };
+
+    // What does not hold, with the round it is of.
+    let mut unlike: Vec<String> = Vec::new();
+    for grove_version in GROVE_VERSIONS.iter() {
+        let number = grove_version.protocol_version;
+        let features = Features::for_grove_version(grove_version);
+        for writer in ["LigninDB", "the writer that keeps nothing"] {
+            let candidate = match writer {
+                "LigninDB" => Side::<Candidate>::of("LigninDB"),
+                _ => keeping_nothing(),
+            };
+            for act in Act::OVER_ANOTHER_TYPE {
+                let stood = match act {
+                    Act::OtherKindOver => Stood::OtherKind,
+                    _ => Stood::OtherParameter,
+                };
+                let pairs = pairs_of_another_type(&features, act);
+                assert!(!pairs.is_empty(), "{act:?} on {number}");
+                // The pairs of which a round diverged over a store that
+                // RocksDB kept, each with how many of its rounds on a
+                // tree with records did, and how many of those rounds
+                // ran to their end.
+                let mut over_a_store = std::collections::BTreeMap::new();
+                for (pair, (tree, other)) in pairs.iter().enumerate() {
+                    for standing in Standing::ALL {
+                        for records in [false, true] {
+                            let what = format!(
+                                "{other} over {tree} ({act:?}), {standing:?}, records {records}, \
+                                 on {number} with {writer}"
+                            );
+                            let cell = (act, Children::None, standing);
+                            let ops = round_of_a_pair(SEED, &features, cell, records, pair);
+                            let case = Case::of(SEED, grove_version, ops.expect("the pair"));
+                            let run = ran_on(&case, &candidate);
+                            let over = run.tally.flat_over;
+                            let met = taken(&run, act);
+                            let at = run.divergence.as_ref().map(|divergence| divergence.step);
+                            println!(
+                                "PAIR v{number} {writer}: {other} over {tree} {standing:?} \
+                                 records {records}: steps {} of {} ended {:?} met {met} puts \
+                                 {:?} over records {:?} diverged {at:?} at {:?}",
+                                run.tally.steps,
+                                case.ops.len(),
+                                run.ended_at,
+                                over.puts,
+                                over.over_records,
+                                at.map(|at| &case.ops[at]),
+                            );
+                            let mut holds = |it: bool, said: &str| {
+                                if !it {
+                                    unlike.push(format!("{what}: {said}: {over:?}"));
+                                }
+                            };
+                            holds(run.cut_short.is_none(), "cut short");
+                            let ended = run.ended_at;
+                            holds(
+                                matches!(ended, None | Some(Family::WrittenOver)),
+                                "ended for another family",
+                            );
+                            holds(
+                                (1..=2).contains(&met),
+                                "the act was not taken once or twice",
+                            );
+                            holds(met == acts_come_to(&case, &run), "a batch not taken");
+                            holds(over.of(stood) == met, "a put that was not counted");
+                            let over_records = if records { met } else { 0 };
+                            holds(
+                                over.over_records_of(stood) == over_records,
+                                "puts over a record",
+                            );
+                            holds(over.over_cleared_of(stood) == 0, "puts over a cleared tree");
+                            if let Some(divergence) = &run.divergence {
+                                let known = records && over_a_kept_store(&case, divergence);
+                                if !known {
+                                    let report = divergence.report(&case, "RocksDB", writer);
+                                    println!("DIVERGED {what}:\n{}", report.join("\n"));
+                                }
+                                holds(known, "diverged");
+                                holds(act == REPORTED.0, "diverged for this act");
+                                let (diverged, _) = over_a_store.entry(pair).or_insert((0, 0));
+                                *diverged += 1;
+                            } else if records && ended.is_none() {
+                                over_a_store.entry(pair).or_insert((0, 0)).1 += 1;
+                            }
+                        }
+                    }
+                    for standing in Standing::ALL {
+                        let what = format!(
+                            "{other} over {tree} ({act:?}) that was cleared, {standing:?}, on \
+                             {number} with {writer}"
+                        );
+                        let cell = (act, standing);
+                        let ops = round_over_a_cleared_tree_of_a_pair(SEED, &features, cell, pair);
+                        let case = Case::of(SEED, grove_version, ops.expect("the pair"))
+                            .keeping_the_put_contract(true);
+                        let run = ran_on(&case, &candidate);
+                        let over = run.tally.flat_over;
+                        let met = taken(&run, act);
+                        println!(
+                            "PAIR-CLEARED v{number} {writer}: {other} over {tree} {standing:?}: \
+                             steps {} of {} left out {} ended {:?} met {met} puts {:?} over \
+                             records {:?} over cleared {:?} diverged {:?}",
+                            run.tally.steps,
+                            case.ops.len(),
+                            run.tally.left_out,
+                            run.ended_at,
+                            over.puts,
+                            over.over_records,
+                            over.over_cleared,
+                            run.divergence.as_ref().map(|divergence| divergence.step),
+                        );
+                        let mut holds = |it: bool, said: &str| {
+                            if !it {
+                                unlike.push(format!("{what}: {said}: {over:?}"));
+                            }
+                        };
+                        if let Some(divergence) = &run.divergence {
+                            let report = divergence.report(&case, "RocksDB", writer);
+                            println!("DIVERGED {what}:\n{}", report.join("\n"));
+                        }
+                        holds(run.divergence.is_none(), "diverged");
+                        holds(run.cut_short.is_none(), "cut short");
+                        holds(run.ended_at.is_none(), "ended early");
+                        holds(over.over_records_of(stood) == 0, "puts over a record");
+                        let batches = puts_of_the_act(&case.ops).len() as u64;
+                        holds(
+                            (1..=2).contains(&batches),
+                            "not one batch of the act or two",
+                        );
+                        if number >= 4 {
+                            holds(run.tally.left_out == 0, "an operation left out");
+                            holds(met == batches, "a batch not taken");
+                            holds(over.of(stood) == batches, "a put that was not counted");
+                            holds(
+                                over.over_cleared_of(stood) == 1,
+                                "not one put over a cleared tree",
+                            );
+                        } else {
+                            holds(run.tally.left_out == batches, "a batch not left out");
+                            holds(met == 0, "a batch taken");
+                            holds(over.of(stood) == 0, "a put counted");
+                        }
+                    }
+                }
+                // The pairs of which a round was reported, by their
+                // names: the one pair, for its act.
+                println!("STOPPED v{number} {writer}: {act:?}: {over_a_store:?}");
+                let stopped: Vec<(usize, (u64, u64))> = over_a_store
+                    .iter()
+                    .map(|(pair, rounds)| (*pair, *rounds))
+                    .filter(|(_, (diverged, _))| *diverged > 0)
+                    .collect();
+                let reported: Vec<(&str, &str)> =
+                    stopped.iter().map(|(pair, _)| pairs[*pair]).collect();
+                let expected = match act == REPORTED.0 {
+                    true => vec![REPORTED.1],
+                    false => Vec::new(),
+                };
+                if reported != expected {
+                    unlike.push(format!(
+                        "{act:?} on {number} with {writer}: the pairs that were reported: \
+                         {reported:?}, {over_a_store:?}"
+                    ));
+                }
+                // No round of that pair on a tree with records runs to
+                // its end.
+                if stopped
+                    .iter()
+                    .any(|(_, (_, ran_to_the_end))| *ran_to_the_end > 0)
+                {
+                    unlike.push(format!(
+                        "{act:?} on {number} with {writer}: a round over a kept store ran to \
+                         its end: {over_a_store:?}"
+                    ));
+                }
+                // The put that is rolled back and made again.
+                let cell = (act, Children::None, Standing::Committed);
+                let ops = round_of_a_pair(SEED, &features, cell, true, 0).expect("the pair");
+                let ops = with_the_put_rolled_back_and_made_again(&ops);
+                let what = format!("{act:?} made twice on {number} with {writer}");
+                let case = Case::of(SEED, grove_version, ops);
+                let run = sound(&case, &candidate, &what);
+                let over = run.tally.flat_over;
+                println!(
+                    "TWICE v{number} {writer}: {act:?}: steps {} of {} ended {:?} met {} puts \
+                     {:?} over records {:?}",
+                    run.tally.steps,
+                    case.ops.len(),
+                    run.ended_at,
+                    taken(&run, act),
+                    over.puts,
+                    over.over_records,
+                );
+                assert_eq!(run.ended_at, None, "{what}");
+                assert_eq!(taken(&run, act), 2, "{what}");
+                assert_eq!(over.of(stood), 2, "{what}: {over:?}");
+                assert_eq!(over.over_records_of(stood), 2, "{what}: {over:?}");
+                // The same over a tree that was cleared, in a case that
+                // keeps the contract of a put.
+                let cell = (act, Standing::Committed);
+                let ops = round_over_a_cleared_tree_of_a_pair(SEED, &features, cell, 0);
+                let ops = with_the_put_rolled_back_and_made_again(&ops.expect("the pair"));
+                let what =
+                    format!("{act:?} made twice over a cleared tree on {number} with {writer}");
+                let case = Case::of(SEED, grove_version, ops).keeping_the_put_contract(true);
+                let run = sound(&case, &candidate, &what);
+                let over = run.tally.flat_over;
+                println!(
+                    "TWICE-CLEARED v{number} {writer}: {act:?}: steps {} of {} left out {} ended \
+                     {:?} met {} puts {:?} over records {:?} over cleared {:?}",
+                    run.tally.steps,
+                    case.ops.len(),
+                    run.tally.left_out,
+                    run.ended_at,
+                    taken(&run, act),
+                    over.puts,
+                    over.over_records,
+                    over.over_cleared,
+                );
+                assert_eq!(run.ended_at, None, "{what}");
+                assert_eq!(puts_of_the_act(&case.ops).len(), 2, "{what}");
+                assert_eq!(over.over_records_of(stood), 0, "{what}: {over:?}");
+                if number >= 4 {
+                    assert_eq!(run.tally.left_out, 0, "{what}");
+                    assert_eq!(taken(&run, act), 2, "{what}");
+                    assert_eq!(over.of(stood), 2, "{what}: {over:?}");
+                    assert_eq!(over.over_cleared_of(stood), 1, "{what}: {over:?}");
+                } else {
+                    assert_eq!(run.tally.left_out, 2, "{what}");
+                    assert_eq!(taken(&run, act), 0, "{what}");
+                    assert_eq!(over.of(stood), 0, "{what}: {over:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(unlike, Vec::<String>::new());
 }
