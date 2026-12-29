@@ -25,8 +25,10 @@ use lignin_testkit::{
         check::Kind,
         engine::{
             campaign::{
-                campaign, Planted, Report, Script, Settings, Shape, ACTED, SCOPES_FINISHED,
-                WIPE_EARLIER, WIPE_EMPTY, WIPE_UNCHANGED,
+                campaign, Planted, Report, Scene, Script, Settings, Shape, ACTED, LISTED_TWICE,
+                MET_BEFORE_A_COMMIT, SCENE_ACTED, SCENE_BLOCKS, SCENE_BOUNDARIES, SCENE_MET,
+                SCENE_RUNS, SCENE_STATES, SCENE_STATES_AT, SCOPES_FINISHED, WIPE_EARLIER,
+                WIPE_EMPTY, WIPE_UNCHANGED,
             },
             cli::DEFECTS,
             model::Position,
@@ -142,6 +144,162 @@ fn the_blocks_of_a_run_are_a_function_of_its_seed() {
         assert_eq!(one.tally.get(name), again.tally.get(name), "{name}");
     }
     assert!(one.tally.get("blocks committed") > 0);
+}
+
+/// **The scene of trees that keep flat records.** A run that takes the
+/// scene makes its rounds as blocks like any other: every state that a
+/// crash leaves is at a committed block, and crashes fall inside the
+/// acts of the scene, while a block in which the act of a round wrote
+/// is being committed.
+///
+/// And a run that does not take the scene is the run that its seed gave
+/// before there was one: where the seed draws none, a campaign whose
+/// runs take the scene by their seeds commits the blocks of a campaign
+/// with no scene, and where the seed draws it, other blocks.
+#[test]
+fn a_run_that_takes_the_scene_has_crashes_inside_its_acts() {
+    let shape = Shape {
+        ops: 60,
+        lineages: 1,
+        max_plans: 3,
+        again_one_in: 0,
+        faults: Some(Faults::None),
+        ..short()
+    };
+    let every = Shape {
+        scene: Scene::Every,
+        ..shape
+    };
+    let report = run(1, 2, every);
+    assert!(report.clean(), "{report}");
+    let tally = &report.tally;
+    assert_eq!(tally.get(SCENE_RUNS), 2);
+    // What the thread of the workload does by itself: it makes the
+    // operations of an act, commits the block that holds them, and the
+    // commit changes the files, each change a boundary with states of
+    // its own.
+    for name in [
+        SCENE_ACTED,
+        SCENE_BLOCKS,
+        SCENE_BOUNDARIES,
+        SCENE_STATES,
+        SCENE_MET,
+    ] {
+        assert!(tally.get(name) > 0, "{name}: {report}");
+    }
+    assert!(tally.get(SCENE_STATES_AT) <= tally.get(SCENE_STATES));
+    assert!(tally.get(SCENE_BLOCKS) <= tally.get("blocks committed"));
+
+    let brief = Shape { ops: 14, ..shape };
+    let (drawn, never) = (
+        Shape {
+            scene: Scene::Drawn,
+            ..brief
+        },
+        brief,
+    );
+    assert_eq!(never.scene, Scene::Never);
+    let leaves = (1..).find(|seed| !Scene::Drawn.is_taken_by(*seed));
+    let leaves = leaves.expect("a seed draws no scene");
+    let (one, other) = (run(leaves, 1, drawn), run(leaves, 1, never));
+    assert!(one.clean() && other.clean());
+    assert_eq!(one.digest, other.digest);
+    assert_eq!(
+        (one.tally.get(SCENE_RUNS), other.tally.get(SCENE_RUNS)),
+        (0, 0)
+    );
+    for name in ["operations of the streams", "blocks committed", "sessions"] {
+        assert_eq!(one.tally.get(name), other.tally.get(name), "{name}");
+    }
+    let takes = (1..).find(|seed| Scene::Drawn.is_taken_by(*seed));
+    let takes = takes.expect("a seed draws the scene");
+    let (one, other) = (run(takes, 1, drawn), run(takes, 1, never));
+    assert!(one.clean() && other.clean());
+    assert_ne!(one.digest, other.digest);
+    assert_eq!(
+        (one.tally.get(SCENE_RUNS), other.tally.get(SCENE_RUNS)),
+        (1, 0)
+    );
+}
+
+/// A state that a crash left at a block is held to that block when a
+/// later block has written a tree of nodes over a tree that keeps flat
+/// records and has keyed children. The walk of such a state is told the
+/// place of nodes that the later block made, and lists the children of
+/// the tree a second time, as left behind; the state has them once. Runs
+/// with the scene are clean, and among the first of them one counts
+/// records that its walks listed so.
+#[test]
+fn a_state_before_a_tree_written_over_flat_records_is_held_to_its_block() {
+    // The stream alone, with the usual sixty operations of it and the
+    // usual burst: a state of the commit of a round's set-up is gone
+    // through after the block of its act has been looked at.
+    static STREAM: [Step; 1] = [Step::Stream];
+    let shape = Shape {
+        ops: 24,
+        lineages: 1,
+        max_plans: 3,
+        again_one_in: 0,
+        faults: Some(Faults::None),
+        script: Script::Listed(&STREAM),
+        scene: Scene::Every,
+        ..Shape::default()
+    };
+    let mut listed_twice = 0;
+    for seed in 1..=16 {
+        let report = run(seed, 1, shape);
+        assert!(report.clean(), "seed {seed}: {report}");
+        listed_twice = report.tally.get(LISTED_TWICE);
+        if listed_twice > 0 {
+            break;
+        }
+    }
+    assert!(listed_twice > 0, "no run of sixteen listed a record twice");
+}
+
+/// **A block that a write beside it has met.** A block that moves the
+/// tree above a tree that keeps flat records, and a write with no
+/// transaction that is published while the block is made: the engine
+/// refuses, as the conflict that the commit will fail with, the read by
+/// which the campaign looks at the block before its commit. The campaign
+/// expects no block of that commit, both databases refuse it for a
+/// conflict, neither makes a version, and the block is made again.
+///
+/// The seed is chosen because its run has the shape: a move in an undo
+/// scope that is rolled back, the move made again, and the write beside
+/// the block before the commit. A campaign meets the shape seldom, in
+/// two runs of the first six hundred that take the scene. So the test
+/// fails where the run counts no look that was taken as the conflict: a
+/// change of the streams that takes the shape out of this run is seen,
+/// and another seed is chosen then.
+#[test]
+fn a_block_with_a_move_that_a_write_beside_it_met_is_refused_and_made_again() {
+    const SEED: u64 = 247;
+    let shape = Shape {
+        lineages: 1,
+        max_plans: 2,
+        again_one_in: 0,
+        faults: Some(Faults::None),
+        scene: Scene::Every,
+        ..Shape::default()
+    };
+    let report = run(SEED, 1, shape);
+    assert!(report.clean(), "{report}");
+    let tally = &report.tally;
+    let met = tally.get(MET_BEFORE_A_COMMIT);
+    assert!(
+        met > 0,
+        "the run of seed {SEED} has no block whose look was refused as the conflict of a write \
+         beside it: choose a seed whose run has one\n{report}"
+    );
+    // Each of them is a commit that both databases refused.
+    assert!(
+        tally.get("blocks whose commit was refused") >= met,
+        "{report}"
+    );
+    // The block was made again, and committed with its move.
+    let moved = "the scene's move of the tree above: blocks committed with it";
+    assert!(tally.get(moved) >= 1, "{report}");
 }
 
 /// **A crash at any point during a wipe leaves a database that opens,

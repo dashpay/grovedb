@@ -1204,6 +1204,21 @@ fn aux_and_meta<'db, S: SubtreeHandle<'db>>(
     })
 }
 
+/// How a walk says that a cursor of its transaction stopped on the
+/// conflict of a commit beside that transaction: the engine's own answer
+/// to a read that such a commit has met
+/// (`grovedb_storage::Error::is_commit_conflict`). No other error of a
+/// walk has these words ([`met_by_a_commit`]).
+pub const MET_BY_A_COMMIT: &str =
+    "a cursor stopped on the conflict of a commit beside its transaction";
+
+/// Whether `error`, which a walk returned ([`stored`]), is of a cursor
+/// that stopped on the conflict of a commit beside the walk's
+/// transaction ([`MET_BY_A_COMMIT`]).
+pub fn met_by_a_commit(error: &str) -> bool {
+    error.contains(MET_BY_A_COMMIT)
+}
+
 /// Hands every record under `cursor` to `visit`, in key order.
 fn walk(mut cursor: impl RawIterator, mut visit: impl FnMut(&[u8], &[u8])) -> Result<(), String> {
     cursor.seek_to_first().unwrap();
@@ -1216,7 +1231,10 @@ fn walk(mut cursor: impl RawIterator, mut visit: impl FnMut(&[u8], &[u8])) -> Re
     }
     cursor
         .status()
-        .map_err(|error| format!("a cursor stopped on an error: {error}"))
+        .map_err(|error| match error.is_commit_conflict() {
+            true => format!("{MET_BY_A_COMMIT}: {error}"),
+            false => format!("a cursor stopped on an error: {error}"),
+        })
 }
 
 /// The first place two listings differ: the record of each at that place,
@@ -1254,6 +1272,64 @@ mod tests {
         let dir = scratch();
         let db = GroveDb::open_with_engine(dir.path()).expect("a database");
         (dir, db)
+    }
+
+    /// A walk whose cursor stopped on the conflict of a commit beside
+    /// its transaction says so in words that no other error of a cursor
+    /// gets, and an error of another kind is said as before.
+    #[test]
+    fn a_cursor_that_stopped_on_a_conflict_is_told_apart() {
+        use grovedb_costs::{CostContext, CostsExt, OperationCost};
+        use grovedb_storage::{error::CommitError, Error};
+
+        /// A cursor with no record, whose status is an error.
+        struct Stopped(fn() -> Error);
+        fn cost<T>(of: T) -> CostContext<T> {
+            of.wrap_with_cost(OperationCost::default())
+        }
+        impl RawIterator for Stopped {
+            fn seek_to_first(&mut self) -> CostContext<()> {
+                cost(())
+            }
+            fn seek_to_last(&mut self) -> CostContext<()> {
+                cost(())
+            }
+            fn seek<K: AsRef<[u8]>>(&mut self, _: K) -> CostContext<()> {
+                cost(())
+            }
+            fn seek_for_prev<K: AsRef<[u8]>>(&mut self, _: K) -> CostContext<()> {
+                cost(())
+            }
+            fn next(&mut self) -> CostContext<()> {
+                cost(())
+            }
+            fn prev(&mut self) -> CostContext<()> {
+                cost(())
+            }
+            fn value(&self) -> CostContext<Option<&[u8]>> {
+                cost(None)
+            }
+            fn key(&self) -> CostContext<Option<&[u8]>> {
+                cost(None)
+            }
+            fn valid(&self) -> CostContext<bool> {
+                cost(false)
+            }
+            fn status(&self) -> Result<(), Error> {
+                Err((self.0)())
+            }
+        }
+        let met = walk(Stopped(|| Error::Commit(CommitError::Conflict)), |_, _| {});
+        let met = met.expect_err("the cursor stopped");
+        assert!(met.starts_with(MET_BY_A_COMMIT), "{met}");
+        assert!(met_by_a_commit(&met) && met_by_a_commit(&format!("not read: {met}")));
+        let other = walk(
+            Stopped(|| Error::StorageError("gone".to_string())),
+            |_, _| {},
+        );
+        let other = other.expect_err("the cursor stopped");
+        assert_eq!(other, "a cursor stopped on an error: storage error: gone");
+        assert!(!met_by_a_commit(&other));
     }
 
     fn insert(path: &[&[u8]], key: &[u8], element: Element) -> Op {

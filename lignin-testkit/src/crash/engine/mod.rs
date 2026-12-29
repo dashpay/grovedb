@@ -75,6 +75,23 @@
 //! is the third thread of every database of a lineage, as write-back and
 //! the reclaimer are the first two, each with its own loop.
 //!
+//! **The scene of trees that keep flat records.** A run can take, as
+//! its first stream, the scene of trees that keep flat records and have
+//! keyed children, which no workload makes
+//! ([`crate::diff::flat_scene`], [`campaign::Scene`]): rounds of the
+//! scene in an order of the run's own, each a tree with its children
+//! and one act on it, such as an append, a clear, a move, a flat drop,
+//! an element or a tree written over it, a delete, a load of its dump.
+//! A round stands in the stream without the reads that the scene makes
+//! after its set-up and its act: the campaign holds a read to no more
+//! than that both databases answer it alike, and without them more
+//! rounds, and so more acts, stand in the operations of one stream.
+//! `lignin-crash engine run` gives the scene to the runs whose seeds
+//! draw it, one in four, and to no run of `wipe` or `planted`. A block
+//! of the scene is a block like any other, and a state is held to it as
+//! to any other. A report counts what the crashes met of the acts, for
+//! each act ([`campaign::SCENE_RUNS`]).
+//!
 //! # What a committed block is
 //!
 //! A **block** is what one operation that commits published
@@ -98,7 +115,13 @@
 //! Before the database commits a block, the other one is read through the
 //! transaction that is about to commit there, so the block that a crash
 //! may leave the database at is known before the database's commit
-//! begins. A wipe has no transaction to read through and needs none: it
+//! begins. Where a write beside the block has met a write of the block,
+//! the engine can refuse that read as the conflict that it will refuse
+//! the commit for, as it does for a block that holds a move
+//! (`docs/lignindb/transactions.md`, MV7): the campaign then expects no
+//! block of that commit, and both databases have to refuse it for a
+//! conflict and make no version ([`campaign::MET_BEFORE_A_COMMIT`]).
+//! A wipe has no transaction to read through and needs none: it
 //! publishes the empty grove. A flush of pending drops has none either.
 //! There the files of the other database are copied once more and the
 //! copy is flushed first, under a watcher of its own, which says what the
@@ -127,7 +150,11 @@
 //!   the walk reaches are that block's. The walk is told every subtree
 //!   that a walk of the lineage ever reached, so a record that a later
 //!   block wrote, and that the crash took back with the block, is found
-//!   where it was left.
+//!   where it was left. A record that such a walk lists as left behind
+//!   and has listed as one it reached is one record, and a state has it
+//!   once ([`model::State::new`]): the keyed children of a tree that
+//!   keeps flat records are listed so, in a state in which the tree
+//!   stands, once a later block has written a tree of nodes over it.
 //! - **Not before the floor.** No state is at a block before the last one
 //!   that was made durable: by a flush that returned `Ok`, by the creation
 //!   of a checkpoint that returned `Ok`, by a commit that returned `Ok` in
