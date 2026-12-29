@@ -912,6 +912,38 @@ pub(crate) fn append_entry(kind: AppendKind, rng: &mut Rng) -> AppendEntry {
     }
 }
 
+/// Keys that an append-only tree of `kind` writes a record of its own
+/// under: of the nodes of an MMR, the position in eight bytes with the
+/// first bit set; of the values of a dense tree, the position in two
+/// bytes, and of its path records `h` and the position; of the nodes of
+/// a chunk MMR, the position in four bytes with the first bit set; and
+/// the keys that a tree keeps what it holds beside its entries under.
+/// The list has the first keys of each sort. A kind that it has none
+/// for gets none.
+pub(crate) fn record_keys(kind: AppendKind) -> Vec<Vec<u8>> {
+    let node = |position: u64| ((1u64 << 63) | position).to_be_bytes().to_vec();
+    let value = |position: u16| position.to_be_bytes().to_vec();
+    let path_record = |position: u16| [b"h".as_slice(), &position.to_be_bytes()].concat();
+    let chunk_node = |position: u32| ((1u32 << 31) | position).to_be_bytes().to_vec();
+    let of_a_dense_tree = || vec![value(0), value(1), value(2), path_record(0)];
+    let of_a_bulk_tree = || {
+        let mut keys = of_a_dense_tree();
+        keys.extend([chunk_node(0), b"r".to_vec()]);
+        keys
+    };
+    match kind {
+        AppendKind::Mmr => vec![node(0), node(1), node(2)],
+        AppendKind::Dense => of_a_dense_tree(),
+        AppendKind::Bulk => of_a_bulk_tree(),
+        AppendKind::Commitment => {
+            let mut keys = of_a_bulk_tree();
+            keys.push(b"__ct_data__".to_vec());
+            keys
+        }
+        AppendKind::PrivateDocument => Vec::new(),
+    }
+}
+
 /// Whether GroveDB takes an append-only tree of `kind` only at a key
 /// that holds no element: such a tree is made once, and a batch that
 /// puts one over an element that is there is refused, whatever the

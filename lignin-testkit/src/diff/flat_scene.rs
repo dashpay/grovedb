@@ -16,7 +16,8 @@
 //!   some of them deleted again, all of them deleted again, or a child
 //!   tree with an item below it. A child is put by a direct insert under
 //!   a key of five bytes, which no tree writes a record of its own
-//!   under, sometimes one more by a batch. It is deleted by a batch,
+//!   under, sometimes one more by a batch; the first child of a round
+//!   of the switch below is under another key. It is deleted by a batch,
 //!   sometimes after a direct delete, and a child tree is put with the
 //!   item below it by one batch: GroveDB takes no direct delete of a
 //!   child and no element below a child tree that stands, on any grove
@@ -55,6 +56,16 @@
 //! GroveDB refuses it on both engines, and nothing is written. In a
 //! round whose tree is not cleared at the end of its set-up, one time
 //! in three such an insert of the tree comes right before the batch.
+//!
+//! With a switch of the shape that is off by default
+//! ([`Shape::flat_under_record_keys`](super::case::Shape)) a stream
+//! also has rounds of a tree whose first child is under a key that the
+//! tree writes a record of its own under (`zoo::record_keys`): one for
+//! every act with every state in which the tree got a child, dealt
+//! apart from the seed, so that a stream without the switch is the
+//! stream it was. A run has them only where its candidate is the writer
+//! that keeps nothing, and no family is named for them: every answer
+//! has to be the reference's.
 //!
 //! A case that keeps the contract of a put
 //! ([`Shape::keeps_the_put_contract`](super::case::Shape)) leaves out
@@ -122,7 +133,7 @@ use crate::{
         zoo::{
             append_entry, append_reads, append_tree_kinds,
             append_tree_kinds_with_another_parameter, appends_by_a_batch_alone, is_made_once,
-            AppendKind,
+            record_keys, AppendKind,
         },
         BatchOp, Db, Features, Fetch, Op, Path, Query, QueryItem, Read, Rng, StreamEngine,
         TransactionOp, TreeRead, Tx, Write,
@@ -138,7 +149,8 @@ pub const ROOT: &[u8] = b"flat-records-with-keyed-children";
 pub const NAME: &str = "scene-flat-records";
 
 /// The keys of the children of a tree. No tree writes a record of its
-/// own under a key of five bytes.
+/// own under a key of five bytes. A round whose first child is under a
+/// key of a record of its tree has that key in place of the first.
 const CHILDREN: [&[u8; 5]; 4] = [b"key-0", b"key-1", b"key-2", b"key-3"];
 
 /// The key of the item below a child tree.
@@ -257,6 +269,15 @@ impl Children {
     /// Every state.
     pub const ALL: [Children; 6] = [
         Children::None,
+        Children::One,
+        Children::Several,
+        Children::SomeDeleted,
+        Children::AllDeleted,
+        Children::TreeWithAnItem,
+    ];
+
+    /// The states in which the tree got a child.
+    pub const WITH_A_CHILD: [Children; 5] = [
         Children::One,
         Children::Several,
         Children::SomeDeleted,
@@ -390,7 +411,14 @@ fn rows(path: &Path, limit: Option<u16>) -> Op {
 /// a child tree by key, a range of its children and one of the trees
 /// of the scene, and its typed reads. One of them, drawn first, is
 /// taken in any case, and each of the others with one chance in two.
-fn looks(ops: &mut Vec<Op>, rng: &mut Rng, kind: AppendKind, above: &Path, key: &[u8]) {
+fn looks(
+    ops: &mut Vec<Op>,
+    rng: &mut Rng,
+    kind: AppendKind,
+    above: &Path,
+    key: &[u8],
+    first: &[u8],
+) {
     let (above, tree) = (above.clone(), joined(above, key));
     let read = |path: &Path, key: &[u8]| (path.clone(), key.to_vec());
     let get = |(path, key)| Op::Read(Read::Get { path, key });
@@ -403,15 +431,15 @@ fn looks(ops: &mut Vec<Op>, rng: &mut Rng, kind: AppendKind, above: &Path, key: 
             cache,
         })
     };
-    let child = joined(&tree, CHILDREN[0]);
+    let child = joined(&tree, first);
     let mut reads = vec![
         get(read(&above, key)),
         has(read(&above, key)),
         fetch(read(&above, key), Fetch::Raw, false),
         fetch(read(&above, key), Fetch::RawOptional, true),
         Op::Read(Read::IsEmptyTree { path: tree.clone() }),
-        has(read(&tree, CHILDREN[0])),
-        get(read(&tree, CHILDREN[0])),
+        has(read(&tree, first)),
+        get(read(&tree, first)),
         fetch(read(&tree, CHILDREN[1]), Fetch::Raw, true),
         has(read(&tree, CHILDREN[3])),
         get(read(&child, BELOW)),
@@ -434,9 +462,17 @@ fn joined(path: &Path, key: &[u8]) -> Path {
 }
 
 /// The operations that put the children of `state` under the tree at
-/// `tree`. With `beside`, a child tree with an item gets a second child
-/// beside it.
-fn children(ops: &mut Vec<Op>, rng: &mut Rng, tree: &Path, state: Children, beside: bool) {
+/// `tree`, the first of them under the key `first`. With `beside`, a
+/// child tree with an item gets a second child beside it.
+fn children(
+    ops: &mut Vec<Op>,
+    rng: &mut Rng,
+    tree: &Path,
+    state: Children,
+    beside: bool,
+    first: &[u8],
+) {
+    let keys: [&[u8]; 4] = [first, CHILDREN[1], CHILDREN[2], CHILDREN[3]];
     let item = |rng: &mut Rng| Element::new_item(rng.bytes(6));
     let put = match state {
         Children::None => 0,
@@ -445,7 +481,7 @@ fn children(ops: &mut Vec<Op>, rng: &mut Rng, tree: &Path, state: Children, besi
         Children::AllDeleted => rng.between(1, 3) as usize,
         Children::TreeWithAnItem => 1,
     };
-    for (number, key) in CHILDREN.iter().take(put).enumerate() {
+    for (number, key) in keys.iter().take(put).enumerate() {
         match (state, number) {
             // The child tree and the item below it, by one batch.
             (Children::TreeWithAnItem, 0) => ops.push(Op::Batch(vec![
@@ -455,12 +491,12 @@ fn children(ops: &mut Vec<Op>, rng: &mut Rng, tree: &Path, state: Children, besi
                     element: Element::empty_tree(),
                 },
                 BatchOp::InsertOrReplace {
-                    path: joined(tree, *key),
+                    path: joined(tree, key),
                     key: BELOW.to_vec(),
                     element: item(rng),
                 },
             ])),
-            _ => ops.push(insert(tree, *key, item(rng))),
+            _ => ops.push(insert(tree, key, item(rng))),
         }
     }
     if state == Children::TreeWithAnItem && beside {
@@ -479,7 +515,7 @@ fn children(ops: &mut Vec<Op>, rng: &mut Rng, tree: &Path, state: Children, besi
         Children::AllDeleted => put,
         _ => 0,
     };
-    for key in CHILDREN.iter().take(deleted) {
+    for key in keys.iter().take(deleted) {
         let (path, key) = (tree.clone(), key.to_vec());
         if rng.chance(1, 4) {
             ops.push(Op::Write(Write::Delete {
@@ -544,6 +580,7 @@ pub fn round_of(
         beside: false,
         over: false,
         cleared: false,
+        under_a_record: false,
     };
     round_alone(seed, features, set_up, None)
 }
@@ -599,6 +636,7 @@ pub fn round_with_a_child_beside(
         beside: true,
         over: false,
         cleared: false,
+        under_a_record: false,
     };
     round_alone(seed, features, set_up, None)
 }
@@ -622,6 +660,7 @@ pub fn round_with_an_item_over_the_child_tree(
         beside: false,
         over: true,
         cleared: false,
+        under_a_record: false,
     };
     round_alone(seed, features, set_up, None)
 }
@@ -644,6 +683,7 @@ pub fn round_over_a_cleared_tree(
         beside: false,
         over: false,
         cleared: true,
+        under_a_record: false,
     };
     match Act::OVER_ANOTHER_TYPE.contains(&act) {
         true => round_alone(seed, features, set_up, None),
@@ -671,6 +711,7 @@ pub fn round_of_a_pair(
         beside: false,
         over: false,
         cleared: false,
+        under_a_record: false,
     };
     match Act::OVER_ANOTHER_TYPE.contains(&act) {
         true => round_alone(seed, features, set_up, Some(pair)),
@@ -696,6 +737,7 @@ pub fn round_over_a_cleared_tree_of_a_pair(
         beside: false,
         over: false,
         cleared: true,
+        under_a_record: false,
     };
     match Act::OVER_ANOTHER_TYPE.contains(&act) {
         true => round_alone(seed, features, set_up, Some(pair)),
@@ -806,7 +848,44 @@ fn of_another_type(rng: &mut Rng, features: &Features, act: Act) -> Pair {
 /// the rounds at which a case can end ([`ends_cases`]), after the
 /// others.
 pub fn stream(seed: u64, features: &Features, last: bool) -> Vec<Op> {
-    dealt_stream(seed, features, last).0
+    dealt_stream(seed, features, last, false).0
+}
+
+/// The stream of [`stream`] with, among its rounds, the rounds of a
+/// tree whose first child is under a key that the tree writes a record
+/// of its own under: one for every act with every state of the
+/// children in which the tree got a child ([`Children::WITH_A_CHILD`]).
+/// They are dealt apart, from the seed, so every other round is the
+/// round of [`stream`], in its order.
+pub fn stream_with_children_under_record_keys(
+    seed: u64,
+    features: &Features,
+    last: bool,
+) -> Vec<Op> {
+    dealt_stream(seed, features, last, true).0
+}
+
+/// The stream of one round alone, as [`round_of`] makes it, on a tree
+/// whose first child is under a key that the tree writes a record of
+/// its own under. None for an act that a grove version with `features`
+/// does not have.
+pub fn round_with_a_child_under_a_record_key(
+    seed: u64,
+    features: &Features,
+    (act, state, standing): (Act, Children, Standing),
+    with_records: bool,
+) -> Option<Vec<Op>> {
+    let set_up = SetUp {
+        act,
+        state,
+        standing: Some(standing),
+        with_records: Some(with_records),
+        beside: false,
+        over: false,
+        cleared: false,
+        under_a_record: true,
+    };
+    round_alone(seed, features, set_up, None)
 }
 
 /// How many rounds of a stream put a second child beside a child tree
@@ -818,7 +897,25 @@ struct Dealt {
     over: usize,
 }
 
-/// The stream of [`stream`], with what it dealt of the two.
+/// The stream of [`stream`], with what it dealt of the two; with
+/// `under_record_keys`, the stream of
+/// [`stream_with_children_under_record_keys`].
+fn dealt_stream(
+    seed: u64,
+    features: &Features,
+    last: bool,
+    under_record_keys: bool,
+) -> (Vec<Op>, Dealt) {
+    let (rounds, _, dealt) = dealt_rounds(seed, features, last, under_record_keys);
+    let mut ops = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
+    ops.extend(rounds.into_iter().flatten());
+    (ops, dealt)
+}
+
+/// The rounds of [`dealt_stream`], each with its operations and with
+/// whether it is a round of a tree whose first child is under a key
+/// that the tree writes a record of its own under, and what the rounds
+/// dealt of the two.
 ///
 /// The rounds of the first deal ([`first_deal`]) are the rounds that
 /// the seed gave before there were acts that write a tree of another
@@ -830,8 +927,21 @@ struct Dealt {
 /// can put an element over on grove versions 4 and 5 (the module's
 /// statement says why). They are dealt apart, from the seed, and each
 /// goes to a place among the rounds at which a case can end.
-fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) {
-    let (mut rounds, ending, dealt) = first_deal(seed, features, last);
+///
+/// With `under_record_keys` the stream has the rounds of a tree whose
+/// first child is under a key that the tree writes a record of its own
+/// under: one for every act with every state in which the tree got a
+/// child, of those at which a case can end only in a stream that is the
+/// last of its case. They are dealt apart again, from the seed, so the
+/// other rounds are the rounds of the stream without them, in their
+/// order.
+fn dealt_rounds(
+    seed: u64,
+    features: &Features,
+    last: bool,
+    under_record_keys: bool,
+) -> (Vec<Vec<Op>>, Vec<bool>, Dealt) {
+    let (mut rounds, mut ending, dealt) = first_deal(seed, features, last);
     if last {
         let mut rng = Rng::derive(seed, FLAT, 6);
         let mut over = Vec::new();
@@ -851,6 +961,7 @@ fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) 
                 beside: false,
                 over: false,
                 cleared,
+                under_a_record: false,
             };
             let mut made = Vec::new();
             let number = (first + at) as u16;
@@ -867,9 +978,61 @@ fn dealt_stream(seed: u64, features: &Features, last: bool) -> (Vec<Op>, Dealt) 
             rounds.insert(place, made);
         }
     }
-    let mut ops = vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit];
-    ops.extend(rounds.into_iter().flatten());
-    (ops, dealt)
+    // The rounds of a tree whose first child is under a key that the
+    // tree writes a record of its own under: dealt apart again, under
+    // keys of their own. One at which a case can end goes among the
+    // rounds at which a case can end, and every other before them.
+    let mut under_a_record = vec![false; rounds.len()];
+    if under_record_keys {
+        let mut rng = Rng::derive(seed, FLAT, 7);
+        let mut under = Vec::new();
+        for act in Act::ALL.into_iter().filter(|act| act.is_for(features)) {
+            for state in Children::WITH_A_CHILD {
+                let ends = ends_cases(act, state);
+                if last || !ends {
+                    under.push((act, state, ends));
+                }
+            }
+        }
+        rng.shuffle(&mut under);
+        let first = rounds.len();
+        for (at, (act, state, ends)) in under.into_iter().enumerate() {
+            let (element, kind, other) = match Act::OVER_ANOTHER_TYPE.contains(&act) {
+                true => {
+                    let (element, kind, other) = of_another_type(&mut rng, features, act);
+                    (element, kind, Some(other))
+                }
+                false => {
+                    let kinds = append_tree_kinds(features.private_document_store);
+                    let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
+                    (element, kind, None)
+                }
+            };
+            let set_up = SetUp {
+                act,
+                state,
+                standing: None,
+                with_records: None,
+                beside: false,
+                over: false,
+                cleared: false,
+                under_a_record: true,
+            };
+            let mut made = Vec::new();
+            let number = (first + at) as u16;
+            round(&mut made, &mut rng, number, set_up, element, kind, other);
+            let place = match ends {
+                true => ending + rng.index(rounds.len() - ending + 1),
+                false => {
+                    ending += 1;
+                    rng.index(ending)
+                }
+            };
+            rounds.insert(place, made);
+            under_a_record.insert(place, true);
+        }
+    }
+    (rounds, under_a_record, dealt)
 }
 
 /// The rounds of every act but those that write a tree of another type
@@ -917,6 +1080,7 @@ fn first_deal(seed: u64, features: &Features, last: bool) -> (Vec<Vec<Op>>, usiz
             beside,
             over,
             cleared: false,
+            under_a_record: false,
         };
         let mut made = Vec::new();
         round(
@@ -962,6 +1126,9 @@ struct SetUp {
     /// Whether the tree is cleared at the end of its set-up. The act is
     /// then made by a batch.
     cleared: bool,
+    /// Whether the first child of the tree is under a key that the tree
+    /// writes a record of its own under.
+    under_a_record: bool,
 }
 
 /// One round of the stream: the tree under the key of round `number`,
@@ -991,7 +1158,17 @@ fn round(
         beside,
         over: over_the_child,
         cleared,
+        under_a_record,
     } = set_up;
+    // The key of the first child.
+    let keys = match under_a_record {
+        true => record_keys(kind),
+        false => Vec::new(),
+    };
+    let first = match keys.is_empty() {
+        true => CHILDREN[0].to_vec(),
+        false => keys[rng.index(keys.len())].clone(),
+    };
     let [high, low] = number.to_be_bytes();
     let key = vec![b't', high, low];
     let moved = vec![b'm', high, low];
@@ -1014,11 +1191,11 @@ fn round(
         false => 0,
     };
     if rng.chance(1, 2) {
-        children(&mut made, rng, &tree, state, beside);
+        children(&mut made, rng, &tree, state, beside, &first);
         appends(&mut made, rng, kind, &tree, records);
     } else {
         appends(&mut made, rng, kind, &tree, records);
-        children(&mut made, rng, &tree, state, beside);
+        children(&mut made, rng, &tree, state, beside, &first);
     }
     if cleared {
         made.push(Op::Write(Write::ClearSubtree { path: tree.clone() }));
@@ -1124,17 +1301,17 @@ fn round(
     }
     if rng.chance(1, 6) {
         ops.extend(rolled_back(&acted, rng));
-        looks(ops, rng, kind, &above, &key);
+        looks(ops, rng, kind, &above, &key, &first);
     }
     ops.extend(acted);
 
     // Afterwards. Where a tree of another type was written over the
     // tree, the tree at the key is of that tree's kind.
     let kind = other.as_ref().map_or(kind, |(_, kind)| *kind);
-    looks(ops, rng, kind, &above, &key);
+    looks(ops, rng, kind, &above, &key, &first);
     let again = |ops: &mut Vec<Op>, rng: &mut Rng| {
         ops.push(insert(&above, &key, element.clone()));
-        ops.push(insert(&tree, CHILDREN[0], Element::new_item(rng.bytes(6))));
+        ops.push(insert(&tree, &first, Element::new_item(rng.bytes(6))));
         appends(ops, rng, kind, &tree, 1);
         ops.extend(append_reads(kind, &tree));
     };
@@ -1148,7 +1325,7 @@ fn round(
     match act {
         Act::Append | Act::Clear | Act::Dump | Act::SameKindOver => {
             if over_the_child && state == Children::TreeWithAnItem {
-                ops.push(insert(&tree, CHILDREN[0], Element::new_item(rng.bytes(6))));
+                ops.push(insert(&tree, &first, Element::new_item(rng.bytes(6))));
             }
             appends(ops, rng, kind, &tree, 1);
             ops.extend(append_reads(kind, &tree));
@@ -1161,7 +1338,7 @@ fn round(
         Act::Move | Act::MoveAbove => {
             if let Some((above, key)) = &after {
                 let tree = joined(above, key);
-                looks(ops, rng, kind, above, key);
+                looks(ops, rng, kind, above, key, &first);
                 appends(ops, rng, kind, &tree, 1);
                 ops.extend(append_reads(kind, &tree));
             }
@@ -1172,7 +1349,7 @@ fn round(
                 appends(ops, rng, kind, &tree, 1);
                 ops.extend(append_reads(kind, &tree));
             }
-            looks(ops, rng, kind, &above, &copy);
+            looks(ops, rng, kind, &above, &copy, &first);
         }
         // A tree is made again at the key only after the drain of its
         // drop.
@@ -1192,9 +1369,9 @@ fn round(
         }
     }
     ops.push(Op::Commit);
-    looks(ops, rng, kind, &above, &key);
+    looks(ops, rng, kind, &above, &key, &first);
     if let Some((above, key)) = &after {
-        looks(ops, rng, kind, above, key);
+        looks(ops, rng, kind, above, key, &first);
     }
 }
 
@@ -2313,8 +2490,8 @@ mod tests {
             let features = Features::for_grove_version(grove_version);
             let (mut beside, mut over, mut over_elsewhere) = (0, 0, 0);
             for seed in 0..24u64 {
-                let last = dealt_stream(seed, &features, true).1;
-                let elsewhere = dealt_stream(seed, &features, false).1;
+                let last = dealt_stream(seed, &features, true, false).1;
+                let elsewhere = dealt_stream(seed, &features, false, false).1;
                 assert_eq!(elsewhere.beside, 0, "seed {seed}, grove version {number}");
                 beside += last.beside;
                 over += last.over;
@@ -3446,6 +3623,85 @@ mod tests {
                     let one_kind = was.discriminant() == is.discriminant();
                     assert_eq!(one_kind, act == Act::OtherParameterOver, "{act:?}");
                     assert_eq!(one_kind, kind == other_kind, "{act:?}");
+                }
+            }
+        }
+    }
+
+    /// The rounds of a tree whose first child is under a key that the
+    /// tree writes a record of its own under are dealt apart: the other
+    /// rounds of such a stream are the rounds of the stream without
+    /// them, in their order. A stream that is the last of its case has
+    /// one for every act of the grove version with every state in which
+    /// the tree got a child, and a stream that is not has those of them
+    /// at which no case can end. In each, the first element that is put
+    /// under the round's tree is put under such a key of the tree's
+    /// kind, where the list has keys for the kind.
+    #[test]
+    fn rounds_with_a_child_under_a_record_key_are_dealt_apart() {
+        for grove_version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(grove_version);
+            let kinds = append_tree_kinds(features.private_document_store);
+            for seed in 0..6u64 {
+                for last in [false, true] {
+                    let what = format!(
+                        "seed {seed}, last {last}, on {}",
+                        grove_version.protocol_version
+                    );
+                    let (without, none, _) = dealt_rounds(seed, &features, last, false);
+                    assert!(none.iter().all(|under| !under), "{what}");
+                    let (with, under, _) = dealt_rounds(seed, &features, last, true);
+                    assert_eq!(with.len(), under.len(), "{what}");
+                    let of = |wanted: bool| {
+                        let rounds = with.iter().zip(&under);
+                        let rounds = rounds.filter(move |(_, under)| **under == wanted);
+                        rounds.map(|(round, _)| round.clone()).collect::<Vec<_>>()
+                    };
+                    assert_eq!(of(false), without, "{what}");
+                    let mut expected = 0;
+                    for act in Act::ALL.into_iter().filter(|act| act.is_for(&features)) {
+                        for state in Children::WITH_A_CHILD {
+                            expected += usize::from(last || !ends_cases(act, state));
+                        }
+                    }
+                    let dealt = of(true);
+                    assert_eq!(dealt.len(), expected, "{what}");
+                    for round in &dealt {
+                        let made = round.iter().find_map(|op| match op {
+                            Op::Write(Write::Insert { path, key, element })
+                                if flat(element).is_some() =>
+                            {
+                                Some((joined(path, key), element.clone()))
+                            }
+                            _ => None,
+                        });
+                        let (tree, element) = made.expect("the tree of the round");
+                        let of_its_kind = |of_kind: &Element| {
+                            std::mem::discriminant(of_kind) == std::mem::discriminant(&element)
+                        };
+                        let kind = kinds.iter().find(|(_, of_kind, _)| of_its_kind(of_kind));
+                        let (_, _, kind) = kind.expect("a kind");
+                        let keys = record_keys(*kind);
+                        let put_under = |op: &Op| match op {
+                            Op::Write(Write::Insert { path, key, .. }) if *path == tree => {
+                                Some(key.clone())
+                            }
+                            Op::Batch(ops) => ops.iter().find_map(|op| match op {
+                                BatchOp::InsertOrReplace { path, key, .. } if *path == tree => {
+                                    Some(key.clone())
+                                }
+                                _ => None,
+                            }),
+                            _ => None,
+                        };
+                        let first = round.iter().find_map(put_under).expect("a child");
+                        match keys.is_empty() {
+                            true => assert_eq!(first, CHILDREN[0].to_vec(), "{what}"),
+                            false => {
+                                assert!(keys.contains(&first), "{what}: {}", hex::encode(&first))
+                            }
+                        }
+                    }
                 }
             }
         }

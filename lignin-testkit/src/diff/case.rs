@@ -107,6 +107,13 @@ pub struct Shape {
     /// then the case its seed gave before there was the scene. With as
     /// many as [`Shape::flat_scenes_out_of`], every case takes it.
     pub flat_scenes: u64,
+    /// Whether that scene also has the rounds of a tree whose first
+    /// child is under a key that the tree writes a record of its own
+    /// under ([`flat_scene::stream_with_children_under_record_keys`]).
+    /// Not by default: a case that takes the scene is then the case it
+    /// was. A run has them only where its candidate is the writer that
+    /// keeps nothing.
+    pub flat_under_record_keys: bool,
 }
 
 impl Default for Shape {
@@ -127,6 +134,7 @@ impl Default for Shape {
             scoped: 1,
             flat_scenes_out_of: 4,
             flat_scenes: 0,
+            flat_under_record_keys: false,
         }
     }
 }
@@ -358,6 +366,10 @@ pub struct Case {
     /// went, in a case that took it ([`flat_scene`]). Its source is the
     /// last of [`Case::sources`], after that of [`Case::scene`].
     pub flat_scene: Option<Placing>,
+    /// Whether that stream has the rounds of a tree whose first child is
+    /// under a key that the tree writes a record of its own under
+    /// ([`Shape::flat_under_record_keys`]).
+    pub flat_under_record_keys: bool,
     /// How many undo scopes were put into the stream ([`scoped`]).
     pub scopes: usize,
     /// Whether the case keeps the contract that a caller of GroveDB keeps
@@ -422,7 +434,13 @@ impl Case {
         let flat = flat_scene::draw(seed, shape.flat_scenes, shape.flat_scenes_out_of);
         if let Some((placing, flat_seed)) = flat {
             let features = Features::for_grove_version(grove_version);
-            let ops = flat_scene::stream(flat_seed, &features, placing == Placing::Last);
+            let comes_last = placing == Placing::Last;
+            let ops = match shape.flat_under_record_keys {
+                true => flat_scene::stream_with_children_under_record_keys(
+                    flat_seed, &features, comes_last,
+                ),
+                false => flat_scene::stream(flat_seed, &features, comes_last),
+            };
             sources.push(Source {
                 workload: flat_scene::NAME,
                 seed: flat_seed,
@@ -466,6 +484,7 @@ impl Case {
             mutations,
             scene: scene.map(|(scene, placing, _)| (scene, placing)),
             flat_scene: flat.map(|(placing, _)| placing),
+            flat_under_record_keys: flat.is_some() && shape.flat_under_record_keys,
             scopes,
             keeps_the_put_contract: shape.keeps_the_put_contract,
         }
@@ -484,6 +503,7 @@ impl Case {
             mutations: Vec::new(),
             scene: None,
             flat_scene: None,
+            flat_under_record_keys: false,
             scopes: 0,
             keeps_the_put_contract: false,
         }
@@ -506,6 +526,7 @@ impl Case {
             mutations: self.mutations.clone(),
             scene: self.scene,
             flat_scene: self.flat_scene,
+            flat_under_record_keys: self.flat_under_record_keys,
             scopes: self.scopes,
             keeps_the_put_contract: self.keeps_the_put_contract,
         }
@@ -567,6 +588,12 @@ impl Case {
                 lines.push(format!("the stream of {} comes last", flat_scene::NAME));
             }
             Some(Placing::Dealt) | None => {}
+        }
+        if self.flat_under_record_keys {
+            lines.push(format!(
+                "the stream of {} has trees with a child under a key of a record of theirs",
+                flat_scene::NAME
+            ));
         }
         lines.extend(self.mutations.iter().map(Mutation::to_string));
         if self.scopes > 0 {
