@@ -308,24 +308,13 @@ fn left_out_line(tally: &Tally, shape: &Shape) -> Option<String> {
     }
 }
 
-/// What a report says of the steps that a copy of the reference was
-/// asked without the records that a plain delete left (a read past the
-/// last key, a write that both engines refuse): how many, what making
-/// the copies took,
-/// how the copies answered, and how many cases ended because a question
-/// could not be put. Nothing where none was asked.
-fn asked_again_line(tally: &Tally) -> Option<String> {
-    let asked = tally.asked_again;
-    let otherwise = tally.asked_again_otherwise;
-    let not_put = tally.broken + tally.beside.not_put;
-    let as_the_candidate = asked.saturating_sub(otherwise + not_put);
-    (asked + tally.broken > 0).then(|| {
+/// What a report says of the cases that ended because the copy of the
+/// reference could not be kept: how many. Nothing where there was none.
+fn broken_line(tally: &Tally) -> Option<String> {
+    let broken = tally.broken;
+    (broken > 0).then(|| {
         format!(
-            "steps asked of a copy of the reference without the records that a plain delete \
-             left: {asked} ({} operations made again for the copies), of which it answered \
-             {as_the_candidate} as the candidate had and {otherwise} otherwise; {} cases broken \
-             in the instrument",
-            tally.made_again, tally.broken
+            "{broken} cases broken in the instrument: the copy of the reference could not be kept"
         )
     })
 }
@@ -354,22 +343,13 @@ fn judged_line(tally: &Tally) -> String {
     )
 }
 
-/// What a report says of what was judged a second time beside the copy
-/// of the reference that a case keeps: how often a copy made for a
-/// question gave the kept copy's verdict, how often a rule that
-/// computes the answer took a step that the candidate answered as the
-/// kept copy, how many questions could not be put where the kept copy
-/// answered, and how often the two copies gave two verdicts in a case
-/// where the kept copy has lost more than what a plain delete left,
-/// which is all that a copy made for a question loses. Two verdicts
-/// anywhere else stop a run, so a run that prints this had none.
-fn beside_line(tally: &Tally) -> String {
-    let beside = &tally.beside;
+/// What a report says of the steps that a rule which computes the
+/// answer took for its open difference: how many of them the candidate
+/// answered as the copy of the reference that the case keeps.
+fn computed_line(tally: &Tally) -> String {
     format!(
-        "judged a second time beside the kept copy: {} verdicts of a copy made for a question \
-         alike, {} computed answers alike, {} questions that could not be put, {} verdicts that \
-         differ where the kept copy has lost more than a plain delete left",
-        beside.verdicts_alike, beside.computed_alike, beside.not_put, beside.wider
+        "steps that a rule which computes the answer took, answered as the kept copy: {}",
+        tally.computed_alike
     )
 }
 
@@ -550,11 +530,11 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
              {nothing} found nothing, {places} reported places, {failed} failed"
         );
     }
-    if let Some(line) = asked_again_line(tally) {
+    if let Some(line) = broken_line(tally) {
         let _ = writeln!(out, "  {line}");
     }
     let _ = writeln!(out, "  {}", judged_line(tally));
-    let _ = writeln!(out, "  {}", beside_line(tally));
+    let _ = writeln!(out, "  {}", computed_line(tally));
     let _ = writeln!(out, "  {}", progress_line(&summary.progress));
     if let Some(why) = &summary.first_cut_short {
         let _ = writeln!(out, "  the first case cut short: {why}");
@@ -636,11 +616,11 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     if let Some(line) = left_out_line(&tally, &settings.shape) {
         let _ = writeln!(out, "  {line}");
     }
-    if let Some(line) = asked_again_line(&tally) {
+    if let Some(line) = broken_line(&tally) {
         let _ = writeln!(out, "  {line}");
     }
     let _ = writeln!(out, "  {}", judged_line(&tally));
-    let _ = writeln!(out, "  {}", beside_line(&tally));
+    let _ = writeln!(out, "  {}", computed_line(&tally));
     if let Some(why) = ran.cut_short {
         let _ = writeln!(out, "  cut short {why}");
     }
@@ -1237,28 +1217,23 @@ mod tests {
         assert!(
             judged_line(&Tally::default()).starts_with("steps judged against the reference: 0;")
         );
+        let computed = Tally {
+            computed_alike: 12,
+            ..Tally::default()
+        };
         assert_eq!(
-            beside_line(&Tally::default()),
-            "judged a second time beside the kept copy: 0 verdicts of a copy made for a \
-             question alike, 0 computed answers alike, 0 questions that could not be put, 0 \
-             verdicts that differ where the kept copy has lost more than a plain delete left"
+            computed_line(&computed),
+            "steps that a rule which computes the answer took, answered as the kept copy: 12"
         );
-        // What a report says of the reads asked of a copy of the reference.
-        assert_eq!(asked_again_line(&Tally::default()), None);
-        let asked = Tally {
-            asked_again: 7,
-            asked_again_otherwise: 2,
-            made_again: 4_100,
+        // What a report says of the cases whose copy could not be kept.
+        assert_eq!(broken_line(&Tally::default()), None);
+        let one = Tally {
             broken: 1,
             ..Tally::default()
         };
         assert_eq!(
-            asked_again_line(&asked).as_deref(),
-            Some(
-                "steps asked of a copy of the reference without the records that a plain delete \
-                 left: 7 (4100 operations made again for the copies), of which it answered 4 as \
-                 the candidate had and 2 otherwise; 1 cases broken in the instrument"
-            )
+            broken_line(&one).as_deref(),
+            Some("1 cases broken in the instrument: the copy of the reference could not be kept")
         );
     }
 }

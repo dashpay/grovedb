@@ -1949,11 +1949,19 @@ fn the_cost_of_a_batch_refused_while_it_applies_over_a_kept_record_is_passed_ove
     }
 }
 
-/// Every refusal that `run` passed over was asked of a copy of the
-/// reference, and the copy without the records that a plain delete left
-/// refused it as the candidate had. A run that diverged says where,
-/// before its counts are looked at. `what` names the run of `case`.
-fn each_passed_refusal_was_asked_of_a_copy(
+/// Whether the step `at` of `run` was judged by the copy of the reference
+/// alone: the candidate answered as the copy that the case keeps, which
+/// has lost what leaves with an element, and the reference otherwise.
+fn by_the_copy_alone(run: &lignin_testkit::diff::Run, at: usize) -> bool {
+    let alone = &run.against_the_copy_alone;
+    alone.iter().any(|judged| judged.step == at)
+}
+
+/// Every refusal that `run` passed over is one that the copy of the
+/// reference which the case keeps refused as the candidate had, and the
+/// reference otherwise. A run that diverged says where, before its counts
+/// are looked at. `what` names the run of `case`.
+fn each_passed_refusal_was_the_copys_answer(
     case: &lignin_testkit::diff::Case,
     run: &lignin_testkit::diff::Run,
     what: &str,
@@ -1962,10 +1970,11 @@ fn each_passed_refusal_was_asked_of_a_copy(
         let report = divergence.report(case, "RocksDB", "LigninDB");
         panic!("{what}:\n{}", report.join("\n"));
     }
-    let (tally, passed) = (&run.tally, run.passed_refusals.len() as u64);
-    assert_eq!(tally.asked_again, passed, "{what}: steps asked of a copy");
-    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
-    assert_eq!(tally.broken, 0, "{what}");
+    for passed in &run.passed_refusals {
+        let at = passed.step;
+        assert!(by_the_copy_alone(run, at), "{what}: step {at}");
+    }
+    assert_eq!(run.tally.broken, 0, "{what}");
 }
 
 /// A batch that writes below a tree that a plain delete removed and
@@ -2035,7 +2044,7 @@ fn a_batch_refused_at_a_kept_record_by_lignindb_and_further_on_by_rocksdb_is_pas
         let number = number + 1;
         let case = Case::of(37, grove_version, ops.clone());
         let run = ran(&case);
-        each_passed_refusal_was_asked_of_a_copy(&case, &run, &format!("grove version {number}"));
+        each_passed_refusal_was_the_copys_answer(&case, &run, &format!("grove version {number}"));
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(&case, "RocksDB", "LigninDB");
             panic!("grove version {number}:\n{}", report.join("\n"));
@@ -2146,7 +2155,7 @@ fn a_batch_refused_at_a_kept_record_and_at_a_subtree_as_deep_further_on_is_passe
         let number = number + 1;
         let case = Case::of(41, grove_version, ops.clone());
         let run = ran(&case);
-        each_passed_refusal_was_asked_of_a_copy(&case, &run, &format!("grove version {number}"));
+        each_passed_refusal_was_the_copys_answer(&case, &run, &format!("grove version {number}"));
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(&case, "RocksDB", "LigninDB");
             panic!("grove version {number}:\n{}", report.join("\n"));
@@ -2356,7 +2365,7 @@ fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_pa
         let number = number + 1;
         let case = Case::of(51, grove_version, ops.clone());
         let run = ran(&case);
-        each_passed_refusal_was_asked_of_a_copy(&case, &run, &format!("grove version {number}"));
+        each_passed_refusal_was_the_copys_answer(&case, &run, &format!("grove version {number}"));
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(&case, "RocksDB", "LigninDB");
             panic!("grove version {number}:\n{}", report.join("\n"));
@@ -2407,16 +2416,16 @@ fn a_batch_below_a_kept_item_is_refused_with_another_error_by_each_engine_and_pa
 }
 
 /// A write below a tree that a plain delete removed, which both engines
-/// refuse, is asked of a copy whatever the case remembers of the
-/// records that the delete left: the copy is told which records to
-/// take away by the two blocks. On grove version 3, in two cases in
-/// which the case remembers none of them: after an operation that
-/// commits by itself, here a conversion that this grove version does
-/// not have and both engines refuse, and where the removed tree held
-/// more records than a case lists. In each the refusal is passed over
-/// for its family, by one question.
+/// refuse, is judged by the copy of RocksDB that the case keeps,
+/// whatever the case remembers of the records that the delete left:
+/// the copy lost them when the delete was given to it. On grove
+/// version 3, in two cases in which the case remembers none of them:
+/// after an operation that commits by itself, here a conversion that
+/// this grove version does not have and both engines refuse, and where
+/// the removed tree held more records than a case lists. In each the
+/// refusal is passed over for its family.
 #[test]
-fn a_refusal_below_a_plain_delete_is_asked_of_a_copy_whatever_the_case_remembers() {
+fn a_refusal_below_a_plain_delete_is_judged_by_the_copy_whatever_the_case_remembers() {
     use lignin_testkit::{
         diff::{Case, Family},
         workload::{BatchOp, Op, Write},
@@ -2490,7 +2499,7 @@ fn a_refusal_below_a_plain_delete_is_asked_of_a_copy_whatever_the_case_remembers
         let at = ops.len() - 1;
         let case = Case::of(19, grove_version, ops);
         let run = ran(&case);
-        each_passed_refusal_was_asked_of_a_copy(&case, &run, what);
+        each_passed_refusal_was_the_copys_answer(&case, &run, what);
         assert_eq!(run.ended_at, None, "{what}");
         assert_eq!(run.tally.steps as usize, case.ops.len(), "{what}");
         let [passed] = run.passed_refusals.as_slice() else {
@@ -2502,7 +2511,7 @@ fn a_refusal_below_a_plain_delete_is_asked_of_a_copy_whatever_the_case_remembers
             Some(Family::RefusedBelowPlainDelete),
             "{what}"
         );
-        assert_eq!(run.tally.asked_again, 1, "{what}");
+        assert!(by_the_copy_alone(&run, at), "{what}");
     }
 }
 
@@ -2561,7 +2570,7 @@ fn a_write_that_both_engines_refuse_below_a_plain_delete_is_counted_apart_and_pa
         let number = number + 1;
         let case = Case::of(19, grove_version, ops.clone());
         let run = ran(&case);
-        each_passed_refusal_was_asked_of_a_copy(&case, &run, &format!("grove version {number}"));
+        each_passed_refusal_was_the_copys_answer(&case, &run, &format!("grove version {number}"));
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(&case, "RocksDB", "LigninDB");
             panic!("grove version {number}:\n{}", report.join("\n"));
@@ -2873,13 +2882,10 @@ fn ended_below_the_kept_record(
     assert_eq!(run.failed_steps, refused_alike, "{what}");
     assert!(run.passed_refusals.is_empty(), "{what}");
     assert_eq!(run.tally.families.answers[10], 1, "{what}");
-    // Two copies of RocksDB were asked, and the one without the records
-    // that the delete left answered as LigninDB did.
-    assert_eq!(run.tally.asked_again, 1, "{what}");
-    assert_eq!(run.tally.asked_again_otherwise, 0, "{what}");
+    // The copy of RocksDB that the case keeps, which has lost the records
+    // that the delete left, refused the write as LigninDB did.
+    assert!(run.copied_at.is_some_and(|copied| copied < last), "{what}");
     assert_eq!(run.tally.broken, 0, "{what}");
-    // Each copy is given every operation before the write, once.
-    assert_eq!(run.tally.made_again, 2 * last as u64, "{what}");
     println!("{what}:");
     for (engine, lines) in [
         ("RocksDB", &ended.reference),
@@ -3327,12 +3333,12 @@ fn a_record_beside_a_conversion_that_commits_by_itself_stays_known() {
 /// [`a_tree_made_again_over_a_kept_record_and_committed`] lies: the
 /// case forgets the record, whatever the conversion was answered. The
 /// batch below the record, which RocksDB takes and LigninDB refuses, is
-/// judged by two copies of RocksDB, which are given the conversion as
-/// RocksDB was and need nothing of what the case remembers: it ends
-/// the case for its family on every grove version, as the same batch
-/// does with the sum tree put and no conversion.
+/// judged by the copy of RocksDB that the case keeps, which was given
+/// the conversion as RocksDB was and needs nothing of what the case
+/// remembers: it ends the case for its family on every grove version,
+/// as the same batch does with the sum tree put and no conversion.
 #[test]
-fn a_write_below_a_kept_record_is_judged_by_two_copies_after_a_conversion_that_commits_by_itself() {
+fn a_write_below_a_kept_record_is_judged_by_the_copy_after_a_conversion_that_commits_by_itself() {
     let [top, l1, l2, old] = KEPT_RECORD_PATH;
     let inside: [&[u8]; 5] = [top, l1, l2, old, b"s"];
     let committed = a_tree_made_again_over_a_kept_record_and_committed;
@@ -3444,6 +3450,14 @@ fn a_write_rocksdb_alone_takes_below_a_tree_written_over_ends_the_run_after_such
                 let mut failed = lines.iter().filter(|line| line.starts_with("failed "));
                 failed.next().cloned()
             };
+            // The run ends where RocksDB and the copy of it that the
+            // case keeps part: RocksDB takes the write by the record it
+            // kept under the tree that a tree was put over, and the
+            // copy, which has lost that record, refuses it as LigninDB
+            // does. The write is below no plain delete, so it is no
+            // write that RocksDB alone takes below one, though the
+            // case has such a place elsewhere. The lines beside
+            // RocksDB's are the copy's.
             assert_eq!(failed(&divergence.reference), None, "{what}");
             assert_eq!(failed(&divergence.candidate), refused, "{what}");
             // Only grove version 5 has the conversion.
@@ -3547,13 +3561,13 @@ fn a_batch_of_plain_deletes_that_removes_a_full_tree_ends_the_case_after_backwar
 /// part in backward references, directly or one level down, on grove
 /// versions 4 and 5, which store such an element. Where the operations
 /// declare no check, GroveDB does not look, RocksDB takes the batch and
-/// LigninDB refuses it: two copies of RocksDB are asked, which open
-/// whatever the batch opens, and the case ends there for its family.
+/// LigninDB refuses it, as the copy of RocksDB does that the case
+/// keeps, and the case ends there for its family.
 /// Where the operations are checked, both engines refuse the batch
 /// alike for the element it does not delete itself, and the case goes
 /// on.
 #[test]
-fn a_batch_that_removes_a_tree_with_an_element_that_takes_part_is_judged_by_two_copies() {
+fn a_batch_that_removes_a_tree_with_an_element_that_takes_part_is_judged_by_the_copy() {
     use lignin_testkit::{
         diff::{Case, Family},
         workload::{Op, Write},
@@ -3601,8 +3615,7 @@ fn a_batch_that_removes_a_tree_with_an_element_that_takes_part_is_judged_by_two_
                         assert_eq!(failed(&ended.reference), None, "{what}");
                         let refused = Some("failed InvalidPath".to_string());
                         assert_eq!(failed(&ended.candidate), refused, "{what}");
-                        assert_eq!(run.tally.asked_again, 1, "{what}");
-                        assert_eq!(run.tally.asked_again_otherwise, 0, "{what}");
+                        assert!(run.copied_at.is_some(), "{what}");
                         assert_eq!(run.tally.broken, 0, "{what}");
                     }
                     (true, None, None) => {
@@ -5046,7 +5059,10 @@ fn a_descending_band_of_an_axis_past_its_last_record_beside_a_removed_tree_diffe
 /// - An item is put over a second tree behind `s`, which RocksDB keeps
 ///   the record of as well, before the plain delete: the records behind
 ///   `s` on RocksDB are then not those of the plain delete alone. The
-///   read differs as before, is of no family, and ends the run.
+///   read differs as before and is of no family. LigninDB answers it as
+///   the copy of RocksDB that the case keeps, which has lost the
+///   records of both: the read is counted against the copy alone, and
+///   the run goes on.
 #[test]
 fn a_read_past_the_last_key_is_judged_as_its_transaction_sees_the_grove() {
     use grovedb_storage::prefix::build_prefix;
@@ -5208,7 +5224,13 @@ fn a_read_past_the_last_key_is_judged_as_its_transaction_sees_the_grove() {
 
         // An item over a second tree behind `s`, and then the plain
         // delete: of no family. LigninDB answers the read as the copy
-        // of RocksDB that the case keeps, and the run goes on.
+        // of RocksDB that the case keeps, and the run goes on. The copy
+        // has lost the record under the tree that the item was put
+        // over as well as the one that the plain delete left, as
+        // LigninDB has, so its cursor stands on no record behind `s`
+        // and it answers no row. A copy that had lost what the plain
+        // delete left and nothing else would step back from the other
+        // record and answer the three rows, as RocksDB does.
         let mut written_over = Vec::from(a_second_tree());
         written_over.extend([
             Op::Commit,
@@ -5301,9 +5323,9 @@ fn reads_past_the_last_key() -> [lignin_testkit::workload::Op; 2] {
     [range, rows]
 }
 
-/// A read from right to left past the last key of a tree is asked of a
-/// copy of RocksDB, and RocksDB's block goes on as it was, also where
-/// an undo scope is open on the block at the read. A tree `s` holds
+/// A read from right to left past the last key of a tree is judged by
+/// the copy of RocksDB that the case keeps, also where an undo scope
+/// is open on the block at the read. A tree `s` holds
 /// three items, and a tree with an item, under a name whose prefix
 /// comes behind `s`, is removed by a batch's plain delete inside an
 /// undo scope of the block. `s` is read past its last key with the
@@ -5312,14 +5334,14 @@ fn reads_past_the_last_key() -> [lignin_testkit::workload::Op; 2] {
 /// again.
 ///
 /// Where the engines differ at the first read it is passed over and
-/// counted: one question to a copy, with every operation before the
-/// read made again. Both engines take the commit. After a scope that
-/// was finished the second read is passed over as well, by a second
-/// copy; after one that was rolled back the tree is there again and
-/// the engines answer alike. No run ends and none is cut short, on
-/// every grove version.
+/// counted: the copy, which was given the steps of the scope as
+/// RocksDB was, answers as LigninDB does. Both engines take the
+/// commit. After a scope that was finished the second read is passed
+/// over as well; after one that was rolled back the tree is there
+/// again and the engines answer alike. No run ends and none is cut
+/// short, on every grove version.
 #[test]
-fn a_read_past_the_last_key_inside_an_undo_scope_is_asked_of_a_copy_and_the_block_commits() {
+fn a_read_past_the_last_key_inside_an_undo_scope_is_judged_by_the_copy_and_the_block_commits() {
     use lignin_testkit::{
         diff::{Case, Family},
         workload::{BatchOp, Op, TransactionOp},
@@ -5366,14 +5388,10 @@ fn a_read_past_the_last_key_inside_an_undo_scope_is_asked_of_a_copy_and_the_bloc
                     let passed = run.passed_past_the_last_key.as_slice();
                     let steps: Vec<usize> = passed.iter().map(|passed| passed.step).collect();
                     let tally = &run.tally;
-                    assert_eq!(tally.asked_again as usize, steps.len(), "{what}");
-                    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+                    for step in &steps {
+                        assert!(by_the_copy_alone(&run, *step), "{what}: step {step}");
+                    }
                     assert_eq!(tally.broken, 0, "{what}");
-                    assert_eq!(
-                        tally.made_again as usize,
-                        steps.iter().sum::<usize>(),
-                        "{what}"
-                    );
                     if steps.is_empty() {
                         continue;
                     }
@@ -5404,7 +5422,7 @@ fn a_read_past_the_last_key_inside_an_undo_scope_is_asked_of_a_copy_and_the_bloc
 /// copy of it can be opened. Each case removes a tree that holds an
 /// item by a batch's plain delete, which leaves a record on RocksDB:
 /// the case is cut short at that delete, counted as broken, with no
-/// divergence, nothing passed over and no question asked.
+/// divergence and nothing passed over.
 #[test]
 #[expect(
     clippy::result_large_err,
@@ -5473,7 +5491,6 @@ fn a_copy_that_cannot_be_kept_ends_its_case_as_broken_in_the_instrument() {
         assert_eq!(ran.cut_short_at, Some(at), "{what}");
         assert_eq!(ran.tally.broken, 1, "{what}");
         assert_eq!(ran.tally.cut_short, 1, "{what}");
-        assert_eq!(ran.tally.asked_again, 0, "{what}");
         assert_eq!(ran.copied_at, None, "{what}");
     }
 }
@@ -5515,13 +5532,12 @@ fn a_generated_read_through_a_subquery_past_the_last_key_is_passed_over_by_a_cop
         "{what}:\n{report}"
     );
     let tally = &ran.tally;
-    assert!(tally.asked_again >= 1, "{what}");
-    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+    assert!(by_the_copy_alone(&ran, at), "{what}");
     assert_eq!(tally.broken, 0, "{what}");
-    assert!(tally.made_again >= at as u64, "{what}");
     println!(
-        "{what}: {} reads asked of a copy, {} operations made again, {} steps\n{report}",
-        tally.asked_again, tally.made_again, tally.steps
+        "{what}: {} steps judged against the copy alone, {} operations made again for it, {} \
+         steps\n{report}",
+        tally.judged.against_the_copy, tally.copied, tally.steps
     );
 }
 
@@ -5568,7 +5584,9 @@ fn a_copy_is_not_given_an_operation_that_the_case_left_out() {
         assert_eq!(run.tally.left_out, 1, "{what}");
         assert_eq!(run.tally.broken, 0, "{what}");
         let passed = run.passed_past_the_last_key.as_slice();
-        assert_eq!(run.tally.asked_again as usize, passed.len(), "{what}");
+        for passed in passed {
+            assert!(by_the_copy_alone(&run, passed.step), "{what}");
+        }
         let [passed] = passed else {
             assert!(passed.is_empty(), "{what}");
             continue;
@@ -5576,8 +5594,6 @@ fn a_copy_is_not_given_an_operation_that_the_case_left_out() {
         differ += 1;
         assert_eq!(passed.step, case.ops.len() - 1, "{what}");
         assert_eq!(passed.family, Some(Family::PastTheLastKey), "{what}");
-        // Every operation before the read but the one that was left out.
-        assert_eq!(run.tally.made_again as usize, case.ops.len() - 2, "{what}");
     }
     assert!(differ > 0);
 }
@@ -5615,12 +5631,12 @@ fn a_generated_batch_of_deletes_refused_one_level_apart_is_judged_by_a_copy() {
         "{what}:\n{report}"
     );
     let tally = &ran.tally;
-    assert!(tally.asked_again >= 1, "{what}");
-    assert_eq!(tally.asked_again_otherwise, 0, "{what}");
+    assert!(by_the_copy_alone(&ran, at), "{what}");
     assert_eq!(tally.broken, 0, "{what}");
     println!(
-        "{what}: {} steps asked of a copy, {} operations made again, {} steps\n{report}",
-        tally.asked_again, tally.made_again, tally.steps
+        "{what}: {} steps judged against the copy alone, {} operations made again for it, {} \
+         steps\n{report}",
+        tally.judged.against_the_copy, tally.copied, tally.steps
     );
 }
 
@@ -5779,9 +5795,9 @@ fn losing(tree: &[Vec<u8>], keys: &[&[u8]], step: usize) -> Side<Candidate> {
 ///
 /// - A write below the lost key, which both engines refuse: RocksDB
 ///   reads the element under the key and LigninDB reads none, so they
-///   differ in the cost and the error. A copy is asked, keeps the
-///   record, answers as RocksDB did, and the step ends the run. Without
-///   the fault the engines refuse it alike.
+///   differ in the cost and the error. The copy of RocksDB that the
+///   case keeps holds the record, answers as RocksDB did, and the step
+///   ends the run. Without the fault the engines refuse it alike.
 /// - A write into the tree ends the run at its step by the root hash.
 /// - Where nothing reads the tree, the commit of the block that holds
 ///   the loss ends the run: LigninDB does not store what the copy of
@@ -5832,11 +5848,9 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
             assert_eq!(run.divergence, None, "{what}");
             assert_eq!(run.failed_steps, [lost_at], "{what}");
             assert!(run.passed_refusals.is_empty(), "{what}");
-            assert_eq!(run.tally.asked_again, 0, "{what}");
 
             // With it LigninDB answers otherwise than the copy of RocksDB
-            // that the case keeps, and than the copy made for the
-            // question, which is asked beside it.
+            // that the case keeps.
             let run = ran_between(&case, &reference, &losing(&tree, keys, lost_at));
             let found = run.divergence.as_ref().expect(&what);
             assert_eq!(found.step, lost_at, "{what}");
@@ -5850,9 +5864,6 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
                 found.parts
             );
             assert!(run.passed_refusals.is_empty(), "{what}");
-            assert_eq!(run.tally.asked_again, 1, "{what}");
-            assert_eq!(run.tally.asked_again_otherwise, 1, "{what}");
-            assert_eq!(run.tally.beside.verdicts_alike, 1, "{what}");
             assert_eq!(run.tally.broken, 0, "{what}");
 
             // A write into the tree: the root hash.
@@ -5861,7 +5872,6 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
             let found = run.divergence.as_ref().expect(&what);
             assert_eq!(found.step, lost_at, "{what}");
             assert!(found.parts.contains(&Part::RootHash), "{:?}", found.parts);
-            assert_eq!(run.tally.asked_again, 0, "{what}");
 
             // Nothing reads the tree: what is stored, at the commit.
             let case = then(Op::Commit);
@@ -5886,136 +5896,6 @@ fn a_record_that_the_candidate_lost_where_a_tree_was_made_again_is_found() {
                 "{what}: {:?}",
                 found.candidate
             );
-        }
-    }
-}
-
-/// Where a link of RocksDB's block cannot be followed before a question
-/// to a copy, no copy is made and the case ends by name: what no link
-/// was followed to cannot be said to have been left by a delete, and is
-/// not taken away.
-///
-/// A write below a tree that a plain delete removed is refused by both
-/// engines with other costs, which a copy is asked about. Before it, a
-/// node record of the root tree that a link names, one that neither
-/// engine reads for the write, is spoiled in RocksDB's block in one of
-/// three ways: it is removed; bytes that read as no node are put under
-/// its key; or the bytes of the node that links it are put under its
-/// key, so that it links itself.
-#[test]
-fn a_link_of_the_reference_that_cannot_be_followed_ends_the_case_by_name() {
-    use grovedb::engine::Engine;
-    use grovedb_path::SubtreePath;
-    use grovedb_storage::StorageContext;
-    use lignin_testkit::{
-        diff::{
-            state::{node_under, take_away, NOT_FOLLOWED},
-            Case, BROKEN_IN_THE_INSTRUMENT,
-        },
-        workload::{BatchOp, Op, Write},
-    };
-
-    #[derive(Clone, Copy, Debug)]
-    enum Spoiled {
-        Removed,
-        NoNode,
-        LinkedTwice,
-    }
-
-    let path = |segments: &[&[u8]]| -> Vec<Vec<u8>> {
-        segments.iter().map(|segment| segment.to_vec()).collect()
-    };
-    let put = |at: &[&[u8]], key: &[u8], element: grovedb::Element| BatchOp::InsertOrReplace {
-        path: path(at),
-        key: key.to_vec(),
-        element,
-    };
-    let insert = |key: &[u8], element: grovedb::Element| {
-        Op::Write(Write::Insert {
-            path: Vec::new(),
-            key: key.to_vec(),
-            element,
-        })
-    };
-    let sum = || grovedb::Element::new_sum_item(4);
-    // `p` is the root of the root tree, and `z` its child.
-    let ops = vec![
-        insert(b"p", grovedb::Element::empty_tree()),
-        insert(b"z", grovedb::Element::new_item(vec![9])),
-        Op::Batch(vec![
-            put(&[b"p"], b"t", grovedb::Element::empty_tree()),
-            put(&[b"p", b"t"], &[1], grovedb::Element::empty_sum_tree()),
-            put(&[b"p", b"t", &[1]], b"k", sum()),
-        ]),
-        Op::Commit,
-        Op::Batch(vec![BatchOp::Delete {
-            path: path(&[b"p"]),
-            key: b"t".to_vec(),
-        }]),
-        Op::Commit,
-        Op::Batch(vec![put(&[b"p", b"t", &[1]], b"k", sum())]),
-    ];
-    let refused = ops.len() - 1;
-    for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
-        let number = number + 1;
-        let case = Case::of(41, grove_version, ops.clone());
-        // As it is, the refusal is asked of a copy and passed over.
-        let run = ran(&case);
-        assert_eq!(run.divergence, None, "grove version {number}");
-        assert_eq!(run.cut_short, None, "grove version {number}");
-        assert_eq!(run.tally.asked_again, 1, "grove version {number}");
-
-        for (spoiled, said) in [
-            (
-                Spoiled::Removed,
-                "a link names the key 7a in /, where no node is",
-            ),
-            (
-                Spoiled::NoNode,
-                "the record under the key 7a in / reads as no node",
-            ),
-            (Spoiled::LinkedTwice, "two links name the key 7a in /"),
-        ] {
-            let what = format!("grove version {number}, {spoiled:?}");
-            let broken = Side::<Reference>::of("RocksDB").planted_by(move |db, block, step| {
-                if step != refused {
-                    return;
-                }
-                let root_tree: Vec<Vec<u8>> = Vec::new();
-                let bytes = match spoiled {
-                    Spoiled::Removed => {
-                        let gone = (Vec::new(), b"z".to_vec());
-                        return take_away(db, block, &[&gone]).expect("taken away");
-                    }
-                    Spoiled::NoNode => vec![0xff; 5],
-                    Spoiled::LinkedTwice => {
-                        let above = node_under(db, block, &root_tree, b"p", grove_version);
-                        above.expect("read").expect("the node that links it").0
-                    }
-                };
-                let handle = db
-                    .engine()
-                    .immediate_subtree(SubtreePath::from(root_tree.as_slice()), block)
-                    .unwrap();
-                StorageContext::put(&handle, b"z", &bytes, None, None)
-                    .unwrap()
-                    .expect("a record");
-            });
-            // The candidate is held to the reference alone here: a case
-            // that keeps a copy of the reference does not need the
-            // question.
-            let alone = Side::<Candidate>::of("LigninDB").held_to_the_reference_alone();
-            let run = ran_between(&case, &broken, &alone);
-            assert_eq!(run.divergence, None, "{what}");
-            assert_eq!(run.cut_short_at, Some(refused), "{what}");
-            let why = run.cut_short.as_deref().unwrap_or_default();
-            assert!(why.contains(BROKEN_IN_THE_INSTRUMENT), "{what}: {why}");
-            assert!(why.contains(NOT_FOLLOWED), "{what}: {why}");
-            assert!(why.contains(said), "{what}: {why}");
-            // No copy was made, and nothing was passed over.
-            assert_eq!(run.tally.made_again, 0, "{what}");
-            assert_eq!(run.tally.broken, 1, "{what}");
-            assert!(run.passed_refusals.is_empty(), "{what}");
         }
     }
 }
@@ -6061,18 +5941,17 @@ fn a_divergence_at_a_step_stands_where_the_candidates_store_is_left_unsound() {
 
 /// A write that RocksDB takes and LigninDB refuses because LigninDB has
 /// lost the tree it goes into is not passed over as a write below a
-/// plain delete: the copy of RocksDB that is asked the write once keeps
-/// the records that an element leads to, takes the write as RocksDB
-/// did, and the step ends the run.
+/// plain delete: the copy of RocksDB that the case keeps holds the
+/// records that an element leads to, takes the write as RocksDB did,
+/// and the step ends the run.
 ///
 /// LigninDB loses a tree that was written after it was made again where
 /// a plain delete removed one, or after it was written over a tree
 /// below such a place (`losing`). The next operation deletes a key of
 /// the tree: RocksDB takes it, LigninDB reads no element under the key
-/// and refuses, and each block had the other's root hash before. Two
-/// copies are made. From the second, the records that the delete left
-/// are taken away and the lost ones are not. Without the fault both
-/// engines take the delete.
+/// and refuses, and each block had the other's root hash before. The
+/// copy has lost the records that the delete left and none of the
+/// lost ones. Without the fault both engines take the delete.
 #[test]
 fn a_write_that_the_candidate_refuses_for_a_tree_it_lost_ends_the_run() {
     use lignin_testkit::{
@@ -6098,7 +5977,6 @@ fn a_write_that_the_candidate_refuses_for_a_tree_it_lost_ends_the_run() {
             assert_eq!(run.divergence, None, "{what}");
             assert_eq!(run.ended_at, None, "{what}");
             assert!(run.failed_steps.is_empty(), "{what}");
-            assert_eq!(run.tally.asked_again, 0, "{what}");
 
             let reference = Side::<Reference>::of("RocksDB");
             let run = ran_between(&case, &reference, &losing(&tree, keys, lost_at));
@@ -6110,9 +5988,6 @@ fn a_write_that_the_candidate_refuses_for_a_tree_it_lost_ends_the_run() {
                 found.parts
             );
             assert_eq!(run.ended_at, None, "{what}");
-            assert_eq!(run.tally.asked_again, 1, "{what}");
-            assert_eq!(run.tally.asked_again_otherwise, 1, "{what}");
-            assert_eq!(run.tally.beside.verdicts_alike, 1, "{what}");
             assert_eq!(run.tally.broken, 0, "{what}");
         }
     }
@@ -6196,9 +6071,9 @@ fn a_plant_is_given_the_block_before_every_operation_of_a_case() {
 /// nothing in it; and one batch deletes the item below `old` and then
 /// `old` itself. RocksDB finds the kept record of `old`, opens the
 /// subtree under it and takes the batch; LigninDB has no such subtree
-/// and refuses. The two copies are asked once, the second as RocksDB
-/// was before the batch and without what the delete left, and the case
-/// ends for its family, on every grove version.
+/// and refuses, as the copy of RocksDB does that the case keeps, which
+/// is without what the delete left, and the case ends for its family,
+/// on every grove version.
 #[test]
 fn a_batch_below_a_kept_record_and_at_it_that_the_candidate_refuses_ends_the_case() {
     use lignin_testkit::{
@@ -6262,14 +6137,13 @@ fn a_batch_below_a_kept_record_and_at_it_that_the_candidate_refuses_ends_the_cas
         );
         let ended = run.ended_with.as_ref().expect("the answers it ended with");
         assert_eq!(ended.step, last, "grove version {number}");
-        assert_eq!(run.tally.asked_again, 1, "grove version {number}");
-        assert_eq!(run.tally.asked_again_otherwise, 0, "grove version {number}");
-        assert_eq!(run.tally.broken, 0, "grove version {number}");
-        assert_eq!(
-            run.tally.made_again,
-            2 * last as u64,
+        // The copy of RocksDB that the case keeps refused the write, as
+        // LigninDB did.
+        assert!(
+            run.copied_at.is_some_and(|copied| copied < last),
             "grove version {number}"
         );
+        assert_eq!(run.tally.broken, 0, "grove version {number}");
     }
 }
 

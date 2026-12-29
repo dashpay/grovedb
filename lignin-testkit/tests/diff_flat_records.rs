@@ -1623,8 +1623,9 @@ fn a_tree_made_again_below_a_plain_delete_and_read_runs_to_its_end() {
 /// the candidate store under that key once the tree is gone is of a
 /// family of its own, asked in a case whose scene has such trees: it is
 /// passed over and counted, and the count is not zero as the engines
-/// stand. A change that makes them store the same there fails this
-/// test, and the family goes with it. In a case that is not told of
+/// stand. This test is meant to fail on the day a change makes them
+/// store the same there: the family is then taken out, and this test
+/// with it. In a case that is not told of
 /// such trees the same difference stops the run, as any other in what
 /// is stored does.
 ///
