@@ -69,7 +69,8 @@
 //!   What is durable before the manifest is what MK3 says. No marker
 //!   gets a second name: the pin of the call holds the places while they
 //!   are copied, and the store that made it releases it at its next
-//!   look.
+//!   look. A backup is made so wherever its directory lies
+//!   ([`Store::backup`]): no link is asked for.
 
 use std::{
     io::ErrorKind,
@@ -141,6 +142,10 @@ pub(crate) struct StandsOn<'a> {
     /// to the commit that the checkpoint is made at, one behind the
     /// other.
     pub(crate) groups: &'a [u8],
+    /// Whether the page files are linked where the file system makes the
+    /// links. Without it the pages are copied wherever the directory
+    /// lies: a backup.
+    pub(crate) links: bool,
 }
 
 /// How many images a making writes with one call at most.
@@ -416,7 +421,7 @@ impl Making {
     ) -> Result<Store, Error> {
         let pages_dir = self.dir.join(PAGES_DIR);
         // Its own base, where the pages are copied.
-        let copied = match self.link(on)? {
+        let copied = match on.links && self.link(on)? {
             true => None,
             false => Some(self.copy(on, read)?),
         };

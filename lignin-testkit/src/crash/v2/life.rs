@@ -750,18 +750,28 @@ impl<'s> Session<'s> {
     /// changes nothing that the store says.
     fn punch(&mut self, t: &mut Tools<'_>) -> Result<Step, Failure> {
         let most = match t.rng.below(2) {
-            0 => usize::MAX,
-            _ => 1 + t.rng.below(6) as usize,
+            0 => Some(usize::MAX),
+            _ => match 1 + t.rng.below(6) as usize {
+                // What the store has to spare by its rule, in place of a
+                // count.
+                6 => None,
+                most => Some(most),
+            },
         };
-        match self.store.give_back(most) {
-            Ok(given) if given.holes && given.places <= most as u64 => {
+        let given = match most {
+            Some(most) => self.store.give_back(most),
+            None => self.store.give_back_spare(),
+        };
+        match given {
+            Ok(given) if given.holes && given.places <= most.unwrap_or(usize::MAX) as u64 => {
                 count(t.tally, "punches", 1);
+                count(t.tally, "punches by the rule", u64::from(most.is_none()));
                 count(t.tally, "holes", given.places);
                 Ok(Step::Done)
             }
             Ok(given) => Err(Failure::new(
                 Kind::Session,
-                format!("a punch of at most {most} places answered {given:?}"),
+                format!("a punch of at most {most:?} places answered {given:?}"),
             )),
             Err(error) => self.failed(t, "a punch", &error),
         }

@@ -61,12 +61,13 @@ fn free_places_are_given_back_as_holes_once_and_given_out_again() {
     assert!(left.iter().all(|place| !is_zeros(&store, *place)));
     drop(made.hand_over().expect("a hand-over"));
 
-    // Its hand-over has: the places are punched, the lowest first and no
-    // more than asked for, and each once.
+    // Its hand-over has: the places are punched, the highest first (H4)
+    // and no more than asked for, and each once.
+    assert!(left.is_sorted());
     let given = store.give_back(2).expect("holes");
     assert_eq!((given.places, given.left, given.holes), (2, 1, true));
-    assert!(is_zeros(&store, left[0]) && is_zeros(&store, left[1]));
-    assert!(!is_zeros(&store, left[2]));
+    assert!(is_zeros(&store, left[1]) && is_zeros(&store, left[2]));
+    assert!(!is_zeros(&store, left[0]));
     let given = store.give_back(usize::MAX).expect("holes");
     assert_eq!((given.places, given.calls, given.left), (1, 1, 0));
     for place in &left {
@@ -282,6 +283,50 @@ fn a_punch_that_fails_leaves_the_places_free_and_the_session_going() {
     after.remove(&7);
     after.extend([(2, 1), (5, 1)]);
     assert_eq!(reads(&store, &expected(&after)), Ok(()));
+}
+
+#[test]
+fn a_punch_that_is_refused_has_made_holes_of_the_highest_places_first() {
+    let vfs = sim(59);
+    let store = store_with_no_hole_to_make(&vfs, in_order());
+    let mut left = places_of(&store, &[2, 5, 7]);
+    left.sort();
+    let (made, _) = write_back(&store, MADE_AT + 1, &[2, 5], 0, &[7], 1).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    // Three places, none beside another: three ranges that a call can
+    // punch. The call of the file layer for the highest goes through,
+    // the next is refused, and none is made for the lowest.
+    assert!(left
+        .windows(2)
+        .all(|pair| { pair[0].file() != pair[1].file() || pair[0].index() + 1 < pair[1].index() }));
+    let lowest = raw(&store, left[0]);
+    let refusal = FaultRule::new(Fault::Eio).on(OpKind::Write).skip(1);
+    vfs.add_rule(refusal.times(1));
+    match store.give_back(usize::MAX) {
+        Err(Error::Io { doing, .. }) => assert_eq!(doing, "making holes of free places"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(store.ended(), None);
+    for place in &left {
+        assert_eq!(state_of(&store, *place), PlaceState::Free, "{place:?}");
+    }
+    // The call that went through was for the highest place. The place
+    // of the call that was refused counts as no hole, whatever the file
+    // layer made of its bytes, and the lowest holds what it held.
+    assert!(is_hole(&store, left[2]) && is_zeros(&store, left[2]));
+    assert!(!is_hole(&store, left[1]) && !is_hole(&store, left[0]));
+    assert!(raw(&store, left[0]) == lowest);
+    assert_eq!(store.state().ledger.unpunched().expect("a count"), 2);
+    // What is left is what a write-back is given next, and it is no
+    // hole.
+    let (made, _) = write_back(&store, MADE_AT + 1, &[3], 0, &[], 2).expect("a write-back");
+    drop(made.hand_over().expect("a hand-over"));
+    assert_eq!(places_of(&store, &[3]), [left[0]]);
+    // The rest is punched by the next call, the place that the
+    // write-back freed with it.
+    let given = store.give_back(usize::MAX).expect("holes");
+    assert_eq!((given.places, given.left, given.holes), (2, 0, true));
+    store.verify().expect("the store holds");
 }
 
 /// The life of `life_with_write_backs`, in which every free place is

@@ -69,7 +69,9 @@ system as holes.
 | `Store::cut_log` | Cuts the log: turns it where a turn is due, makes the file that it turns to next where none is ready, and names no file of it that a durable record covers. `Ok` says that the log takes groups and has a file to turn to. A call that finds a file ready, no turn due, no file covered and no replacement of the manifest in doubt makes no call of the file layer. Whoever makes the write-backs calls it behind each, and so does a caller whose commit was answered `Error::NoFileReady`. |
 | `Store::pin_epoch`, `EpochPin`, `Store::release_pin`, `Store::epoch_pins` | A pin of the state that a view reads, which stands once the call has answered: it has no marker and is its caller's. Its release, which refuses a pin that has a marker (`Error::CheckpointsPin`). The pins that stand, each with the directory that its checkpoint was made in, or with none for a pin that has no marker. |
 | `Store::pinned_pages`, `PinnedPages` | The pages of the state that a pin holds, to read: the numbers, the place of each and its image. |
-| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too. Then makes holes of free places, the lowest first and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::backup` | Makes a backup: a checkpoint that is made of copies wherever its directory lies (MK8). It shares no file with the store it is of, stands on no pin and has no marker, so it is an ordinary store that is copied, moved and restored as the directory of a closed store is. In everything else it is `Store::checkpoint`: it is at the last published commit, commits and write-backs go on beside it, and its pin is released once the copy is made. |
+| `Store::give_back`, `GivenBack` | Looks at the markers first, so that what a checkpoint that is gone held can be given back too; where that look is refused and the session goes on, it punches what is free without it and answers the look's error behind that (H6): an error of the call does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. Then makes holes of free places, the highest first (H4) and no more than it is told, and says how many it made, in how many calls of the file layer, and how many are left. It counts what a call was made for: a place of a file that was never made needs no hole, and the account has it as one with no call made. |
+| `Store::give_back_spare` | As `Store::give_back`, with the count that the store's rule gives (H5) in place of a count of the caller's: it punches the free places that the next write-backs are not expected to take, the highest first, and leaves the rest. It is the call for whoever gives space back behind each hand-over and has no count of its own. |
 | `Store::checkpoint` | Makes, in another directory, the store of a checkpoint of the newest state, and answers it open: it is at the last commit that was published when the call took the state, and no write-back is made for it. Between the record of a write-back and its hand-over the call answers `Error::NotReady` and makes nothing. The call looks at the markers, makes a marker and a pin of that state, copies the groups of the commits that no record covers out of the log, and makes the store that stands on the pin; nobody releases that pin but the store itself, once the checkpoint is gone. An error does not say that there is no checkpoint: the call made again answers `Error::Exists` where the store is there, and where it is not makes it or fails as a making does (`Error::Locked` while another holds the lock of the directory). A store that is no longer at its path makes none (`Error::Moved`). Where the file system makes no link from the store to that directory, the store of the checkpoint is made of copies of the pages of the state and stands on no pin (MK8); the pin of the call is then released by a look that the call makes before it answers, where the turn is free at that moment, and by the store's next look where it is not. |
 | `Store::stats`, `StoreStats` | What the store counted: the images it read from a file, all and by the kind of their page (`brought_in_of`), the commits that found no file for the log to turn to (`no_file_ready`), the turns of the log (`log_turns`), the places it made holes (`holes`), and what the pool counted. |
 | `Store::take_replayed` | The groups that the open of the session read, as bytes: the groups of the commits above the one that the pages cover, one behind the other, all that the open took and none that it did not. They are what the log of the session begins with. The first call answers them, with no byte where there is none, and every later call `None`. |
@@ -115,7 +117,7 @@ exists only once the record is durable.
 | MK4 | A making clears only what a making left, and refuses everything else with nothing changed. | `store`: `a_making_makes_again_what_a_making_left_that_did_not_end`, `a_making_refuses_a_store_and_changes_nothing`, `a_store_whose_manifest_was_taken_away_is_not_made_again`, `a_making_refuses_a_directory_that_holds_what_no_making_wrote`, `a_crash_at_any_moment_of_the_clearing_leaves_what_a_making_makes_again`; `files`: `a_directory_holds_nothing_a_store_what_a_making_left_or_something_else`, `what_no_making_writes_is_named` |
 | MK5 | Once the manifest is durable it counts, and the open removes the marker. | `store`: `an_open_removes_the_marker_that_a_crash_left_beside_the_manifest` |
 | MK7 | The store of a checkpoint is made by the same steps, with links in place of pages, and its manifest is the last thing made durable but one: behind it the markers are given their names (MR2). Its first file of the log holds the groups of the commits above the covered one, and the manifest names that file closed at its whole length. | `write`: `the_store_of_a_checkpoint_stands_on_its_pin_and_never_writes_what_it_inherited`, `a_crash_at_any_moment_of_the_making_of_a_checkpoint_leaves_a_whole_one_or_no_pin` |
-| MK8 | Where the file system makes no link from the store to the directory of a checkpoint, its store is made of copies and stands on no pin. The link of the first page file says so, where it is refused as one that crosses devices, that is not supported or that is not permitted; a state that lies in no page file has nothing to link. Every page that the state names is written where it lies in the store, in a file of the same number that the new store writes; the base of the state is laid out anew in those files, with its free map; the files are durable before the manifest; and no marker gets a second name, so the pin of the call is released at the next look. | `write`: `a_checkpoint_on_another_file_system_is_made_of_copies_and_stands_on_no_pin`, `a_link_that_is_refused_as_one_that_is_never_made_gives_a_copy_and_any_other_fails_the_call`, `a_copy_is_made_of_a_checkpoint_and_a_checkpoint_of_a_copy`, `a_checkpoint_of_a_store_with_no_page_has_nothing_to_link_and_stands_on_no_pin`, `a_copy_has_every_page_file_up_to_the_last_one_that_holds_a_page_of_the_state`, `a_copy_whose_making_fails_is_there_or_is_not_and_its_pin_is_released`, `a_crash_at_any_moment_of_the_making_of_a_copy_leaves_a_whole_store_or_none_and_no_pin`; the campaign: `copy-synced` |
+| MK8 | Where the file system makes no link from the store to the directory of a checkpoint, its store is made of copies and stands on no pin. The link of the first page file says so, where it is refused as one that crosses devices, that is not supported or that is not permitted; a state that lies in no page file has nothing to link. Every page that the state names is written where it lies in the store, in a file of the same number that the new store writes; the base of the state is laid out anew in those files, with its free map; the files are durable before the manifest; and no marker gets a second name, so the pin of the call is released at the next look. A backup (`Store::backup`) is made so wherever its directory lies: no link is asked for. | `write`: `a_checkpoint_on_another_file_system_is_made_of_copies_and_stands_on_no_pin`, `a_link_that_is_refused_as_one_that_is_never_made_gives_a_copy_and_any_other_fails_the_call`, `a_copy_is_made_of_a_checkpoint_and_a_checkpoint_of_a_copy`, `a_checkpoint_of_a_store_with_no_page_has_nothing_to_link_and_stands_on_no_pin`, `a_copy_has_every_page_file_up_to_the_last_one_that_holds_a_page_of_the_state`, `a_copy_whose_making_fails_is_there_or_is_not_and_its_pin_is_released`, `a_crash_at_any_moment_of_the_making_of_a_copy_leaves_a_whole_store_or_none_and_no_pin`; the campaign: `copy-synced`; a backup: `a_backup_is_made_of_copies_where_a_checkpoint_is_made_of_links`, `a_backup_of_a_store_in_use_and_its_restore_are_whole` |
 | MK6 | A making locks the directory before it makes or clears anything else, and looks again under the lock. | `store`: `a_directory_that_is_filled_between_the_look_and_the_lock_is_refused`, `a_lock_file_that_goes_between_the_look_and_the_lock_is_not_made_again`, `a_lock_that_is_not_the_lock_of_what_the_directory_lists_is_refused`, `what_has_the_name_of_the_manifest_or_of_the_lock_file_and_is_no_file_is_refused`; `files`: `the_lock_of_a_store_is_held_once`, `a_lock_file_that_was_listed_and_went_is_not_made_again`, `what_has_the_name_of_the_lock_file_and_is_no_file_is_not_locked` |
 
 ### 3.3 The open and the reads (`store`, `pool`, `base`)
@@ -233,6 +235,9 @@ for. A life that fails is shrunk to the steps that still fail.
 | H1 | A hole is made of a place only while the place is free, and the place is given to nobody while the punch works on it. | `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_place_of_a_file_that_was_never_made_is_no_hole_that_a_call_made`, `a_place_that_a_held_state_names_is_no_hole_until_the_state_is_let_go_of`; `ledger`: `no_place_is_both_free_and_named_and_none_is_lost`, `the_lack_of_each_rule_fails_a_sequence_of_its_own`; `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; the campaign: `punch-free`, and with a hole made wherever a place is free, `held-tables` and `free-places` |
 | H2 | A hole is a free place like any other: nothing durable knows of it, and a crash at any moment of a punch leaves what it would leave without it. | `write`: `a_crash_at_any_moment_of_holes_leaves_the_state_of_the_records_that_are_durable`, `a_punch_that_fails_leaves_the_places_free_and_the_session_going`; the campaign punches in its sessions and behind a recovery |
 | H3 | A file layer that makes no holes is asked once, and nothing is changed. | `write`: `a_file_layer_that_makes_no_holes_is_asked_once_and_nothing_changes` |
+| H4 | The highest free places are punched first. The free places that a call is to punch are punched from the highest range of them down, a call of the file layer a range, and where one is refused none is made for the ranges of them below it; the places of the range that was refused count as no holes, whatever part of them the file layer made zeros of. A session is given the lowest free places first (S3): one that begins behind the call is given the places that the call left before those that it punched. | `space`: `a_free_place_is_a_hole_from_its_punch_until_it_is_given_out`; `write`: `free_places_are_given_back_as_holes_once_and_given_out_again`, `a_punch_that_is_refused_has_made_holes_of_the_highest_places_first`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back` |
+| H5 | What the store has to spare is what its next write-backs do not take (`Store::give_back_spare`). Counted are the places that the write-backs and the tables of the pins of this session took. While no checkpoint stands on a pin of the store, as many free places stay unpunched as the last write-back took. While one stands, as many stay as were taken between the makings of the two newest checkpoints of this session, or since the newest where that is more, and at least a write-back's; a session that has not made two knows no such count and punches nothing. A making that is answered with an error is none for this count, whatever it left in its directory, and one that made copies is none (MK8): what was taken since the newest making runs on, and the rule keeps no less for it. The rule is about cost alone: whatever is punched, H1 and H2 hold. | `write`: `over_cycles_that_are_alike_nothing_is_punched_that_the_next_cycle_takes`, `the_room_of_a_cycle_that_was_heavier_than_those_behind_it_goes_back`, `with_no_checkpoint_the_places_of_a_write_back_stay_and_the_rest_goes_back`, `a_session_that_has_not_made_two_checkpoints_punches_nothing_while_one_stands`, `a_making_that_fails_with_its_names_in_the_checkpoint_is_no_making_for_the_count`; the campaign punches by the rule in its sessions |
+| H6 | Room that needs none does not wait for a record that needs some: where the look of `give_back` at the markers is refused and the session goes on, what is free without it is punched all the same, and the look's error is answered behind the punch. So an error of `give_back` does not say that nothing was punched. Where the session has ended, before the call or in it (where it settles a doubt, or in its look), nothing is punched. | `write`: `where_the_look_is_refused_what_is_free_is_punched_and_the_error_answered`, `where_the_look_ends_the_session_nothing_is_punched`, `on_a_device_with_no_room_the_steps_bring_room_back` |
 
 ### 3.10 The store of a checkpoint, and inherited files (`write`, `make`, `files`, `space`, `base`)
 
@@ -504,7 +509,7 @@ DF4, DF7, DF8 and DF8a.
 | The making of a checkpoint, before its manifest is given its name | the file layer's error: the directory is no store, and a making clears it. A directory that the making refuses by name (`Error::Locked` while another holds its lock, `Error::NotAMaking`) is left as it was | goes on; the call looks at the markers before it answers, and the pin, whose marker has one name, is released |
 | The rename of a checkpoint's manifest or the sync of its name | the error as it is. The directory may be a store all the same: the call made again answers `Error::Exists` where it is. Such a store has no marker and never opens (`Error::NotHeld`): it is to be removed | goes on; the pin is released as above |
 | The names of a checkpoint's markers, their rename into the checkpoint, their sync, or the open of the store that was made | the error as it is. Where the checkpoint has the names of its markers the directory is a store that an open reads; where it has none, one that never opens | goes on; the pin stands where the checkpoint has its names, and is released by the look of the call where it has none. Where the names could not be removed from the store that made them, the pin stands until that store is opened again |
-| A look that finds a checkpoint gone: the word in the marker, its sync, the append of the record | `Error::Io` from `give_back` and from `checkpoint`, which made nothing; a hand-over and an open answer as if there had been no look. The pin stands, and the next look does it again | goes on |
+| A look that finds a checkpoint gone: the word in the marker, its sync, the append of the record | `Error::Io` from `give_back`, which has punched what was free without the release (H6), and from `checkpoint`, which made nothing; a hand-over and an open answer as if there had been no look. The pin stands, and the next look does it again, behind a base where the append of the record was refused | goes on |
 | The sync of the record of a look's release | `Error::Unsettled`, also from an open, which then has no store to give; a hand-over answers its view, and the call after it says that the session has ended | has ended; the open settles it |
 | An open | the file layer's error, or `Error::Damaged` and its kin by name | there is none; the next open recovers the same store |
 
@@ -514,6 +519,56 @@ that needed room (`lignin_io::sim::Fault::Enospc`), and
 has each operation of a life of commits, loads, write-backs and a base
 refused in turn, as an error of the device and as a full one, and holds
 the store that is opened behind it to what the session was told.
+
+`a_fault_at_any_operation_of_a_life_with_checkpoints_leaves_no_checkpoint_half_open`
+does the same with a life that makes two checkpoints, removes the first
+and goes on. Behind each refusal the store goes on, or it says that it
+has ended and opens again; the directory of the second checkpoint is a
+store at the state it was made of, with its pin held, or it does not
+open; and once the checkpoints are removed and a look is made, the store
+has no pin and no marker (a marker whose removal was refused lies there
+until the next open, with no pin), as many places are taken as before the
+checkpoints, and a write-back is taken.
+
+### 5.1 A device with no room, and room that hangs on pins
+
+What checkpoints hold is in the page files of the store they were made
+of. It comes back only through the release of their pins, and a release
+needs room: a byte in the marker, and a record in the journal of four
+bytes for each place it frees. A caller that keeps a reserve for a full
+device (`disk-full-and-backup.md` DF13) keeps it for that record too. The
+store keeps none of its own: it leaves the names of a caller's reserve in
+its directory alone, as it leaves every name that is not its own, no
+checkpoint takes such a file along, and it answers every refusal for room
+with an error whose source is the file layer's, which says that the
+device is full. The steps, with no room on the device:
+
+1. **Remove the checkpoints that are not needed,** those that do not open
+   among them. A removal needs no room.
+2. **`Store::give_back`.** It looks at the markers and finds the
+   checkpoints gone. Where it has no room for the release, it punches
+   what is free without it all the same (H6): a hole needs no room, and
+   what a hole gives back is room for the record. It answers the error
+   of the look, and the pins stand: an error of this call does not say
+   that nothing was punched. Where the session has ended, before the
+   call or in it (where it settles a doubt, or in its look at a sync
+   that was refused), nothing is punched, and the store is to be opened
+   again.
+3. **Where that gave no room, the caller lets its reserve go.**
+4. **Where the append of the record was refused, a base** (`Store::base`):
+   the journal takes no record before a base has begun its next file, and
+   the store says so (`Error::NotReady`). A base lays its pages in free
+   places and needs room for a file of the journal and for a manifest.
+5. **`Store::give_back` again.** The pins are released, what they alone
+   held is free, and it is given back.
+
+`on_a_device_with_no_room_the_steps_bring_room_back` makes them on a
+device whose capacity is what its files hold, and
+`where_the_look_is_refused_what_is_free_is_punched_and_the_error_answered`
+has the append of the record refused. The simulated device counts the
+lengths of its files, so a hole gives it no room back and a write over
+bytes that are there needs room: the tests hold the steps and the places
+that were punched, and not the bytes of a device.
 
 ## 6. The tests of today's log beside this store's
 
@@ -991,6 +1046,26 @@ directory is removed.
   (direct I/O, a page cache under pressure, a device whose syncs are
   slow). There the writes of a write-back that are in flight together
   can shorten it, and that is what the setting is kept for.
+- **What stays unpunched is counted by what was taken, and nothing
+  that is durable holds the count.** The rule of `give_back_spare` (H5)
+  keeps as many free places as the write-backs and the pins' tables took
+  between the makings of the two newest checkpoints of the session, or
+  since the newest. The makings count whether or not the older
+  checkpoint still stands, so that a store that keeps one checkpoint is
+  served as one that keeps three. Every place a cycle takes is counted,
+  also one that the same cycle frees again, so the count is at least what
+  the free places fall by over a cycle and usually more: the rule errs
+  toward keeping. An open begins the count at nothing and knows of no
+  hole; while a checkpoint stands it punches nothing until the session
+  has made two.
+- **Behind a punch of what a heavier cycle left, the pages move down.**
+  A write-back is given the lowest free place (S3), whether or not it is
+  a hole. Where room has gone back and places are freed above the holes
+  afterwards, the next write-backs are given holes while free places
+  that are none lie higher, and the rule then punches those: each hole is
+  given out once. S3 is not changed for it: a session that took the
+  places that are no holes first could find none above the last place it
+  was given and would then grow the file.
 
 ## 11. What a held state and a pin cost
 
@@ -1024,3 +1099,281 @@ also costs:
 
 A pin of an older state takes its places back and keeps them taken, so
 they are counted with what the store holds on disk until the release.
+
+**A store that makes checkpoints and no base grows by its journal.** The
+records of the pins and of their releases stay in the journal like those
+of the write-backs, until a base begins the next file of it: the page
+files of such a store grow with its state and with nothing else, and the
+journal grows without end. Whoever calls the store makes a base by a rule
+of its own over `Store::base_figures`.
+
+## 12. What a checkpoint costs, beside RocksDB's
+
+`lignin-testkit/examples/v2_checkpoint.rs` counts it, and its head says
+how: each figure is of one phase of one process, counted from outside by
+`perf stat`, which the process switches on as the phase begins and off as
+it ends. The state is the reference workload with two properties
+(1,000,000 documents, the index by owner and time of creation, aged by
+2,020,000 state transitions). The store of pages holds it in 260,957
+pages: its directory is 1,086.5 MB on the device, 1,077.8 MB of them one
+page file. The directory of the GroveDB on RocksDB is 1,313.0 MB, with
+26 table files. Both are as the run of section 12.3 counts them at its
+start, behind the open of each. Every run has a fresh copy of the state,
+the two engines are taken in turn, and the figure is the middle of the
+rounds with the least and the most behind it.
+
+The host is a virtual machine with eight cores of a Xeon E5-2696 v4 and
+16 GB, Linux 6.8, a release build with rustc 1.101.0, and the runs were
+made on 28 December 2026. *In memory* has the
+files in a file system of the memory, five rounds. *On the disk* has them
+on ext4 on the machine's virtual disk, thirty rounds; one sync of 4 KiB
+that were written took 0.23 ms there (0.18 to 0.28, the tenth and the
+ninetieth part of 200), one with nothing written 0.08 ms, and one of a
+directory that got a new name 0.55 ms (0.46 to 0.93). The machine shares
+its host with others, and one of them was building during the rounds on
+the disk. What that did to the figures was not measured apart: over the
+rounds the instructions lie close together and the times do not, as the
+least and the most behind each figure say.
+
+The build of these runs had the store and the file layer of the commit
+`0efe4f60f`, and everything else that the runs use, the maker among it,
+of the commit `2e06788d0`. The maker has changed since. It built and
+aged the state of these runs and ran the cycles of section 12.3, so the
+number of pages of the state, and what the store holds on the device
+above and in 12.3, are those of the maker as it was.
+
+The layer is what the store holds above its pages: nothing; the groups
+of 40 commits that no write-back has written, each of 32 rows of 2,000
+bytes, 2.63 MB of groups, called 2.6 MB here; and those of 159 commits,
+10.45 MB, called 10.4 MB. RocksDB's side of a layer is rows of the same
+length, committed in transactions of 32 and not flushed: 41 of them,
+2.64 MB of keys and values, and 162, 10.43 MB. Each side is filled until
+its own count reaches the bytes that were asked for, 2,600,000 and
+10,400,000, so RocksDB's side has 32 and 96 rows more.
+
+### 12.1 The call beside what a caller of GroveDB does
+
+Who makes a checkpoint of a GroveDB on RocksDB and serves reads from it
+makes it (`create_checkpoint`) and opens it. `Store::checkpoint` is one
+call for both: it answers the store of the checkpoint open. So the row is
+the store's call over RocksDB's making and the first open of what it
+made, together:
+
+| Layer | Instructions, in memory | Time, in memory | Instructions, on the disk | Time, on the disk |
+| --- | --- | --- | --- | --- |
+| none | 0.878 (0.875 to 0.881) | 0.412 (0.356 to 0.577) | 0.908 (0.879 to 0.916) | 0.691 (0.382 to 1.065) |
+| 2.6 MB | 0.770 (0.767 to 0.776) | 0.400 (0.315 to 0.409) | 0.813 (0.787 to 0.819) | 0.701 (0.431 to 1.190) |
+| 10.4 MB | 0.719 (0.701 to 0.719) | 0.627 (0.527 to 0.881) | 0.780 (0.752 to 0.784) | 0.777 (0.572 to 1.039) |
+
+Instructions are those of the user's side and the kernel's. An earlier
+run of thirty rounds on the disk, on the same states, had the time at
+0.62, 0.64 and 0.74. In it one call of the store took 1.48 s, where its
+other twenty-nine took 0.07 to 0.17, and one making of RocksDB's took
+0.71 s, where its other twenty-nine took 4 to 17 ms. Each was seen once
+in thirty, neither is explained, and the run of the figures here has no
+such round: its longest call of the store took 0.26 s.
+
+### 12.2 The parts
+
+On the disk, the middle of thirty: instructions in millions, the time,
+the bytes that the process wrote, and the calls that sync (`fsync` and
+`fdatasync`).
+
+| Layer | | The store's call | RocksDB's making | RocksDB's open of the checkpoint | A later open of the store's checkpoint |
+| --- | --- | --- | --- | --- | --- |
+| none | instructions | 178.6 | 2.1 | 194.6 | 116.6 |
+| | time, ms | 78.5 (52.7 to 117.9) | 6.1 (4.2 to 23.1) | 105.5 (83.3 to 147.8) | 37.1 (24.7 to 52.6) |
+| | written, MB | 1.19 | 0.02 | 0.10 | 0.07 |
+| | syncs | 27 | 3 | 7 | 7 |
+| 2.6 MB | instructions | 199.5 | 13.9 | 231.5 | 136.8 |
+| | time, ms | 95.4 (64.4 to 200.5) | 16.4 (11.8 to 39.3) | 124.0 (91.6 to 161.7) | 51.0 (39.4 to 77.5) |
+| | written, MB | 6.45 | 2.71 | 0.10 | 2.70 |
+| | syncs | 27 | 4 | 9 | 7 |
+| 10.4 MB | instructions | 296.1 | 40.3 | 339.6 | 197.4 |
+| | time, ms | 175.1 (132.2 to 257.9) | 60.0 (32.4 to 77.8) | 168.9 (129.7 to 249.9) | 96.1 (78.8 to 148.4) |
+| | written, MB | 22.10 | 10.65 | 0.10 | 10.52 |
+| | syncs | 27 | 4 | 9 | 7 |
+
+**The making alone is not within the bound.** The store's call has no
+making without the open of what it made. Held against RocksDB's making
+alone it is 86, 14 and 7.3 times the instructions and 13, 6.0 and 3.1
+times the time on the disk (150, 21 and 11 times, and 44, 5.6 and 5.2
+times, in memory). RocksDB's making of a checkpoint of a database that
+has nothing to flush is a link for each table file and one small file,
+2.1 million instructions; with a layer it first writes what the layer
+holds. The store's call less a later open, the middles of each, is 41, 44
+and 79 ms on the disk, beside 6.1, 16 and 60 ms of RocksDB's making.
+
+What the store's call does:
+
+- **A pin and its table:** the table of the state is written anew, 257
+  pages for these 260,957, 1.05 MB, and read again into the base of the
+  checkpoint's store. The manifest of the checkpoint's store is written
+  by the making and again by the open inside the call, 67 kB each time.
+  The two are nearly all of the 1.19 MB that are written with no layer.
+- **The groups, twice:** the call copies the groups of the commits that
+  no record covers into the first file of the checkpoint's log, and the
+  open inside the call writes them again into the file of its session,
+  as every open of a store does (L2). 2.6 MB of groups are 6.45 MB
+  written, 10.4 MB are 22.10 MB.
+- **27 calls that sync,** of files and of directories: 19 of the making
+  and 8 of the open inside it.
+- **The open of a store,** which is most of the instructions: a later
+  open is 117 million of them, 450 for each page of this state, and the
+  rest of the call is 240 for each.
+
+**A later open of the checkpoint** takes 0.60, 0.59 and 0.58 of the
+instructions of RocksDB's open of its checkpoint and 0.35, 0.42 and 0.57
+of its time on the disk. It writes the groups again each time: 2.70 MB
+and 10.52 MB.
+
+### 12.3 What the checkpoints hold on the device
+
+`v2_checkpoint cycles` and `rocks-cycles` age the same state further in
+cycles of 10,000 state transitions, make a checkpoint at the end of each,
+open it and keep it open, and then remove the oldest of more than three:
+four stand for a moment, three from one making to the next. The
+store makes a base where the journal behind the base in force holds more
+bytes than the pages of that base, and at least 1 MiB. Counted is what
+the directories hold on the device, each file once whatever names it
+has, every 200 state transitions and at a cycle's end: behind each
+write-back of the store and behind the same blocks of RocksDB.
+
+Over ten cycles on the disk the store with its checkpoints holds
+1,957.1 MB at its largest, behind the last making and before the oldest
+of its four checkpoints is removed: 1,955.6 MB of page files, 0.9 MB of
+journal, 0.2 MB of log, and 0.3 MB that are the checkpoints' own. The
+GroveDB on RocksDB with its checkpoints holds 2,906.4 MB at its largest,
+inside the ninth cycle, between two makings, where it has three
+checkpoints. That is 0.67 at the largest of each, and
+0.58 to 0.73 cycle by cycle. In an earlier run on the same states the
+store held the same bytes and RocksDB 2,968.2 MB at its largest: its
+size moves with its compactions.
+
+A checkpoint of the store holds the places of its state through its
+pin: at the last making the newest state names 275,321 places and the
+pins of the three older checkpoints hold 199,983 beside it. A checkpoint
+of RocksDB holds table files, which the database gives up as it
+compacts.
+
+### 12.4 What a commit waits for
+
+`v2_checkpoint beside` and `rocks-beside` have a second thread commit
+back to back while the first makes a checkpoint: groups of 16,000 bytes,
+with no write-back and no sync of its own. Timed is the call that
+commits and nothing around it. On RocksDB the first thread opens the
+checkpoint behind the making. A call that ran beside the making and
+beside the open is counted with the making. A run has 20 commits or 150
+before the making, and each kind has thirty runs on the disk and ten in
+memory. One sync of 4 KiB took 0.24 to 0.42 ms on the disk at the time
+of these runs. In the tables a cell with two figures has the runs with
+20 commits before the making first and those with 150 second, each the
+middle of its runs.
+
+On the disk:
+
+| The commit calls of a run that ran | How many, about | The middle of a call | The longest of a run, the middle of the runs | The longest of all runs |
+| --- | --- | --- | --- | --- |
+| beside the store's call (102 and 130 ms) | 2,200 and 2,800 | 25 and 25 µs | 1.7 and 2.5 ms | 13.3 ms |
+| beside nothing, on the store | 50 and 310 | 26 and 25 µs | 0.1 and 0.3 ms | 3.1 ms |
+| beside RocksDB's making (9 and 21 ms) | 70 and 120 | 95 and 99 µs | 0.4 and 0.8 ms | 12.4 ms |
+| beside the open of RocksDB's checkpoint (109 and 129 ms) | 750 and 820 | 96.5 and 102 µs | 1.6 and 1.5 ms | 19.4 ms |
+| beside nothing, on RocksDB | 40 and 300 | 94.5 and 100.5 µs | 0.4 and 0.5 ms | 2.4 ms |
+
+In memory:
+
+| The commit calls of a run that ran | How many, about | The middle of a call | The longest of a run, the middle of the runs | The longest of all runs |
+| --- | --- | --- | --- | --- |
+| beside the store's call (40 and 54 ms) | 1,200 and 1,500 | 18 and 17.5 µs | 0.4 and 0.5 ms | 2.9 ms |
+| beside nothing, on the store | 50 and 310 | 18 and 18 µs | 0.1 and 0.2 ms | 9.9 ms |
+| beside RocksDB's making (2 and 6 ms) | 20 and 50 | 73.5 and 81 µs | 0.1 and 0.1 ms | 0.9 ms |
+| beside the open of RocksDB's checkpoint (92 and 88 ms) | 680 and 740 | 77.5 and 81 µs | 1.0 and 0.2 ms | 2.2 ms |
+| beside nothing, on RocksDB | 40 and 300 | 79.5 and 78.5 µs | 43.6 and 43.7 ms | 71.5 ms |
+
+**What the runs show.** The middle of a commit's call is the same
+within a few microseconds beside a checkpoint and beside nothing, on
+both engines. On the disk the longest call of a run is longer beside the
+store's call, and beside the open of RocksDB's checkpoint, than beside
+nothing; in memory it is so beside the store's call. How much of that is
+the checkpoint's the runs do not say: they time the call and not what it
+waits for, and a run has 2,200 calls beside the store's call and 50
+beside nothing, so the longest of the one kind is not held against the
+longest of the other like against like. In memory the store's longest
+call of all, 9.9 ms, ran beside nothing. In memory every run of RocksDB
+has a call of 36 to 72 ms beside nothing, and on the disk none has: that
+was not looked into.
+
+**The longest call of a commit beside a making** took 13.3 ms in 60
+makings on the disk, where RocksDB's longest took 12.4 ms beside its
+making and 19.4 ms beside the open of its checkpoint. An earlier run of
+as many makings had 29.6 ms, and 14.5 and 16.2 ms; it counted a call of
+RocksDB's that ran beside the making and beside the open with both.
+
+**What the store's locks hold of a commit is bounded work, and no
+bounded time.** A making holds the log's lock, under which a commit
+appends, for the moment at which the state and the end of the log are
+taken, and the lock under which a commit publishes for a part of at
+most 4,096 places at a time of a pass over the table of the pin (W15).
+Neither is held over a sync (W6).
+
+**On a disk an append can wait in the file system while the making
+writes.** At the time of the earlier run, one run on the disk and one in
+memory were made under a trace of the system's calls, which slows them.
+The long calls of the thread
+that commits were its appends to the log's file, held by the file
+system; the longest, 24.8 ms on the disk, ran beside a write of the
+other thread into the page file that was held for 22 ms at the same
+moment. The thread waited for a lock twice on the disk, 3.4 ms at the
+longest under the trace, and eight times in memory, 0.14 ms at the
+longest. Of the longest calls of the runs without a trace, those of the
+tables, it is not known what they waited for.
+
+Commits that are each made durable by a sync of their own: not measured.
+A caller that makes its checkpoint behind a commit, on the thread that
+writes, has no commit beside the making.
+
+## 13. Not built: an open that writes nothing
+
+An open of a store makes the files of its session before it answers (L2,
+JL2): it syncs the directory, removes what an unfinished making or open
+left, makes a file of the log that begins with the groups above the
+commit that the pages cover and a file of the journal with the records
+that no base holds, syncs both with their directories, and installs a
+manifest that names them. For the store of a checkpoint that is 8 of the
+27 calls that sync in `Store::checkpoint`, one of the two writes of the
+groups in that call, and the write of the groups at every later open
+(section 12.2). No figure asks for less, so nothing of what follows is
+built. It is here for the day on which a figure does.
+
+An open that writes nothing until the first write of its session would
+hold by these rules:
+
+1. **The groups are read from the files of the log that the manifest
+   names,** from the position of the base on, as an open reads them
+   today. For the store of a checkpoint that was not opened since its
+   making that is the one file that the making wrote and made durable.
+   The state that is served is the same.
+2. **The open takes the store's lock and the guards of its markers as it
+   does today.** A second opener is refused whether the first has
+   written or not.
+3. **The first call that writes begins the session.** A commit, a load
+   of pages, a pin, a write-back, a base, a release, a cut of the log
+   and a punch of what is free each write a file of the store, and so
+   does every call that is added later. Whichever comes first does what
+   the open does today before it writes anything of its own, under the
+   store's locks. Until then nothing of an earlier session is appended
+   to.
+4. **What an unfinished making or open left is removed at that first
+   write** and not at the open: a store that was only read leaves its
+   directory as it found it.
+5. **Nothing durable rests on a read,** so the sync of the directory at
+   the open goes with the rest: the first call that writes makes it
+   before it relies on the name of the manifest.
+
+Two points are open. The look at the markers at the open writes in
+three ways: it removes the names that an unfinished making of a
+checkpoint left, it removes a marker that no pin has, and it releases
+the pins whose checkpoint is gone or whose marker says that they are
+released. Whether each of the three begins the session or waits for the
+first call that writes is to be said. And what `Store::versions` and
+`Store::sync_log` answer before the session has begun is to be said.

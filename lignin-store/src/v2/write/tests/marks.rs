@@ -43,7 +43,7 @@ fn link_tree(vfs: &SimVfs, from: &Path, to: &Path) {
 }
 
 /// Makes at `to` a copy of the bytes of the directory `from`.
-fn copy_tree(vfs: &SimVfs, from: &Path, to: &Path) {
+pub(super) fn copy_tree(vfs: &SimVfs, from: &Path, to: &Path) {
     vfs.create_dir(to).expect("a directory");
     for entry in vfs.read_dir(from).expect("a directory") {
         let (from, to) = (from.join(&entry.name), to.join(&entry.name));

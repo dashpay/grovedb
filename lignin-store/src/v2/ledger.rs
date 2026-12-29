@@ -256,6 +256,14 @@ pub(crate) struct Ledger {
     pending: Option<Pending>,
     /// The pins that stand, by their ids.
     pins: BTreeMap<u64, Pinned>,
+    /// How many places the write-backs and the tables of the pins of
+    /// this session took: what the rule for holes counts by (H5).
+    taken: u64,
+    /// How many of them the last write-back took.
+    last_back: u64,
+    /// The count at the makings of the two newest checkpoints of this
+    /// session: at the newest, and at the one before it.
+    makings: [Option<u64>; 2],
 }
 
 fn misplaced(result: Result<(), super::space::Misplaced>) -> Result<(), Error> {
@@ -322,6 +330,9 @@ impl Ledger {
             adopted: adoptions,
             pending: None,
             pins,
+            taken: 0,
+            last_back: 0,
+            makings: [None; 2],
         })
     }
 
@@ -700,6 +711,7 @@ impl Ledger {
             )?;
         }
         (self.adopted).retain(|(version, _)| *version > prepared.head.covers);
+        let mut written = 0;
         for page in &prepared.pages {
             if let Some(place) = page.place {
                 misplaced(
@@ -707,8 +719,11 @@ impl Ledger {
                         .change(place, PlaceState::Held, PlaceState::Taken),
                 )?;
                 unwritten.remove(&place);
+                written += 1;
             }
         }
+        self.taken += written;
+        self.last_back = written;
         for place in &prepared.freed {
             misplaced(
                 self.space
@@ -929,7 +944,32 @@ impl Ledger {
         self.blocked.retain(|_, kept| !kept.is_empty());
         let lies = plan.lies.clone();
         self.pins.insert(id, Pinned { table, lies });
+        self.taken += plan.pages.len() as u64;
         Ok(())
+    }
+
+    /// A checkpoint was made that stands on a pin: the count of the
+    /// places taken is kept as it is now, with that of the making before
+    /// it (H5).
+    pub(crate) fn checkpoint_made(&mut self) {
+        self.makings = [Some(self.taken), self.makings[0]];
+    }
+
+    /// How many free places the rule for holes leaves unpunched (H5),
+    /// where `stands` says whether a checkpoint stands on a pin of the
+    /// store; `None` where it leaves them all.
+    pub(crate) fn kept_unpunched(&self, stands: bool) -> Option<u64> {
+        if !stands {
+            return Some(self.last_back);
+        }
+        let [Some(newest), Some(before)] = self.makings else {
+            return None;
+        };
+        Some(
+            (newest - before)
+                .max(self.taken - newest)
+                .max(self.last_back),
+        )
     }
 
     /// The ids of the pins that stand.
@@ -1072,10 +1112,10 @@ impl Ledger {
         Ok(())
     }
 
-    /// Reserves places for holes: up to `most` free places that a hole
-    /// can be made of are held from here on, ascending. The second list
-    /// is empty; without the rule it has the defect's places, which are
-    /// held for another and stay so.
+    /// Reserves places for holes: the highest free places that a hole
+    /// can be made of, up to `most` of them, are held from here on,
+    /// ascending (H4). The second list is empty; without the rule it has
+    /// the defect's places, which are held for another and stay so.
     pub(crate) fn reserve_holes(&mut self, most: usize) -> Result<(Vec<Place>, Vec<Place>), Error> {
         self.released()?;
         let reserved = self.space.unpunched(most);
@@ -1098,14 +1138,15 @@ impl Ledger {
     }
 
     /// The punch of the places `reserved` has ended: they are free again,
-    /// and the first `made` of them are holes.
+    /// and the last `made` of them, the highest, are holes (H4).
     pub(crate) fn holes_made(&mut self, reserved: &[Place], made: usize) -> Result<(), Error> {
+        let unmade = reserved.len() - made;
         for (at, place) in reserved.iter().enumerate() {
             misplaced(
                 self.space
                     .change(*place, PlaceState::Held, PlaceState::Free),
             )?;
-            if at < made {
+            if at >= unmade {
                 misplaced(self.space.hole(*place))?;
             }
         }

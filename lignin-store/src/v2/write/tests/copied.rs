@@ -147,7 +147,7 @@ fn markers(sim: &SimVfs, dir: &Path) -> usize {
 /// Holds the store at `to` to what a copy is: its manifest names no pin,
 /// it has no marker, and each of its page files is its own, under one
 /// name.
-fn stands_on_nothing(sim: &SimVfs, to: &Path) {
+pub(super) fn stands_on_nothing(sim: &SimVfs, to: &Path) {
     let manifest = manifest_at(sim, to);
     assert_eq!(manifest.stands_on, None);
     assert!(manifest.pins.is_empty());

@@ -12,6 +12,8 @@ says:
 - how a **consistent backup** is made from a checkpoint, and restored
   (section 6)
 - what an **operator** does in each case (section 7)
+- what of this the **store of pages** of the new design keeps as its own
+  (section 10)
 
 It builds on [transactions.md](transactions.md) (TXN-01: CM5 and CM9 for a
 commit that fails, DU1 to DU3 for durability, CK1 to CK10 for checkpoints),
@@ -1229,3 +1231,99 @@ At each of the 3,269 operations:
 | `lignin-store`: `flush::tests::values`, `cleaner::tests::values` (seven tests) | a value-log file that is given up after a refused append is synced through the handle that appended and closed in the session, with the values before the refused one placed in it; the cleaner cleans and drops it with no open in between; with the sync of the giving up refused too, the file is closed at the length an earlier sync had covered, which the manifest in force names, and is neither appended to nor synced again, the values behind that length are in no cell and go to another file, a table checkpoint is installed, and the cleaner drops the file; where the refused sync is of a second file of the pass, the value in the first keeps its place under the manifest that covers it; a refused sync at the turn to the next file gives the full file up and is counted; the cleaner's own file is given up in the same way |
 | `lignin-store`: `values::tests::disk_faults::an_append_that_a_file_admitted_is_answered_before_a_sync_of_the_file_that_fails` | an append to a value-log file and a sync of that file are in one order: a sync that another thread asks for waits for an append that was admitted, and no append is handed to the file layer for the file after the sync that failed |
 | `lignin-store`: `flush::tests::checkpoint::a_checkpoint_that_rolls_its_log_in_vain_fails_with_what_the_device_answered` | a table checkpoint that cannot be given a log file for its mark fails with the device's refusal by name |
+
+## 10. The store of pages
+
+The store of the new design (`lignin_store::v2`,
+[v2-store.md](v2-store.md)) is held to the same answers. Its own document
+says what each refused call answers and whether the session goes on
+(section 5 there), and this section says what of sections 5 and 6 here is
+its own. It is about the store alone: the engine over it keeps the
+session's reserve (DF13) and the operator's steps of section 7.
+
+### 10.1 A full device
+
+- **A refusal for room is the refusal of the operation that needed it.**
+  The store answers with its error for that operation, and the file
+  layer's error is the source of it: `out_of_space` reads it there. A
+  sync that is refused ends the session, whatever it was refused with
+  (DF8); every other refusal leaves it going.
+- **What checkpoints hold comes back through the release of their pins,
+  and a release needs room:** a byte in the marker, and a record in the
+  journal of four bytes for each place that it frees. A session's reserve
+  is kept for that record too. The store keeps none of its own, and
+  leaves the session's alone: `RESERVE` and `RESERVE.new` are names that
+  it neither makes nor reads, and no checkpoint and no backup takes them
+  along.
+- **Room that needs none is given back first.** `Store::give_back` looks
+  at the markers before it punches. Where that look is refused, it
+  punches what is free without it all the same, and answers the look's
+  error behind that (H6): a hole needs no room. So an error of
+  `Store::give_back` does not say that nothing was punched. Where the
+  session has ended, before the call or in it (where it settles a doubt,
+  or in its look), nothing is punched.
+- **The steps** are those of `v2-store.md` 5.1: the checkpoints that are
+  not needed are removed; `Store::give_back`; the reserve is let go where
+  that gave no room; a base where the journal asks for one; and
+  `Store::give_back` again, which releases the pins and gives back what
+  they held.
+- **An open needs room** (DF9), and so does the open of a checkpoint: a
+  session makes a file of the log and one of the journal, and replaces
+  its manifest. A checkpoint that cannot be opened for room stands, with
+  its pin, until there is room or it is removed.
+- **A store that makes checkpoints and no base grows by its journal:**
+  the records of the pins and of their releases stay in it like those of
+  the write-backs, until a base begins its next file.
+
+### 10.2 Backup and restore
+
+- **`Store::backup` makes a backup of a store that is in use, in one
+  call** (BK1, BK2). It is a checkpoint that is made of copies wherever
+  its directory lies: at the last commit that was published when the
+  call took its state, durable when the call returns, with no file that
+  it shares with the store and no pin that it stands on. Commits and
+  write-backs go on beside the copy. The pin of the call holds the state
+  while its pages are copied, so what the store writes again meanwhile
+  takes other places, and that room is free again when the call has
+  released the pin. A checkpoint whose directory lies on another file
+  system than the store's is made the same way, and is a backup as well.
+- **A store that is closed is backed up by copying its directory, and
+  the directory of a store that is open never is** (BK3, BK4).
+- **A checkpoint that was made of links can be copied by a tool while
+  the store goes on** (BK6): nobody writes what the checkpoint's state
+  names, and what the store writes meanwhile into the files they share
+  is no part of that state. The copy opens. It is the store of a
+  checkpoint still: it stands on a marker of its own, which has one
+  name, it never writes the page files it was copied with, and it has
+  the pool of a checkpoint. A backup that is to become the store of a
+  node is made with `Store::backup`, which is an ordinary store.
+- **A tool's copy is durable only once it was synced** (BK6), and it has
+  to carry the `LOCK` file: an open makes none in a directory that holds
+  a store (BK8, `Error::NoLockFile`). `Store::backup` makes the file and
+  makes everything durable before the manifest, last.
+- **What a backup does not hold** (BK9): a reserve, and what somebody
+  else keeps in the directory. A backup that the store made has no
+  marker. A tool's copy of the directory of a closed store has that
+  store's markers, each with one name: the checkpoints of the store it
+  was copied from are not the copy's, and its open releases their pins.
+- **Restoring:** the backup is copied into a directory that is not
+  there, and opened. It is a store like any other, at the commit of the
+  backup. The groups of the commits above the one that its pages cover
+  are in its log, and whoever opens it takes them from the open
+  (`Store::take_replayed`).
+- **A backup that is to be relied on is checked once** (BK10).
+  `Store::verify` holds a store to what can be read of it without
+  knowing its tree: the free map of the base, and every page of the
+  newest state as the image of its number at its place. The walk over
+  the records (`lignin_tree::maker::check::Walk`) holds it to the tree.
+
+| What | Where |
+| --- | --- |
+| Each operation of a life with checkpoints refused in turn, as an error of the device and as a full one | `lignin-store`: `v2::write::tests::full::a_fault_at_any_operation_of_a_life_with_checkpoints_leaves_no_checkpoint_half_open` |
+| The look refused for room: what is free is punched, the error answered, the release made behind a base | `v2::write::tests::full::where_the_look_is_refused_what_is_free_is_punched_and_the_error_answered` |
+| The look ends the session at the sync of its record: nothing is punched | `v2::write::tests::full::where_the_look_ends_the_session_nothing_is_punched` |
+| The steps on a device whose capacity is used up, with a reserve in the store's directory | `v2::write::tests::full::on_a_device_with_no_room_the_steps_bring_room_back` |
+| A backup where a checkpoint is made of links | `v2::write::tests::backup::a_backup_is_made_of_copies_where_a_checkpoint_is_made_of_links` |
+| A backup beside commits and write-backs, and its restore | `v2::write::tests::backup::a_backup_of_a_store_in_use_and_its_restore_are_whole` |
+| A copy of the bytes of a checkpoint, and a copy that keeps its links | `v2::write::tests::marks::a_copy_of_a_checkpoint_opens_and_a_copy_with_its_links_kept_holds_the_pin` |
+| The making of a copy cut by a crash or refused at any moment | `v2::write::tests::copied` |
