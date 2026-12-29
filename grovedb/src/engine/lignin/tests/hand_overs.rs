@@ -1383,3 +1383,120 @@ fn a_put_that_would_leave_a_child_tree_unlinked_is_answered_as_on_the_engine_on_
 fn a_put_that_would_leave_a_child_tree_unlinked_is_answered_as_on_the_engine_on_grove_version_3() {
     child_trees_on(3);
 }
+
+/// The two groves of a directed test: one on the engine, and one on the
+/// writer that keeps nothing, which hands over at `at` bytes of groups.
+fn two_groves(at: usize) -> (tempfile::TempDir, Grove, Grove) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (kept_at, unkept_at) = (dir.path().join("kept"), dir.path().join("unkept"));
+    std::fs::create_dir_all(&kept_at).expect("a directory");
+    let kept: Grove = GroveDb::open_with_engine(&kept_at).expect("a database");
+    let unkept = LigninEngine::open_keeping_nothing(&unkept_at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("the writer over no pages"));
+    unkept.engine().unkept_hand_over_at(at);
+    (dir, kept, unkept)
+}
+
+/// Two trees under one tree are swapped by two moves in one batch: one
+/// that holds an item, whose Merk the pages have, and one that holds
+/// nothing. The node under each key stays a node, and the Merk of the
+/// first is hosted by the node of the second from then on: the node
+/// that hosted it hosts nothing. With `back` they are swapped back by
+/// a second batch before a hand-over is asked for. Then an item goes
+/// under each key. At every step the same answers, reads and root hash
+/// on both engines.
+fn swapped(number: usize, at: usize, back: bool) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let (_dir, kept, unkept) = two_groves(at);
+    let groves = [&kept, &unkept];
+    let said = format!("grove version {number}, handed over at {at}, swapped back {back}");
+    let (parent, full, empty): (&[u8], &[u8], &[u8]) = (b"p", b"full", b"empty");
+    let alike = |what: &str| {
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+        for tree in [full, empty] {
+            for name in [&b"r"[..], b"s"] {
+                let path = [parent, tree];
+                let got = groves.map(|db| {
+                    let got = db.get(&path, name, None, version).unwrap();
+                    got.map_err(|error| error.to_string())
+                });
+                assert_eq!(
+                    got[0], got[1],
+                    "{said}: the read of {name:?} under {tree:?} {what}"
+                );
+            }
+        }
+    };
+    let both = |what: &str, hand: bool, step: &dyn Fn(&Grove) -> Result<(), String>| {
+        let ended = groves.map(step);
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        if hand {
+            let handed = unkept.engine().unkept_hand_over().expect("the writer");
+            handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        }
+        alike(&format!("after {what}"));
+        let [ended, _] = ended;
+        ended
+    };
+    let taken = |ended: Result<(), String>, what: &str| {
+        ended.unwrap_or_else(|error| panic!("{said}: {what} is refused: {error}"));
+    };
+    let root: [&[u8]; 0] = [];
+    let under: &[&[u8]] = &[parent];
+    let put = both("the tree over them", true, &|db| {
+        let put = db.insert(&root, parent, Element::empty_tree(), None, None, version);
+        put.unwrap().map_err(|error| error.to_string())
+    });
+    taken(put, "the tree over them");
+    for tree in [full, empty] {
+        let put = both("a tree", true, &|db| {
+            let put = db.insert(under, tree, Element::empty_tree(), None, None, version);
+            put.unwrap().map_err(|error| error.to_string())
+        });
+        taken(put, "a tree");
+    }
+    let item = |tree: &'static [u8], name: &'static [u8]| {
+        move |db: &Grove| {
+            let path = [parent, tree];
+            let element = Element::new_item(name.repeat(9));
+            let put = db.insert(&path, name, element, None, None, version);
+            put.unwrap().map_err(|error| error.to_string())
+        }
+    };
+    let put = both("an item in the first tree", true, &item(b"full", b"r"));
+    taken(put, "an item in the first tree");
+    let swap = |db: &Grove| {
+        let host = vec![parent.to_vec()];
+        let ops = vec![
+            QualifiedGroveDbOp::move_op(host.clone(), full.to_vec(), empty.to_vec()),
+            QualifiedGroveDbOp::move_op(host, empty.to_vec(), full.to_vec()),
+        ];
+        let applied = db.apply_batch(ops, None, None, version).unwrap();
+        applied.map_err(|error| error.to_string())
+    };
+    let went = both("the two trees swapped", !back, &swap);
+    // The test is of a swap that the engine takes.
+    taken(went, "the swap");
+    if back {
+        let went = both("the two trees swapped back", true, &swap);
+        taken(went, "the swap back");
+    }
+    let put = both("an item under the first key", true, &item(b"full", b"s"));
+    taken(put, "an item under the first key");
+    let put = both("an item under the second key", true, &item(b"empty", b"s"));
+    taken(put, "an item under the second key");
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+}
+
+#[test]
+fn two_trees_swapped_by_two_moves_in_one_batch_are_handed_over_as_on_the_engine() {
+    for number in [GROVE_VERSIONS.len() - 1, GROVE_VERSIONS.len()] {
+        for at in SIZES {
+            for back in [false, true] {
+                swapped(number, at, back);
+            }
+        }
+    }
+}

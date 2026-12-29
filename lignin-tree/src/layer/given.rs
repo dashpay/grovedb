@@ -282,6 +282,13 @@ impl Stated {
         }
     }
 
+    /// Whether a Merk was said to hang under the node `host` at
+    /// `position` ([`Self::hosts`]).
+    pub fn hosts_at(&self, host: Identity, position: u8) -> bool {
+        let said = self.hosting.get(&host);
+        said.is_some_and(|said| said.iter().any(|(at, _)| *at == position))
+    }
+
     /// The epoch that the group is sealed over covers the identities up
     /// to `covered`: a node that is removed and is not above them has a
     /// record there, and is given with its place or not at all.

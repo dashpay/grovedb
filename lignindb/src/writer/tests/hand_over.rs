@@ -434,11 +434,23 @@ fn moved_in_the_group() -> (Store, Vec<u8>) {
     );
     // The move: the host `h` goes and the host `j` names the Merk.
     let (txn, pages) = store.begin();
-    let found = Base::find(&*pages, ROOT, b"h").expect("a read");
+    let moved = move_under_j(&pages);
+    let mut host = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[MOVED]);
+    let above = merk_of_the_host(&host, &[b"h"], RootPut::Set(Some(b"j")));
+    Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
+    txn.commit().expect("a commit");
+    (store, row)
+}
+
+/// The move of the Merk of `UNDER`, which the pages have under the node
+/// `h`, to `MOVED` under the node `j`, dated at the read of `h`.
+fn move_under_j(pages: &Arc<dyn Epoch>) -> [SubtreeWrite<'static>; 1] {
+    let found = Base::find(&**pages, ROOT, b"h").expect("a read");
     let (identity, host) = found.expect("the host");
     let place = host.cell;
     let read = Handle { identity, place };
-    let moved = [SubtreeWrite::Move {
+    [SubtreeWrite::Move {
         from: UNDER,
         to: MOVED,
         host: HostPut {
@@ -448,13 +460,101 @@ fn moved_in_the_group() -> (Store, Vec<u8>) {
         },
         read: Some(read.carried()),
         below: &[],
-    }];
-    let mut host = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
-    host.hosted = Hosted::Set(&[MOVED]);
-    let above = merk_of_the_host(&host, &[b"h"], RootPut::Set(Some(b"j")));
-    Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
-    txn.commit().expect("a commit");
-    (store, row)
+    }]
+}
+
+/// A batch moves the Merk that the node `h` hosts under the node `j`
+/// and puts `h` again as a node that hosts nothing: so two trees
+/// change places of which one has no Merk. The record of `h` in the
+/// pages names the Merk. The put states that `h` hosts nothing, one
+/// node names the Merk in the new pages, and a Merk that is entered
+/// under `h` afterwards is named there.
+#[test]
+fn a_node_that_a_move_takes_its_merk_from_and_that_is_put_again_names_it_no_more() {
+    let scenario = || {
+        let store = Store::with_a_hosted_merk();
+        let (txn, pages) = store.begin();
+        let moved = move_under_j(&pages);
+        let mut new = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+        new.hosted = Hosted::Set(&[MOVED]);
+        let mut old = Store::host(&TWO, &[]);
+        old.right = link(b"j", &ONE);
+        let nodes = [old, new];
+        let above = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"h")));
+        Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
+        txn.commit().expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(MOVED, b"m") && store.in_pages(MOVED, b"c"));
+        {
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+            assert!(entry.is_none(), "{entry:?}");
+        }
+        let enter = [SubtreeWrite::EnterIfAbsent {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let mut old = Store::host(&ONE, &[UNDER]);
+        old.right = link(b"j", &ONE);
+        let above = merk_of_the_host(&old, &[], RootPut::Keep);
+        let node = put(b"n", &ONE, ValuePut::Value(b"anew"), None);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&node),
+            &[],
+            RootPut::Set(Some(b"n")),
+        );
+        store.commit(&[above, below], &enter).expect("a commit");
+        store.hand_over();
+        assert!(store.in_pages(UNDER, b"n") && !store.in_pages(UNDER, b"m"));
+        assert!(store.in_pages(MOVED, b"m") && store.in_pages(MOVED, b"c"));
+        assert_eq!(store.session.refused_unstated_hosts(), 0);
+    };
+    assert!(fails_without_its_rule(Fault::OldHostKeepsItsCell, scenario));
+}
+
+/// A batch moves the Merk that the node `h` hosts under the node `j`
+/// and states nothing of what `h` hosts from then on: it does not
+/// write `h`, or it puts `h` as a node that keeps what it hosts. The
+/// record of `h` in the pages names the Merk, and so would the record
+/// of `j`. The commit is taken, and the hand-over is refused by name,
+/// tried or carried out, and counted; the pages stay as they were. No
+/// caller of the engine makes such a batch: a move there removes the
+/// node of the old host or puts it with what it hosts.
+#[test]
+fn a_moved_merk_that_its_host_before_names_still_is_refused_by_name_at_the_hand_over() {
+    for put_again in [false, true] {
+        let store = Store::with_a_hosted_merk();
+        let (txn, pages) = store.begin();
+        let moved = move_under_j(&pages);
+        let mut new = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+        new.hosted = Hosted::Set(&[MOVED]);
+        new.left = link(b"h", &TWO);
+        let old = put(b"h", &TWO, ValuePut::Value(b"a tree"), None);
+        let nodes = [old, new];
+        let nodes = match put_again {
+            true => &nodes[..],
+            false => &nodes[1..],
+        };
+        let above = merk(ROOT, nodes, &[], RootPut::Set(Some(b"j")));
+        Store::apply(&txn, &pages, &[above], &moved).expect("a batch");
+        txn.commit().expect("a commit");
+        let pages_before = store.pages.len();
+        let by_name = |refused: Result<bool, WriterError>| match refused {
+            Err(WriterError::HandOver(why)) => assert!(
+                why.contains("before its move names it still"),
+                "put again {put_again}: {why}"
+            ),
+            other => panic!("put again {put_again}: {other:?}"),
+        };
+        by_name(store.pages.would_hand_over(&store.session).map(|()| false));
+        by_name(store.pages.hand_over(&store.session));
+        assert_eq!(store.session.refused_unstated_hosts(), 2);
+        assert_eq!(store.pages.len(), pages_before, "put again {put_again}");
+        assert!(store.in_pages(UNDER, b"m"), "put again {put_again}");
+    }
 }
 
 /// The change set of the base Merk that puts `host` and removes

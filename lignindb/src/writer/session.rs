@@ -512,7 +512,8 @@ pub struct Session {
     pub(super) refused_over_hand_overs: AtomicU64,
     /// How many hand-overs were refused because the node that hosts a
     /// Merk was stated by no commit of the group and its record in the
-    /// pages did not name the Merk as it is.
+    /// pages did not name the Merk as it is, or because the node that
+    /// hosted a Merk before a move named it still.
     refused_unstated_hosts: AtomicU64,
     /// The prefixes of the Merks whose root a commit since the last
     /// hand-over stated where the record of the host names none: the
@@ -970,6 +971,11 @@ impl Session {
             Column::Roots => RowColumn::Roots as u8,
             Column::Meta => RowColumn::Meta as u8,
         };
+        // The Merks that a move brought to another node than the one
+        // that the pages have as their host: each with the prefix it
+        // stands under, and that node with the position it names the
+        // Merk at.
+        let mut brought_from: Vec<(Subtree, Generation, Identity, u8)> = Vec::new();
         let mut said: Said = BTreeMap::new();
         if !whole.is_empty() {
             for key in stated.rows() {
@@ -1188,9 +1194,52 @@ impl Session {
             if planted(Fault::MadeMerkUnnamed) {
                 continue;
             }
+            if let Some(pages) = merk.pages.filter(|pages| *pages != prefix) {
+                let entry = Base::entry(&**under, pages)?;
+                let names = |entry: &PagesEntry| {
+                    let named = entry.merk.as_ref();
+                    named.is_some_and(|named| named.generation == merk.generation)
+                };
+                if let Some(before) = entry.filter(names).and_then(|entry| entry.host)
+                    && let Some((was, _)) = Base::find(&**under, before.subtree, &before.key)?
+                    && was != identity
+                {
+                    brought_from.push((prefix, merk.generation, was, before.position));
+                }
+            }
             stated.hosts(identity, host.position, hosted);
             if merk.pages.is_some() {
                 Counts::add(hosts_named);
+            }
+        }
+        // A Merk is named by one node. The node that hosted a Merk
+        // before a move names it no more where a commit removed the
+        // node, or stated what it hosts without the Merk, or where
+        // another Merk is said at the place. A node that no commit
+        // states has its record in the pages, which names the Merk,
+        // and so has one whose record keeps what its cell hosts.
+        for (prefix, generation, was, position) in brought_from {
+            let entry = match stated.states(was) {
+                true => brought.get(was).or_else(|| group.get(was)),
+                false => None,
+            };
+            let names = match entry {
+                None => true,
+                Some(Entry::Removed(_)) => false,
+                Some(Entry::Record(record) | Entry::Hashes(record)) => match &record.hosts {
+                    Hosts::Cell => !stated.hosts_at(was, position),
+                    Hosts::These(named) => named.iter().enumerate().any(|(at, named)| {
+                        let taken = u8::try_from(at).is_ok_and(|at| stated.hosts_at(was, at));
+                        named.generation == generation && !taken
+                    }),
+                },
+            };
+            if names {
+                (self.refused_unstated_hosts).fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "the node that hosted the Merk under {prefix:?} before its move names it \
+                     still: no commit states what that node hosts since"
+                ));
             }
         }
         // A commit may state a node with nothing over it: one whose
@@ -1952,7 +2001,8 @@ impl Session {
 
     /// How many hand-overs were refused because the node that hosts a
     /// Merk was stated by no commit of the group, and its record in the
-    /// pages did not name the Merk as it is.
+    /// pages did not name the Merk as it is, or because the node that
+    /// hosted a Merk before a move named it still.
     pub fn refused_unstated_hosts(&self) -> u64 {
         self.refused_unstated_hosts.load(Ordering::Relaxed)
     }

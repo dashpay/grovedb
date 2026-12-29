@@ -191,10 +191,16 @@ enum Undo {
 
 /// What the application of a batch is told of its subtrees, which are
 /// applied before the rest of it: the subtrees that it entered a Merk
-/// under, those that a move of it brought a Merk to, and, where it took
+/// under, those that a move of it brought a Merk to, where it took
 /// a subtree out, what stood under the prefix of each of its change
-/// sets before, in their order.
-type Named<'a> = (&'a [Subtree], &'a [Subtree], Option<&'a [Option<Under>]>);
+/// sets before, in their order, and the nodes that hosted, before the
+/// batch, the Merks that its moves took.
+type Named<'a> = (
+    &'a [Subtree],
+    &'a [Subtree],
+    Option<&'a [Option<Under>]>,
+    &'a [HostName],
+);
 
 /// How a transaction reads and writes the nodes under a prefix
 /// (`super::stands`).
@@ -2696,6 +2702,10 @@ struct Told<'a, 'b> {
     /// Whether a move of the batch brought a Merk to a subtree: the
     /// node that hosts it from here on states its generation.
     brought: &'b dyn Fn(Subtree) -> bool,
+    /// Whether a move of the batch took a Merk that the node under a
+    /// key of a subtree hosted before the batch: a put of that node
+    /// which names what it hosts states it, whatever its record kept.
+    left: &'b dyn Fn(Subtree, &[u8]) -> bool,
     /// The root that a change set of the batch states for the Merk of
     /// a subtree: the key of the root node, or `Some(None)` for a Merk
     /// that it leaves with no node. `None` where no change set of the
@@ -4757,7 +4767,7 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
     ) -> Result<Applied, WriterError> {
         if batch.subtrees.is_empty() {
-            return self.apply_rest(state, batch, staged, base, (&[], &[], None));
+            return self.apply_rest(state, batch, staged, base, (&[], &[], None, &[]));
         }
         // A batch that states something of a subtree is held to the
         // engine's own check of a batch before anything of it is
@@ -4789,12 +4799,12 @@ impl<'s> Txn<'s> {
         let taken = state.took.len();
         let entered = self.apply_subtrees(state, batch, staged, base);
         state.applying = false;
-        let applied = entered.and_then(|(entered, brought)| {
+        let applied = entered.and_then(|(entered, brought, left)| {
             // What a drop, a clear or a move of the batch took out: a
             // drop of a subtree if it is entered that found nothing
             // took nothing.
             let took = (state.took.len() != taken).then_some(stood.as_slice());
-            let named = (entered.as_slice(), brought.as_slice(), took);
+            let named = (entered.as_slice(), brought.as_slice(), took, &left[..]);
             self.apply_rest(state, batch, staged, base, named)
         });
         if applied.is_err() {
@@ -4812,15 +4822,17 @@ impl<'s> Txn<'s> {
     /// Applies what `batch` does to subtrees as a whole: what it says
     /// a subtree is not under, then the drops and the clears, then the
     /// moves, then the enters in the order they are given. Gives back
-    /// the subtrees that it entered a Merk under, and those that a move
-    /// of it brought a Merk to.
+    /// the subtrees that it entered a Merk under, those that a move
+    /// of it brought a Merk to, and the nodes that hosted the moved
+    /// Merks before.
+    #[allow(clippy::type_complexity)]
     fn apply_subtrees(
         &self,
         state: &mut State,
         batch: &Batch<'_>,
         staged: &Staged<'_>,
         base: &dyn Base,
-    ) -> Result<(Vec<Subtree>, Vec<Subtree>), WriterError> {
+    ) -> Result<(Vec<Subtree>, Vec<Subtree>, Vec<HostName>), WriterError> {
         let version = state.view.version;
         // A transaction that a commit has met does not answer for a
         // move (`transactions.md` MV7): it takes none, and while it
@@ -4902,6 +4914,7 @@ impl<'s> Txn<'s> {
         }
         // A move is dated at the read of the node that hosts its
         // subtree before the batch.
+        let mut left = Vec::new();
         for moving in &moves {
             asked(moving.from)?;
             let stood = state.stood(self.session, moving.from)?;
@@ -4910,6 +4923,7 @@ impl<'s> Txn<'s> {
             };
             asked(host.subtree)?;
             self.date_move(state, base, staged, moving.read, &host)?;
+            left.push(host);
         }
         for write in batch.subtrees {
             match *write {
@@ -5108,7 +5122,7 @@ impl<'s> Txn<'s> {
             Counts::add(&self.session.counts().entered);
             entered.push(subtree);
         }
-        Ok((entered, brought))
+        Ok((entered, brought, left))
     }
 
     /// Dates a move at the read of the node `host` that hosts its
@@ -5660,9 +5674,10 @@ impl<'s> Txn<'s> {
 
     /// Applies the change sets and the records of `batch`, whose
     /// subtrees are applied: `named` are the subtrees that it entered
-    /// a Merk under, those that a move of it brought a Merk to, and,
+    /// a Merk under, those that a move of it brought a Merk to,
     /// where it took a subtree out, what stood under the prefix of each
-    /// of its change sets before, in their order
+    /// of its change sets before, in their order, and the nodes that
+    /// hosted the Merks which its moves took
     /// ([`Self::apply_claimed`]).
     fn apply_rest(
         &self,
@@ -5672,7 +5687,7 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
         named: Named<'_>,
     ) -> Result<Applied, WriterError> {
-        let (entered, brought, took) = named;
+        let (entered, brought, took, left) = named;
         // A transaction that a commit has met writes under no subtree
         // that a move of it decides (`transactions.md` MV7).
         if state.met > 0 && state.holds_a_move() {
@@ -5707,6 +5722,10 @@ impl<'s> Txn<'s> {
         let tight = as_read && staged.tight;
         let entered = |subtree: Subtree| entered.contains(&subtree);
         let brought = |subtree: Subtree| brought.contains(&subtree);
+        let left = |subtree: Subtree, key: &[u8]| {
+            let hosted = |host: &HostName| host.subtree == subtree && *host.key == *key;
+            left.iter().any(hosted)
+        };
         let root_of = |subtree: Subtree| {
             let stated = |merk: &MerkWrite<'_>| match merk.root {
                 RootPut::Set(root) if merk.subtree == subtree => Some(root.map(Key::new)),
@@ -5725,6 +5744,7 @@ impl<'s> Txn<'s> {
             outside: Outside::of(staged, since, state.view.version),
             entered: &entered,
             brought: &brought,
+            left: &left,
             root_of: &root_of,
         };
         let version = state.view.version;
@@ -6946,7 +6966,13 @@ impl<'s> Txn<'s> {
                     let entered =
                         |subtree: &Subtree| (told.entered)(*subtree) || (told.brought)(*subtree);
                     let rooted = |subtree: &Subtree| (told.root_of)(*subtree).is_some();
+                    // A record that keeps what its cell hosts would
+                    // keep a Merk that a move of the batch took from
+                    // under the node: two nodes would name it.
+                    let left =
+                        (told.left)(subtree, node.key) && !planted(Fault::OldHostKeepsItsCell);
                     let mut says = carried
+                        || left
                         || hosted.iter().any(entered)
                         || (!hashes_alone && hosted.iter().any(rooted));
                     // A Merk whose root an earlier write moved, with no

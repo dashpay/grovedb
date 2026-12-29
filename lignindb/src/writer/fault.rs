@@ -293,6 +293,10 @@ pub(super) enum Fault {
     /// itself and not in a copy that is let go: the store holds pages
     /// of commits that the session still takes for outstanding.
     TrialIntoTheStore,
+    /// A node that a move of its batch takes a Merk from, and that the
+    /// batch puts with what it hosts, keeps what its cell hosts: its
+    /// page names the Merk still, beside the node that hosts it now.
+    OldHostKeepsItsCell,
 }
 
 #[cfg(test)]

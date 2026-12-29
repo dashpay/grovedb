@@ -439,8 +439,9 @@ impl LigninEngine {
     /// transactions because they held nodes over two hand-overs, and
     /// how many hand-overs because the node that hosts a Merk was
     /// stated by no commit, its record in the pages did not name the
-    /// Merk as it is, and no way to it was found. A hand-over that is
-    /// refused for anything else is in neither count. No API of this
+    /// Merk as it is, and no way to it was found, or because the node
+    /// that hosted a Merk before a move named it still. A hand-over
+    /// that is refused for anything else is in neither count. No API of this
     /// crate ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
     pub fn unkept_pages(&self) -> Option<(usize, [u64; 2])> {
