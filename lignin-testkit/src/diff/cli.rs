@@ -103,7 +103,10 @@ on both engines and counted. fuzz and case exit with 1 when the
 engines differ at a step or in a stored record that is of no named open
 difference, and with 0 when the run was made and found no such difference:
 also where a case ended at an answer of a named open difference, which the
-last line then says. seeded exits with 0 when the defect was found in time
+last line then says. fuzz exits with 1 as well, after all its cases, when a
+case ended where the copy of the reference could not be told what left with
+an element: the last line names the first such case. seeded exits with 0
+when the defect was found in time
 and with 1 when it was not. A command that could not be run exits with 2.
 ";
 
@@ -454,14 +457,43 @@ fn write_cut_short(out: &mut dyn Write, cut: &CutShort) {
     write_again(out, &cut.case);
 }
 
+/// What a report says at the end of a run in which a case ended where
+/// the rule of what leaves with an element could not tell what left
+/// ([`Family::WrittenOverAndInto`]): how many such cases there were,
+/// and the seed and the step of the first of `apart`, which lists them
+/// in the order of the seeds. The copy of the reference judges nothing
+/// from there on in such a case, and no case has to come to it, so the
+/// run fails for it at its end. Nothing where there was none.
+fn untold_line<T>(apart: &[(Family, u64, usize, T)]) -> Option<String> {
+    let mut untold = apart
+        .iter()
+        .filter(|(family, ..)| *family == Family::WrittenOverAndInto);
+    let (_, seed, step, _) = untold.next()?;
+    let cases = untold.count() + 1;
+    Some(format!(
+        "{cases} cases ended where the copy of the reference could not be told what left with \
+         an element, which fails the run: the first is seed {seed:#x}, step {step}"
+    ))
+}
+
+/// How a fuzzing run ended.
+struct Fuzzed {
+    /// After how long the engines differed, where they did.
+    differed: Option<Duration>,
+    /// Whether a case ended where the rule of what leaves with an
+    /// element could not tell what left ([`untold_line`]).
+    untold: bool,
+}
+
 /// Fuzzes the two engines and says what came of it. Returns whether the
-/// engines differed, and after how long.
+/// engines differed, and after how long, and whether the run fails at
+/// its end for a case that the copy of the reference could not judge.
 fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     reference: &Side<A>,
     candidate: &Side<B>,
     settings: &Settings,
     out: &mut dyn Write,
-) -> Result<Option<Duration>, Error> {
+) -> Result<Fuzzed, Error> {
     let versions: Vec<String> = settings
         .shape
         .grove_versions
@@ -551,14 +583,14 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
             mebibytes(bytes)
         ))
     );
-    match &summary.finding {
+    let differed = match &summary.finding {
         Some(finding) => {
             write_finding(out, finding, reference.name(), candidate.name());
-            Ok(Some(finding.after))
+            Some(finding.after)
         }
         None if summary.progress.tally.families.answer_differences() == 0 => {
             let _ = writeln!(out, "the engines answered the same");
-            Ok(None)
+            None
         }
         None => {
             let _ = writeln!(
@@ -566,9 +598,17 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
                 "the engines answered the same but for the answers of the open differences \
                  counted above"
             );
-            Ok(None)
+            None
         }
+    };
+    let untold = untold_line(&summary.apart);
+    if let Some(line) = &untold {
+        let _ = writeln!(out, "{line}");
     }
+    Ok(Fuzzed {
+        differed,
+        untold: untold.is_some(),
+    })
 }
 
 /// Runs the case of the seed of `settings` once and says what came of it.
@@ -750,7 +790,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
     };
     match command {
         Command::Fuzz => {
-            let differed = fuzz_and_report(&reference, &candidate, settings, out)?;
+            let fuzzed = fuzz_and_report(&reference, &candidate, settings, out)?;
             if *keeps_nothing {
                 let met = met.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(
@@ -759,7 +799,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
                      by a commit since the read of their batch"
                 );
             }
-            Ok(u8::from(differed.is_some()))
+            Ok(u8::from(fuzzed.differed.is_some() || fuzzed.untold))
         }
         Command::Case => {
             let differed = match fault {
@@ -771,6 +811,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Seeded => {
             let fault = fault.unwrap_or(SEEDED_FAULT);
             let found = fuzz_and_report(&reference, &StandIn::side(fault), settings, out)?;
+            let found = found.differed;
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
@@ -1216,6 +1257,18 @@ mod tests {
         );
         assert!(
             judged_line(&Tally::default()).starts_with("steps judged against the reference: 0;")
+        );
+        // What a report says of the cases that the copy could not judge.
+        let moved = (Family::MovedFlatHost, 5_u64, 40_usize, ());
+        let untold = |seed: u64, step: usize| (Family::WrittenOverAndInto, seed, step, ());
+        assert_eq!(untold_line::<()>(&[]), None);
+        assert_eq!(untold_line(&[moved]), None);
+        assert_eq!(
+            untold_line(&[moved, untold(0x1f, 7), untold(0x20, 3)]).as_deref(),
+            Some(
+                "2 cases ended where the copy of the reference could not be told what left \
+                 with an element, which fails the run: the first is seed 0x1f, step 7"
+            )
         );
         let computed = Tally {
             computed_alike: 12,
