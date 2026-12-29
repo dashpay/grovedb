@@ -308,6 +308,10 @@ pub(super) enum Fault {
     /// session handed over: its commit behind a hand-over beside it
     /// fails for a prefix that was not asked.
     PagesOfAnotherEpochUnasked,
+    /// A Merk whose host's node a flat record of its transaction took
+    /// is committed as one that the node hosts still: no node names
+    /// it, and it has no entry among the namespaces.
+    TakenHostKeepsItsMerk,
 }
 
 #[cfg(test)]

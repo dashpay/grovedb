@@ -154,7 +154,8 @@ impl Found {
 
 /// What a host's record says of the subtree at one of its positions.
 enum At {
-    /// No node under the host's key, or no Merk at the position.
+    /// No node under the host's key, or no Merk at the position: a
+    /// subtree under the prefix is one that no element hosts.
     Nothing,
     /// The element is no tree, and a subtree hangs under it.
     Under,
@@ -337,8 +338,7 @@ impl<P: StorePages, M: Made> Over<P, M> {
         }
         let below = match self.hosts.of(subtree) {
             Some(Some(host)) => match self.at(&host, None)? {
-                At::Nothing => None,
-                At::Under => self.among_namespaces(subtree, true)?,
+                At::Nothing | At::Under => self.among_namespaces(subtree, true)?,
                 At::Merk(below) => Some(below),
             },
             Some(None) | None => self.among_namespaces(subtree, false)?,
@@ -349,7 +349,12 @@ impl<P: StorePages, M: Made> Over<P, M> {
 
     /// The Merk under `subtree` by its entry among the namespaces. An
     /// entry of a namespace that an element hosts answers only where
-    /// the host is known to be an element that is no tree.
+    /// the host is known to be an element that is no tree. With
+    /// `under`, the host that was told names no Merk at the position:
+    /// it is no tree, or hosts nothing there, or is no node any more.
+    /// The entry of a Merk that no element hosts answers then, and no
+    /// other: a Merk whose host a flat record took, under whose key a
+    /// node may have been put again since.
     fn among_namespaces(&self, subtree: Subtree, under: bool) -> Result<Option<Found>, String> {
         let entry = self.lower().namespace(self.flat_root, subtree.as_bytes());
         let Some((generation, entry)) = entry.map_err(said)? else {
@@ -602,8 +607,7 @@ impl<P: StorePages + Sync, M: Made + Sync> Base for Over<P, M> {
     ) -> Result<PagesHosted, String> {
         self.hosts.tell(subtree, Some(host.clone()));
         let below = match self.at(host, at)? {
-            At::Nothing => None,
-            At::Under => self.among_namespaces(subtree, true)?,
+            At::Nothing | At::Under => self.among_namespaces(subtree, true)?,
             At::Merk(below) => Some(below),
         };
         {

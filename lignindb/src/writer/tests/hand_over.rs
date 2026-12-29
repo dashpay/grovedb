@@ -2444,3 +2444,548 @@ fn a_root_that_an_earlier_commit_said_is_not_kept_for_a_merk_that_its_host_names
         scenario
     ));
 }
+
+/// A subtree under the node `k` of the Merk of `UNDER`: the child of a
+/// tree whose own record is written under that key.
+const CHILD: Subtree = Subtree::new([7; 32]);
+/// A subtree under the node `n` of the Merk of `CHILD`.
+const GRANDCHILD: Subtree = Subtree::new([8; 32]);
+const KEY_OF_THE_CHILD: HostPut<'static> = HostPut {
+    subtree: UNDER,
+    key: b"k",
+    position: 0,
+};
+
+/// When the record that takes the node of the host is written, after
+/// the batch that made the child under that node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// In the batch that writes the node of the child, behind the
+    /// batch that put its host: a batch writes a key once, and one
+    /// that puts the host and the record under its key is refused.
+    InTheBatch,
+    /// In the transaction of the child, by a batch of its own.
+    InTheTransaction,
+    /// In a commit after the one of the child, with no hand-over
+    /// between the two.
+    InALaterCommit,
+    /// In a commit after the one of the child, which was handed over:
+    /// the pages name the child in the record of its host.
+    AfterAHandOver,
+}
+
+impl Written {
+    const EACH: [Self; 4] = [
+        Self::InTheBatch,
+        Self::InTheTransaction,
+        Self::InALaterCommit,
+        Self::AfterAHandOver,
+    ];
+}
+
+impl Store {
+    /// The base Merk with the node `h`, and under it the Merk of
+    /// `UNDER` with no node: a tree that writes a record of its own
+    /// under the key `k`. Handed over.
+    fn with_a_tree_of_records() -> Self {
+        let store = Self::new();
+        let enter = [SubtreeWrite::Enter {
+            subtree: UNDER,
+            tree_type: &[0],
+            host: Some(HOST),
+        }];
+        let host = Self::host(&ONE, &[UNDER]);
+        let above = merk_of_the_host(&host, &[], RootPut::Set(Some(b"h")));
+        store.commit(&[above], &enter).expect("a commit");
+        store.hand_over();
+        store
+    }
+
+    /// Applies to `txn` the batch that makes the child under the node
+    /// `k` of the tree, with the node `n` below it, and with
+    /// `grandchild` a Merk under that node with the node `g`. With
+    /// `record` they are two batches: the first puts the host and
+    /// enters the subtrees, and the second writes below the host, with
+    /// the record of the tree under `k`.
+    fn make_the_child(txn: &Txn<'_>, pages: &Arc<dyn Epoch>, grandchild: bool, record: bool) {
+        let enter = |subtree, host| SubtreeWrite::EnterIfAbsent {
+            subtree,
+            tree_type: &[0],
+            host: Some(host),
+        };
+        let under_n = HostPut {
+            subtree: CHILD,
+            key: b"n",
+            position: 0,
+        };
+        let entered = [enter(CHILD, KEY_OF_THE_CHILD), enter(GRANDCHILD, under_n)];
+        let mut host = put(b"k", &ONE, ValuePut::Value(b"a tree"), None);
+        host.hosted = Hosted::Set(&[CHILD]);
+        let mut node = put(b"n", &ONE, ValuePut::Value(b"below"), None);
+        if grandchild {
+            node.hosted = Hosted::Set(&[GRANDCHILD]);
+        }
+        let last = put(b"g", &ONE, ValuePut::Value(b"last"), None);
+        let merks = [
+            merk(
+                UNDER,
+                std::slice::from_ref(&host),
+                &[],
+                RootPut::Set(Some(b"k")),
+            ),
+            merk(
+                CHILD,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"n")),
+            ),
+            merk(
+                GRANDCHILD,
+                std::slice::from_ref(&last),
+                &[],
+                RootPut::Set(Some(b"g")),
+            ),
+        ];
+        let written = [Self::record_of_the_tree()];
+        let below = match grandchild {
+            true => &merks[1..],
+            false => &merks[1..2],
+        };
+        let entered = match grandchild {
+            true => &entered[..],
+            false => &entered[..1],
+        };
+        let batches = match record {
+            true => vec![
+                Batch {
+                    merks: &merks[..1],
+                    subtrees: entered,
+                    ..Batch::default()
+                },
+                Batch {
+                    merks: below,
+                    records: &written,
+                    ..Batch::default()
+                },
+            ],
+            false => vec![Batch {
+                merks: match grandchild {
+                    true => &merks[..],
+                    false => &merks[..2],
+                },
+                subtrees: entered,
+                ..Batch::default()
+            }],
+        };
+        for batch in batches {
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+            applied.expect("the child is made");
+        }
+    }
+
+    /// The record that the tree writes under the key `k`.
+    const fn record_of_the_tree() -> RecordWrite<'static> {
+        RecordWrite::Put {
+            unit: Unit::data(UNDER),
+            key: b"k",
+            value: b"a record of the tree",
+        }
+    }
+
+    /// Applies to `txn` the batch that writes the record of the tree.
+    fn write_the_record(txn: &Txn<'_>, pages: &Arc<dyn Epoch>) {
+        let written = [Self::record_of_the_tree()];
+        let batch = Batch {
+            records: &written,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.expect("the record is written");
+    }
+
+    /// The tree of [`Self::with_a_tree_of_records`] with the child
+    /// made and the record written as `record` says; nothing is handed
+    /// over behind the record.
+    fn with_a_record_over_the_child(record: Written, grandchild: bool) -> Self {
+        let store = Self::with_a_tree_of_records();
+        let (txn, pages) = store.begin();
+        Self::make_the_child(&txn, &pages, grandchild, record == Written::InTheBatch);
+        match record {
+            Written::InTheBatch => {}
+            Written::InTheTransaction => Self::write_the_record(&txn, &pages),
+            Written::InALaterCommit | Written::AfterAHandOver => {
+                txn.commit().expect("the commit of the child");
+                if record == Written::AfterAHandOver {
+                    store.hand_over();
+                    assert!(store.in_pages(UNDER, b"k") && store.in_pages(CHILD, b"n"));
+                }
+                let (txn, pages) = store.begin();
+                Self::write_the_record(&txn, &pages);
+                txn.commit().expect("the commit of the record");
+                return store;
+            }
+        }
+        txn.commit()
+            .expect("the commit of the child and of the record");
+        store
+    }
+
+    /// The host of the Merk that stands under `subtree` for the newest
+    /// view.
+    fn host_of(&self, subtree: Subtree) -> Option<HostName> {
+        let view = self.session.view();
+        let stands = view.subtrees.stands.get(subtree.as_bytes());
+        let merk = stands.cloned().flatten().expect("a Merk stands there");
+        merk.host.clone()
+    }
+
+    /// What the pages under the newest view hold under the key `k` of
+    /// the tree as a flat record.
+    fn record_in_pages(&self) -> Option<Vec<u8>> {
+        let view = self.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let read = Base::record(&**pages, Unit::data(UNDER), b"k");
+        read.expect("a read of the pages")
+    }
+
+    /// Whether the pages under the newest view have a Merk under
+    /// `subtree`.
+    fn entered_in_pages(&self, subtree: Subtree) -> bool {
+        let view = self.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let entry = Base::entry(&**pages, subtree);
+        entry.expect("a read of the pages").is_some()
+    }
+
+    /// One more record of the tree, committed and handed over: the
+    /// commits go on into pages.
+    fn one_more_hand_over(&self) {
+        let (txn, pages) = self.begin();
+        let written = [RecordWrite::Put {
+            unit: Unit::data(UNDER),
+            key: b"l",
+            value: b"one more record",
+        }];
+        let batch = Batch {
+            records: &written,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("one more record");
+        txn.commit().expect("a commit");
+        self.hand_over();
+    }
+}
+
+/// A tree writes a record of its own under the key of a node that
+/// hosts a child of it: the record takes the node, a key of the data
+/// column holds one record, and the child stays entered with what it
+/// holds. From the commit of that record on the child is a Merk that
+/// no element hosts: the commit states it by an entry of its own, and
+/// the hand-over makes pages that name it among the namespaces, where
+/// a read of the child finds it, and in no node. So where the record
+/// is written in the batch of the child, in its transaction, in a
+/// later commit, and after a hand-over of the child, which leaves the
+/// pages naming the child in the record of its host.
+#[test]
+fn a_merk_whose_host_a_record_took_is_named_among_the_namespaces_at_the_hand_over() {
+    for record in Written::EACH {
+        let scenario = || {
+            let store = Store::with_a_record_over_the_child(record, false);
+            assert_eq!(store.host_of(CHILD), None, "{record:?}");
+            store.hand_over();
+            assert!(!store.in_pages(UNDER, b"k"), "{record:?}");
+            let read = store.record_in_pages();
+            assert_eq!(read.as_deref(), Some(&b"a record of the tree"[..]));
+            assert!(store.entered_in_pages(CHILD), "{record:?}");
+            assert!(store.in_pages(CHILD, b"n"), "{record:?}");
+            store.one_more_hand_over();
+            assert!(store.in_pages(CHILD, b"n"), "{record:?}");
+            assert_eq!(store.host_of(CHILD), None, "{record:?}");
+        };
+        assert!(
+            fails_without_its_rule(Fault::TakenHostKeepsItsMerk, scenario),
+            "{record:?}"
+        );
+    }
+}
+
+/// The child whose host a record took has a child Merk of its own,
+/// under a node of it: that one stays hosted by its node, in the view
+/// and in the pages.
+#[test]
+fn a_merk_below_one_whose_host_a_record_took_stays_hosted_by_its_node() {
+    for record in Written::EACH {
+        let store = Store::with_a_record_over_the_child(record, true);
+        let hosted = |store: &Store| {
+            let host = store.host_of(GRANDCHILD).expect("a host");
+            assert_eq!((host.subtree, &*host.key), (CHILD, &b"n"[..]), "{record:?}");
+        };
+        assert_eq!(store.host_of(CHILD), None, "{record:?}");
+        hosted(&store);
+        store.hand_over();
+        assert!(store.in_pages(CHILD, b"n"), "{record:?}");
+        assert!(store.in_pages(GRANDCHILD, b"g"), "{record:?}");
+        store.one_more_hand_over();
+        assert!(store.in_pages(GRANDCHILD, b"g"), "{record:?}");
+        hosted(&store);
+    }
+}
+
+/// The record is taken back: by a rollback of the transaction, by a
+/// rollback to a savepoint, and by the rollback of an undo scope. The
+/// child is hosted by its node as before, whether the pages have it or
+/// the commit of the same transaction makes it.
+#[test]
+fn a_record_over_a_host_that_is_rolled_back_leaves_the_merk_hosted_by_its_node() {
+    #[derive(Debug, Clone, Copy)]
+    enum Back {
+        Transaction,
+        Savepoint,
+        UndoScope,
+    }
+    for back in [Back::Transaction, Back::Savepoint, Back::UndoScope] {
+        for handed_over in [false, true] {
+            let named = format!("{back:?}, the child handed over before: {handed_over}");
+            let store = Store::with_a_tree_of_records();
+            let (txn, pages) = store.begin();
+            Store::make_the_child(&txn, &pages, false, false);
+            let (txn, pages) = match handed_over {
+                true => {
+                    txn.commit().expect("the commit of the child");
+                    store.hand_over();
+                    store.begin()
+                }
+                false => (txn, pages),
+            };
+            match back {
+                Back::Transaction => {
+                    if !handed_over {
+                        txn.commit().expect("the commit of the child");
+                    }
+                    let (txn, pages) = store.begin();
+                    Store::write_the_record(&txn, &pages);
+                    txn.rollback().expect("a rollback");
+                    txn.commit().expect("a commit of nothing");
+                }
+                Back::Savepoint => {
+                    txn.set_savepoint().expect("a savepoint");
+                    Store::write_the_record(&txn, &pages);
+                    txn.rollback_to_savepoint().expect("a rollback to it");
+                    txn.commit().expect("a commit");
+                }
+                Back::UndoScope => {
+                    txn.begin_undo_scope().expect("an undo scope");
+                    Store::write_the_record(&txn, &pages);
+                    txn.rollback_undo_scope().expect("its rollback");
+                    txn.commit().expect("a commit");
+                }
+            }
+            let host = store.host_of(CHILD).expect("a host");
+            assert_eq!((host.subtree, &*host.key), (UNDER, &b"k"[..]), "{named}");
+            store.one_more_hand_over();
+            assert!(store.in_pages(UNDER, b"k"), "{named}");
+            assert!(store.in_pages(CHILD, b"n"), "{named}");
+            assert_eq!(store.record_in_pages(), None, "{named}");
+            assert!(store.host_of(CHILD).is_some(), "{named}");
+        }
+    }
+}
+
+/// The child whose host a record took is dropped by its prefix
+/// afterwards: in the group of the record's commit, and after that
+/// group was handed over, which left the child among the namespaces.
+/// The pages have nothing under its prefix then, and the commits go on
+/// into pages.
+#[test]
+fn a_merk_whose_host_a_record_took_is_dropped_by_its_prefix() {
+    for record in Written::EACH {
+        for handed_over in [false, true] {
+            let named = format!("{record:?}, handed over before the drop: {handed_over}");
+            let store = Store::with_a_record_over_the_child(record, false);
+            if handed_over {
+                store.hand_over();
+                assert!(store.entered_in_pages(CHILD), "{named}");
+            }
+            let dropped = [SubtreeWrite::Drop { subtree: CHILD }];
+            store.commit(&[], &dropped).expect("the drop");
+            store.hand_over();
+            assert!(!store.entered_in_pages(CHILD), "{named}");
+            assert!(!store.in_pages(UNDER, b"k"), "{named}");
+            let read = store.record_in_pages();
+            assert_eq!(
+                read.as_deref(),
+                Some(&b"a record of the tree"[..]),
+                "{named}"
+            );
+            store.one_more_hand_over();
+            assert!(!store.entered_in_pages(CHILD), "{named}");
+        }
+    }
+}
+
+/// A batch writes a key of the data column once: one that puts the
+/// node of a host and writes a flat record under its key is refused by
+/// name, and nothing of it is taken.
+#[test]
+fn a_batch_that_puts_a_host_and_a_record_under_its_key_is_refused_by_name() {
+    let store = Store::with_a_tree_of_records();
+    let (txn, pages) = store.begin();
+    let enter = [SubtreeWrite::EnterIfAbsent {
+        subtree: CHILD,
+        tree_type: &[0],
+        host: Some(KEY_OF_THE_CHILD),
+    }];
+    let mut host = put(b"k", &ONE, ValuePut::Value(b"a tree"), None);
+    host.hosted = Hosted::Set(&[CHILD]);
+    let tree = [merk(
+        UNDER,
+        std::slice::from_ref(&host),
+        &[],
+        RootPut::Set(Some(b"k")),
+    )];
+    let written = [Store::record_of_the_tree()];
+    let batch = Batch {
+        merks: &tree,
+        subtrees: &enter,
+        records: &written,
+    };
+    let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+    let unit = Unit::data(UNDER);
+    assert_eq!(
+        applied.map(|_| ()),
+        Err(WriterError::Batch(BatchError::KeyTwice { unit }))
+    );
+    assert!(txn.is_empty());
+}
+
+/// A node is put again under the key that the record took, with an
+/// element that hosts nothing, after the child became a Merk that no
+/// element hosts. The pages find the child by its entry among the
+/// namespaces all the same: the node under the key of the host that
+/// its callers told names no Merk.
+#[test]
+fn a_merk_whose_host_a_record_took_is_read_where_a_node_is_put_under_the_key_again() {
+    for record in Written::EACH {
+        for handed_over in [false, true] {
+            let named = format!("{record:?}, handed over before the put: {handed_over}");
+            let store = Store::with_a_record_over_the_child(record, false);
+            if handed_over {
+                store.hand_over();
+            }
+            let mut item = put(b"k", &TWO, ValuePut::Value(b"an item"), None);
+            item.hosted = Hosted::Set(&[]);
+            let tree = merk(
+                UNDER,
+                std::slice::from_ref(&item),
+                &[],
+                RootPut::Set(Some(b"k")),
+            );
+            store
+                .commit(&[tree], &[])
+                .expect("a node under the key again");
+            store.hand_over();
+            assert!(store.in_pages(UNDER, b"k"), "{named}");
+            assert_eq!(store.host_of(CHILD), None, "{named}");
+            assert!(store.entered_in_pages(CHILD), "{named}");
+            assert!(store.in_pages(CHILD, b"n"), "{named}");
+        }
+    }
+}
+
+/// A change set removes the node of a host, and no statement of its
+/// batch drops the Merk under that node: the writer has no word for
+/// such a Merk yet. Where the transaction that entered the Merk if it
+/// was absent removes the host itself, its commit is refused. Any
+/// other such commit is taken, and the Merk stands on in the views
+/// under a key that has no node. A hand-over whose group holds an
+/// entry of the Merk is then refused, in the words of the maker, and
+/// so is every one after it; one whose group holds none is taken, and
+/// its pages have nothing under the prefix.
+#[test]
+fn a_merk_whose_host_a_change_set_removed_with_no_drop_is_handed_over_only_where_no_commit_wrote_it(
+) {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ends {
+        CommitRefused,
+        HandOverRefused,
+        NothingInPages,
+    }
+    let ends = |if_absent: bool, later: bool, handed_over: bool| {
+        let store = Store::with_a_tree_of_records();
+        let (txn, pages) = store.begin();
+        let enter = [match if_absent {
+            true => SubtreeWrite::EnterIfAbsent {
+                subtree: CHILD,
+                tree_type: &[0],
+                host: Some(KEY_OF_THE_CHILD),
+            },
+            false => SubtreeWrite::Enter {
+                subtree: CHILD,
+                tree_type: &[0],
+                host: Some(KEY_OF_THE_CHILD),
+            },
+        }];
+        let mut host = put(b"k", &ONE, ValuePut::Value(b"a tree"), None);
+        host.hosted = Hosted::Set(&[CHILD]);
+        let node = put(b"n", &ONE, ValuePut::Value(b"below"), None);
+        let merks = [
+            merk(
+                UNDER,
+                std::slice::from_ref(&host),
+                &[],
+                RootPut::Set(Some(b"k")),
+            ),
+            merk(
+                CHILD,
+                std::slice::from_ref(&node),
+                &[],
+                RootPut::Set(Some(b"n")),
+            ),
+        ];
+        Store::apply(&txn, &pages, &merks, &enter).expect("the child");
+        let (txn, pages) = match later {
+            true => {
+                txn.commit().expect("the commit of the child");
+                if handed_over {
+                    store.hand_over();
+                }
+                store.begin()
+            }
+            false => (txn, pages),
+        };
+        let gone = merk(UNDER, &[], &[b"k"], RootPut::Set(None));
+        Store::apply(&txn, &pages, &[gone], &[]).expect("the removal of the host");
+        match txn.commit() {
+            Err(WriterError::Batch(BatchError::HostAbsent { subtree })) => {
+                assert_eq!(subtree, CHILD);
+                return Ends::CommitRefused;
+            }
+            committed => committed.map(|_| ()).expect("a commit"),
+        }
+        assert!(store.host_of(CHILD).is_some());
+        let said = |refused: WriterError| format!("{refused:?}");
+        match store.pages.would_hand_over(&store.session).map_err(said) {
+            Err(why) => {
+                assert!(why.contains("is reached from no root"), "{why}");
+                let handed = store.pages.hand_over(&store.session);
+                assert_eq!(handed.map_err(said), Err(why));
+                Ends::HandOverRefused
+            }
+            Ok(()) => {
+                store.hand_over();
+                assert!(!store.entered_in_pages(CHILD) && !store.in_pages(UNDER, b"k"));
+                Ends::NothingInPages
+            }
+        }
+    };
+    // The Merk was entered, and its host removed, by one transaction.
+    assert_eq!(ends(true, false, false), Ends::CommitRefused);
+    assert_eq!(ends(false, false, false), Ends::HandOverRefused);
+    for if_absent in [false, true] {
+        // By a later commit: in the group of the commit that wrote the
+        // Merk, and behind the hand-over of that group.
+        assert_eq!(ends(if_absent, true, false), Ends::HandOverRefused);
+        assert_eq!(ends(if_absent, true, true), Ends::NothingInPages);
+    }
+}

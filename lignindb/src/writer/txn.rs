@@ -1424,6 +1424,65 @@ impl State {
             .collect()
     }
 
+    /// The Merks that stand for the transaction under a host whose
+    /// node a flat record of the transaction took: the transaction's
+    /// newest write of the host's key is the removal of the node, and
+    /// it holds a flat record write under the key
+    /// ([`Txn::host_stands`]). Each with its prefix, and whether it is
+    /// the Merk that is committed there and not one that the
+    /// transaction entered itself.
+    ///
+    /// The views are gone over for them, as for what stands below a
+    /// name ([`Self::all_below`]), and only where the transaction
+    /// holds such a key.
+    fn let_go(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<(Subtree, Arc<Standing>, bool)>, WriterError> {
+        let taken: Vec<(Subtree, &[u8])> = (self.flat.keys())
+            .filter(|(unit, key)| {
+                unit.column == Column::Data && self.newest(*unit, key) == Some(Held::Removed)
+            })
+            .map(|(unit, key)| (unit.subtree, &**key))
+            .collect();
+        if taken.is_empty() {
+            return Ok(Vec::new());
+        }
+        let under = |merk: &Standing| {
+            merk.host.as_ref().is_some_and(|host| {
+                (taken.iter()).any(|(subtree, key)| host.subtree == *subtree && *host.key == **key)
+            })
+        };
+        let mut prefixes: BTreeSet<Subtree> = BTreeSet::new();
+        let committed = self
+            .view
+            .subtrees
+            .stands
+            .range(std::ops::Bound::Unbounded, false);
+        for (prefix, merk) in committed {
+            if let (Ok(prefix), Some(merk)) = (<[u8; 32]>::try_from(prefix), merk)
+                && under(merk)
+            {
+                prefixes.insert(Subtree::new(prefix));
+            }
+        }
+        for (subtree, held) in &self.subtrees.stands {
+            if held.merk.as_deref().is_some_and(under) {
+                prefixes.insert(*subtree);
+            }
+        }
+        let mut let_go = Vec::with_capacity(prefixes.len());
+        for subtree in prefixes {
+            let stood = self.stood(session, subtree)?;
+            match (stood.committed, stood.own) {
+                (Some(merk), _) if under(&merk) => let_go.push((subtree, merk, true)),
+                (None, Some(merk)) if under(&merk) => let_go.push((subtree, merk, false)),
+                _ => {}
+            }
+        }
+        Ok(let_go)
+    }
+
     /// The Merk under `subtree` as the record of its host states it:
     /// its generation, its tree type where an entry entered it, and
     /// whether the pages have its nodes. Where the transaction entered
@@ -7945,6 +8004,36 @@ impl<'s> Txn<'s> {
         // committed under the same prefix now, and to its host: after
         // the conflict rule, and before anything is written.
         let merged = self.settle(&state)?;
+        // A flat record that took the node of a host leaves the Merk
+        // that the node hosted entered with what it holds
+        // ([`Self::host_stands`]), under a key that has no node from
+        // this commit on. Such a Merk is one that no element hosts: the
+        // commit states it by an entry of its own, and it stands so
+        // from here on. One that the transaction entered itself is its
+        // own to say so of; one that is committed is said so in the
+        // view that this commit publishes.
+        let mut let_go: Vec<(Subtree, Arc<Standing>)> = Vec::new();
+        if !planted(Fault::TakenHostKeepsItsMerk) {
+            let unhosted = |merk: &Standing| {
+                Arc::new(Standing {
+                    host: None,
+                    ..Standing::clone(merk)
+                })
+            };
+            for (subtree, merk, committed) in state.let_go(self.session)? {
+                match committed {
+                    true => let_go.push((subtree, unhosted(&merk))),
+                    false => {
+                        if let Some(held) = state.subtrees.stands.get_mut(&subtree) {
+                            held.merk = Some(unhosted(&merk));
+                        }
+                        state.forget_under(subtree);
+                    }
+                }
+            }
+        }
+        let let_go_of =
+            |merk: &Standing| (let_go.iter()).any(|(_, gone)| gone.generation == merk.generation);
         // The flat records of a subtree are committed under the
         // generation that the Merk which stands there keeps them by.
         // A subtree that the transaction stated anew is entered so from
@@ -8018,10 +8107,11 @@ impl<'s> Txn<'s> {
                 }
             };
             for merk in stand.into_iter().flatten() {
-                let kind = match (&merk.host, self.session.base == Some(subtree)) {
-                    (Some(_), _) => group::Kind::Hosted,
-                    (None, true) => group::Kind::Base,
-                    (None, false) => group::Kind::Unhosted(subtree),
+                let hosted = merk.host.is_some() && !let_go_of(&merk);
+                let kind = match (hosted, self.session.base == Some(subtree)) {
+                    (true, _) => group::Kind::Hosted,
+                    (false, true) => group::Kind::Base,
+                    (false, false) => group::Kind::Unhosted(subtree),
                 };
                 merks.push((merk.generation, kind));
                 if kind == group::Kind::Hosted {
@@ -8039,10 +8129,11 @@ impl<'s> Txn<'s> {
                     if merks.iter().any(|(known, _)| *known == merk.generation) {
                         continue;
                     }
-                    let kind = match (&merk.host, self.session.base == Some(*subtree)) {
-                        (Some(_), _) => group::Kind::Hosted,
-                        (None, true) => group::Kind::Base,
-                        (None, false) => group::Kind::Unhosted(*subtree),
+                    let hosted = merk.host.is_some() && !let_go_of(&merk);
+                    let kind = match (hosted, self.session.base == Some(*subtree)) {
+                        (true, _) => group::Kind::Hosted,
+                        (false, true) => group::Kind::Base,
+                        (false, false) => group::Kind::Unhosted(*subtree),
                     };
                     merks.push((merk.generation, kind));
                 }
@@ -8158,7 +8249,8 @@ impl<'s> Txn<'s> {
                     continue;
                 }
                 let parent = state.stood(self.session, host.subtree)?;
-                let hosted = parent.merk().is_some_and(|merk| merk.host.is_some());
+                let hosted =
+                    (parent.merk()).is_some_and(|merk| merk.host.is_some() && !let_go_of(merk));
                 let kind = match (hosted, self.session.base == Some(host.subtree)) {
                     (true, _) => group::Kind::Hosted,
                     (false, true) => group::Kind::Base,
@@ -8178,10 +8270,11 @@ impl<'s> Txn<'s> {
         }
         // A Merk that nothing hosts is stated by an entry of its own:
         // where the transaction entered it, where it moved its root,
-        // and where it is the first to mark it as one that may hold a
-        // record which its tree does not reach. One that the
-        // transaction entered beside a committed one is that one, and
-        // states nothing.
+        // where it is the first to mark it as one that may hold a
+        // record which its tree does not reach, and where a flat
+        // record of the transaction took the node that hosted it. One
+        // that the transaction entered beside a committed one is that
+        // one, and states nothing.
         let mut unhosted: Vec<group::Unhosted> = Vec::new();
         {
             let entered = (state.subtrees.stands.iter())
@@ -8198,7 +8291,10 @@ impl<'s> Txn<'s> {
                 let merk = stands.cloned().flatten().or(pages)?;
                 (merk.generation == *generation).then_some((subtree, merk, false))
             });
-            for (subtree, merk, entered) in entered.chain(written).collect::<Vec<_>>() {
+            let gone = let_go
+                .iter()
+                .map(|(subtree, merk)| (*subtree, Arc::clone(merk), false));
+            for (subtree, merk, entered) in entered.chain(written).chain(gone).collect::<Vec<_>>() {
                 let generation = merk.generation;
                 // A Merk of its own that the transaction entered beside
                 // this one, whose records the commit writes into it:
@@ -8214,7 +8310,9 @@ impl<'s> Txn<'s> {
                 let marked = marked.get(&generation.get().to_be_bytes()).is_some();
                 let marking = state.unreached.contains(&generation)
                     || own.is_some_and(|own| state.unreached.contains(&own));
-                if !stands || known || !(entered || moved.is_some() || (marking && !marked)) {
+                let let_go_now = let_go_of(&merk);
+                let says = entered || moved.is_some() || (marking && !marked) || let_go_now;
+                if !stands || known || !says {
                     continue;
                 }
                 // The root as the transaction has it: what it stated
@@ -8553,8 +8651,11 @@ impl<'s> Txn<'s> {
                     .iter()
                     .flat_map(|took| took.prefixes.iter().chain(&took.cleared));
                 let anew = anew.iter().map(|(subtree, _)| *subtree);
+                let let_go = let_go.iter().map(|(subtree, _)| *subtree);
                 let touched = wrote.chain(stood).chain(hosts);
-                touched.chain(taken.copied()).chain(anew).collect()
+                (touched.chain(taken.copied()).chain(anew))
+                    .chain(let_go)
+                    .collect()
             };
             let dropped: Vec<&Dropped> = took.iter().flat_map(|took| &took.dropped).collect();
             let stated = group::Commit {
@@ -8649,6 +8750,11 @@ impl<'s> Txn<'s> {
                     ..Standing::clone(&merk)
                 };
                 (view.subtrees.stands).insert(subtree.as_bytes(), Some(Arc::new(merk)));
+            }
+            // A committed Merk whose host's node a flat record of the
+            // transaction took is hosted by no element from here on.
+            for (subtree, merk) in let_go {
+                (view.subtrees.stands).insert(subtree.as_bytes(), Some(merk));
             }
             for name in subtrees.gone {
                 view.subtrees.gone.insert(&name.bytes(), ());
