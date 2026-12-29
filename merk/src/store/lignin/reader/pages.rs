@@ -42,7 +42,7 @@ use super::{
         left::Left,
         refused, LigninSnapshot, MODEL,
     },
-    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Names, Record, Row, Rule, Span, Stop, Visit},
 };
 use crate::{
     cost_model, merk::defaults::ROOT_KEY_KEY, tree::AggregateData, CryptoHash, Error, Link,
@@ -589,7 +589,14 @@ impl<'a, 'o> Lower for Pages<'a, 'o> {
         }
     }
 
-    fn beside(&mut self, keys: &mut PageKeys, back: bool, limit: usize) -> Result<usize, Stop> {
+    fn beside(
+        &mut self,
+        keys: &mut PageKeys,
+        back: bool,
+        limit: usize,
+        _own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        _names: &mut dyn Names,
+    ) -> Result<usize, Stop> {
         let subtree = Subtree::new(keys.prefix);
         let count = |marks: Option<StandIns<'_>>| {
             let beside = (self.operation).beside_with(Column::Data, subtree, back, limit, marks);

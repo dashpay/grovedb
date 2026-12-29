@@ -29,7 +29,6 @@
 #![cfg(grovedb_engine_seam)]
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     sync::{
@@ -38,21 +37,14 @@ use std::{
     },
 };
 
-use grovedb::{
-    element::indexed::IndexAxis,
-    engine::lignin::{hosted_by_element, reader::hosts::GroveNames},
-    Element, GroveDb, RocksDbEngine, Transaction,
-};
+use grovedb::{engine::lignin::reader::hosts::GroveNames, Element, GroveDb, RocksDbEngine};
 use grovedb_merk::{
     store::lignin::reader::{
         hosts::{Place, Root, Shown, Step, Walk, ROUND},
         Hosts, Named, Spine, Stop,
     },
-    tree::{kv::ValueDefinedCostType, TreeNode},
     TreeType,
 };
-use grovedb_path::SubtreePath;
-use grovedb_storage::{prefix::build_prefix, Storage, StorageContext};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_format::v2::{
     flat,
@@ -63,292 +55,16 @@ use lignin_format::v2::{
     },
     Generation, PageKind, Slot,
 };
-use lignin_store::v2::{
-    Epoch, Error as StoreError, Identity, Image, Load, NodePlace, PageNumber, Pages, Places,
-};
+use lignin_store::v2::{Identity, Image, Load, NodePlace, PageNumber, Pages, Places};
 use lignin_testkit::{
     golden::{plan, run::STACK_BYTES},
-    maker::feed::{feed, Fed, ROOT},
+    maker::feed::{Fed, ROOT},
     workload::{Op, Transactions},
 };
-use lignin_tree::maker::{check, mem::MemStore, BulkParams};
+use lignin_tree::maker::{check, mem::MemStore};
 
-type NoCost = fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>;
-
-fn latest() -> &'static GroveVersion {
-    GroveVersion::latest()
-}
-
-/// A grove on RocksDB with nothing in it.
-fn empty() -> (tempfile::TempDir, GroveDb<RocksDbEngine>) {
-    let dir = tempfile::tempdir().expect("a directory");
-    let db = GroveDb::<RocksDbEngine>::open_with_engine(dir.path()).expect("a grove on RocksDB");
-    (dir, db)
-}
-
-fn put(db: &GroveDb<RocksDbEngine>, path: &[Vec<u8>], key: &[u8], element: Element) {
-    let put = db.insert(path, key, element, None, None, latest());
-    put.unwrap().expect("the element is put");
-}
-
-fn item(salt: usize) -> Element {
-    Element::new_item(vec![salt as u8; 8 + salt % 5])
-}
-
-fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
-    segments.iter().map(|segment| segment.to_vec()).collect()
-}
-
-/// The key of 255 bytes, the longest.
-fn longest() -> Vec<u8> {
-    vec![b'k'; 255]
-}
-
-/// A grove with trees four deep, among many items and among few, with a
-/// tree of each of several kinds, a tree with no node, a tree that keeps
-/// flat records, an indexed tree with three secondaries, a tree under
-/// the longest key, and an aux record.
-fn grove() -> (tempfile::TempDir, GroveDb<RocksDbEngine>) {
-    let (dir, db) = empty();
-    let v = latest();
-    for at in 0..40 {
-        put(&db, &[], format!("i-{at:02}").as_bytes(), item(at));
-    }
-    for name in [&b"deep"[..], b"nil", b"p", b"wide"] {
-        put(&db, &[], name, Element::empty_tree());
-    }
-    put(&db, &[], &longest(), Element::empty_tree());
-    put(&db, &path(&[&longest()]), b"in", item(1));
-    put(&db, &[], b"sums", Element::empty_sum_tree());
-    for at in 1..=5_i64 {
-        let name = format!("s-{at}");
-        put(
-            &db,
-            &path(&[b"sums"]),
-            name.as_bytes(),
-            Element::new_sum_item(at),
-        );
-    }
-    // Trees below trees, each among items.
-    let deep = path(&[b"deep"]);
-    for at in 0..60 {
-        put(&db, &deep, format!("d-{at:02}").as_bytes(), item(at));
-    }
-    put(&db, &deep, b"count", Element::empty_count_tree());
-    put(&db, &path(&[b"deep", b"count"]), b"one", item(3));
-    put(&db, &deep, b"mid", Element::empty_tree());
-    let mid = path(&[b"deep", b"mid"]);
-    for at in 0..10 {
-        put(&db, &mid, format!("m-{at}").as_bytes(), item(at));
-    }
-    put(&db, &mid, b"low", Element::empty_tree());
-    put(&db, &mid, b"other", Element::empty_tree());
-    put(&db, &path(&[b"deep", b"mid", b"other"]), b"o", item(2));
-    let low = path(&[b"deep", b"mid", b"low"]);
-    put(&db, &low, b"leaf", Element::empty_tree());
-    put(&db, &low, b"none", Element::empty_tree());
-    put(&db, &low, b"x", item(4));
-    let leaf = path(&[b"deep", b"mid", b"low", b"leaf"]);
-    put(&db, &leaf, b"1", item(5));
-    put(&db, &leaf, b"2", item(6));
-    // Few hosts among many items.
-    let wide = path(&[b"wide"]);
-    for at in 0..300 {
-        let name = format!("w-{at:03}");
-        match at % 60 {
-            7 => {
-                put(&db, &wide, name.as_bytes(), Element::empty_tree());
-                put(&db, &path(&[b"wide", name.as_bytes()]), b"in", item(at));
-            }
-            _ => put(&db, &wide, name.as_bytes(), item(at)),
-        }
-    }
-    // A tree that keeps flat records.
-    let p = path(&[b"p"]);
-    put(&db, &p, b"flat", Element::empty_mmr_tree());
-    for at in 0..6_u8 {
-        (db.mmr_tree_append(p.as_slice(), b"flat", vec![at; 24], None, v))
-            .unwrap()
-            .expect("an append");
-    }
-    // An indexed tree with three secondaries.
-    let axes = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
-    let axes = axes.into_iter().map(|axis| (axis.tag(), None)).collect();
-    let indexed = Element::empty_provable_count_provable_sum_indexed_tree(axes).expect("the axes");
-    put(&db, &p, b"idx", indexed);
-    let idx = path(&[b"p", b"idx"]);
-    for at in 0..12_usize {
-        let row = Element::new_item_with_sum_item(vec![at as u8; 4 + at], (at as i64 * 37) % 101);
-        let name = format!("row{at:02}");
-        let inserted = db.insert_into_provable_count_provable_sum_indexed_tree(
-            idx.as_slice(),
-            name.as_bytes(),
-            row,
-            None,
-            v,
-        );
-        inserted.unwrap().expect("a row of the indexed tree");
-    }
-    (db.put_aux(b"x", &[7; 30], None, None))
-        .unwrap()
-        .expect("an aux record");
-    (dir, db)
-}
-
-fn fed_whole(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (MemStore, Fed) {
-    let mut store = MemStore::new();
-    let fed = feed(db, version, &mut store, BulkParams::DEFAULT, 90);
-    (store, fed.expect("the grove is fed"))
-}
-
-/// The pages of a store in memory, which note each page that they are
-/// asked for.
-struct Asked<'s> {
-    pages: &'s MemStore,
-    asked: RefCell<Vec<PageNumber>>,
-}
-
-impl<'s> Asked<'s> {
-    fn of(pages: &'s MemStore) -> Self {
-        Self {
-            pages,
-            asked: RefCell::default(),
-        }
-    }
-}
-
-impl Pages for Asked<'_> {
-    type Pin<'a>
-        = &'a Image
-    where
-        Self: 'a;
-
-    fn epoch(&self) -> Epoch {
-        self.pages.epoch()
-    }
-
-    fn page(&self, page: PageNumber) -> Result<&Image, StoreError> {
-        self.asked.borrow_mut().push(page);
-        self.pages.page(page)
-    }
-
-    fn moved(&self, identity: Identity) -> Option<NodePlace> {
-        self.pages.moved(identity)
-    }
-
-    fn numbers(&self) -> impl Iterator<Item = PageNumber> + '_ {
-        self.pages.numbers()
-    }
-}
-
-/// A subtree as the grove on RocksDB has it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Subtree {
-    path: Vec<Vec<u8>>,
-    position: usize,
-    prefix: [u8; 32],
-    tree_type: u8,
-    has_node: bool,
-}
-
-/// The source of a grove, read as the walk's other reading.
-struct Source<'a> {
-    db: &'a GroveDb<RocksDbEngine>,
-    transaction: &'a Transaction<'a, RocksDbEngine>,
-    version: &'a GroveVersion,
-    /// The subtrees, in the order a walk comes to them.
-    subtrees: Vec<Subtree>,
-    /// The nodes of every Merk that the links lead to.
-    nodes: u64,
-}
-
-impl Source<'_> {
-    /// The nodes of the Merk under `prefix` whose root is under
-    /// `root_key`, along its links, in the order of the keys: each key
-    /// with its value.
-    fn nodes_of(&self, prefix: [u8; 32], root_key: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let storage = self.db.raw_storage();
-        let context = storage
-            .get_transactional_storage_context_by_subtree_prefix(prefix, None, self.transaction)
-            .unwrap();
-        let fetch = |key: Vec<u8>| {
-            let record = context.get(&key).unwrap().expect("a read");
-            let record = record.expect("a node under a key that is named");
-            TreeNode::decode_raw(&record, key, None::<NoCost>, self.version).expect("a node")
-        };
-        let (mut nodes, mut stack) = (Vec::new(), Vec::new());
-        let mut down = Some(root_key);
-        loop {
-            while let Some(key) = down.take() {
-                let tree = fetch(key);
-                down = tree.link(true).map(|link| link.key().to_vec());
-                stack.push(tree);
-            }
-            let Some(tree) = stack.pop() else {
-                break;
-            };
-            nodes.push((tree.key().to_vec(), tree.value_as_slice().to_vec()));
-            down = tree.link(false).map(|link| link.key().to_vec());
-        }
-        nodes
-    }
-
-    /// Reads the Merk at `path` and every subtree below it.
-    fn merk(&mut self, prefix: [u8; 32], root_key: Vec<u8>, path: &mut Vec<Vec<u8>>) {
-        let nodes = self.nodes_of(prefix, root_key);
-        self.nodes += nodes.len() as u64;
-        for (key, value) in nodes {
-            path.push(key);
-            let own = build_prefix(SubtreePath::from(path.as_slice())).value;
-            let hosted = hosted_by_element(&value, own).expect("an element");
-            let mut down = Vec::new();
-            for (position, below) in hosted.into_iter().enumerate() {
-                // A tree of flat records has no Merk, and a Merk whose
-                // element names no root has no node.
-                let root_key = match below.tree_type.uses_non_merk_data_storage() {
-                    true => None,
-                    false => below.root_key,
-                };
-                self.subtrees.push(Subtree {
-                    path: path.clone(),
-                    position,
-                    prefix: below.prefix,
-                    tree_type: below.tree_type.discriminant(),
-                    has_node: root_key.is_some(),
-                });
-                down.extend(root_key.map(|root_key| (below.prefix, root_key)));
-            }
-            for (prefix, root_key) in down {
-                self.merk(prefix, root_key, path);
-            }
-            path.pop();
-        }
-    }
-}
-
-/// The subtrees of `db` in the order a walk comes to them, and how many
-/// nodes its Merks have.
-fn source(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Subtree>, u64) {
-    let transaction = db.start_transaction();
-    let mut source = Source {
-        db,
-        transaction: &transaction,
-        version,
-        subtrees: Vec::new(),
-        nodes: 0,
-    };
-    let root_key = {
-        let storage = db.raw_storage();
-        let context = storage
-            .get_transactional_storage_context_by_subtree_prefix(ROOT, None, &transaction)
-            .unwrap();
-        context.get_root(b"r").unwrap().expect("a read")
-    };
-    if let Some(root_key) = root_key {
-        source.merk(ROOT, root_key, &mut Vec::new());
-    }
-    (source.subtrees, source.nodes)
-}
+mod v2_grove;
+use v2_grove::{empty, fed_whole, grove, item, latest, longest, path, put, source, Asked, Subtree};
 
 /// A Merk as a walk showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,7 +254,7 @@ fn entries_shown<L: Hosts>(lower: &mut L, most: usize) -> (Vec<Entry>, usize) {
         let last = lower.entries(behind.as_ref(), most, &mut |named| {
             all.push(entry_of(&named));
             shown += 1;
-            Ok(())
+            Ok(true)
         });
         let last = last.expect("the entries are read");
         // Each prefix of these stores has one generation.
@@ -557,7 +273,8 @@ fn entries_shown<L: Hosts>(lower: &mut L, most: usize) -> (Vec<Entry>, usize) {
 /// the grove, and answers what it showed with the records it read.
 fn held(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (Vec<Came>, u64) {
     let (store, fed) = fed_whole(db, version);
-    let (subtrees, nodes) = source(db, version);
+    let read = source(db, version);
+    let (subtrees, nodes) = (read.subtrees, read.nodes);
     assert_eq!(nodes, fed.counts.nodes);
     let mut lower = Spine::new(&store, fed.flat_root);
     let entries = entries_in_the_rows(&store, fed.flat_root);

@@ -30,7 +30,17 @@ use super::{
     },
     *,
 };
-use crate::{cost_model::Keyspace, merk::KVIterator};
+use crate::{cost_model::Keyspace, merk::KVIterator, store::lignin::reader::Names};
+
+/// The names of no grove.
+struct NoNames;
+
+impl Names for NoNames {
+    fn hosted(&mut self, _: &[u8], _: [u8; 32]) -> Result<Vec<[u8; 32]>, Stop> {
+        let named = "no subtree is named here".to_string();
+        Err(Stop::Failed(crate::Error::CorruptedData(named)))
+    }
+}
 
 type RocksTransaction<'a> = <RocksDbStorage as Storage<'a>>::Transaction;
 
@@ -895,7 +905,13 @@ impl<L: Lower> PlaceLine for Through<'_, L> {
     }
 
     fn beside(&mut self, back: bool, limit: usize) -> Result<usize, crate::Error> {
-        match self.lower.beside(&mut self.keys, back, limit) {
+        // The lower halves on today's store name a Merk by its prefix,
+        // and ask for none.
+        let mut own = || {
+            let made = "no prefix is made here".to_string();
+            Err(Stop::Failed(crate::Error::CorruptedData(made)))
+        };
+        match (self.lower).beside(&mut self.keys, back, limit, &mut own, &mut NoNames) {
             Ok(beside) => Ok(beside),
             Err(stop) => Err(self.stopped(stop)),
         }

@@ -27,6 +27,7 @@ mod pages;
 pub mod prove;
 pub mod seam;
 mod spine;
+pub mod walked;
 
 pub use super::{
     access::Seek,
@@ -42,7 +43,7 @@ pub use seam::{
     Answer, Hangs, HashOf, Hosts, Hung, Lower, Named, Names, Record, Row, Rule, Scan, Span, Stop,
     Visit,
 };
-pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode, BESIDE};
+pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode};
 
 // The walks of proofs take the bound from here: they are of the upper
 // half, which names nothing of a store.

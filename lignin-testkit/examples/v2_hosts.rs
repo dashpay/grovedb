@@ -214,7 +214,7 @@ where
         for (line, holds) in lines.iter_mut().zip(named.lines) {
             *line += u64::from(holds);
         }
-        Ok(())
+        Ok(true)
     });
     assert!(last.expect("the entries are read").is_none());
     (shown, unhosted, lines)

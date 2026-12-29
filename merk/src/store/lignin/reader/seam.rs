@@ -318,7 +318,20 @@ pub trait Lower {
     /// it needs, and no lower half is asked for a total. A cursor that was
     /// moved off the keys of its Merk is stepped by this, and by nothing
     /// else ([`Place`](super::Place)).
-    fn beside(&mut self, keys: &mut Self::Keys, back: bool, limit: usize) -> Result<usize, Stop>;
+    ///
+    /// The order of the subtrees is that of their prefixes, and a prefix
+    /// is the hash of a path. A lower half that names a Merk without one
+    /// is handed what it needs to make them, and makes none where it is
+    /// not asked: `own` makes the prefix of the subtree of `keys`, and
+    /// `names` the prefixes of what an element hosts.
+    fn beside(
+        &mut self,
+        keys: &mut Self::Keys,
+        back: bool,
+        limit: usize,
+        own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        names: &mut dyn Names,
+    ) -> Result<usize, Stop>;
 }
 
 /// A Merk that hangs from a record or that an entry among the namespaces
@@ -411,14 +424,15 @@ pub trait Hosts: Lower {
     /// Shows `visit` the entries among the namespaces in the order of
     /// their prefixes, those behind the prefix `behind` where one is
     /// given. Having shown `most` of them, and at least one, it ends
-    /// before the next prefix and answers the last prefix that it
-    /// showed: the pass goes on behind it. At the end of the entries it
-    /// answers `None`.
+    /// before the next prefix, and it ends behind an entry at which
+    /// `visit` says so. It then answers the last prefix that it showed:
+    /// a pass goes on behind it. At the end of the entries it answers
+    /// `None`.
     fn entries(
         &mut self,
         behind: Option<&[u8; 32]>,
         most: usize,
-        visit: &mut dyn FnMut(Named<Self::Merk>) -> Result<(), Stop>,
+        visit: &mut dyn FnMut(Named<Self::Merk>) -> Result<bool, Stop>,
     ) -> Result<Option<[u8; 32]>, Stop>;
 }
 

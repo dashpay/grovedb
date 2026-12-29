@@ -7,7 +7,16 @@ use grovedb_merk::{
     Error as MerkError,
 };
 
+use grovedb_path::SubtreePath;
+use grovedb_storage::prefix::build_prefix;
+
 use super::super::hosted_by_element;
+
+/// The prefix of the subtree at `path`, for a lower half that asks for
+/// it.
+pub fn prefix_at<S: AsRef<[u8]>>(path: &[S]) -> [u8; 32] {
+    build_prefix(SubtreePath::from(path)).value
+}
 
 /// The names of a grove on this engine.
 #[derive(Debug, Clone, Copy, Default)]

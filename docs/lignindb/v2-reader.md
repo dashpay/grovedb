@@ -14,8 +14,9 @@ section "The redesign"):
 - which reads it passes on to Merk's path (section 5)
 - how a view of the new store is joined to an engine (section 6)
 - what the store does for it (section 7)
-- what was measured (section 8)
+- what was measured (section 8, and of the walk section 12)
 - how every subtree of a state is walked, with its prefix (section 10)
+- how it counts what lies beside a subtree (section 11)
 
 It builds on the formats ([`v2-spine-page.md`](v2-spine-page.md),
 [`v2-value-page.md`](v2-value-page.md),
@@ -235,10 +236,31 @@ through Merk from its beginning, and counts it under that name.
   prefix; and a miss by key or a walk in a Merk that holds a record which
   no node links (`UNLINKED`), since Merk's path shows that record. A read
   by key that finds its node in such a Merk is answered.
-- **Q16. What lies beside the keys of a Merk is passed on** (`BESIDE`): a
-  cursor that stands on no key of its Merk and steps asks how many records
-  lie beside the Merk's keys. A store that the bulk builder made holds no
-  row that answers it.
+- **Q16. What lies beside the keys of a Merk is counted, and passed on by
+  no rule.** A cursor that stands on no key of its Merk and steps asks how
+  many records lie beside the Merk's keys on one side, up to a count
+  (`Lower::beside`; `flat-store.md`, "A step from no key"). The subtrees
+  lie in the order of their prefixes, and the keys of this lower half hold
+  no prefix. So the upper half hands the question a maker of the
+  subtree's prefix, which hashes the path when the lower half asks for it
+  and for no other read. The question is of records, and the rows of the
+  fringe are prefixes (`v2-flat-page.md`, 8.3), each of which has at
+  least one record:
+  - with at least as many rows of the fringe beyond the subtree as the
+    count asks, the count is answered;
+  - with no row beyond a subtree that is at the bound or further out,
+    there is none, and that is final;
+  - with rows beyond, but fewer than the count asks, the records are
+    counted (Q35).
+
+  A mark of a flat drop beyond the subtree is one record more in each of
+  the three: the marks of a line are rows of their own, all of them, and
+  in no fringe. A read of GroveDB asks for one record. Inside the bound
+  the fringe has a prefix beyond the subtree, the bound's own, so that
+  count is answered from the rows of the flat tree whatever the fringe
+  keeps, and no record is counted for it. No map from prefix to place is
+  part of an answer. Section 11 has where the fringe comes from and how
+  records are counted.
 
 The rules of the upper half are the same on every lower half
 (`engine.md`, "What it passes on").
@@ -526,7 +548,7 @@ joined.
 | Q13 | `SpineNode::feature`, `child_aggregate` | `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it`, `an_element_of_every_kind_is_read_from_the_pages_of_the_new_store_as_through_merk` |
 | Q14 | `Spine::node`, `value_of`, `rows_of_value_pages` | `a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read`; `a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold` (a page out of the order of the keys; an entry with no length under a key with no node; with the host's record made to say so of a Merk that is none such, a value in its record and a value in a shared page) |
 | Q15 | `Spine::base`, `none_at`, `find`, `keys` | `a_root_merk_with_no_node_is_read_and_a_store_with_none_is_passed_on`, `a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on`, `a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on` |
-| Q16 | `Spine::beside` | `a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on`, `the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk` (20 of its reads meet it) |
+| Q16 | `Spine::beside`, `Spine::beyond`, `lignin_tree::fringe::Beyond::answer` | in `lignin-testkit/tests/v2_fringe.rs`: `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it`, `a_cursor_of_the_reader_is_answered_by_the_prefix_that_it_makes_when_asked` (the prefix is made once a question, and a maker that fails fails it), `the_marks_of_flat_drops_count_beside_a_subtree_each_as_one_record`; here `a_descending_range_from_past_the_last_key_answers_as_rocksdb_s_cursor_steps` (every tree of a grove, on every grove version: no row in the tree whose prefix is the last of its line and the rows of the range in every other, as RocksDB answers, with the answers and the costs of Merk's path; this holds the prefix that the upper half makes) and `the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk` (its reads of a cursor that left its keys are answered, with the answers and the costs of Merk's path; none of them is of a subtree at the end of its line, so they do not hold the prefix); in `lignin-tree`, `a_count_is_answered_from_the_rows_or_left_to_the_records` (the rule by its cases) |
 | Q17, Q18 | `LigninEngine::read_from_epoch`, `joined_to` | `a_view_is_read_by_a_snapshot_of_the_commit_it_holds_and_by_no_other_read` (with no transaction, in a snapshot, in a write transaction and a scope of it, by a proof, with the reader off, after a later commit), `a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view`, `reads_beside_a_view_that_is_joined_and_taken_away_are_each_of_one_store` (a run of reads beside a thread that joins a view and takes it away; how the two overlap is not held) |
 | Q19, Q20 | `Joined`, `SpineBase` | `the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk` |
 | Q21 | `SpineMerk::rows_from_value_pages`, `Spine::values`, `rows_of_value_pages`, `first_of`, `value_pin` | `a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk` (the spine pages of a walk are those of a read of its first key, each value page is asked for once, the same pages in both orders, a hundred rows), `a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it` (a Merk with a value that is longer than a page among its own pages), `a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk`, `a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold` (a span with no node of the Merk, in both orders) |
@@ -546,9 +568,10 @@ are encoded and the costs are held equal:
   every read of the 430 traces of the golden corpus, with no transaction
   and in a snapshot, and with its proof where GroveDB proves the read, on
   the grove version of each trace. 33,441 reads and 13,302 proofs each
-  way; the reader answered 227,062 reads and passed on 2,416 by eight
-  rules. Of the lower half's own rules `BESIDE` is among them, and
-  `NO_BASE`, `NOT_HOSTED` and `UNLINKED` are not.
+  way; the reader answered 227,074 reads and passed on 2,396 by seven
+  rules. None of them is a rule of the lower half's own (`NO_BASE`,
+  `NOT_HOSTED`, `UNLINKED`), and the reads of a cursor that left the keys
+  of its Merk are among those it answered (Q16).
 - `an_element_of_every_kind_is_read_from_the_pages_of_the_new_store_as_through_merk`:
   an element of every kind that a grove version takes, read and read
   through, and the keys of each tree in both orders, as stored, with
@@ -664,3 +687,165 @@ that the bulk builder made from a grove on RocksDB.
 | Q30 | `Walk::place`, `Walk::at` | `a_walk_in_pieces_shows_what_a_walk_in_one_shows` (each piece under a lower half of its own), `a_walk_from_a_place_whose_keys_are_gone_goes_on_behind_them` (a key with no record, a key of an item, a position with nothing at it or behind it, a later position of a host), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (pieces of 1 and of 64) |
 | Q31 | `Root`, `Root::base` | `a_walk_begins_at_a_merk_that_its_caller_names` (a Merk two trees down, whole, in pieces and from places; with its own generation alone; a Merk with no host in it, and one at a later position) |
 | Q32 | `Walk::new`, `Walk::enter`, `Walk::leave`, `hosts::below` | `a_grove_of_any_depth_is_walked_and_hosts_that_lead_in_a_round_fail_by_their_generation` (a chain of 5,000 trees below one another, built by hand, walked whole and in pieces; with its last tree hosting its first, the walk fails when it comes to that one again), `hosts_that_lead_in_a_round_and_a_record_of_more_merks_than_its_element_fail_the_walk` (a round through the root Merk; a walk begun at a Merk below the base, given with a generation above it that a host below names; a root given with one generation twice, whole and from a place) |
+
+## 11. What lies beside a subtree
+
+The rule is Q16. This section says where the fringe that it reads comes
+from, and how records are counted where the fringe does not answer. The
+fringe and the rule that answers from it are `lignin_tree::fringe`; the
+lower half's part is `Spine::beyond`, which takes any line that has a
+fringe, and `reader::walked`.
+
+- **Q33. The lines that have a fringe are data, aux and meta.** A node of
+  a Merk and a flat record of the data column are records of the data
+  line, and a record that no node links is such a flat record
+  (`v2-flat-page.md`, 8.1). The roots column has no fringe: no reader of
+  either engine steps along that line from no key, since neither engine
+  has a cursor of the roots keyspace (`flat-store.md`, "A step from no
+  key"). A count that is asked on it fails the read.
+- **Q34. The fringe is read from the rows of the state. One in memory is
+  for tests, and for a store that lost its rows.** A state keeps the
+  fringe of an end where it has the bound of that end
+  (`v2-flat-page.md`, 8.3), and then the rows are read, whatever their
+  count. A store that a node runs on has them: whoever makes a store
+  writes them (Q36). For a state with none, the lower half makes a fringe
+  of the whole state at the first question (`walked::fringe`): from one
+  pass over the entries among the namespaces, which gives the outermost
+  prefixes of each line and end that the entries name, and no more of
+  them than a fringe keeps, or one of each end where it keeps none; then
+  from the walk over the hosts (section 10), which says each Merk with
+  the generations above it and whether it has a node; and what no host
+  led to, the root Merk and a Merk that no element hosts, with no
+  generation above it. That first
+  question costs a walk inside a read: every page of the spine, which was
+  seconds on the states of section 12. The fringe is kept with what the
+  lower halves of one state share (`SpineBase`), and nothing else of the
+  walk is kept. A lower half that shares nothing keeps none and counts
+  the records for each question (Q35), so the lower half itself holds
+  nothing for a fringe, and a read that asks none pays nothing for one.
+  How many prefixes an end keeps is said by whoever makes the store or
+  joins the view: the fringe has no length of its own. Rows and a fringe
+  in memory are asked by one rule (`Beyond::answer`).
+- **Q35. Where the rows do not answer, the records are counted**
+  (`Spine::records_beyond`), up to the count that is asked and no
+  further: the marks; the flat records of each namespace beyond the
+  subtree, under the generation that its entry names; the nodes of each
+  Merk there that no element hosts; and on the data line the nodes of
+  each Merk there that the walk over the hosts comes to. A flat record
+  under another generation than the entry of its prefix names is not
+  counted: the records of a namespace that was dropped stay until the
+  drain removes them, and are one mark on the line. This is the slow way,
+  and it is right: where the count is not reached before, it reads every
+  record of every Merk.
+- **Q36. The rows of a fringe are made by one function**
+  (`Fringe::see`, `Fringe::rows`), for whoever makes a store: it is told
+  each namespace once, with the generations of the namespaces above it
+  from the top down and the lines that hold a record of it, keeps the
+  outermost of each end, as many as its maker says, and gives the rows
+  in the order of their keys.
+  The bound of an end is among them also where the line has no record,
+  since a state that keeps a fringe is known by its bounds. A fringe
+  that keeps every prefix of its line has its bound at the far end. One
+  that keeps none of a line that has records, a fringe of no length, has
+  it at the end itself, where no prefix lies beyond: it answers for no
+  other subtree, and every count there is left to the records (Q35).
+
+What this lower half does not hold, since no store that it reads has
+them yet: a mark that a drop wrote, and a fringe that commits kept. The
+marks are held on rows that a test writes. A transaction's own writes
+are no matter of a lower half on one state of the pages.
+
+**What a read pays that asks no count.** No code on the way of a get, of
+a point query or of a proof changed with this count; the rows of a range
+keep the path of their subtree, for the maker of the prefix. Instructions
+of user space a read, warm, on the store of the reference state of
+section 8 (211,067 pages), by the driver of that section, on a virtual
+machine with eight cores of a Xeon E5-2696 v4 (Linux 6.8, rustc 1.101.0):
+two builds, of the commit before this count and of the one with it, three
+rounds each, which differed by less than one instruction.
+
+| row | reads before the counted ones, counted reads | before | after | |
+| --- | --- | --- | --- | --- |
+| get | 2,000, 3,000 | 26,132.6 | 26,240.1 | +107.5 |
+| point | 2,000, 3,000 | 27,457.6 | 27,462.1 | +4.5 |
+| point, with proof | 2,000, 3,000 | 171,433.8 | 171,454.7 | +20.9 |
+| range | 300, 300 | 280,290.1 | 280,312.3 | +22.2 |
+| range, with proof | 300, 300 | 799,179.3 | 797,766.9 | -1,412.4 |
+
+The two builds differ in more than the lines of the commit: 117 functions
+of the reader and of the store have another size in the one than in the
+other, among them functions that the commit does not touch, since the
+compiler lays a crate out anew when new code in it can be reached. And a
+window of 3,000 reads can move by some hundred instructions a read with
+the length of the name of a path. The get again, one run a line, on the
+store of the rows and on copies of it:
+
+| reads before the counted ones, counted reads | the store that is joined | before | after | |
+| --- | --- | --- | --- | --- |
+| 2,000, 3,000 | the store of the rows | 26,132.6 | 26,240.1 | +107.5 |
+| 2,000, 3,000 | a copy under a name of the same length | 26,132.6 | 26,240.1 | +107.5 |
+| 2,000, 3,000 | a copy under a name five characters longer | 26,235.5 | 26,239.6 | +4.1 |
+| 2,000, 30,000 | the store of the rows | 24,007.2 | 24,004.4 | -2.8 |
+| 2,000, 30,000 | the copy under the longer name | 24,004.4 | 24,007.4 | +3.0 |
+| 2,000, 200,000 | the store of the rows | 22,361.8 | 22,361.9 | +0.1 |
+| 2,000, 200,000 | the copy under the longer name | 22,361.9 | 22,361.4 | -0.5 |
+
+So the 107.5 instructions of the get's short row go with the length of
+a name and with the window, and not with the count: under the longer
+name the same window differs by 4.1, and at 30,000 and at 200,000
+counted reads the two builds differ by between -2.8 and +3.0
+instructions a read, in either direction. The rows of the first table
+are of their short windows, and a sitting with the windows of the
+second makes the others.
+
+The tests of the lower half are in `lignin-testkit/tests/v2_fringe.rs`,
+on a store in memory that the bulk builder made from a grove on RocksDB;
+those of the fringe itself are in `lignin-tree/src/fringe/tests.rs`.
+
+| Rule | Code | Tests |
+| --- | --- | --- |
+| Q33 | `lignin_tree::fringe::LINES`, `OnLines::of` | `the_lines_of_a_namespace_are_those_of_its_columns_and_of_its_merk`; `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (the data line and the aux line against RocksDB's cursors of the two columns; a count on the roots column fails) |
+| Q34 | `fringe::beyond_in_rows`, `fringe::marks_beyond`, `walked::fringe`, `Spine::in_memory` | `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (every subtree, the root Merk, prefixes beside each and prefixes of no subtree, both sides, counts from 0 to all; a fringe of 4,096, of 4 and of 1, in memory and as rows; the outermost prefixes of each end; a count of one asks for no page of the spine); `a_fringe_in_memory_is_made_once_for_the_lower_halves_that_share_a_state`; in `lignin-tree`: `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one`, `a_namespace_said_again_is_kept_once_and_as_it_was_said_last`, `the_marks_of_a_line_are_counted_beyond_a_prefix_each_once`, `rows_with_no_bound_hold_no_fringe_and_a_bound_that_is_no_prefix_fails_the_read` |
+| Q35 | `Spine::records_beyond`, `Spine::nodes_of` | `what_lies_beside_a_subtree_is_counted_as_rocksdb_s_cursor_passes_it` (a count past a fringe of 4 and of 1, which asks for pages of the spine), `the_marks_of_flat_drops_count_beside_a_subtree_each_as_one_record` (four marks on the data line and one on the aux line, among the records of three subtrees and the root Merk, each record by its name) |
+| Q36 | `Fringe::see`, `Fringe::rows` | `a_fringe_keeps_the_outermost_prefixes_of_each_end_and_says_what_lies_beyond_one` (every row is a row of the format, each end has its bound, the generations read back); the rows of each test above are made by it |
+
+## 12. The walk, measured
+
+Counts and times of the walk over the hosts (section 10) on stores of
+pages that the bulk builder made (`v2_bulk` at a fill of 90%) from kept
+states of two chains, a smaller and a larger. They are of the test kit's
+example `v2_hosts`, a release build by rustc 1.101.0, on a virtual
+machine of 8 cores (Xeon E5-2696 v4, Linux 6.8 on x86-64, ext4) with
+nothing beside the runs. Each state has three runs, each on a fresh copy
+of its store, with the system's caches dropped and a pool of 256 MiB.
+
+| | The smaller state | The larger state |
+| --- | --- | --- |
+| pages of the store; of them spine pages | 25,530; 19,771 | 175,140; 65,171 |
+| records that the walk read: the nodes of every Merk | 780,962 | 2,318,719 |
+| Merks shown; of them with a node; at a later position of a host | 452,345; 333,435; 0 | 728,008; 680,197; 875 |
+| segments of the longest path | 15 | 15 |
+| images brought in by the first walk | 19,771 | 65,173 |
+| the first walk, seconds | 10.6, 10.0, 9.1 | 26.3, 22.6, 13.6 |
+| the walk again in the same process, seconds | 1.5, 1.5, 1.5 | 2.5, 2.4, 2.8 |
+| the walk in pieces of 4,096 records, each under a lower half of its own from the place of the piece before: pieces; seconds | 191; 1.46, 1.42, 1.48 | 567; 2.41, 2.53, 2.58 |
+| entries among the namespaces, one pass | 4 | 3 |
+
+The counts are exact and were equal in the three runs. The times are of
+that machine and of three runs each, and no pair against anything.
+
+- **The walk reads every spine page of the store once, and no value
+  page:** 77% of the pages of the smaller store and 37% of the larger.
+  The two images more of the larger state are value pages of elements
+  that host more than one Merk. With a pool of 16 MiB the first walk
+  brought in 19,822 and 65,306 images, 51 and 133 pages twice.
+- **Read from its files, the walk takes what the device takes:** between
+  1,900 and 4,800 pages a second in these runs. Walked again in the same
+  process the smaller state had every page in the pool; on the larger
+  the pool held fewer pages than the spine has, and 7,181 images came in
+  again from the system's cache.
+- **The walk has no index of hosts.** It read 780,962 records to find
+  452,345 hosts, and 2,318,719 to find 728,008 (Q27).
+- **Pieces from places** read the same records and the same pages as one
+  walk, and asked the store for a page 0.3% and 0.4% more often: each
+  piece goes down again from the root Merk by key.

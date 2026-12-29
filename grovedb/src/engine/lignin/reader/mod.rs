@@ -113,6 +113,11 @@ pub(super) struct Reader {
     joined: Mutex<Option<Arc<Joined>>>,
 }
 
+/// How many prefixes each end of a line keeps in the fringe that the
+/// lower halves of a joined view make in memory, where the view's store
+/// keeps no rows of one.
+const FRINGE_IN_MEMORY: usize = 4096;
+
 /// A view of the new store of pages that is joined to an engine, and what
 /// the lower halves on it keep of its root Merk.
 #[derive(Debug)]
@@ -426,7 +431,7 @@ impl LigninEngine {
         **joined = epoch.map(|epoch| {
             Arc::new(Joined {
                 epoch,
-                base: SpineBase::default(),
+                base: SpineBase::with_a_fringe_of(FRINGE_IN_MEMORY),
             })
         });
     }

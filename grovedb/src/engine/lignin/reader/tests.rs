@@ -153,8 +153,15 @@ impl<L: Lower> Lower for Told<'_, L> {
         })
     }
 
-    fn beside(&mut self, keys: &mut L::Keys, back: bool, limit: usize) -> Result<usize, Stop> {
-        self.lower.beside(keys, back, limit)
+    fn beside(
+        &mut self,
+        keys: &mut L::Keys,
+        back: bool,
+        limit: usize,
+        own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        names: &mut dyn grovedb_merk::store::lignin::reader::Names,
+    ) -> Result<usize, Stop> {
+        self.lower.beside(keys, back, limit, own, names)
     }
 }
 

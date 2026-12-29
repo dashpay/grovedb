@@ -29,7 +29,10 @@ use grovedb_merk::{
 };
 use grovedb_storage::RawIterator;
 
-use super::walk::{lens, Halt, Near, OpenFor, OpenMerk, Walk, Walked, FAILED, VERSION};
+use super::{
+    hosts::{prefix_at, GroveNames},
+    walk::{lens, Halt, Near, OpenFor, OpenMerk, Walk, Walked, FAILED, VERSION},
+};
 use crate::{
     element::{
         query::ElementQueryExtensions, query_budget::QueryBudget, query_options::QueryOptions,
@@ -97,8 +100,10 @@ struct Row {
 /// there as a key from before the write with a record from after it,
 /// and here as the row at the move. No read of GroveDB writes between
 /// the two.
-struct Rows<L: Lower> {
+struct Rows<'p, L: Lower> {
     keys: L::Keys,
+    /// The path of the subtree of the keys.
+    path: &'p [&'p [u8]],
     place: CursorPlace,
     at: Option<Row>,
     /// The rows that were read after `at`, in the order `ascending`.
@@ -127,14 +132,21 @@ struct Rows<L: Lower> {
     halt: Option<Halt>,
 }
 
-impl<L: Lower> Rows<L> {
-    fn new(keys: L::Keys, item: &QueryItem, ascending: bool, reads_ahead: bool) -> Self {
+impl<'p, L: Lower> Rows<'p, L> {
+    fn new(
+        keys: L::Keys,
+        path: &'p [&'p [u8]],
+        item: &QueryItem,
+        ascending: bool,
+        reads_ahead: bool,
+    ) -> Self {
         let end = match ascending {
             true => item.upper_bound().0,
             false => item.lower_bound().0,
         };
         Self {
             keys,
+            path,
             place: CursorPlace::default(),
             at: None,
             ahead: VecDeque::new(),
@@ -322,13 +334,13 @@ fn halted() -> MerkError {
 /// lower half that the move reads through. Where the move is given a
 /// taker, a pass that the move reads in the order of the range shows it
 /// the rows it visits.
-struct Cursor<'c, L: Lower> {
+struct Cursor<'c, 'p, L: Lower> {
     lower: &'c mut L,
-    rows: &'c mut Rows<L>,
+    rows: &'c mut Rows<'p, L>,
     take: Option<&'c mut Take<'c>>,
 }
 
-impl<L: Lower> Cursor<'_, L> {
+impl<L: Lower> Cursor<'_, '_, L> {
     /// Reads a pass from `from` in the order `ascending` and stands on
     /// its first row.
     fn read(&mut self, from: Option<&[u8]>, after: bool, ascending: bool) {
@@ -412,7 +424,7 @@ impl<L: Lower> Cursor<'_, L> {
     }
 }
 
-impl<L: Lower> Line for Cursor<'_, L> {
+impl<L: Lower> Line for Cursor<'_, '_, L> {
     fn go(&mut self, to: Seek<'_>, key: &mut Vec<u8>) -> Result<bool, MerkError> {
         match to {
             Seek::First => self.read(None, false, true),
@@ -437,7 +449,13 @@ impl<L: Lower> Line for Cursor<'_, L> {
     }
 
     fn beside(&mut self, back: bool, limit: usize) -> Result<usize, MerkError> {
-        match self.lower.beside(&mut self.rows.keys, back, limit) {
+        // The prefix of the subtree is made where a lower half asks for
+        // it, and for no other read.
+        let path = self.rows.path;
+        let mut own = || Ok(prefix_at(path));
+        let beside =
+            (self.lower).beside(&mut self.rows.keys, back, limit, &mut own, &mut GroveNames);
+        match beside {
             Ok(beside) => Ok(beside),
             Err(stop) => {
                 self.rows.halt = Some(stop.into());
@@ -447,7 +465,7 @@ impl<L: Lower> Line for Cursor<'_, L> {
     }
 }
 
-impl<L: Lower> RawIterator for Cursor<'_, L> {
+impl<L: Lower> RawIterator for Cursor<'_, '_, L> {
     fn seek_to_first(&mut self) -> CostContext<()> {
         self.go_to(Seek::First)
     }
@@ -753,9 +771,9 @@ impl<'v, L: Lower> Walk<'v, L> {
         let keys = self.lower.keys(merk.as_ref(), path)?;
         let ascending = sized_query.query.left_to_right;
         let reads_ahead = self.lower.reads_one_state();
-        let mut rows = Rows::<L>::new(keys, item, ascending, reads_ahead);
+        let mut rows = Rows::<L>::new(keys, path, item, ascending, reads_ahead);
         rows.wanted = wanted(budget);
-        let moved = |rows: &mut Rows<L>| match rows.halt.take() {
+        let moved = |rows: &mut Rows<'_, L>| match rows.halt.take() {
             Some(halt) => Err(halt),
             None => Ok(()),
         };

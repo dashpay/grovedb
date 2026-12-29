@@ -1219,7 +1219,14 @@ impl Lower for OneWay {
         Ok(true)
     }
 
-    fn beside(&mut self, (): &mut (), _: bool, _: usize) -> Result<usize, Stop> {
+    fn beside(
+        &mut self,
+        (): &mut (),
+        _: bool,
+        _: usize,
+        _: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        _: &mut dyn crate::store::lignin::reader::Names,
+    ) -> Result<usize, Stop> {
         Ok(0)
     }
 }
