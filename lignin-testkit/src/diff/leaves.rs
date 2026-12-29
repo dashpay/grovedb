@@ -77,7 +77,8 @@
 //!    key of a child tree. The rule reads no key for an append, and a
 //!    key under which a record stands that reads as no element is left
 //!    as it is: nothing of the subtree under it leaves, then or when
-//!    the tree above it leaves.
+//!    the tree above it leaves. The rule says which subtrees stay so
+//!    ([`Left::kept`]).
 //!
 //! # Where the rule cannot tell
 //!
@@ -158,6 +159,8 @@ struct Level {
     /// The keys whose record read as the element of a tree, each with
     /// that element.
     trees: BTreeMap<Vec<u8>, Element>,
+    /// Whether the tree at the path keeps flat records.
+    flat: bool,
 }
 
 /// A tree under a key that an operation names, before the operation.
@@ -322,6 +325,10 @@ pub struct Left {
     /// The trees that keep flat records of which the rule cannot tell
     /// what left: nothing was taken there.
     pub untold: Vec<Path>,
+    /// The subtrees that stay stored where the tree above them left:
+    /// each under a key of a tree that keeps flat records which holds
+    /// a record that reads as no element (line 6).
+    pub kept: Vec<Path>,
 }
 
 /// A mark of a flat drop: the place of the dropped tree, and the tag of
@@ -435,11 +442,13 @@ fn records<'db, E: StreamEngine>(
     Ok((records, other))
 }
 
-/// The subtree at `path` as the block holds it.
+/// The subtree at `path` as the block holds it, of a tree that keeps
+/// flat records or of one that does not.
 fn level<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
     path: &Path,
+    flat: bool,
     grove_version: &GroveVersion,
 ) -> Result<Level, String> {
     let (records, _) = records(db, transaction, path)?;
@@ -457,23 +466,28 @@ fn level<'db, E: StreamEngine>(
         keys: records.into_iter().map(|(key, _)| key).collect(),
         rows: rows.len(),
         trees,
+        flat,
     })
 }
 
-/// The subtrees at and below `place`: the one at the place, the one
+/// The subtrees at and below `place`, where a tree stands that keeps
+/// flat records or one that does not: the one at the place, the one
 /// under every key there that holds the element of a tree, and so on
 /// down.
 fn below<'db, E: StreamEngine>(
     db: &'db Db<E>,
     transaction: &Tx<'db, E>,
-    place: &Path,
+    (place, flat): (&Path, bool),
     grove_version: &GroveVersion,
 ) -> Result<Vec<Level>, String> {
     let mut levels: Vec<Level> = Vec::new();
-    let mut next = vec![place.clone()];
-    while let Some(path) = next.pop() {
-        let level = level(db, transaction, &path, grove_version)?;
-        next.extend(level.trees.keys().map(|key| joined(&path, key)));
+    let mut next = vec![(place.clone(), flat)];
+    while let Some((path, flat)) = next.pop() {
+        let level = level(db, transaction, &path, flat, grove_version)?;
+        let under = |(key, element): (&Vec<u8>, &Element)| {
+            (joined(&path, key), element.uses_non_merk_data_storage())
+        };
+        next.extend(level.trees.iter().map(under));
         levels.push(level);
     }
     levels.sort_by(|one, other| one.path.cmp(&other.path));
@@ -529,16 +543,25 @@ impl<'db, E: StreamEngine> Pass<'_, 'db, E> {
                 continue;
             }
             self.settled.insert(level.path.clone());
-            let (records, other) = records(self.db, self.transaction, &level.path)?;
+            let (held, other) = records(self.db, self.transaction, &level.path)?;
             if let Some(other) = other {
                 return Err(format!("no line of the rule for what leaves here: {other}"));
             }
+            // Line 6: under a key of a tree that keeps flat records
+            // which holds a record of the tree, a subtree stays.
+            for (key, bytes) in held.iter().filter(|_| level.flat) {
+                if Element::raw_decode(bytes, self.grove_version).is_ok() {
+                    continue;
+                }
+                let under = joined(&level.path, key);
+                let (stays, _) = records(self.db, self.transaction, &under)?;
+                if !stays.is_empty() && !self.left.kept.contains(&under) {
+                    self.left.kept.push(under);
+                }
+            }
             let rows = state::secondary_keys(self.db, self.transaction, &level.path)?;
             self.take_rows(&level.path, rows)?;
-            self.take(
-                &level.path,
-                records.into_iter().map(|(key, _)| key).collect(),
-            )?;
+            self.take(&level.path, held.into_iter().map(|(key, _)| key).collect())?;
         }
         Ok(())
     }
@@ -671,7 +694,7 @@ impl Rule {
         }
         let mut places: BTreeSet<Path> = named.keyed.difference(&named.moved).cloned().collect();
         for path in &named.cleared {
-            let level = level(db, transaction, path, grove_version)?;
+            let level = level(db, transaction, path, false, grove_version)?;
             places.extend(level.trees.keys().map(|key| joined(path, key)));
         }
         let mut stood = BTreeMap::new();
@@ -679,7 +702,8 @@ impl Rule {
             if let Under::Element(element) = under(db, transaction, &place, grove_version)?
                 && element.is_any_tree()
             {
-                let below = below(db, transaction, &place, grove_version)?;
+                let flat = element.uses_non_merk_data_storage();
+                let below = below(db, transaction, (&place, flat), grove_version)?;
                 stood.insert(place, Stood { element, below });
             }
         }
@@ -1042,7 +1066,7 @@ mod tests {
                 let all = Left {
                     records: 4,
                     places,
-                    untold: Vec::new(),
+                    ..Left::default()
                 };
                 assert_eq!(left, all, "{removal:?} on {number}");
 
@@ -1434,6 +1458,7 @@ mod tests {
         }]);
         let (left, held) = after_the_last(Some(Rule::new()), version, &ops, &delete, &at);
         assert_eq!(left.places, vec![path(&[b"log"])]);
+        assert_eq!(left.kept, vec![path(&below)]);
         assert_eq!(held, vec![keys(&[]), keys(&[b"x"])]);
     }
 }

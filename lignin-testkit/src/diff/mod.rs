@@ -120,8 +120,8 @@ pub use self::{
     families::{Counts, Family},
     fuzz::{fuzz, CutShort, Finding, Settings, Summary},
     pair::{
-        run, Divergence, Part, ReferenceCheck, Run, Side, Stored, Tally, BROKEN_IN_THE_INSTRUMENT,
-        UNREAD_BEFORE_A_QUESTION,
+        run, Beside, Divergence, Judged, Part, ReferenceCheck, Run, Side, Stored, Tally,
+        BROKEN_IN_THE_INSTRUMENT, COPY_NOT_KEPT, TWO_VERDICTS, UNREAD_BEFORE_A_QUESTION,
     },
     scenes::{Placing, Scene},
     shrink::{shrink, Budget, Shrunk},

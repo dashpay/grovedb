@@ -18,7 +18,7 @@
 
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeSet,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -32,6 +32,7 @@ use super::{
     case::Case,
     close::{self, Closes},
     families::{breaks_the_put_contract, Answer, ClearedOfRecords, Counts, Family, Known, Without},
+    leaves::{self, Left, Rule},
     state::{
         first_difference, nodes_held, pending_drop_paths, stored, stored_by_both_cursors,
         take_away, Listing, NodeKey, Place, Record,
@@ -72,6 +73,8 @@ pub struct Side<E: StreamEngine> {
     both_cursors: bool,
     seen: Option<Box<Shown<E>>>,
     planted: Option<Box<Planted<E>>>,
+    copied_with: Option<leaves::Fault>,
+    held_to_a_copy: bool,
 }
 
 impl<E: StreamEngine> Side<E> {
@@ -92,6 +95,8 @@ impl<E: StreamEngine> Side<E> {
             both_cursors: false,
             seen: None,
             planted: None,
+            copied_with: None,
+            held_to_a_copy: E::drops_with_the_element(),
         }
     }
 
@@ -142,6 +147,40 @@ impl<E: StreamEngine> Side<E> {
         planted: impl for<'db> Fn(&'db GroveDb<E>, &Tx<'db, E>, usize) + Send + Sync + 'static,
     ) -> Self {
         self.planted = Some(Box::new(planted));
+        self
+    }
+
+    /// The side, as a candidate that is held to a copy of the reference
+    /// which has lost what leaves with an element ([`leaves`]), from
+    /// the first place of a case at which the reference keeps such
+    /// records. A side of an engine that drops with the element
+    /// (`StreamEngine::drops_with_the_element`) is so by itself. It is
+    /// for a test of an engine that does not: an engine that keeps what
+    /// it should drop answers as the reference and not as the copy, and
+    /// a run with it has to stop there.
+    #[must_use]
+    pub fn held_to_a_copy(mut self) -> Self {
+        self.held_to_a_copy = true;
+        self
+    }
+
+    /// The side, as a candidate that is held to the reference alone,
+    /// whatever its engine drops: for a test of what a run does where
+    /// it keeps no copy of the reference.
+    #[must_use]
+    pub fn held_to_the_reference_alone(mut self) -> Self {
+        self.held_to_a_copy = false;
+        self
+    }
+
+    /// The side, as a reference whose copy loses its records by a rule
+    /// with one line wrong ([`leaves::Fault`]). It is for a test that
+    /// plants a fault in the rule and holds that a run stops: the copy
+    /// is what a candidate is held to, so a line of the rule that is
+    /// wrong could hide the same fault of an engine.
+    #[must_use]
+    pub fn copied_with(mut self, fault: leaves::Fault) -> Self {
+        self.copied_with = Some(fault);
         self
     }
 
@@ -201,6 +240,11 @@ pub enum Part {
     /// What the candidate's own check of its store found once the case
     /// had ended ([`super::close`]).
     Check,
+    /// The copy of the reference that the case keeps and the copy that
+    /// was made for a question gave two verdicts of the candidate's
+    /// answer: it is the one's and not the other's. One of the two
+    /// copies is wrong, and no engine is found at fault by it.
+    Copies,
 }
 
 impl Part {
@@ -217,6 +261,7 @@ impl Part {
             Part::Panic => "panic",
             Part::Observation => "observation",
             Part::Check => "close check",
+            Part::Copies => "the verdicts of two copies of the reference",
         }
     }
 }
@@ -405,6 +450,79 @@ pub struct Tally {
     /// made, or the copy was not as the reference is. It is a fault of
     /// the runner and of no engine.
     pub broken: u64,
+    /// By what the steps were judged.
+    pub judged: Judged,
+    /// The cases that kept a copy of the reference: those that made a
+    /// place at which the reference keeps records that leave with their
+    /// element ([`Known::keeps_records`]).
+    pub copies: u64,
+    /// The operations that were made again for those copies.
+    pub copied: u64,
+    /// The cases in which the reference's own database ended, at a
+    /// write that it refused for a store that does not fit its element
+    /// and that its copy took, and went on against the copy alone.
+    pub reference_ended: u64,
+    /// What was judged a second time beside the copy that a case keeps.
+    pub beside: Beside,
+}
+
+/// What a run judged a second time beside the copy of the reference
+/// that a case keeps: by a copy made for a question, and by a rule that
+/// computes the answer. Where the two give two verdicts the run stops
+/// ([`Part::Copies`]), so these count agreement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Beside {
+    /// The steps at which a copy made for a question gave the verdict
+    /// of the kept copy: the candidate's answer is that of both, or of
+    /// neither.
+    pub verdicts_alike: u64,
+    /// The steps that a rule which computes the answer took for its
+    /// family ([`Family::KeptRecordsCost`],
+    /// [`Family::AppendedOverKeptRecords`]), at which the candidate
+    /// answered as the kept copy.
+    pub computed_alike: u64,
+    /// The questions that could not be put to a copy made for them,
+    /// where the candidate answered as the kept copy and the case went
+    /// on.
+    pub not_put: u64,
+    /// The steps at which a copy made for a question gave another
+    /// verdict than the kept copy in a case where the two are not one
+    /// statement: the kept copy has lost what an element written over
+    /// a tree, a flat drop or a clear took, and the other has not
+    /// ([`Known::keeps_records_of_plain_deletes_alone`]). The kept
+    /// copy's verdict stands there.
+    pub wider: u64,
+}
+
+impl Beside {
+    fn add(&mut self, other: &Beside) {
+        self.verdicts_alike += other.verdicts_alike;
+        self.computed_alike += other.computed_alike;
+        self.not_put += other.not_put;
+        self.wider += other.wider;
+    }
+}
+
+/// By what the steps of a run were judged: the answer that the
+/// candidate was held to at each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// The reference's: the steps before the case kept a copy of it.
+    pub against_the_reference: u64,
+    /// The one answer of the reference and of its copy.
+    pub against_both: u64,
+    /// The copy's alone: the reference answered otherwise, which is
+    /// counted for the open difference of the place, or its database
+    /// had ended.
+    pub against_the_copy: u64,
+}
+
+impl Judged {
+    fn add(&mut self, other: &Judged) {
+        self.against_the_reference += other.against_the_reference;
+        self.against_both += other.against_both;
+        self.against_the_copy += other.against_the_copy;
+    }
 }
 
 impl Tally {
@@ -431,6 +549,11 @@ impl Tally {
         self.asked_again_otherwise += other.asked_again_otherwise;
         self.made_again += other.made_again;
         self.broken += other.broken;
+        self.judged.add(&other.judged);
+        self.copies += other.copies;
+        self.copied += other.copied;
+        self.reference_ended += other.reference_ended;
+        self.beside.add(&other.beside);
     }
 }
 
@@ -472,12 +595,25 @@ pub struct Run {
     /// a keyed child, each of which was passed over
     /// ([`Family::DumpedBesideNodes`]).
     pub passed_dumps: Vec<Divergence>,
+    /// The answers that the reference gave otherwise than its copy and
+    /// the candidate, which answered alike ([`super::leaves`]), each
+    /// with the open difference that it is counted for, where one names
+    /// it. None of them ended its case.
+    pub against_the_copy_alone: Vec<Divergence>,
     /// What the reference's own check (`verify_grovedb`) answered in a
     /// case that ended at a write which the reference alone took
     /// ([`Family::TakenBelowPlainDelete`]): asked in the reference's
     /// block right after that write, which the block holds, and before
     /// the block is dropped with the case. The case is not held to it.
     pub reference_check: Option<ReferenceCheck>,
+    /// The step after which the case kept a copy of the reference
+    /// ([`super::leaves`]): from the next step on the candidate is held
+    /// to the copy, and the lines of the reference in a divergence
+    /// ([`Run::divergence`]) are the copy's.
+    pub copied_at: Option<usize>,
+    /// The step at which the reference's own database ended and the
+    /// copy took its place.
+    pub reference_ended_at: Option<usize>,
 }
 
 /// What the reference's own check answered.
@@ -1433,14 +1569,17 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
             .map_err(|error| error.to_string())?;
         Ok((at, copy))
     };
+    // The copy of the reference, once the case keeps one.
+    let copy: OnceCell<(tempfile::TempDir, GroveDb<A>)> = OnceCell::new();
+    let rule = reference.copied_with.map_or_else(Rule::new, Rule::with);
     let mut run = compared(
         case,
         (&reference_db, &fresh, reference.planted.as_deref()),
         (&candidate_db, candidate.planted.as_deref()),
+        (&copy, rule, candidate.held_to_a_copy),
         stored_check,
         interrupted,
-        candidate.keeps_nothing,
-        candidate.both_cursors,
+        (candidate.keeps_nothing, candidate.both_cursors),
     )?;
     if let Some(seen) = &candidate.seen {
         seen(&candidate_db);
@@ -1450,7 +1589,13 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
             Some(ended) => ended.step,
             None => (run.tally.steps as usize).saturating_sub(1),
         };
-        let checked = catching(|| close::check(&reference_db, &candidate_db, grove_version));
+        // Where the reference's own database ended, its copy is what
+        // the candidate's store is held against.
+        let held_against = match (run.reference_ended_at, copy.get()) {
+            (Some(_), Some((_, copy))) => copy,
+            _ => &reference_db,
+        };
+        let checked = catching(|| close::check(held_against, &candidate_db, grove_version));
         let wanting = match checked {
             Ok(Ok(closes)) => {
                 run.tally.closes = closes;
@@ -1486,15 +1631,35 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
     reference: (&'db GroveDb<A>, &Fresh<'_, A>, Option<&Planted<A>>),
     candidate: (&'db GroveDb<B>, Option<&Planted<B>>),
+    copy: (&'db OnceCell<(tempfile::TempDir, GroveDb<A>)>, Rule, bool),
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
-    keeps_nothing: bool,
-    by_both_cursors: bool,
+    (keeps_nothing, by_both_cursors): (bool, bool),
 ) -> Result<Run, Error> {
-    let (reference_db, fresh, planted_in_the_reference) = reference;
+    let (mut reference_db, fresh, planted_in_the_reference) = reference;
     let (candidate_db, planted) = candidate;
+    let (copy, mut rule, held_to_a_copy) = copy;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
+    // The copy of the reference that has lost what leaves with an
+    // element (`super::leaves`), from the first step that made a place
+    // at which the reference keeps such records: it runs beside the
+    // two, the candidate is held to it, and the reference counts the
+    // open difference.
+    let mut copy_runner: Option<Runner<'db, A>> = None;
+    // Whether the reference's own database has ended and the copy has
+    // taken its place: `reference_db` and `reference_runner` are the
+    // copy's then, and the rule is around each of its steps.
+    let mut by_the_copy_alone = false;
+    let copied_at: Cell<Option<usize>> = Cell::new(None);
+    let reference_ended_at: Cell<Option<usize>> = Cell::new(None);
+    // The subtrees that stay stored on the copy under a key which a
+    // record of their tree took, the tree being gone
+    // (`Family::UnderARecordKey`).
+    let mut under_record_keys: Vec<Vec<Vec<u8>>> = Vec::new();
+    // That family is asked only where the candidate is the writer that
+    // keeps nothing and the scene of the case has such trees.
+    let names_record_keys = keeps_nothing && case.flat_under_record_keys;
 
     let mut tally = Tally::default();
     let mut writes = 0u64;
@@ -1513,6 +1678,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     let passed_refusals = std::cell::RefCell::new(Vec::new());
     let passed_past_the_last_key = std::cell::RefCell::new(Vec::new());
     let passed_dumps = std::cell::RefCell::new(Vec::new());
+    let against_the_copy_alone = std::cell::RefCell::new(Vec::new());
     let ended = |tally, divergence, cut_short: Option<(usize, String)>, interrupted| {
         Ok(Run {
             tally,
@@ -1527,7 +1693,31 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             passed_refusals: passed_refusals.take(),
             passed_past_the_last_key: passed_past_the_last_key.take(),
             passed_dumps: passed_dumps.take(),
+            against_the_copy_alone: against_the_copy_alone.take(),
             reference_check: None,
+            copied_at: copied_at.get(),
+            reference_ended_at: reference_ended_at.get(),
+        })
+    };
+    // The case ends at an answer of a named open difference.
+    let at_a_family = |tally, ended_with: Divergence, reference_check| {
+        Ok(Run {
+            tally,
+            divergence: None,
+            cut_short: None,
+            cut_short_at: None,
+            interrupted: false,
+            ended_at: ended_with.family,
+            ended_with: Some(ended_with),
+            failed_steps: failed_steps.take(),
+            passed_costs: passed_costs.take(),
+            passed_refusals: passed_refusals.take(),
+            passed_past_the_last_key: passed_past_the_last_key.take(),
+            passed_dumps: passed_dumps.take(),
+            against_the_copy_alone: against_the_copy_alone.take(),
+            reference_check,
+            copied_at: copied_at.get(),
+            reference_ended_at: reference_ended_at.get(),
         })
     };
     let diverged = |tally, step, parts, reference, candidate, family| {
@@ -1557,8 +1747,9 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                   known: &mut Known,
                   places: &mut BTreeSet<Place>,
                   step: usize,
-                  reference_runner: &Runner<'db, A>,
-                  candidate_runner: &Runner<'db, B>|
+                  (reference_db, reference_runner): (&'db GroveDb<A>, &Runner<'db, A>),
+                  candidate_runner: &Runner<'db, B>,
+                  under_record_keys: Option<&[Vec<Vec<u8>>]>|
      -> Option<Result<Run, Error>> {
         let before = std::mem::take(places);
         // A candidate that writes through the writer that keeps nothing
@@ -1593,6 +1784,23 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // The records of a subtree of a named open difference are counted
         // where they differ, and not compared.
         let (compared_was, compared_is) = known.passed_over(case.seed, &was.records, &is.records);
+        // Where the reference is its copy: what the two store at and
+        // below a key that a record of its tree took is counted where
+        // it differs, and not compared.
+        let (compared_was, compared_is) = match under_record_keys {
+            Some(kept) if !kept.is_empty() => {
+                let there = |record: &Record| kept.iter().any(|at| record.path.starts_with(at));
+                let (was_there, was): (Vec<Record>, Vec<Record>) =
+                    compared_was.into_iter().partition(there);
+                let (is_there, is): (Vec<Record>, Vec<Record>) =
+                    compared_is.into_iter().partition(there);
+                if was_there != is_there {
+                    known.stored_differs(Family::UnderARecordKey, case.seed);
+                }
+                (was, is)
+            }
+            _ => (compared_was, compared_is),
+        };
         tally.families = known.counts();
         if let Some((was, is)) = first_difference(&compared_was, &compared_is) {
             let text = |record: Option<&Record>| {
@@ -1635,14 +1843,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 tally.left_out += 1;
                 let last = step + 1 == case.ops.len();
                 if last && !matches!(stored_check, Stored::Never) {
-                    let (reference, candidate) = (&reference_runner, &candidate_runner);
+                    let reference = (reference_db, &reference_runner);
+                    let named = by_the_copy_alone && names_record_keys;
                     let at_the_end = walked(
                         &mut tally,
                         &mut known,
                         &mut places,
                         step,
                         reference,
-                        candidate,
+                        &candidate_runner,
+                        named.then_some(under_record_keys.as_slice()),
                     );
                     if let Some(ended) = at_the_end {
                         return ended;
@@ -1744,14 +1954,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         let mut alike_before = false;
         let may_be_refused = matches!(touch, Some(Touch::Moved | Touch::PutBeside));
         if may_be_refused && !keeps_nothing && !matches!(stored_check, Stored::Never) {
-            let (reference, candidate) = (&reference_runner, &candidate_runner);
+            let reference = (reference_db, &reference_runner);
+            let named = by_the_copy_alone && names_record_keys;
             let before = walked(
                 &mut tally,
                 &mut known,
                 &mut places,
                 step,
                 reference,
-                candidate,
+                &candidate_runner,
+                named.then_some(under_record_keys.as_slice()),
             );
             if let Some(ended) = before {
                 return ended;
@@ -1763,7 +1975,24 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         let met = watch.met(op);
         let given_before = given.len();
         given.push(Cow::Borrowed(op));
-        let was = observe(&mut reference_runner, op);
+        // Where the copy has taken the reference's place, the rule is
+        // around its step.
+        let mut untold: Vec<Vec<Vec<u8>>> = Vec::new();
+        let was = match by_the_copy_alone {
+            false => observe(&mut reference_runner, op),
+            true => {
+                let version = case.grove_version;
+                let runner = &mut reference_runner;
+                match given_to_the_copy(reference_db, runner, &mut rule, op, version) {
+                    Ok((observed, left)) => {
+                        untold = left.untold;
+                        under_record_keys.extend(left.kept);
+                        Seen::Answered(Box::new(observed))
+                    }
+                    Err(why) => return broken(tally, step, format!("{COPY_NOT_KEPT}{why}")),
+                }
+            }
+        };
         // A put of an indexed tree over an indexed tree that the reference
         // took is counted, whatever the candidate did.
         if matches!(&was, Seen::Answered(observed) if !observed.step.failed()) {
@@ -1794,6 +2023,53 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         }
         cleared.saw(op, !is.step.failed(), held_before_a_clear);
         let parts = differences(&was.step, &is.step);
+        // The copy that runs beside the two is given the operation, and
+        // the candidate is held to its answer.
+        let copied = match (copy_runner.as_mut(), copy.get()) {
+            (Some(runner), Some((_, db))) => {
+                match given_to_the_copy(db, runner, &mut rule, op, case.grove_version) {
+                    Ok((observed, left)) => {
+                        untold = left.untold;
+                        under_record_keys.extend(left.kept);
+                        Some(observed)
+                    }
+                    Err(why) => return broken(tally, step, format!("{COPY_NOT_KEPT}{why}")),
+                }
+            }
+            _ => None,
+        };
+        let against_the_copy = copied
+            .as_ref()
+            .map(|copied| differences(&copied.step, &is.step));
+        // The candidate answers otherwise than the copy: only an open
+        // difference that is not of kept records can name that.
+        let held_to_the_copy = against_the_copy
+            .as_ref()
+            .is_some_and(|parts| !parts.is_empty());
+        // The candidate answers as the copy, and the reference, which
+        // runs beside them, may answer otherwise: that is counted for
+        // the open difference of its place, and no case ends for it.
+        let as_the_copy = against_the_copy.as_ref().is_some_and(Vec::is_empty);
+        // Whether an open difference of kept records can name a step:
+        // not where the candidate is held to the copy's answer, which
+        // has lost those records.
+        let of_kept_records = !(held_to_the_copy || by_the_copy_alone);
+        // A tree that keeps flat records of which the rule could not
+        // tell what left: the copy holds what it should have lost, or
+        // would lose what it should hold. The case ends there, counted.
+        if !untold.is_empty() {
+            let family = Family::WrittenOverAndInto;
+            known.ended_at(family, case.seed);
+            tally.families = known.counts();
+            let ended_with = Divergence {
+                step,
+                parts: vec![Part::Stored],
+                reference: lines(&was),
+                candidate: lines(&is),
+                family: Some(family),
+            };
+            return at_a_family(tally, ended_with, None);
+        }
         // A dump of a tree that keeps flat records and has a keyed child
         // which is loaded into a tree beside it, where the candidate
         // writes as LigninDB does today, and both took the load or one
@@ -1842,21 +2118,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     candidate: lines(&is),
                     family: Some(family),
                 };
-                return Ok(Run {
-                    tally,
-                    divergence: None,
-                    cut_short: None,
-                    cut_short_at: None,
-                    interrupted: false,
-                    ended_at: Some(family),
-                    ended_with: Some(ended_with),
-                    failed_steps: failed_steps.take(),
-                    passed_costs: passed_costs.take(),
-                    passed_refusals: passed_refusals.take(),
-                    passed_past_the_last_key: passed_past_the_last_key.take(),
-                    passed_dumps: passed_dumps.take(),
-                    reference_check: None,
-                });
+                return at_a_family(tally, ended_with, None);
             }
         }
         // Whether an answer that differs is passed over at this step.
@@ -1864,7 +2126,22 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // Whether the stored records are compared after this step,
         // whatever the count of writes is.
         let mut walk_now = false;
-        if !parts.is_empty() {
+        // Whether the reference's own database ends at this step.
+        let mut reference_ends = false;
+        // What the candidate's answer differs in from the answer it is
+        // held to: the copy's where it answers otherwise than the copy,
+        // and else the reference's.
+        let judged_parts = match &against_the_copy {
+            Some(against) if held_to_the_copy => against.clone(),
+            _ => parts.clone(),
+        };
+        if !judged_parts.is_empty() {
+            let parts = judged_parts;
+            let reference_was = &was;
+            let was: &Observed = match &copied {
+                Some(copied) if held_to_the_copy => copied,
+                _ => &was,
+            };
             // An answer that differs at an operation which names a place
             // of a named open difference, or in which the candidate
             // refuses an indexed tree over an indexed tree, ends the
@@ -1881,7 +2158,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             // of a dropped tree, through a proof.
             let through_a_proof = || {
                 let (reference, candidate) = (&was.step, &is.step);
-                let held = known.through_a_proof(op, reference, candidate, case.grove_version);
+                let held = of_kept_records
+                    && known.through_a_proof(op, reference, candidate, case.grove_version);
                 held.then_some(Family::DroppedTreeProof)
             };
             // The candidate refuses a write of the root Merk whose
@@ -1900,7 +2178,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 // Where both refused the batch, each has the root hash
                 // it had.
                 let (was, is) = (&was.step, &is.step);
-                Known::family_of_cost(looked.as_ref(), was, is, &parts, unchanged)
+                let cost = Known::family_of_cost(looked.as_ref(), was, is, &parts, unchanged);
+                cost.filter(|_| of_kept_records)
             };
             // The reference refused an append over records that a
             // batch's plain delete left under a tree made again, which
@@ -1909,7 +2188,8 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 let named = known.family_named(op, taken) == Some(Family::BelowPlainDelete);
                 let refused =
                     flat_scene::refused_over_kept_records(&was.step, &is.step, &was.remarks);
-                (over_kept_records && named && refused).then_some(Family::AppendedOverKeptRecords)
+                let over = of_kept_records && over_kept_records && named && refused;
+                over.then_some(Family::AppendedOverKeptRecords)
             };
             // The reference refused a typed read of such a tree in the
             // same words, and the candidate answered it: whether it
@@ -1924,7 +2204,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 let named = known.family_named(op, taken) == Some(Family::BelowPlainDelete);
                 let refused =
                     flat_scene::refused_over_kept_records(&was.step, &is.step, &was.remarks);
-                if !(parts.iter().all(of_the_read) && named && refused) {
+                if !(of_kept_records && parts.iter().all(of_the_read) && named && refused) {
                     return None;
                 }
                 let version = case.grove_version;
@@ -1947,6 +2227,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             };
             let of_an_answer = || match read_over {
                 Some(false) => None,
+                _ if !of_kept_records => None,
                 _ => known.family_of_answer(op, taken, &parts),
             };
             let family = refusal
@@ -2014,12 +2295,56 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             // took, two.
             let family = match family {
                 Some(family) => Some(family),
+                // The candidate answers otherwise than the copy that
+                // the case keeps, and no open difference names that.
+                // The copy that is made for a question is asked beside
+                // it, with the reference's answer: where it answers as
+                // the candidate did, the two copies give two verdicts,
+                // and the run stops for that.
+                None if held_to_the_copy && !by_the_copy_alone => {
+                    let parts = differences(&reference_was.step, &is.step);
+                    let read = Differing {
+                        before: &given[..given_before],
+                        op,
+                        parts: &parts,
+                        answers: (&**reference_was, &*is),
+                        unchanged: roots.0.is_some()
+                            && reference_was.step.root_hash == roots.0
+                            && is.step.root_hash == roots.1,
+                        alone,
+                        root_before: roots.0,
+                        places: &places,
+                    };
+                    let reference = (reference_db, &reference_runner);
+                    let candidate = (candidate_db, &candidate_runner);
+                    let version = case.grove_version;
+                    let (asked, made_again) = asked_without_the_left_records(
+                        &known, read, reference, candidate, fresh, version,
+                    );
+                    let put = !matches!(asked, AskedAgain::NotAsked | AskedAgain::Unread(_));
+                    tally.made_again += made_again;
+                    tally.asked_again += u64::from(put);
+                    tally.asked_again_otherwise += u64::from(asked == AskedAgain::Otherwise);
+                    let one_statement = known.keeps_records_of_plain_deletes_alone();
+                    match asked {
+                        AskedAgain::AsTheCandidate if one_statement => {
+                            let named = known.family_named(op, taken);
+                            let (was, is) = (two_verdicts(false, was), lines(&is));
+                            return diverged(tally, step, vec![Part::Copies], was, is, named);
+                        }
+                        AskedAgain::AsTheCandidate => tally.beside.wider += 1,
+                        AskedAgain::Otherwise => tally.beside.verdicts_alike += 1,
+                        _ => {}
+                    }
+                    None
+                }
+                None if !of_kept_records => None,
                 None => {
                     let read = Differing {
                         before: &given[..given_before],
                         op,
                         parts: &parts,
-                        answers: (&*was, &*is),
+                        answers: (was, &*is),
                         unchanged,
                         alone,
                         root_before: roots.0,
@@ -2037,93 +2362,170 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     tally.asked_again_otherwise += u64::from(asked == AskedAgain::Otherwise);
                     match asked {
                         AskedAgain::AsTheCandidate => {
+                            tally.beside.verdicts_alike += u64::from(as_the_copy);
                             let (was, is) = (&was.step, &is.step);
                             Known::shown_by_copies(op, &parts, (was, is), (unchanged, alone))
                         }
+                        // The candidate answers as the copy that the
+                        // case keeps, and not as the copy made for the
+                        // question: two verdicts.
+                        AskedAgain::Otherwise
+                            if as_the_copy && known.keeps_records_of_plain_deletes_alone() =>
+                        {
+                            let named = known.family_named(op, taken);
+                            let kept = copied.as_ref().unwrap_or(was);
+                            let (was, is) = (two_verdicts(true, kept), lines(&is));
+                            return diverged(tally, step, vec![Part::Copies], was, is, named);
+                        }
+                        AskedAgain::Otherwise if as_the_copy => {
+                            tally.beside.wider += 1;
+                            None
+                        }
                         AskedAgain::NotAsked | AskedAgain::Otherwise => None,
+                        // The candidate answers as the copy that the
+                        // case keeps: a question that cannot be put to
+                        // a copy made for it names nothing, and ends
+                        // nothing.
+                        AskedAgain::Broken(_) if as_the_copy => {
+                            tally.beside.not_put += 1;
+                            None
+                        }
                         AskedAgain::Broken(why) => return broken(tally, step, why),
                         // The candidate could not read its own block: a
                         // divergence of its own, with its error.
                         AskedAgain::Unread(why) => {
                             let candidate = unread_before_a_question(lines(&is), &why);
                             let named = known.family_named(op, taken);
-                            return diverged(tally, step, parts, lines(&was), candidate, named);
+                            return diverged(tally, step, parts, lines(was), candidate, named);
                         }
                     }
                 }
             };
-            let Some(family) = family else {
-                let named = known.family_named(op, taken);
-                return diverged(tally, step, parts, lines(&was), lines(&is), named);
-            };
-            if family.ends_a_case() {
-                known.ended_at(family, case.seed);
-                tally.families = known.counts();
-                // Where the reference alone took the write, what its own
-                // check answers with that write in its block is kept,
-                // and the case is not held to it.
-                let reference_check = (family == Family::TakenBelowPlainDelete).then(|| {
-                    let block = reference_runner.transactions().block();
-                    let version = case.grove_version;
-                    let checked =
-                        catching(|| reference_db.verify_grovedb(Some(block), true, false, version));
-                    match checked {
-                        Ok(Ok(issues)) if issues.is_empty() => ReferenceCheck::Nothing,
-                        Ok(Ok(_)) => ReferenceCheck::Places,
-                        Ok(Err(_)) | Err(_) => ReferenceCheck::Failed,
+            // A rule that computes the answer took the step, and the
+            // candidate answers as the kept copy.
+            let computed = [Family::KeptRecordsCost, Family::AppendedOverKeptRecords];
+            let by_a_rule = family.is_some_and(|family| computed.contains(&family));
+            tally.beside.computed_alike += u64::from(as_the_copy && by_a_rule);
+            // The candidate answers as the copy, and the reference
+            // otherwise. A read, and a write that leaves the reference
+            // and the copy in one state, is counted for the family that
+            // names it, where one does, and the case goes on. A write
+            // that leaves them in two states: where the reference
+            // refused it for a store that does not fit its element and
+            // the copy took it, the reference's database ends and the
+            // case goes on against the copy; where a family names it
+            // at which a case ends, the case ends; any other is no
+            // difference that is stated, and ends the run.
+            let (family, goes_on) = match (family, as_the_copy, copied.as_ref()) {
+                (family, true, Some(copied)) => {
+                    let (rocksdb, copy) = (&reference_was.step, &copied.step);
+                    let roots = (rocksdb.root_hash, copy.root_hash);
+                    let two_roots = matches!(roots, (Some(one), Some(other)) if one != other);
+                    let parted = !reads(op) && (rocksdb.failed() != copy.failed() || two_roots);
+                    let said = &reference_was.remarks;
+                    let stated = flat_scene::refused_over_kept_records(rocksdb, copy, said);
+                    match (parted, stated, family) {
+                        (true, true, _) => {
+                            reference_ends = true;
+                            (Some(Family::AppendedOverKeptRecords), true)
+                        }
+                        (true, false, Some(family)) if family.ends_a_case() => {
+                            (Some(family), false)
+                        }
+                        (true, false, _) => {
+                            let named = known.family_named(op, taken);
+                            let (was, is) = (lines(reference_was), lines(copied));
+                            return diverged(tally, step, parts, was, is, named);
+                        }
+                        // Counted for the family that names the
+                        // answer, and else for the one of its place.
+                        (false, _, family) => {
+                            let named = || known.family_named(op, taken);
+                            (family.or_else(named), true)
+                        }
                     }
-                });
-                let ended_with = Divergence {
+                }
+                (Some(family), ..) => (Some(family), false),
+                (None, ..) => {
+                    let named = known.family_named(op, taken);
+                    return diverged(tally, step, parts, lines(was), lines(&is), named);
+                }
+            };
+            if goes_on {
+                against_the_copy_alone.borrow_mut().push(Divergence {
                     step,
-                    parts,
-                    reference: lines(&was),
+                    parts: parts.clone(),
+                    reference: lines(reference_was),
+                    candidate: lines(&is),
+                    family,
+                });
+            }
+            if let Some(family) = family {
+                if family.ends_a_case() && !goes_on {
+                    known.ended_at(family, case.seed);
+                    tally.families = known.counts();
+                    // Where the reference alone took the write, what its own
+                    // check answers with that write in its block is kept,
+                    // and the case is not held to it.
+                    let reference_check = (family == Family::TakenBelowPlainDelete).then(|| {
+                        let block = reference_runner.transactions().block();
+                        let version = case.grove_version;
+                        let checked = catching(|| {
+                            reference_db.verify_grovedb(Some(block), true, false, version)
+                        });
+                        match checked {
+                            Ok(Ok(issues)) if issues.is_empty() => ReferenceCheck::Nothing,
+                            Ok(Ok(_)) => ReferenceCheck::Places,
+                            Ok(Err(_)) | Err(_) => ReferenceCheck::Failed,
+                        }
+                    });
+                    let ended_with = Divergence {
+                        step,
+                        parts,
+                        reference: lines(was),
+                        candidate: lines(&is),
+                        family: Some(family),
+                    };
+                    return at_a_family(tally, ended_with, reference_check);
+                }
+                // A read below a plain delete, or a batch that differs in
+                // what it was charged for reading there: neither left the
+                // engines in different states, so it is counted and the case
+                // goes on, as after an operation both answered alike.
+                known.passed_an_answer(family, case.seed);
+                let passed = || Divergence {
+                    step,
+                    parts: parts.clone(),
+                    reference: lines(was),
                     candidate: lines(&is),
                     family: Some(family),
                 };
-                return Ok(Run {
-                    tally,
-                    divergence: None,
-                    cut_short: None,
-                    cut_short_at: None,
-                    interrupted: false,
-                    ended_at: Some(family),
-                    ended_with: Some(ended_with),
-                    failed_steps: failed_steps.take(),
-                    passed_costs: passed_costs.take(),
-                    passed_refusals: passed_refusals.take(),
-                    passed_past_the_last_key: passed_past_the_last_key.take(),
-                    passed_dumps: passed_dumps.take(),
-                    reference_check,
-                });
-            }
-            // A read below a plain delete, or a batch that differs in
-            // what it was charged for reading there: neither left the
-            // engines in different states, so it is counted and the case
-            // goes on, as after an operation both answered alike.
-            known.passed_an_answer(family, case.seed);
-            let passed = || Divergence {
-                step,
-                parts: parts.clone(),
-                reference: lines(&was),
-                candidate: lines(&is),
-                family: Some(family),
-            };
-            match family {
-                Family::KeptRecordsCost => passed_costs.borrow_mut().push(passed()),
-                Family::RefusedBelowPlainDelete => passed_refusals.borrow_mut().push(passed()),
-                Family::PastTheLastKey => {
-                    passed_past_the_last_key.borrow_mut().push(passed());
+                match family {
+                    Family::KeptRecordsCost => passed_costs.borrow_mut().push(passed()),
+                    Family::RefusedBelowPlainDelete => passed_refusals.borrow_mut().push(passed()),
+                    Family::PastTheLastKey => {
+                        passed_past_the_last_key.borrow_mut().push(passed());
+                    }
+                    // After a dump that was passed over the stored records
+                    // are compared as after a write that is due.
+                    Family::DumpedBesideNodes => {
+                        passed_dumps.borrow_mut().push(passed());
+                        walk_now = true;
+                    }
+                    _ => {}
                 }
-                // After a dump that was passed over the stored records
-                // are compared as after a write that is due.
-                Family::DumpedBesideNodes => {
-                    passed_dumps.borrow_mut().push(passed());
-                    walk_now = true;
-                }
-                _ => {}
             }
             passed_over = true;
             tally.families = known.counts();
+        }
+        // By what the step was judged.
+        match (by_the_copy_alone, &against_the_copy) {
+            (true, _) => tally.judged.against_the_copy += 1,
+            (false, None) => tally.judged.against_the_reference += 1,
+            (false, Some(_)) if parts.is_empty() && !held_to_the_copy => {
+                tally.judged.against_both += 1;
+            }
+            (false, Some(_)) => tally.judged.against_the_copy += 1,
         }
         // A dedicated insert over a tree that both engines refused
         // alike, after which the reference alone reads the tree as
@@ -2154,22 +2556,26 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 candidate: lines(&is),
                 family: Some(family),
             };
-            return Ok(Run {
-                tally,
-                divergence: None,
-                cut_short: None,
-                cut_short_at: None,
-                interrupted: false,
-                ended_at: Some(family),
-                ended_with: Some(ended_with),
-                failed_steps: failed_steps.take(),
-                passed_costs: passed_costs.take(),
-                passed_refusals: passed_refusals.take(),
-                passed_past_the_last_key: passed_past_the_last_key.take(),
-                passed_dumps: passed_dumps.take(),
-                reference_check: None,
-            });
+            return at_a_family(tally, ended_with, None);
         }
+        // The copy took a write that the reference refused for a store
+        // that does not fit its element: the reference's own database
+        // ends here, and the copy takes its place. The rest of the step
+        // is the copy's, as every later step is.
+        let was = match (reference_ends, copied, copy.get()) {
+            (true, Some(copied), Some((_, db))) => {
+                let Some(runner) = copy_runner.take() else {
+                    return broken(tally, step, format!("{COPY_NOT_KEPT}it has no runner"));
+                };
+                reference_db = db;
+                reference_runner = runner;
+                by_the_copy_alone = true;
+                reference_ended_at.set(Some(step));
+                tally.reference_ended = 1;
+                Box::new(copied)
+            }
+            _ => was,
+        };
         // The root hash each engine has now, for the next operation: a
         // read has none, and leaves it.
         let before = roots;
@@ -2232,7 +2638,59 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             });
             known.made_again(standing.unwrap_or_default());
         }
+        if !under_record_keys.is_empty() {
+            known.kept_under_a_record_key();
+        }
         tally.families = known.counts();
+        // The first place at which the reference keeps records that
+        // leave with their element: from here on the case keeps a copy
+        // of the reference that has lost them. It is given again what
+        // the reference was given before this operation, and then the
+        // operation with the rule around it, which it has to answer as
+        // the reference did.
+        let kept = copy_runner.is_some() || by_the_copy_alone;
+        if held_to_a_copy && !kept && known.keeps_records() {
+            let version = case.grove_version;
+            let made = catching(fresh).and_then(|made| made);
+            let made = made.and_then(|made| {
+                let (_, db) = copy.get_or_init(|| made);
+                let before = &given[..given_before];
+                let mut runner = made_again(db, before, version, &mut tally.copied)?;
+                let (copied, left) = given_to_the_copy(db, &mut runner, &mut rule, op, version)?;
+                for more in &given[given_before + 1..] {
+                    asked_of(&mut runner, more)?;
+                }
+                Ok((runner, copied, left))
+            });
+            match made {
+                Ok((runner, copied, left)) => {
+                    let unlike = differences(&was.step, &copied.step);
+                    if !unlike.is_empty() {
+                        let parts: Vec<&str> = unlike.iter().map(|part| part.name()).collect();
+                        let why = format!("it answers in another {}", parts.join(", "));
+                        return broken(tally, step, format!("{COPY_NOT_KEPT}{why}"));
+                    }
+                    if !left.untold.is_empty() {
+                        let family = Family::WrittenOverAndInto;
+                        known.ended_at(family, case.seed);
+                        tally.families = known.counts();
+                        let ended_with = Divergence {
+                            step,
+                            parts: vec![Part::Stored],
+                            reference: lines(&was),
+                            candidate: lines(&is),
+                            family: Some(family),
+                        };
+                        return at_a_family(tally, ended_with, None);
+                    }
+                    under_record_keys.extend(left.kept);
+                    copy_runner = Some(runner);
+                    copied_at.set(Some(step));
+                    tally.copies = 1;
+                }
+                Err(why) => return broken(tally, step, format!("{COPY_NOT_KEPT}{why}")),
+            }
+        }
         // An answer that was passed over is no common failure, though
         // both engines may have failed: they differ in it.
         let failed_alike = was.step.failed() && !passed_over;
@@ -2255,14 +2713,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         if !due {
             continue;
         }
-        let (reference, candidate) = (&reference_runner, &candidate_runner);
+        let reference = (reference_db, &reference_runner);
+        let named = by_the_copy_alone && names_record_keys;
         if let Some(ended) = walked(
             &mut tally,
             &mut known,
             &mut places,
             step,
             reference,
-            candidate,
+            &candidate_runner,
+            named.then_some(under_record_keys.as_slice()),
         ) {
             return ended;
         }
@@ -2270,6 +2730,56 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     tally.families = known.counts();
     ended(tally, None, None, false)
 }
+
+/// Gives `op` to the copy of the reference behind `runner`, with the
+/// rule of what leaves around it: what the copy answered and what the
+/// operation made leave. After a drain of the pending drops the marks
+/// of the drops that it reclaimed are taken.
+fn given_to_the_copy<'db, E: StreamEngine>(
+    db: &'db GroveDb<E>,
+    runner: &mut Runner<'db, E>,
+    rule: &mut Rule,
+    op: &Op,
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> Result<(Observed, Left), String> {
+    let read = catching(|| rule.before(db, runner.transactions().block(), op, grove_version));
+    let before = read.and_then(|before| before)?;
+    let observed = asked_of(runner, op)?;
+    let taken = catching(|| {
+        let block = runner.transactions().block();
+        let left = rule.after(db, block, &before, grove_version)?;
+        if matches!(op, Op::FlushPendingDrops) {
+            rule.drained(db, block)?;
+        }
+        Ok::<Left, String>(left)
+    });
+    let left = taken.and_then(|left| left)?;
+    Ok((observed, left))
+}
+
+/// How the first line of the reference begins in a divergence of
+/// [`Part::Copies`]: the lines after it are what the kept copy answered.
+pub const TWO_VERDICTS: &str =
+    "the copy of the reference that the case keeps and the copy made for a question differ: ";
+
+/// The lines of the kept copy's answer at such a divergence, under what
+/// the two copies said of the candidate's answer.
+fn two_verdicts(kept_as_the_candidate: bool, kept: &Observed) -> Vec<String> {
+    let said = match kept_as_the_candidate {
+        true => "the candidate answers as the kept copy and not as the other",
+        false => "the candidate answers as the copy made for the question and not as the kept one",
+    };
+    let mut reference = vec![format!("{TWO_VERDICTS}{said}")];
+    reference.extend(lines(kept));
+    reference
+}
+
+/// How the line of a case goes on, after
+/// [`BROKEN_IN_THE_INSTRUMENT`], that ended because the copy of the
+/// reference could not be kept: it could not be made, the rule of what
+/// leaves could not read or write its block, or it could not be given
+/// an operation. It is a fault of the runner and of no engine.
+pub const COPY_NOT_KEPT: &str = "the copy of the reference could not be kept: ";
 
 /// What the tests of the fuzzer share.
 #[cfg(test)]
@@ -2457,6 +2967,10 @@ mod tests {
                 cut_short: 0,
                 families: Counts::default(),
                 closes: Closes::default(),
+                judged: Judged {
+                    against_the_reference: 7,
+                    ..Judged::default()
+                },
                 ..Tally::default()
             }
         );
@@ -2551,6 +3065,10 @@ mod tests {
             run.tally,
             Tally {
                 steps: 1,
+                judged: Judged {
+                    against_the_reference: 1,
+                    ..Judged::default()
+                },
                 ..Tally::default()
             }
         );
@@ -3080,6 +3598,20 @@ mod tests {
             asked_again_otherwise: 12,
             made_again: 14,
             broken: 13,
+            judged: Judged {
+                against_the_reference: 15,
+                against_both: 16,
+                against_the_copy: 17,
+            },
+            copies: 18,
+            copied: 19,
+            reference_ended: 20,
+            beside: Beside {
+                verdicts_alike: 21,
+                computed_alike: 22,
+                not_put: 23,
+                wider: 24,
+            },
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -3104,6 +3636,20 @@ mod tests {
                 asked_again_otherwise: 24,
                 made_again: 28,
                 broken: 26,
+                judged: Judged {
+                    against_the_reference: 30,
+                    against_both: 32,
+                    against_the_copy: 34,
+                },
+                copies: 36,
+                copied: 38,
+                reference_ended: 40,
+                beside: Beside {
+                    verdicts_alike: 42,
+                    computed_alike: 44,
+                    not_put: 46,
+                    wider: 48,
+                },
             }
         );
     }
@@ -3773,5 +4319,68 @@ mod tests {
         // The hook hands a panic nobody catches to the hook that was there.
         let outside = std::thread::spawn(|| panic!("not caught")).join();
         assert!(outside.is_err());
+    }
+
+    /// A candidate that keeps what it should drop answers as the
+    /// reference does and not as the copy of the reference that has
+    /// lost it: a run that holds such a candidate to the copy stops at
+    /// the first read that shows what was kept. Here the candidate is
+    /// RocksDB itself. A batch's plain delete removes a tree that holds
+    /// an item, a tree is made again at its key, and a read of the key
+    /// that the old tree held finds the record on RocksDB. Held to the
+    /// reference alone, as an engine is that does not say that it drops
+    /// with the element, the same candidate runs to the end, and the
+    /// case keeps no copy.
+    #[test]
+    fn a_candidate_that_keeps_what_leaves_with_an_element_is_stopped_by_the_copy() {
+        let tree = |key: &[u8]| {
+            Op::Write(Write::Insert {
+                path: Vec::new(),
+                key: key.to_vec(),
+                element: Element::empty_tree(),
+            })
+        };
+        let ops = vec![
+            tree(b"p"),
+            Op::Write(Write::Insert {
+                path: vec![b"p".to_vec()],
+                key: b"x".to_vec(),
+                element: Element::new_item(vec![1]),
+            }),
+            Op::Commit,
+            Op::Batch(vec![BatchOp::Delete {
+                path: Vec::new(),
+                key: b"p".to_vec(),
+            }]),
+            Op::Commit,
+            tree(b"p"),
+            Op::Read(Read::HasRaw {
+                path: vec![b"p".to_vec()],
+                key: b"x".to_vec(),
+            }),
+        ];
+        let case = case(ops);
+
+        let alone = compared(&case, &rocksdb(), &rocksdb(), Stored::Every(1));
+        assert_eq!((alone.divergence, alone.copied_at), (None, None));
+        assert_eq!(alone.tally.steps, 7);
+        assert_eq!(alone.tally.judged.against_the_reference, 7);
+
+        let kept = rocksdb().held_to_a_copy();
+        let held = compared(&case, &rocksdb(), &kept, Stored::Every(1));
+        let found = held.divergence.expect("a divergence");
+        assert_eq!(found.step, 6);
+        assert!(found.parts.contains(&Part::Result), "{found:?}");
+        // The copy is kept from the plain delete on: the delete was
+        // judged by the reference, the two steps after it by the one
+        // answer of the reference and the copy.
+        assert_eq!(held.copied_at, Some(3));
+        let judged = Judged {
+            against_the_reference: 4,
+            against_both: 2,
+            against_the_copy: 0,
+        };
+        assert_eq!(held.tally.judged, judged);
+        assert_eq!((held.tally.copies, held.tally.copied), (1, 3));
     }
 }

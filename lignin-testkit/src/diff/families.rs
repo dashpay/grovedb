@@ -409,6 +409,25 @@ pub enum Family {
     /// takes and the candidate refuses for a node that hosts a Merk and
     /// that its tree would not reach.
     ChildBesideAChildTree,
+    /// A tree that keeps flat records which one operation puts where
+    /// records stood that leave with their element, and writes into as
+    /// well, or puts again under a tree that the same operation states:
+    /// nothing in the block of the reference tells what stood there
+    /// from what the operation wrote, so the copy of the reference
+    /// cannot lose the one and keep the other
+    /// ([`super::leaves`], "Where the rule cannot tell"). A case ends
+    /// there, counted.
+    WrittenOverAndInto,
+    /// What is stored under a key that a tree which keeps flat records
+    /// wrote a record of its own under, where a child tree stood under
+    /// the key, once the tree itself is gone ([`super::leaves`], line
+    /// 6). It is asked only of the stored records, only where the
+    /// candidate is the writer that keeps nothing, and only in a case
+    /// whose scene has trees with a child under such a key
+    /// ([`super::case::Case::flat_under_record_keys`]): what the two
+    /// store there is passed over, and counted where it differs. It
+    /// has no answer: an answer that differs there ends the run.
+    UnderARecordKey,
 }
 
 /// How many families there are.
@@ -545,7 +564,7 @@ const LAST_VERSION_THAT_LEAVES_THE_OLD_ROWS: u32 = 3;
 
 impl Family {
     /// Every family.
-    pub const ALL: [Family; 19] = [
+    pub const ALL: [Family; 21] = [
         Family::WrittenOver,
         Family::BelowFlatDrop,
         Family::DroppedTree,
@@ -565,11 +584,20 @@ impl Family {
         Family::AppendedOverKeptRecords,
         Family::BelowAClear,
         Family::ChildBesideAChildTree,
+        Family::WrittenOverAndInto,
+        Family::UnderARecordKey,
     ];
 
     /// What a report calls the family.
     pub fn name(self) -> &'static str {
         match self {
+            Family::WrittenOverAndInto => {
+                "a tree that keeps flat records written over records and into by one operation"
+            }
+            Family::UnderARecordKey => {
+                "under a key that a record of a tree that keeps flat records took, once the tree \
+                 is gone"
+            }
             Family::WrittenOver => "an element written over a tree that held elements",
             Family::BelowFlatDrop => "below a tree that was dropped flat",
             Family::DroppedTree => "a tree that was dropped flat, until the drain of its drop",
@@ -677,6 +705,8 @@ impl Family {
             Family::AppendedOverKeptRecords => 16,
             Family::BelowAClear => 17,
             Family::ChildBesideAChildTree => 18,
+            Family::WrittenOverAndInto => 19,
+            Family::UnderARecordKey => 20,
         }
     }
 }
@@ -788,21 +818,28 @@ impl Counts {
                     Family::BelowPlainDelete => "with a read that differs passed over",
                     Family::KeptRecordsCost => "with such a cost passed over",
                     Family::RefusedBelowPlainDelete => "with such a refusal passed over",
-                    Family::SweptByARefusedInsert
-                    | Family::LoadedBesideNodes
-                    | Family::AppendedOverKeptRecords
-                    | Family::ChildBesideAChildTree => "ended there",
                     Family::PastTheLastKey => "with such a read passed over",
                     Family::DumpedBesideNodes => "with such a dump passed over",
-                    _ => "ended at an answer that differs",
+                    // A case ends at such an answer, unless the
+                    // candidate gave the answer of the copy of the
+                    // reference that the case keeps: then it is
+                    // counted, and the case goes on.
+                    _ => "with an answer that differs, at which the case ended or went on",
                 };
-                // How many reads were passed over, where the family is of
-                // reads past the last key.
+                // How many answers were passed over.
                 let reads = match family {
                     Family::PastTheLastKey => format!(", {} such reads in all", self.passed[at]),
                     Family::DumpedBesideNodes => {
                         format!(", {} such dumps in all", self.passed[at])
                     }
+                    Family::BelowPlainDelete
+                    | Family::KeptRecordsCost
+                    | Family::RefusedBelowPlainDelete => String::new(),
+                    _ if self.passed[at] > 0 => format!(
+                        ", {} such answers counted where the candidate answered as the copy of \
+                         the reference",
+                        self.passed[at]
+                    ),
                     _ => String::new(),
                 };
                 format!(
@@ -2381,6 +2418,51 @@ impl Known {
     }
 
     /// Whether the case has dropped a tree flat.
+    /// Whether the case has made a place at which the reference keeps
+    /// records that leave with their element: an element put over a
+    /// tree that held elements, a batch's plain delete that left a
+    /// record, a flat drop, or a clear above a child tree that held an
+    /// element. From the first of them on a run keeps a copy of the
+    /// reference that has lost those records ([`super::leaves`]).
+    pub fn keeps_records(&self) -> bool {
+        let places = [
+            &self.over,
+            &self.cleared,
+            &self.plain_deletes,
+            &self.flat_drops,
+        ];
+        places.iter().any(|places| !places.is_empty())
+    }
+
+    /// The case has a subtree that stays stored under a key which a
+    /// record of its tree took, the tree being gone
+    /// ([`Family::UnderARecordKey`]).
+    pub fn kept_under_a_record_key(&mut self) {
+        self.counts.histories[Family::UnderARecordKey.index()] = 1;
+    }
+
+    /// The case with the seed `seed` stores other records than the
+    /// copy of the reference in a subtree of `family`, which are
+    /// passed over.
+    pub fn stored_differs(&mut self, family: Family, seed: u64) {
+        let at = family.index();
+        if !self.stored[at] {
+            self.stored[at] = true;
+            self.counts.stored[at] = 1;
+            self.counts.stored_seed[at] = Some(seed);
+        }
+    }
+
+    /// Whether every place at which the reference keeps such records
+    /// is of a batch's plain delete. A copy that is made for a question
+    /// loses what a plain delete left and nothing else, so it is the
+    /// copy that the case keeps only then: with an element put over a
+    /// tree, a flat drop or a clear above a child tree in the case, the
+    /// kept copy has lost more.
+    pub fn keeps_records_of_plain_deletes_alone(&self) -> bool {
+        self.over.is_empty() && self.cleared.is_empty() && self.flat_drops.is_empty()
+    }
+
     pub fn dropped_flat(&self) -> bool {
         !self.flat_drops.is_empty()
     }
@@ -2740,6 +2822,7 @@ impl Known {
                 | Family::LoadedBesideNodes
                 | Family::AppendedOverKeptRecords
                 | Family::ChildBesideAChildTree
+                | Family::WrittenOverAndInto
         ) {
             self.counts.histories[family.index()] = 1;
         }
@@ -3153,25 +3236,25 @@ mod tests {
         known.came_to_indexed_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         let differs = [record(&[b"t", b"indexed"], 1)];
         let (was, is) = known.passed_over(7, &differs, &[]);
         assert_eq!((was.len(), is.len()), (1, 0));
-        assert_eq!(known.counts().stored, [0; 19]);
+        assert_eq!(known.counts().stored, [0; 21]);
         known.ended_at(Family::IndexedOverIndexed, 11);
         let counts = known.counts();
         assert_eq!(
             counts.answers,
-            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[3], Some(11));
         assert_eq!(
             counts.lines(),
             ["open difference, an indexed tree written over an indexed tree, grove versions 1 to \
-              3: 1 cases made it, 0 with stored records that differ passed over, 1 ended at an \
-              answer that differs (seed 0xb)"]
+              3: 1 cases made it, 0 with stored records that differ passed over, 1 with an \
+              answer that differs, at which the case ended or went on (seed 0xb)"]
         );
     }
 
@@ -3362,13 +3445,13 @@ mod tests {
         known.came_to_insert_only_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         known.ended_at(Family::InsertOnlyOverIndexed, 13);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().answer_seed[5], Some(13));
     }
@@ -3422,7 +3505,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &differs, &differs[..1]);
             assert_eq!((was.len(), is.len()), (2, 1), "{elsewhere:?}");
         }
-        assert_eq!(known.counts().stored, [0; 19]);
+        assert_eq!(known.counts().stored, [0; 21]);
 
         // A stored difference in the dropped tree's own subtree is passed
         // over and counted, but not in the record of its drop.
@@ -3431,7 +3514,7 @@ mod tests {
         assert_eq!((was.len(), is.len()), (1, 1));
         assert_eq!(
             known.counts().stored,
-            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().stored_seed[..4], [None, None, Some(7), None]);
         let mut drop_record = record(&[b"a", b"dropped"], 1);
@@ -3772,11 +3855,11 @@ mod tests {
         let counts = known.counts();
         assert_eq!(
             counts.answers,
-            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             counts.histories,
-            [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[4], Some(5));
     }
@@ -3914,14 +3997,14 @@ mod tests {
         let counts = known.counts();
         assert_eq!(
             counts.stored,
-            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.stored_seed[..4], [Some(7), Some(7), None, None]);
         assert_eq!(
             (counts.histories, counts.answers),
             (
-                [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0; 19]
+                [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0; 21]
             )
         );
         assert_eq!(counts.stored_differences(), 2);
@@ -3944,7 +4027,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &reference, &candidate);
             assert_eq!(was, vec![same.clone(), elsewhere]);
             assert_eq!(is, vec![same.clone()]);
-            assert_eq!(known.counts().stored, [0; 19]);
+            assert_eq!(known.counts().stored, [0; 21]);
         }
     }
 
@@ -4253,20 +4336,20 @@ mod tests {
         counts.add(&one.counts());
         assert_eq!(
             counts.answers,
-            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[..4], [Some(9), None, None, None]);
         assert_eq!(counts.answer_differences(), 2);
         assert_eq!(
             counts.histories,
-            [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         let lines = counts.lines();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with(
             "open difference, an element written over a tree that held elements: 2 cases made \
-             it, 0 with stored records that differ passed over, 2 ended at an answer that \
-             differs (seed 0x9)"
+             it, 0 with stored records that differ passed over, 2 with an answer that \
+             differs, at which the case ended or went on (seed 0x9)"
         ));
         assert!(Counts::default().lines().is_empty());
     }
@@ -4291,7 +4374,7 @@ mod tests {
         let family = Some(Family::BelowPlainDelete);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         let of_it: [&[&[u8]]; 2] = [&[b"p", b"t"], &[b"p", b"t", b"below"]];
         for of in of_it {
@@ -4984,7 +5067,7 @@ mod tests {
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
         assert_eq!(of(&known, &batch, &took, &refused, &words), family);
@@ -5042,7 +5125,7 @@ mod tests {
         assert_eq!(of(&known, &put, &took, &refused, &words), None);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
@@ -5051,7 +5134,7 @@ mod tests {
         known.ended_at(Family::RootKeyLeftBehind, 9);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -5169,20 +5252,20 @@ mod tests {
         known.passed_an_answer(Family::KeptRecordsCost, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.passed_an_answer(Family::BelowPlainDelete, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -6600,11 +6683,11 @@ mod tests {
         known.ended_at(Family::TakenBelowPlainDelete, 4);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert!(!known.counts().passed_over());
     }

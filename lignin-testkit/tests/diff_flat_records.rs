@@ -371,14 +371,16 @@ const APPENDED_TO: std::ops::Range<u64> = 0..10;
 const REFUSED_BY_ROCKSDB: [u64; 1] = [5];
 
 /// An append into a tree made again where a batch's plain delete removed
-/// a tree with records of its own ends the case where RocksDB, which
-/// kept those records, refuses it for a store that does not fit the
-/// element (`Family::AppendedOverKeptRecords`): one kind of tree is
-/// refused so, and the rounds of the other kinds go on to their end. The
-/// tree has got a keyed child since it was made again. It is so on
-/// LigninDB as it writes today and on the writer that keeps nothing.
+/// a tree with records of its own is refused by RocksDB, which kept
+/// those records, for a store that does not fit the element
+/// (`Family::AppendedOverKeptRecords`), and taken by the candidate and
+/// by the copy of RocksDB that has lost them. RocksDB's own database
+/// ends there, counted, and the round goes on against the copy: one
+/// kind of tree is refused so, and no round ends early. The tree has
+/// got a keyed child since it was made again. It is so on LigninDB as
+/// it writes today and on the writer that keeps nothing.
 #[test]
-fn an_append_into_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_refuses_it() {
+fn an_append_into_a_tree_made_again_over_kept_records_goes_on_where_rocksdb_refuses_it() {
     let writers = [Side::<Candidate>::of("LigninDB"), keeping_nothing()];
     for candidate in &writers {
         for grove_version in GROVE_VERSIONS.iter() {
@@ -387,24 +389,28 @@ fn an_append_into_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_
                 grove_version.protocol_version,
                 candidate.name()
             );
-            let mut ended = Vec::new();
+            let mut refused = Vec::new();
             for seed in APPENDED_TO {
+                let what = format!("seed {seed} {what}");
                 let cell = (Act::BatchDelete, Children::One, Standing::Committed);
                 let run = round(grove_version, seed, cell, true, candidate).expect("the act");
-                match run.ended_at {
-                    None => {}
-                    Some(Family::AppendedOverKeptRecords) => {
-                        let at = run.ended_with.expect("the answer the case ended at");
-                        assert!(
-                            says(&at.reference, "invalid frontier data"),
-                            "seed {seed} {what}"
-                        );
-                        ended.push(seed);
-                    }
-                    other => panic!("seed {seed} {what}: ended at {other:?}"),
-                }
+                assert_eq!(run.ended_at, None, "{what}");
+                let Some(at) = run.reference_ended_at else {
+                    assert_eq!(run.tally.reference_ended, 0, "{what}");
+                    continue;
+                };
+                let of_the_append = |answer: &&Divergence| answer.step == at;
+                let append = run.against_the_copy_alone.iter().find(of_the_append);
+                let append = append.expect("the append that RocksDB refused");
+                let family = Some(Family::AppendedOverKeptRecords);
+                assert_eq!(append.family, family, "{what}");
+                assert!(says(&append.reference, "invalid frontier data"), "{what}");
+                assert!(!says(&append.candidate, "failed"), "{what}");
+                assert_eq!(run.tally.reference_ended, 1, "{what}");
+                assert!(run.tally.judged.against_the_copy > 0, "{what}");
+                refused.push(seed);
             }
-            assert_eq!(ended, REFUSED_BY_ROCKSDB, "{what}");
+            assert_eq!(refused, REFUSED_BY_ROCKSDB, "{what}");
         }
     }
 }
@@ -440,20 +446,21 @@ fn answered_by_rocksdb(grove_version: &'static GroveVersion, ops: &[Op], read: &
 
 /// A typed read of a tree made again where a batch's plain delete
 /// removed a tree with records of its own, before anything is appended
-/// to it, ends the case where RocksDB, which kept those records, refuses
+/// to it, is counted where RocksDB, which kept those records, refuses
 /// the read for a store that does not fit the element
-/// (`Family::AppendedOverKeptRecords`): LigninDB answers there what a
-/// tree of the same element answers where nothing was kept. The test
+/// (`Family::AppendedOverKeptRecords`), and the case goes on: LigninDB
+/// answers there as the copy of RocksDB that has lost them, which is
+/// what a tree of the same element answers where nothing was kept. The test
 /// holds LigninDB's answer at such a read to one that it computes apart
 /// from the rule: what RocksDB answers to the same read of the tree made
 /// again where the removed tree had no record. Two reads of one kind of
 /// tree are refused so. Every other typed read, of that kind and of the
 /// others, the engines answer alike, and the case runs to its end. Where
-/// the removed tree had no record, no read ends a case. It is so on
+/// the removed tree had no record, no read is counted. It is so on
 /// LigninDB as it writes today and on the writer that keeps nothing,
 /// with one record kept and with five.
 #[test]
-fn a_read_of_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_refuses_it() {
+fn a_read_of_a_tree_made_again_over_kept_records_is_counted_where_rocksdb_refuses_it() {
     let writers = [Side::<Candidate>::of("LigninDB"), keeping_nothing()];
     for candidate in &writers {
         for grove_version in GROVE_VERSIONS.iter() {
@@ -473,22 +480,18 @@ fn a_read_of_a_tree_made_again_over_kept_records_ends_a_case_where_rocksdb_refus
                         ops.push(read.clone());
                         let last = ops.len() - 1;
                         let run = sound(&Case::of(SEED, grove_version, ops), candidate, &what);
-                        match run.ended_at {
-                            None => {}
-                            Some(Family::AppendedOverKeptRecords) => {
-                                let at = run.ended_with.expect("the answer the case ended at");
-                                assert_eq!(at.step, last, "{what}");
-                                assert!(says(&at.reference, "invalid frontier data"), "{what}");
-                                let fresh = answered_by_rocksdb(
-                                    grove_version,
-                                    &nothing_kept[kind].0,
-                                    &read,
-                                );
-                                assert_eq!(at.candidate[1..], fresh[..], "{what}");
-                                ended += 1;
-                            }
-                            other => panic!("{what}: ended at {other:?}"),
-                        }
+                        assert_eq!(run.ended_at, None, "{what}");
+                        let of_the_read = |answer: &&Divergence| answer.step == last;
+                        let Some(at) = run.against_the_copy_alone.iter().find(of_the_read) else {
+                            continue;
+                        };
+                        let family = Some(Family::AppendedOverKeptRecords);
+                        assert_eq!(at.family, family, "{what}");
+                        assert!(says(&at.reference, "invalid frontier data"), "{what}");
+                        let fresh =
+                            answered_by_rocksdb(grove_version, &nothing_kept[kind].0, &read);
+                        assert_eq!(at.candidate[1..], fresh[..], "{what}");
+                        ended += 1;
                     }
                 }
                 let refused = match appends {
@@ -566,9 +569,10 @@ fn an_append_is_over_kept_records_where_rocksdb_alone_holds_one_and_no_element_c
         let ops = round_of(seed, &features, cell, true).expect("the act");
         let today = Side::<Candidate>::of("LigninDB");
         let run = round(grove_version, seed, cell, true, &today).expect("the act");
-        let ended = run.ended_with.expect("the answer the case ended at");
-        let (before, append) = (&ops[..ended.step], &ops[ended.step]);
-        let taken = &ops[..=ended.step];
+        let at = run.reference_ended_at;
+        let at = at.expect("the append at which RocksDB's database ended");
+        let (before, append) = (&ops[..at], &ops[at]);
+        let taken = &ops[..=at];
         assert!(
             over_kept_records::<Reference, Candidate>(grove_version, before, before, append),
             "on {number}"
@@ -836,9 +840,12 @@ fn acts_come_to(case: &Case, run: &Run) -> u64 {
 /// The engines differ at such a write, by the open difference of an
 /// element written over a tree that held elements: RocksDB keeps what
 /// was under the tree, LigninDB drops it. So among the rounds of each
-/// act, on every grove version and on either writer, some end for that
-/// family, at a read below the tree. A candidate that kept what was
-/// under the tree would answer as RocksDB does, and none would end.
+/// act, on every grove version and on either writer, some have an
+/// answer counted for that family, at a read below the tree: RocksDB
+/// answers it otherwise than the candidate and than the copy of
+/// RocksDB that has lost what was under the tree, and no round ends
+/// for it. A candidate that kept what was under the tree would answer
+/// as RocksDB does and not as the copy, and its run would stop there.
 /// That is all this holds of the candidate's write: one that drops
 /// what was under the tree and states the subtree's entry wrongly
 /// differs in no answer here, and the engine's own tests hold the
@@ -869,7 +876,7 @@ fn a_tree_of_another_type_over_a_tree_is_counted_by_what_stood_there() {
                     Act::OtherKindOver => Stood::OtherKind,
                     _ => Stood::OtherParameter,
                 };
-                let mut ended_for_the_family = 0;
+                let mut counted_for_the_family = 0;
                 for state in Children::ALL {
                     for standing in Standing::ALL {
                         for records in [false, true] {
@@ -901,8 +908,7 @@ fn a_tree_of_another_type_over_a_tree_is_counted_by_what_stood_there() {
                                 continue;
                             }
                             assert_eq!(run.cut_short, None, "{what}");
-                            let ended = run.ended_at;
-                            assert!(matches!(ended, None | Some(Family::WrittenOver)), "{what}");
+                            assert_eq!(run.ended_at, None, "{what}");
                             assert!((1..=2).contains(&met), "{what}: taken {met} times");
                             assert_eq!(met, acts_come_to(&case, &run), "{what}");
                             assert_eq!(over.of(stood), met, "{what}: {over:?}");
@@ -910,13 +916,14 @@ fn a_tree_of_another_type_over_a_tree_is_counted_by_what_stood_there() {
                                 assert_eq!(over.over_records_of(stood), met, "{what}: {over:?}");
                             }
                             assert_eq!(over.over_cleared_of(stood), 0, "{what}: {over:?}");
-                            ended_for_the_family += u64::from(ended.is_some());
+                            let counted = run.tally.families.answers_of(Family::WrittenOver);
+                            counted_for_the_family += u64::from(counted > 0);
                         }
                     }
                 }
                 assert!(
-                    ended_for_the_family > 0,
-                    "{act:?} on {number} with {writer}: no round ended for the family"
+                    counted_for_the_family > 0,
+                    "{act:?} on {number} with {writer}: no round was counted for the family"
                 );
                 for standing in Standing::ALL {
                     let what = format!(
@@ -960,17 +967,19 @@ fn a_tree_of_another_type_over_a_tree_is_counted_by_what_stood_there() {
     assert_eq!(diverged, Vec::<String>::new());
 }
 
-/// The one pair of the kinds of which a round is reported in a case
-/// that keeps no contract of a put, by the act it is of and by what the
-/// workload calls the tree and the tree written over it.
-const REPORTED: (Act, (&str, &str)) = (Act::OtherParameterOver, ("commitment", "commitment"));
+/// The one pair of the kinds at which RocksDB refuses an operation for
+/// the store that it kept under the tree, in a case that keeps no
+/// contract of a put, by the act it is of and by what the workload
+/// calls the tree and the tree written over it.
+const KEPT_STORE: (Act, (&str, &str)) = (Act::OtherParameterOver, ("commitment", "commitment"));
 
-/// Whether `divergence` is as a round of [`REPORTED`] is reported, in
-/// `case`: at an append into the tree that the act wrote, or at a typed
-/// read of that tree whose result is a hash, RocksDB refused the
-/// operation for a store that does not fit the element of its tree and
-/// the candidate took it, at a place of the family of an element put
-/// over a tree that held elements.
+/// Whether `divergence` is an answer that RocksDB alone gave otherwise
+/// in a round of [`KEPT_STORE`], in `case`: at an append into the tree
+/// that the act wrote, or at a typed read of that tree whose result is
+/// a hash, RocksDB refused the operation for a store that does not fit
+/// the element of its tree and the candidate took it, counted for the
+/// family of an element put over a tree that held elements or for the
+/// one of an append over kept records.
 fn over_a_kept_store(case: &Case, divergence: &Divergence) -> bool {
     let Some(tree) = puts_of_the_act(&case.ops).into_iter().next() else {
         return false;
@@ -985,8 +994,11 @@ fn over_a_kept_store(case: &Case, divergence: &Divergence) -> bool {
         }
         _ => false,
     };
+    let counted_for = [Family::WrittenOver, Family::AppendedOverKeptRecords];
     at_the_tree
-        && divergence.family == Some(Family::WrittenOver)
+        && divergence
+            .family
+            .is_some_and(|family| counted_for.contains(&family))
         && says(&divergence.reference, "invalid frontier data")
         && !says(&divergence.candidate, "failed")
 }
@@ -1029,12 +1041,14 @@ fn with_the_put_rolled_back_and_made_again(ops: &[Op]) -> Vec<Op> {
 /// to a mark and made again, counts two.
 ///
 /// The rounds with a standing keep no contract of a put. None is cut
-/// short, and a round that ends early ends for the family of an element
-/// put over a tree that held elements. One pair of the kinds is
-/// reported, on a tree with records, and no round of another pair
-/// diverges ([`REPORTED`]). A round of that pair on a tree with records
-/// ends for that family or is reported as [`over_a_kept_store`] says,
-/// and none of them runs to its end.
+/// short, none ends early and none diverges: where RocksDB answers
+/// otherwise than its copy that has lost what was under the tree, the
+/// candidate answers as the copy, and the round runs to its end. At
+/// one pair of the kinds, on a tree with records, RocksDB refuses an
+/// append into the new tree or a typed read of it as
+/// [`over_a_kept_store`] says, in every round of the pair
+/// ([`KEPT_STORE`]), and at no other pair; at such an append its own
+/// database ends and the round goes on against the copy.
 ///
 /// The rounds over a cleared tree keep the contract of a put. On grove
 /// versions 4 and 5 every batch of the act is taken and counted, none
@@ -1107,11 +1121,9 @@ fn every_pair_of_trees_of_another_type_is_written_over_a_tree() {
                                 }
                             };
                             holds(run.cut_short.is_none(), "cut short");
-                            let ended = run.ended_at;
-                            holds(
-                                matches!(ended, None | Some(Family::WrittenOver)),
-                                "ended for another family",
-                            );
+                            holds(run.ended_at.is_none(), "ended for a family");
+                            let to_its_end = run.tally.steps as usize == case.ops.len();
+                            holds(to_its_end, "did not run to its end");
                             holds(
                                 (1..=2).contains(&met),
                                 "the act was not taken once or twice",
@@ -1125,17 +1137,26 @@ fn every_pair_of_trees_of_another_type_is_written_over_a_tree() {
                             );
                             holds(over.over_cleared_of(stood) == 0, "puts over a cleared tree");
                             if let Some(divergence) = &run.divergence {
-                                let known = records && over_a_kept_store(&case, divergence);
-                                if !known {
-                                    let report = divergence.report(&case, "RocksDB", writer);
-                                    println!("DIVERGED {what}:\n{}", report.join("\n"));
-                                }
-                                holds(known, "diverged");
-                                holds(act == REPORTED.0, "diverged for this act");
-                                let (diverged, _) = over_a_store.entry(pair).or_insert((0, 0));
-                                *diverged += 1;
-                            } else if records && ended.is_none() {
-                                over_a_store.entry(pair).or_insert((0, 0)).1 += 1;
+                                let report = divergence.report(&case, "RocksDB", writer);
+                                println!("DIVERGED {what}:\n{}", report.join("\n"));
+                            }
+                            holds(run.divergence.is_none(), "diverged");
+                            // The answers that RocksDB refused for the
+                            // store that it kept, which the candidate
+                            // and the copy took.
+                            let refused = run.against_the_copy_alone.iter();
+                            let refused = refused
+                                .filter(|answer| over_a_kept_store(&case, answer))
+                                .count();
+                            holds(
+                                refused == 0 || records,
+                                "refused over a tree with no record",
+                            );
+                            holds(refused == 0 || act == KEPT_STORE.0, "refused for this act");
+                            if records {
+                                let rounds = over_a_store.entry(pair).or_insert((0, 0));
+                                rounds.0 += u64::from(refused > 0);
+                                rounds.1 += 1;
                             }
                         }
                     }
@@ -1197,35 +1218,34 @@ fn every_pair_of_trees_of_another_type_is_written_over_a_tree() {
                         }
                     }
                 }
-                // The pairs of which a round was reported, by their
-                // names: the one pair, for its act.
-                println!("STOPPED v{number} {writer}: {act:?}: {over_a_store:?}");
-                let stopped: Vec<(usize, (u64, u64))> = over_a_store
+                // The pairs at which RocksDB refused for the store that
+                // it kept, by their names: the one pair, for its act,
+                // in every round of it on a tree with records.
+                println!("KEPT v{number} {writer}: {act:?}: {over_a_store:?}");
+                let refused: Vec<(usize, (u64, u64))> = over_a_store
                     .iter()
                     .map(|(pair, rounds)| (*pair, *rounds))
-                    .filter(|(_, (diverged, _))| *diverged > 0)
+                    .filter(|(_, (refused, _))| *refused > 0)
                     .collect();
-                let reported: Vec<(&str, &str)> =
-                    stopped.iter().map(|(pair, _)| pairs[*pair]).collect();
-                let expected = match act == REPORTED.0 {
-                    true => vec![REPORTED.1],
+                let named: Vec<(&str, &str)> =
+                    refused.iter().map(|(pair, _)| pairs[*pair]).collect();
+                let expected = match act == KEPT_STORE.0 {
+                    true => vec![KEPT_STORE.1],
                     false => Vec::new(),
                 };
-                if reported != expected {
+                if named != expected {
                     unlike.push(format!(
-                        "{act:?} on {number} with {writer}: the pairs that were reported: \
-                         {reported:?}, {over_a_store:?}"
+                        "{act:?} on {number} with {writer}: the pairs at which RocksDB refused: \
+                         {named:?}, {over_a_store:?}"
                     ));
                 }
-                // No round of that pair on a tree with records runs to
-                // its end.
-                if stopped
+                if refused
                     .iter()
-                    .any(|(_, (_, ran_to_the_end))| *ran_to_the_end > 0)
+                    .any(|(_, (refused, rounds))| refused != rounds)
                 {
                     unlike.push(format!(
-                        "{act:?} on {number} with {writer}: a round over a kept store ran to \
-                         its end: {over_a_store:?}"
+                        "{act:?} on {number} with {writer}: a round over a kept store in which \
+                         RocksDB refused nothing: {over_a_store:?}"
                     ));
                 }
                 // The put that is rolled back and made again.
@@ -1289,4 +1309,298 @@ fn every_pair_of_trees_of_another_type_is_written_over_a_tree() {
         }
     }
     assert_eq!(unlike, Vec::<String>::new());
+}
+
+/// A tree that keeps flat records is made and appended to, dropped flat
+/// by a batch, made again and appended to: six operations with the root
+/// of the scene, in the four orders of a commit and a drain between the
+/// drop and the tree that is made again. Until a drain reclaims the
+/// drop, RocksDB keeps the records of the dropped tree under its
+/// prefix, and LigninDB dropped them with the element
+/// (`docs/lignindb/engine.md`, "Flat drops and their drain"). Of one
+/// kind of tree RocksDB then refuses the append into the tree made
+/// again, for a store that does not fit its element, as it does over
+/// the records that a plain delete left; the candidate takes it, and so
+/// does the copy of RocksDB that has lost what the drop took. RocksDB's
+/// own database ends at that append, counted.
+///
+/// Every case runs to its end with no divergence: of every kind of
+/// tree, on every grove version that has a flat drop, on LigninDB as it
+/// writes today and on the writer that keeps nothing. Where a commit
+/// and a drain stand between the drop and the new tree, the drain has
+/// reclaimed the records and RocksDB refuses nothing; in the three
+/// other orders it refuses the append of that one kind.
+#[test]
+fn a_tree_made_again_where_one_was_dropped_flat_is_appended_to_in_every_order_of_commit_and_drain()
+{
+    use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
+
+    let writers = [Side::<Candidate>::of("LigninDB"), keeping_nothing()];
+    let orders: [(&str, Vec<Op>); 4] = [
+        ("neither a commit nor a drain", vec![]),
+        (
+            "a commit and a drain",
+            vec![Op::Commit, Op::FlushPendingDrops],
+        ),
+        ("a drain", vec![Op::FlushPendingDrops]),
+        ("a commit", vec![Op::Commit]),
+    ];
+    let mut versions = 0;
+    for grove_version in GROVE_VERSIONS.iter() {
+        let features = Features::for_grove_version(grove_version);
+        if !features.flat_drop {
+            continue;
+        }
+        versions += 1;
+        let number = grove_version.protocol_version;
+        for candidate in &writers {
+            // The kinds whose append RocksDB refused, in each order.
+            let mut refused: Vec<Vec<usize>> = vec![Vec::new(); orders.len()];
+            let kinds = made_again_and_read(SEED, &features, 1);
+            for (kind, (made, _)) in kinds.iter().enumerate() {
+                let [root, tree, append, _, again] = made.as_slice() else {
+                    panic!(
+                        "the tree of kind {kind} is made by {} operations",
+                        made.len()
+                    );
+                };
+                let Op::Write(Write::Insert { path, key, element }) = tree else {
+                    panic!("{tree:?}");
+                };
+                let drop = Op::Batch(vec![BatchOp::DropFlat {
+                    path: path.clone(),
+                    key: key.clone(),
+                    tree_type: element.tree_type().expect("a tree"),
+                }]);
+                for (order, (between, made_between)) in orders.iter().enumerate() {
+                    let mut ops = vec![root.clone(), tree.clone(), append.clone(), drop.clone()];
+                    ops.extend(made_between.iter().cloned());
+                    ops.extend([again.clone(), append.clone()]);
+                    let last = ops.len() - 1;
+                    let what = format!(
+                        "kind {kind} with {between} between, on {number} with {}",
+                        candidate.name()
+                    );
+                    let run = sound(&Case::of(SEED, grove_version, ops), candidate, &what);
+                    assert_eq!(run.ended_at, None, "{what}");
+                    assert_eq!(run.tally.steps as usize, last + 1, "{what}");
+                    let Some(at) = run.reference_ended_at else {
+                        assert_eq!(run.tally.reference_ended, 0, "{what}");
+                        continue;
+                    };
+                    assert_eq!(at, last, "{what}");
+                    let of_the_append = |answer: &&Divergence| answer.step == at;
+                    let answer = run.against_the_copy_alone.iter().find(of_the_append);
+                    let answer = answer.expect("the append that RocksDB refused");
+                    assert!(says(&answer.reference, "invalid frontier data"), "{what}");
+                    assert!(!says(&answer.candidate, "failed"), "{what}");
+                    refused[order].push(kind);
+                }
+            }
+            let what = format!("on {number} with {}", candidate.name());
+            println!("DROPPED {what}: the kinds refused by RocksDB in each order: {refused:?}");
+            assert_eq!(refused[0].len(), 1, "{what}: {refused:?}");
+            assert!(refused[1].is_empty(), "{what}: {refused:?}");
+            assert_eq!(refused[2], refused[0], "{what}: {refused:?}");
+            assert_eq!(refused[3], refused[0], "{what}: {refused:?}");
+        }
+    }
+    assert!(versions > 0);
+}
+
+/// Fifty-one operations of a case that a run generated on grove
+/// version 2, with a tree that keeps flat records under a key of the
+/// scene's root: the tree gets an item under a key that it writes a
+/// record of its own under and an item beside it, the first is deleted
+/// again by a batch, and the tree is removed by a batch's plain delete,
+/// which leaves the second item behind on RocksDB. The tree is made
+/// again with an item under that key, an append is made inside an undo
+/// scope that is rolled back, and the tree is read.
+///
+/// RocksDB answers some of those reads otherwise than the candidate.
+/// The candidate answers each as the copy of RocksDB that has lost what
+/// the plain delete left, so the reads are counted and the case runs to
+/// its last operation, with no divergence, on the writer that keeps
+/// nothing. No walk of what an element leads to is needed for that
+/// verdict: such a walk does not go below a tree that keeps flat
+/// records, and one stands at the place again.
+#[test]
+fn a_tree_made_again_below_a_plain_delete_and_read_runs_to_its_end() {
+    use lignin_testkit::{
+        diff::flat_scene::ROOT,
+        workload::{AppendEntry, Fetch, TreeRead},
+    };
+
+    let at = |segments: &[&[u8]]| -> Path { segments.iter().map(|part| part.to_vec()).collect() };
+    let (other, tree): (&[u8], &[u8]) = (b"t\x004", b"t\x00Q");
+    let (record_key, beside): (&[u8], &[u8]) = (b"__ct_data__", b"key-1");
+    let insert = |path: &[&[u8]], key: &[u8], element: grovedb::Element| {
+        Op::Write(Write::Insert {
+            path: at(path),
+            key: key.to_vec(),
+            element,
+        })
+    };
+    let item = |bytes: [u8; 6]| grovedb::Element::new_item(bytes.to_vec());
+    let commitment_tree = || grovedb::Element::empty_commitment_tree(2).expect("a chunk power");
+    let delete = |path: &[&[u8]], key: &[u8]| {
+        Op::Batch(vec![BatchOp::Delete {
+            path: at(path),
+            key: key.to_vec(),
+        }])
+    };
+    let read = |path: &[&[u8]], read: TreeRead| {
+        Op::Read(Read::Tree {
+            path: at(path),
+            read,
+        })
+    };
+    let has_raw = |path: &[&[u8]], key: &[u8]| {
+        Op::Read(Read::HasRaw {
+            path: at(path),
+            key: key.to_vec(),
+        })
+    };
+    let get = |path: &[&[u8]], key: &[u8]| {
+        Op::Read(Read::Get {
+            path: at(path),
+            key: key.to_vec(),
+        })
+    };
+    let fetch = |path: &[&[u8]], key: &[u8], fetch: Fetch, cache: bool| {
+        Op::Read(Read::Fetch {
+            path: at(path),
+            key: key.to_vec(),
+            fetch,
+            cache,
+        })
+    };
+    let is_empty = |path: &[&[u8]]| Op::Read(Read::IsEmptyTree { path: at(path) });
+    let rows = |path: &[&[u8]], limit: Option<u16>| {
+        let query = grovedb::SizedQuery::new(grovedb::Query::new_range_full(), limit, None);
+        Op::Read(Read::Rows {
+            query: Box::new(grovedb::PathQuery::new(at(path), query)),
+            raw: true,
+        })
+    };
+    let scope = |step: TransactionOp| Op::Transaction(step);
+    let range = TreeRead::CommitmentRange { start: 0, limit: 8 };
+    let append = Op::Batch(vec![BatchOp::Append {
+        path: at(&[ROOT, tree]),
+        entry: AppendEntry::Commitment {
+            cmx: [
+                43, 97, 166, 237, 178, 140, 30, 82, 110, 33, 35, 5, 216, 6, 227, 207, 135, 78, 185,
+                123, 51, 94, 173, 221, 100, 180, 207, 112, 69, 14, 90, 16,
+            ],
+            rho: [
+                171, 2, 14, 122, 210, 122, 27, 78, 162, 30, 20, 162, 145, 19, 200, 64, 104, 34, 62,
+                76, 177, 167, 157, 83, 68, 236, 168, 96, 60, 124, 83, 126,
+            ],
+            cv_net: [
+                96, 18, 110, 14, 232, 229, 1, 81, 98, 141, 68, 78, 106, 41, 204, 36, 158, 50, 94,
+                254, 104, 199, 235, 90, 80, 238, 234, 85, 180, 26, 173, 239,
+            ],
+            payload: vec![
+                230, 177, 229, 129, 11, 72, 13, 48, 139, 27, 108, 201, 2, 5, 196, 141, 191, 134,
+                155, 61, 252, 182, 4, 127, 159, 22, 136, 155, 69, 110, 4, 222, 145, 238, 208, 244,
+                102, 181, 25, 117, 74, 190, 157, 151, 45, 199, 5, 14, 36, 208, 67, 253, 48, 231,
+                155, 69, 71, 51, 255, 246, 36, 106, 132, 144, 173, 75, 242, 171, 83, 21, 231, 107,
+                49, 16, 137, 52, 248, 118, 221, 206, 22, 159, 14, 232, 35, 231, 153, 222, 216, 19,
+                59, 182, 253, 151, 7, 15, 121, 97, 154, 58, 81, 179, 245, 106, 124, 71, 221, 173,
+                222, 197, 111, 176, 57, 236, 70, 54, 163, 31, 161, 183, 155, 218, 251, 187, 123,
+                129, 160, 127, 13, 137, 71, 107, 187, 241, 241, 156, 244, 155, 223, 142, 180, 134,
+                94, 122, 236, 138, 154, 55, 145, 69, 188, 160, 20, 51, 130, 92, 28, 27, 211, 76,
+                24, 201, 105, 44, 200, 230, 5, 234, 223, 178, 2, 123, 115, 170, 79, 76, 184, 108,
+                71, 151, 194, 233, 113, 184, 124, 154, 166, 122, 239, 252, 36, 26, 106, 200, 153,
+                103, 231, 226, 112, 225, 45, 126, 249, 204, 167, 75, 112, 160, 138, 128, 213, 78,
+                155, 102, 168, 196,
+            ],
+        },
+    }]);
+    let ops = vec![
+        insert(&[], ROOT, grovedb::Element::empty_tree()),
+        Op::Commit,
+        is_empty(&[ROOT, other]),
+        has_raw(&[ROOT, other], b"key-0"),
+        get(&[ROOT, other], b"key-0"),
+        rows(&[ROOT], Some(16)),
+        read(&[ROOT, other], TreeRead::DenseCount),
+        read(&[ROOT, other], TreeRead::DenseRootHash),
+        read(&[ROOT, other], TreeRead::DenseValue(2)),
+        insert(&[ROOT], tree, commitment_tree()),
+        scope(TransactionOp::BeginUndoScope),
+        insert(
+            &[ROOT, tree],
+            record_key,
+            item([0x68, 0xbb, 0xee, 0xdf, 0x60, 0x65]),
+        ),
+        insert(
+            &[ROOT, tree],
+            beside,
+            item([0xa7, 0xff, 0x9e, 0x87, 0xe8, 0x43]),
+        ),
+        scope(TransactionOp::BeginUndoScope),
+        delete(&[ROOT, tree], record_key),
+        scope(TransactionOp::FinishUndoScope),
+        scope(TransactionOp::FinishUndoScope),
+        Op::Commit,
+        delete(&[ROOT], tree),
+        get(&[ROOT], tree),
+        has_raw(&[ROOT], tree),
+        fetch(&[ROOT], tree, Fetch::RawOptional, true),
+        is_empty(&[ROOT, tree]),
+        has_raw(&[ROOT, tree], record_key),
+        get(&[ROOT, tree, record_key], b"below"),
+        rows(&[ROOT], Some(16)),
+        read(&[ROOT, tree], TreeRead::CommitmentAnchor),
+        read(&[ROOT, tree], TreeRead::CommitmentValue(0)),
+        read(&[ROOT, tree], range),
+        insert(&[ROOT], tree, commitment_tree()),
+        scope(TransactionOp::BeginUndoScope),
+        insert(
+            &[ROOT, tree],
+            record_key,
+            item([0x0a, 0xe1, 0xe3, 0xa0, 0x2a, 0x17]),
+        ),
+        scope(TransactionOp::BeginUndoScope),
+        append,
+        scope(TransactionOp::FinishUndoScope),
+        read(&[ROOT, tree], TreeRead::CommitmentCount),
+        read(&[ROOT, tree], TreeRead::CommitmentAnchor),
+        read(&[ROOT, tree], TreeRead::CommitmentValue(0)),
+        read(&[ROOT, tree], range),
+        scope(TransactionOp::RollbackUndoScope),
+        Op::Commit,
+        has_raw(&[ROOT], tree),
+        fetch(&[ROOT], tree, Fetch::Raw, false),
+        fetch(&[ROOT], tree, Fetch::RawOptional, true),
+        is_empty(&[ROOT, tree]),
+        get(&[ROOT, tree], record_key),
+        fetch(&[ROOT, tree], beside, Fetch::Raw, true),
+        get(&[ROOT, tree, record_key], b"below"),
+        rows(&[ROOT, tree], None),
+        read(&[ROOT, tree], TreeRead::CommitmentCount),
+        read(&[ROOT, tree], TreeRead::CommitmentAnchor),
+    ];
+    assert_eq!(ops.len(), 51);
+    let grove_version = &GROVE_VERSIONS[1];
+    assert_eq!(grove_version.protocol_version, 2);
+    let case = Case::of(SEED, grove_version, ops);
+    let candidate = keeping_nothing();
+    let run = sound(&case, &candidate, "the fifty-one operations");
+    assert_eq!(run.ended_at, None);
+    assert_eq!(run.tally.steps as usize, case.ops.len());
+    // The plain delete left a record on RocksDB: from there on the
+    // case keeps a copy of it.
+    assert_eq!(run.copied_at, Some(18));
+    assert_eq!(run.reference_ended_at, None);
+    // RocksDB alone answered the last read otherwise.
+    let last = case.ops.len() - 1;
+    let alone: Vec<usize> = run
+        .against_the_copy_alone
+        .iter()
+        .map(|answer| answer.step)
+        .collect();
+    println!("FIFTY-ONE: RocksDB alone answered otherwise at {alone:?}");
+    assert!(alone.contains(&last), "{alone:?}");
 }

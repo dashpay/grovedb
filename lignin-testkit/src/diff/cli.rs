@@ -317,7 +317,8 @@ fn left_out_line(tally: &Tally, shape: &Shape) -> Option<String> {
 fn asked_again_line(tally: &Tally) -> Option<String> {
     let asked = tally.asked_again;
     let otherwise = tally.asked_again_otherwise;
-    let as_the_candidate = asked.saturating_sub(otherwise + tally.broken);
+    let not_put = tally.broken + tally.beside.not_put;
+    let as_the_candidate = asked.saturating_sub(otherwise + not_put);
     (asked + tally.broken > 0).then(|| {
         format!(
             "steps asked of a copy of the reference without the records that a plain delete \
@@ -327,6 +328,49 @@ fn asked_again_line(tally: &Tally) -> Option<String> {
             tally.made_again, tally.broken
         )
     })
+}
+
+/// What a report says of the answers that the candidate was held to:
+/// how many steps were judged by the reference's answer, how many by
+/// the one answer of the reference and of its copy that has lost what
+/// leaves with an element, and how many by the copy's alone, where the
+/// reference answered otherwise or its own database had ended; with
+/// the cases that kept such a copy and what making the copies took. A
+/// run prints it whatever the counts are, so that no step judged by
+/// the copy alone is taken for one judged by the reference.
+fn judged_line(tally: &Tally) -> String {
+    let judged = &tally.judged;
+    format!(
+        "steps judged against the reference: {}; against the reference and its copy without \
+         what leaves with an element, which answered alike: {}; against that copy alone: {} \
+         ({} cases kept a copy, {} operations made again for the copies, the reference's own \
+         database ended in {} cases)",
+        judged.against_the_reference,
+        judged.against_both,
+        judged.against_the_copy,
+        tally.copies,
+        tally.copied,
+        tally.reference_ended
+    )
+}
+
+/// What a report says of what was judged a second time beside the copy
+/// of the reference that a case keeps: how often a copy made for a
+/// question gave the kept copy's verdict, how often a rule that
+/// computes the answer took a step that the candidate answered as the
+/// kept copy, how many questions could not be put where the kept copy
+/// answered, and how often the two copies gave two verdicts in a case
+/// where the kept copy has lost more than what a plain delete left,
+/// which is all that a copy made for a question loses. Two verdicts
+/// anywhere else stop a run, so a run that prints this had none.
+fn beside_line(tally: &Tally) -> String {
+    let beside = &tally.beside;
+    format!(
+        "judged a second time beside the kept copy: {} verdicts of a copy made for a question \
+         alike, {} computed answers alike, {} questions that could not be put, {} verdicts that \
+         differ where the kept copy has lost more than a plain delete left",
+        beside.verdicts_alike, beside.computed_alike, beside.not_put, beside.wider
+    )
 }
 
 /// Writes out a stream that was shrunk: every operation it is left with,
@@ -509,6 +553,8 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     if let Some(line) = asked_again_line(tally) {
         let _ = writeln!(out, "  {line}");
     }
+    let _ = writeln!(out, "  {}", judged_line(tally));
+    let _ = writeln!(out, "  {}", beside_line(tally));
     let _ = writeln!(out, "  {}", progress_line(&summary.progress));
     if let Some(why) = &summary.first_cut_short {
         let _ = writeln!(out, "  the first case cut short: {why}");
@@ -593,6 +639,8 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     if let Some(line) = asked_again_line(&tally) {
         let _ = writeln!(out, "  {line}");
     }
+    let _ = writeln!(out, "  {}", judged_line(&tally));
+    let _ = writeln!(out, "  {}", beside_line(&tally));
     if let Some(why) = ran.cut_short {
         let _ = writeln!(out, "  cut short {why}");
     }
@@ -793,7 +841,7 @@ mod tests {
             fuzz::STORED_EVERY,
             pair::testing::{rocksdb, scratch, stand_in_that_opens},
             shrink::Budget,
-            Divergence, Part, Tally,
+            Divergence, Judged, Part, Tally,
         },
         workload::Op,
     };
@@ -1167,6 +1215,34 @@ mod tests {
         };
         let said = left_out_line(&Tally::default(), &broken).expect("a line");
         assert!(said.starts_with("the cases do not keep the contract of a put"));
+        // What a report says of the answers that the candidate was held to.
+        let judged = Tally {
+            judged: Judged {
+                against_the_reference: 900,
+                against_both: 70,
+                against_the_copy: 5,
+            },
+            copies: 3,
+            copied: 1_200,
+            reference_ended: 1,
+            ..Tally::default()
+        };
+        assert_eq!(
+            judged_line(&judged),
+            "steps judged against the reference: 900; against the reference and its copy \
+             without what leaves with an element, which answered alike: 70; against that copy \
+             alone: 5 (3 cases kept a copy, 1200 operations made again for the copies, the \
+             reference's own database ended in 1 cases)"
+        );
+        assert!(
+            judged_line(&Tally::default()).starts_with("steps judged against the reference: 0;")
+        );
+        assert_eq!(
+            beside_line(&Tally::default()),
+            "judged a second time beside the kept copy: 0 verdicts of a copy made for a \
+             question alike, 0 computed answers alike, 0 questions that could not be put, 0 \
+             verdicts that differ where the kept copy has lost more than a plain delete left"
+        );
         // What a report says of the reads asked of a copy of the reference.
         assert_eq!(asked_again_line(&Tally::default()), None);
         let asked = Tally {
