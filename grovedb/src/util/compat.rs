@@ -1,7 +1,7 @@
 mod open_merk;
 
 use grovedb_costs::{CostResult, CostsExt};
-use grovedb_merk::Merk;
+use grovedb_merk::{Error as MerkError, Merk};
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
@@ -21,6 +21,21 @@ pub(crate) trait OpenMerkErrorsCompat {
     fn open_base_error() -> Error;
 
     fn parent_must_be_tree() -> Error;
+}
+
+/// The error of a read that the open of a subtree's Merk makes, of the
+/// Merk's root or of the element that hosts it, as the caller of the
+/// open is told it. The error of a commit is kept as it is: an engine
+/// may refuse such a read as the conflict of a commit, and a caller that
+/// repeats its transaction on a conflict has to be told one. Every other
+/// error is told as `otherwise` tells it.
+pub(crate) fn open_error(error: MerkError, otherwise: impl FnOnce(MerkError) -> Error) -> Error {
+    match error {
+        MerkError::StorageError(error) if error.commit_error().is_some() => {
+            Error::StorageError(error)
+        }
+        error => otherwise(error),
+    }
 }
 
 /// Opens a subtree with errors returned compatible to now removed
