@@ -23,10 +23,20 @@
 //!
 //! As rows of the flat tree, under the prefix and the generation of their
 //! subtree: the data records of a tree that keeps flat records, the aux
-//! records, the record of a Merk's root key, and the node records under a
-//! Merk's prefix that its tree does not link. A subtree with such a row
-//! has an entry among the namespaces, and so has the root Merk, whose
-//! entry names its root.
+//! records, and the node records under a Merk's prefix that its tree does
+//! not link. A subtree with such a row has an entry among the namespaces,
+//! and so has the root Merk, whose entry names its root.
+//!
+//! **The record of a Merk's root key lies where the engine keeps it**
+//! (`engine.md`, "The root-key record of a subtree"), as the migrator
+//! places it: the root Merk's under the root Merk's own prefix, and
+//! every other one in the roots column of the namespace of the
+//! pending-drop records, under the engine's key for the prefix of its
+//! subtree (`grovedb_merk::store::lignin::kept_root_key`). That namespace
+//! has its entry in every store that is fed, hosted by nothing and with
+//! no tree type (`grovedb::engine::lignin::NO_TREE_TYPE`), as the engine
+//! enters it. A subtree whose only record beside its nodes is that of its
+//! root key has no row of its own, and so no entry.
 //!
 //! The rows are kept in memory, in the order of their keys, until the
 //! last Merk is given, and go to the builder of the flat tree then.
@@ -40,7 +50,8 @@
 //! of moves, swaps and deletes that `lignin-testkit/tests/v2_bulk.rs`
 //! runs, no such record names a node that is there: the secondary has no
 //! node. The feeder gives it as a Merk with no node, and carries its
-//! record of a root key as a row like any other.
+//! record of a root key where the engine looks for it at the open of
+//! such a secondary.
 //!
 //! Where the record names a node that is there, GroveDB would read a
 //! tree that no element names, and the feeder refuses the grove by name
@@ -52,14 +63,9 @@
 //!
 //! # What is not carried
 //!
-//! The feeder is for measurements of a store at rest. It is no migrator:
+//! The feeder is for measurements of the builders. It is no migrator:
 //! `lignin migrate` is, for today's store and, with `--trial-page-store`,
-//! for a store of pages. That one places each record where the engine
-//! keeps it, which for the record of a root key is not where the feeder
-//! puts it: the engine keeps every such record but the root Merk's in
-//! the namespace of the pending-drop records (`engine.md`, "The
-//! root-key record of a subtree"), and the feeder leaves each under the
-//! generation of its own subtree.
+//! for a store of pages.
 //!
 //! - **The meta records,** which the storage context of the RocksDB
 //!   engine has no cursor for.
@@ -70,6 +76,21 @@
 //!
 //! The migrator's survey (`lignin migrate SOURCE --survey`) counts each of
 //! these in a source.
+//!
+//! # Which stores the feeder is for
+//!
+//! A store of pages on a disk that a measurement or a run stands on is
+//! better made by `lignin migrate --trial-page-store` of the same RocksDB
+//! grove: that store is held to its source record by record before it has
+//! its name, and it carries the meta records. What reads such a store
+//! here finds it by the entry of the root Merk and by the store's
+//! counter ([`run::base_of`](super::run::base_of),
+//! [`run::forest_of`](super::run::forest_of)), which a migrated store has
+//! as a fed one has them; `lignin-testkit/tests/migrate_pages.rs` holds
+//! that. The feeder stays for what measures the builders themselves: a
+//! feed into a store in memory under a fill and a budget, the walk alone
+//! that its cost is read against ([`walk_only`]), and the tests that feed
+//! the groves of the corpus in their own process.
 
 use std::{
     collections::BTreeMap,
@@ -77,14 +98,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use grovedb::{engine::lignin::hosted_by_element, Element, GroveDb, RocksDbEngine, Transaction};
+use grovedb::{
+    engine::lignin::{hosted_by_element, NO_TREE_TYPE},
+    Element, GroveDb, RocksDbEngine, Transaction,
+};
 use grovedb_merk::{
     ed::Encode,
+    store::lignin::kept_root_key,
     tree::{hash::value_hash, kv::ValueDefinedCostType, TreeNode},
     TreeType,
 };
 use grovedb_path::SubtreePath;
-use grovedb_storage::{prefix::build_prefix, RawIterator, Storage, StorageContext};
+use grovedb_storage::{
+    flat::pending_prefix_drops_namespace, prefix::build_prefix, RawIterator, Storage,
+    StorageContext,
+};
 use grovedb_version::version::GroveVersion;
 use lignin_format::v2::{
     flat,
@@ -270,6 +298,9 @@ struct Feeder<'a, L: Load> {
     /// The last identity or generation given.
     given: u64,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The records of root keys that the engine keeps outside their
+    /// subtrees, each with the prefix of its subtree.
+    kept: Vec<([u8; 32], Vec<u8>)>,
     counts: FeedCounts,
     /// The time of the builder's calls.
     spent: Duration,
@@ -391,10 +422,50 @@ impl<L: Load> Feeder<'_, L> {
         }
         aux.status().map_err(source)?;
         if let Some(root_key) = context.get_root(ROOT_KEY).unwrap().map_err(source)? {
-            self.row(Column::Roots, prefix, generation, ROOT_KEY, &root_key);
-            columns = columns.with(Column::Roots).unwrap_or(columns);
+            if *prefix == ROOT {
+                self.row(Column::Roots, prefix, generation, ROOT_KEY, &root_key);
+                columns = columns.with(Column::Roots).unwrap_or(columns);
+            } else {
+                // The engine keeps it outside its subtree.
+                self.kept.push((*prefix, root_key));
+            }
         }
         Ok(columns)
+    }
+
+    /// The namespace of the pending-drop records, once the last Merk was
+    /// given: its entry, as the engine enters it, and in its roots
+    /// column every record of a root key that the engine keeps there,
+    /// with its own.
+    fn kept_rows(&mut self) -> Result<(), FeedError> {
+        let namespace = *pending_prefix_drops_namespace();
+        let generation = self.generation()?;
+        let mut columns = Columns::NONE;
+        for (prefix, root_key) in std::mem::take(&mut self.kept) {
+            let key = kept_root_key(&prefix);
+            self.row(Column::Roots, &namespace, generation, &key, &root_key);
+            columns = columns.with(Column::Roots).unwrap_or(columns);
+        }
+        let storage = self.db.raw_storage();
+        let context = storage
+            .get_transactional_storage_context_by_subtree_prefix(namespace, None, self.transaction)
+            .unwrap();
+        if let Some(own) = context.get_root(ROOT_KEY).unwrap().map_err(source)? {
+            self.row(Column::Roots, &namespace, generation, ROOT_KEY, &own);
+            columns = columns.with(Column::Roots).unwrap_or(columns);
+        }
+        let hosted_by_nothing = Unhosted {
+            root: None,
+            own_value_pages: false,
+        };
+        self.namespace(
+            &namespace,
+            generation,
+            NO_TREE_TYPE,
+            columns,
+            false,
+            Some(hosted_by_nothing),
+        )
     }
 
     /// The subtree of a tree that keeps flat records: its data records as
@@ -768,6 +839,7 @@ fn walk<L: Load>(
         bulk: Bulk::new(params),
         given: 0,
         rows: BTreeMap::new(),
+        kept: Vec::new(),
         counts: FeedCounts::default(),
         spent: Duration::ZERO,
         walk_only,
@@ -780,6 +852,7 @@ fn walk<L: Load>(
         TreeType::NormalTree,
         (true, 0),
     )?;
+    feeder.kept_rows()?;
     let Feeder {
         load,
         mut bulk,
