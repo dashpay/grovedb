@@ -1814,3 +1814,89 @@ fn a_first_append_behind_two_hand_overs_beside_it_is_refused_by_name_where_it_ho
         .collect();
     assert_eq!(refused, expected);
 }
+
+/// An indexed tree with two children, whose element hosts three Merks,
+/// is dropped flat, and its drop is drained. The drain deletes what is
+/// under each prefix of the tree by a commit of its own, the first of
+/// them while the Merks behind it are entered still. The node that
+/// hosted them left with the drop: no record names a Merk behind a
+/// place that holds none, and the writer refuses none of those
+/// commits. With `in_a_transaction` the drop is a transaction's, and
+/// the drain a call behind its commit. Then an indexed tree under the
+/// key again, with a child. The same answers and root hash on both
+/// engines at every step, and a hand-over of the writer after each.
+fn drained_indexed_tree(at: usize, in_a_transaction: bool) {
+    use super::indexed::{Indexed, SumAndAverage};
+    let version = GroveVersion::latest();
+    let (_dir, kept, unkept) = two_groves(at);
+    let groves = [&kept, &unkept];
+    let said = format!("handed over at {at}, the drop in a transaction {in_a_transaction}");
+    let root: [&[u8]; 0] = [];
+    let (name, top): (&[u8], &[&[u8]]) = (b"top", &[b"top"]);
+    let text = |ended: Result<(), crate::Error>| ended.map_err(|error| error.to_string());
+    let hand_over = |what: &str| {
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes after {what}");
+    };
+    // Every step is one that both engines take.
+    let both = |what: &str, step: &dyn Fn(&Grove) -> Result<(), crate::Error>| {
+        let ended = groves.map(|db| text(step(db)));
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        let [ended, _] = ended;
+        ended.unwrap_or_else(|error| panic!("{said}: {what}: {error}"));
+    };
+    let made = |what: &str, children: &[(&[u8], usize)]| {
+        both(what, &|db| {
+            let put = db.insert(&root, name, SumAndAverage::empty(), None, None, version);
+            put.unwrap()
+        });
+        for (child, sum) in children {
+            both("a child", &|db| {
+                let leaf = SumAndAverage::leaf(*sum);
+                SumAndAverage::insert(db, top, child, leaf, None, version).unwrap()
+            });
+        }
+    };
+    made("an indexed tree", &[(b"one", 1), (b"two", 2)]);
+    hand_over("the tree and its children");
+    both("the flat drop", &|db| {
+        let unchecked = BackwardsReferences::DontCheck;
+        match in_a_transaction {
+            true => {
+                let transaction = db.start_transaction();
+                let drop =
+                    db.drop_flat_subtree(&root, name, unchecked, Some(&transaction), version);
+                drop.unwrap()?;
+                db.commit_transaction(transaction).unwrap()
+            }
+            false => {
+                let drop = db.drop_flat_subtree(&root, name, unchecked, None, version);
+                drop.unwrap()
+            }
+        }
+    });
+    hand_over("the flat drop");
+    let drained = groves.map(|db| {
+        let report = db.flush_pending_prefix_drops(version);
+        report.map_err(|error| error.to_string())
+    });
+    assert_eq!(drained[0], drained[1], "{said}: the drain");
+    let [drained, _] = drained;
+    drained.unwrap_or_else(|error| panic!("{said}: the drain: {error}"));
+    hand_over("the drain");
+    made("an indexed tree under the key again", &[(b"one", 3)]);
+    hand_over("the tree made again");
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0], "{said}: refused");
+}
+
+#[test]
+fn the_drain_of_an_indexed_tree_that_was_dropped_flat_is_handed_over_as_on_the_engine() {
+    for at in SIZES {
+        for in_a_transaction in [false, true] {
+            drained_indexed_tree(at, in_a_transaction);
+        }
+    }
+}
