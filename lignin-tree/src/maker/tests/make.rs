@@ -1115,16 +1115,22 @@ fn take(
 /// pages of their own, by what their hosts say: the walk holds each to
 /// it.
 fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
-    let root = base.root;
-    assert_eq!(root.is_some(), model.root.is_some());
-    assert_eq!(root, model.root.map(|root| model.places[&root]));
     // The write-back named the top of the spine whole: the pages that
     // the first levels from the root have in the table as it is now.
-    let top = match root {
+    let top = match base.root {
         Some(root) => check::top(store, root, TOP_LEVELS).expect("the top reads"),
         None => Vec::new(),
     };
     assert_eq!(store.top(), top);
+    held(store, store.flat_root(), model, base)
+}
+
+/// Holds the pages of one state of a store, whose flat tree has the
+/// root `flat_root`, to the model, as [`hold`] says.
+fn held<P: Pages>(store: &P, flat_root: Option<PageNumber>, model: &Model, base: RootMade) -> u64 {
+    let root = base.root;
+    assert_eq!(root.is_some(), model.root.is_some());
+    assert_eq!(root, model.root.map(|root| model.places[&root]));
     let mut walk = Walk::new(store);
     let mut seen: BTreeMap<(MerkAt, Vec<u8>), Read> = BTreeMap::new();
     let mut own = 0;
@@ -1221,7 +1227,7 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
     // The flat tree holds the rows of the model, and the row that names
     // the root of the root Merk as the write-back made it.
     let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    if let Some(flat_root) = store.flat_root() {
+    if let Some(flat_root) = flat_root {
         walk.flat(flat_root, &mut |key, value| {
             rows.push((key.to_vec(), value.to_vec()))
         })
@@ -1243,7 +1249,7 @@ fn hold(store: &MemStore, model: &Model, base: RootMade) -> u64 {
     }
     let held = rows.iter().map(|(key, value)| (key, value));
     assert!(held.eq(expected.iter()));
-    assert_eq!(store.flat_root().is_some(), !expected.is_empty());
+    assert_eq!(flat_root.is_some(), !expected.is_empty());
     assert_eq!(walk.lost(store.numbers()), Vec::new());
     assert_eq!(walk.unnamed_values(), 0);
     own
@@ -3459,3 +3465,5 @@ fn a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name() 
     store.carry_out(made.back()).unwrap();
     assert_eq!(keys_of(&store).len(), 5);
 }
+
+mod adopted;

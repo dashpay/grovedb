@@ -222,6 +222,26 @@ The builder writes through `lignin_store::v2::Load`.
 The pages lie under numbers that nothing names until a commit adopts them:
 the root that `Bulk::place` returned, and the root of the flat tree.
 
+**Over the load of an open store the builder lays out Merks alone.** Such
+a load takes no page of the flat tree, whose pages a write-back writes:
+the store refuses one by name (`Refusal::FlatInLoad`). So when a commit
+has adopted the pages (`v2-store.md`, W3), they are in
+the table and nothing names the Merk that `Bulk::place` placed: a group
+that covers that commit names it, as a root that no element hosts, with
+its row (G7), or in the record of the node that hosts it, and states the
+place of every record of it that it names as the pages have it (G1, G2).
+The epoch below has no row of the Merk, so nothing in it says whether
+every value of the Merk lies in value pages of its own. A group that
+names the Merk by its entry can state what the builder said
+(`Placed::own_value_pages`, M18) as what its root stated. From there M55
+holds as for any Merk: what was stated stays set or is cleared as M55
+says, and where it is clear only a Merk that is read whole (M46) is asked
+anew. So where the Merk is larger and its first group stated nothing,
+the entry does not say it, also where the builder laid every value into
+pages of the Merk's own. For a node that comes to host the Merk it is clear whatever
+the entry said, since no record said it at that position, and the
+record of the host says it only where the Merk is asked anew.
+
 ## 8. The walk
 
 `check::Walk` reads the pages of one state of the table through
@@ -1623,6 +1643,7 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
 | The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`) |
+| The builder over the load of an open store, and groups over a Merk in adopted pages | `maker::{bulk, make}` | `a_merk_that_the_bulk_builder_lays_out_over_a_load_of_an_open_store_is_adopted_whole`, `groups_over_a_merk_in_adopted_pages_name_it_by_its_entry_and_then_by_a_host` (`lignin-tree/src/maker/tests/make/adopted.rs`) |
 | The migrator into a store of pages, which gives a RocksDB grove at rest to the two builders | `lignin-tools/src/migrate/{page_store, page_run, page_check}` | `lignin-testkit/tests/migrate_pages.rs`: `a_grove_becomes_a_store_of_pages_under_the_name_of_the_target`, `every_grove_of_the_corpus_becomes_a_store_of_pages_that_is_its_source`, `a_power_cut_at_every_change_of_the_run_leaves_no_store_or_a_whole_one` |
 
 M22 and M26 state what the builder does not do; no test holds them.

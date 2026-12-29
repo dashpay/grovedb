@@ -255,7 +255,13 @@ pub struct RootBy<'a> {
     pub generation: Generation,
     /// Whether every value of the Merk lay in value pages of its own, as
     /// what names the root said in the epoch below: `false` where nothing
-    /// said it.
+    /// said it. Of a Merk that the bulk builder laid out over a load,
+    /// whose pages a commit adopted and which nothing named since, the
+    /// builder said it when it placed the root
+    /// ([`Placed::own_value_pages`](super::Placed)), and a group may
+    /// state that here. The maker starts from what is stated and says
+    /// anew what holds after the group (`v2-maker.md`, M55): where this
+    /// is `false`, it is set anew only of a Merk that is read whole.
     pub own_value_pages: bool,
     /// The root, or `None` for a Merk with no node.
     pub root: Option<Named>,
