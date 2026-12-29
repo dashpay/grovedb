@@ -19,9 +19,13 @@ use grovedb_storage::{prefix::build_prefix, RawIterator, Storage, StorageContext
 use grovedb_version::version::GroveVersion;
 use lignin_store::v2::{Epoch, Error as StoreError, Identity, Image, NodePlace, PageNumber, Pages};
 use lignin_testkit::maker::feed::{feed, Fed, ROOT};
-use lignin_tree::maker::{mem::MemStore, BulkParams};
+use lignin_tree::maker::{check, mem::MemStore, BulkParams, FlatBulk};
 
 type NoCost = fn(&[u8], &GroveVersion) -> Option<ValueDefinedCostType>;
+
+/// The nodes of a Merk in the order of their keys: each key with its
+/// value.
+pub type Nodes = Vec<(Vec<u8>, Vec<u8>)>;
 
 pub fn latest() -> &'static GroveVersion {
     GroveVersion::latest()
@@ -149,6 +153,29 @@ pub fn fed_whole(db: &GroveDb<RocksDbEngine>, version: &GroveVersion) -> (MemSto
     (store, fed.expect("the grove is fed"))
 }
 
+/// The rows of the flat tree of `store` under `root`, with `more` among
+/// them, as a flat tree of their own in the same store: its root.
+pub fn with_rows(
+    store: &mut MemStore,
+    root: Option<PageNumber>,
+    more: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Option<PageNumber> {
+    let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = more.into_iter().collect();
+    if let Some(root) = root {
+        let mut walk = check::Walk::new(&*store);
+        let walked = walk.flat(root, &mut |key, value| {
+            rows.entry(key.to_vec()).or_insert_with(|| value.to_vec());
+        });
+        walked.expect("the flat tree is walked");
+    }
+    let mut bulk = FlatBulk::new(90);
+    for (key, value) in &rows {
+        (bulk.push(store, key, value)).expect("rows in the order of their keys");
+    }
+    let (root, _) = bulk.finish(store).expect("a tree");
+    root
+}
+
 /// The pages of a store in memory, which note each page that they are
 /// asked for.
 pub struct Asked<'s> {
@@ -207,6 +234,8 @@ pub struct Grove {
     pub subtrees: Vec<Subtree>,
     /// The nodes of every Merk that the links lead to.
     pub nodes: u64,
+    /// Those of each Merk, under its prefix.
+    pub merks: BTreeMap<[u8; 32], Nodes>,
     /// How many records RocksDB's cursor of the data column passes under
     /// each prefix that an element leads to and that has one, the root
     /// Merk's among them.
@@ -227,7 +256,7 @@ impl Source<'_> {
     /// The nodes of the Merk under `prefix` whose root is under
     /// `root_key`, along its links, in the order of the keys: each key
     /// with its value.
-    fn nodes_of(&self, prefix: [u8; 32], root_key: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn nodes_of(&self, prefix: [u8; 32], root_key: Vec<u8>) -> Nodes {
         let storage = self.db.raw_storage();
         let context = storage
             .get_transactional_storage_context_by_subtree_prefix(prefix, None, self.transaction)
@@ -281,6 +310,7 @@ impl Source<'_> {
     fn merk(&mut self, prefix: [u8; 32], root_key: Vec<u8>, path: &mut Vec<Vec<u8>>) {
         let nodes = self.nodes_of(prefix, root_key);
         self.grove.nodes += nodes.len() as u64;
+        self.grove.merks.insert(prefix, nodes.clone());
         for (key, value) in nodes {
             path.push(key);
             let own = build_prefix(SubtreePath::from(path.as_slice())).value;

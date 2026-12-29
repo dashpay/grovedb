@@ -337,7 +337,9 @@ impl<Pin: Deref<Target = Image> + Clone> Record for SpineNode<Pin> {
 /// its namespace with its generation, and its root key. A lower half that
 /// is made on the same state with it ([`Spine::on`]) reads neither again.
 /// The fringe of the state is kept here too, where a lower half made one
-/// in memory.
+/// in memory, and the Merks of the state by their prefixes, where a
+/// lower half was asked for one by its prefix. All of it is let go with
+/// this.
 #[derive(Debug)]
 pub struct SpineBase {
     entry: OnceLock<Option<(Generation, NamespaceEntry)>>,
@@ -345,6 +347,7 @@ pub struct SpineBase {
     fringe: OnceLock<Fringe>,
     /// How many prefixes an end of that fringe keeps.
     fringe_length: usize,
+    merks: OnceLock<walked::ByPrefix<SpineMerk>>,
 }
 
 impl SpineBase {
@@ -358,6 +361,7 @@ impl SpineBase {
             root_key: OnceLock::new(),
             fringe: OnceLock::new(),
             fringe_length: length,
+            merks: OnceLock::new(),
         }
     }
 }
@@ -1269,6 +1273,37 @@ where
                 self.records_beyond(line, prefix, back, limit, marks, names)
             }
         }
+    }
+
+    /// The Merk of the subtree under `prefix` in the state of this lower
+    /// half, for whoever has the prefix and no path
+    /// (`docs/lignindb/v2-reader.md`, Q38).
+    ///
+    /// A Merk that no element hosts is named by the entry of its
+    /// namespace: one read by key. Any other is found among the Merks of
+    /// the state by their prefixes ([`walked::by_prefix`]), which a walk
+    /// over every host of the state makes at the first such question.
+    /// They are kept with what the lower halves of the state share and
+    /// are let go with it. A lower half that shares nothing makes them
+    /// for the one question.
+    pub fn by_prefix(
+        &mut self,
+        prefix: &[u8; 32],
+        names: &mut dyn Names,
+    ) -> Result<Option<Hung<SpineMerk>>, Stop> {
+        if let Some(hung) = self.entry(prefix)?.and_then(|named| named.unhosted) {
+            return Ok(Some(hung));
+        }
+        let Some(kept) = self.kept else {
+            return Ok(walked::by_prefix(self, names)?.get(prefix).cloned());
+        };
+        if kept.merks.get().is_none() {
+            // Another lower half on the state may have made them
+            // meanwhile: the same Merks.
+            let _ = kept.merks.set(walked::by_prefix(self, names)?);
+        }
+        let merks = kept.merks.get();
+        Ok(merks.and_then(|merks| merks.get(prefix)).cloned())
     }
 
     /// Asks the fringe of the state in memory, which a walk makes where

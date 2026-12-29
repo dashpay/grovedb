@@ -35,13 +35,10 @@ use lignin_format::v2::{
 };
 use lignin_store::v2::Pages;
 use lignin_testkit::maker::feed::ROOT;
-use lignin_tree::{
-    fringe::LINES,
-    maker::{check, mem::MemStore, FlatBulk},
-};
+use lignin_tree::{fringe::LINES, maker::mem::MemStore};
 
 mod v2_grove;
-use v2_grove::{empty, fed_whole, grove, item, latest, path, put, source, Asked};
+use v2_grove::{empty, fed_whole, grove, item, latest, path, put, source, with_rows, Asked};
 
 /// A length of a fringe that keeps every prefix of the groves here.
 const LENGTH: usize = 4096;
@@ -83,29 +80,6 @@ fn asked(with_records: impl Iterator<Item = [u8; 32]>) -> Vec<[u8; 32]> {
         asked.push(build_prefix(SubtreePath::from(nowhere.as_slice())).value);
     }
     asked
-}
-
-/// The rows of the flat tree of `store` under `root`, with `more` among
-/// them, as a flat tree of their own in the same store: its root.
-fn with_rows(
-    store: &mut MemStore,
-    root: Option<PageNumber>,
-    more: Vec<(Vec<u8>, Vec<u8>)>,
-) -> Option<PageNumber> {
-    let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = more.into_iter().collect();
-    if let Some(root) = root {
-        let mut walk = check::Walk::new(&*store);
-        let walked = walk.flat(root, &mut |key, value| {
-            rows.entry(key.to_vec()).or_insert_with(|| value.to_vec());
-        });
-        walked.expect("the flat tree is walked");
-    }
-    let mut bulk = FlatBulk::new(90);
-    for (key, value) in &rows {
-        (bulk.push(store, key, value)).expect("rows in the order of their keys");
-    }
-    let (root, _) = bulk.finish(store).expect("a tree");
-    root
 }
 
 /// Whether a page of `store` is a spine page.

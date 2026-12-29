@@ -17,6 +17,7 @@ section "The redesign"):
 - what was measured (section 8, and of the walk section 12)
 - how every subtree of a state is walked, with its prefix (section 10)
 - how it counts what lies beside a subtree (section 11)
+- how a Merk is found by its prefix alone (section 13)
 
 It builds on the formats ([`v2-spine-page.md`](v2-spine-page.md),
 [`v2-value-page.md`](v2-value-page.md),
@@ -849,3 +850,58 @@ that machine and of three runs each, and no pair against anything.
 - **Pieces from places** read the same records and the same pages as one
   walk, and asked the store for a page 0.3% and 0.4% more often: each
   piece goes down again from the root Merk by key.
+
+## 13. The Merks of a state by their prefixes
+
+A reader that has a path goes down by the hosts on it (section 2). One
+that has a prefix and no path cannot: a prefix is the hash of a path, and
+the pages hold a prefix nowhere but in the keys of the flat tree. An open
+by prefix has nothing else, and so has whoever gives the pages of a
+subtree back by its prefix.
+
+- **Q37. The Merks of a state by their prefixes are made by one pass over
+  the entries among the namespaces and one walk over every host**
+  (`walked::by_prefix`): each Merk that no element hosts, as its entry
+  names it, which the root Merk is, a subtree under an element that is
+  no tree, and the namespace of the pending-drop records, which every
+  store has and whose entry names a Merk with no node; and each that an
+  element hosts, as the walk shows it with the prefix of its subtree
+  (section 10). They are held in the order of
+  the prefixes, and a Merk is found by a search among them. Of a Merk
+  they hold what its host's record or its entry says: its name on the
+  pages, its generation, its tree type, whether it has a node, and
+  whether it holds a record that no node links. Two Merks under one
+  prefix fail the making by name. A Merk that hangs below one which no
+  host leads to and which is not the root Merk is not among them: no
+  path is known that leads there. They are of one state and good for no
+  other, since a commit moves the root of a Merk.
+- **Q38. An open by prefix asks the entry of the namespace, and the Merks
+  by their prefixes only where that names no Merk** (`Spine::by_prefix`).
+  A Merk that no element hosts is named by its entry, which is one read
+  by key (`v2-flat-page.md`, 8.1), and no walk is made for it. For any
+  other the Merks by their prefixes are made at the first such question,
+  at the cost of one walk (section 12), and kept with what the lower
+  halves of the state share (`SpineBase`, Q20): they are held as long
+  as the view of that state is, and let go with it. A lower half that
+  shares nothing makes them for the one question and lets them go. No
+  read that the reader answers asks by a prefix (section 2), so no read
+  of a grove makes them.
+
+**Their bytes.** On x86-64 a Merk takes 56 bytes: the 32 of its prefix,
+and what its host's record or its entry says of it. On the stores of
+section 12, by the same example:
+
+| | The smaller state | The larger state |
+| --- | --- | --- |
+| Merks by their prefixes: the Merks that the walk shows, the root Merk and the namespace of the pending-drop records | 452,347 | 728,010 |
+| bytes that they hold | 25,331,432 | 40,768,560 |
+
+Making them costs the walk of section 12 and a sort. They are not
+bounded as a fringe is: they grow with the subtrees of the state.
+
+The tests are in `lignin-testkit/tests/v2_hosts.rs`.
+
+| Rule | Code | Tests |
+| --- | --- | --- |
+| Q37 | `walked::by_prefix`, `ByPrefix::get` | `the_merks_of_a_state_are_found_by_their_prefixes` (every subtree of the grove, the root Merk and the namespace of the pending-drop records, each once and in the order of the prefixes; the nodes of each, with their values, against the Merk that RocksDB has under the prefix; no Merk under a prefix beside one; names that give two Merks one prefix fail the making), `the_groves_of_the_corpus_are_walked_as_rocksdb_has_them` (every Merk that the walk comes to, the root Merk and the namespace of the pending-drop records, in each grove), `a_subtree_under_an_element_that_is_no_tree_is_walked_and_found_by_its_entry` (a record that says a subtree is under it and an entry that names the Merk: the walk shows it and goes down into it, and it is held once) |
+| Q38 | `Spine::by_prefix` | `the_merks_of_a_state_are_found_by_their_prefixes` (the root Merk with no page of a Merk asked for; a Merk that an element hosts with every spine page asked for once, and every prefix after it under another lower half of the state with none; a lower half that shares nothing walks for each question), `a_subtree_under_an_element_that_is_no_tree_is_walked_and_found_by_its_entry` (found by its entry, with no walk) |

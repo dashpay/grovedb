@@ -37,18 +37,22 @@ use std::{
     },
 };
 
-use grovedb::{engine::lignin::reader::hosts::GroveNames, Element, GroveDb, RocksDbEngine};
+use grovedb::{
+    engine::lignin::reader::hosts::{prefix_at, GroveNames},
+    Element, GroveDb, RocksDbEngine,
+};
 use grovedb_merk::{
     store::lignin::reader::{
         hosts::{Place, Root, Shown, Step, Walk, ROUND},
-        Hosts, Named, Spine, Stop,
+        walked::{by_prefix, TWICE},
+        Hosts, Hung, Lower, Named, Names, Span, Spine, SpineBase, SpineMerk, Stop,
     },
     TreeType,
 };
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_format::v2::{
     flat,
-    rows::{Column, NamespaceEntry},
+    rows::{Column, Columns, NamespaceEntry, Unhosted},
     spine::{
         Heights, HostedMerk, HostedMerks, Hosting, Link, Node, SpineBuilder, SpinePage, Value,
         DEEPEST, SHORT_FEATURE,
@@ -64,7 +68,9 @@ use lignin_testkit::{
 use lignin_tree::maker::{check, mem::MemStore};
 
 mod v2_grove;
-use v2_grove::{empty, fed_whole, grove, item, latest, longest, path, put, source, Asked, Subtree};
+use v2_grove::{
+    empty, fed_whole, grove, item, latest, longest, path, put, source, with_rows, Asked, Subtree,
+};
 
 /// A Merk as a walk showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,6 +678,13 @@ fn hosted_by(store: &MemStore, host: &[u8]) -> HostedMerk {
 /// Writes the spine page of `store` that holds the record under `host`
 /// again, with `merks` as the Merks that the record hosts.
 fn host_says(store: &mut MemStore, host: &[u8], merks: &[HostedMerk]) {
+    let merks = HostedMerks::new(merks).expect("one to four Merks");
+    host_hosts(store, host, Hosting::Merks(merks));
+}
+
+/// Writes the spine page of `store` that holds the record under `host`
+/// again, with `hosting` as what hangs from the record.
+fn host_hosts(store: &mut MemStore, host: &[u8], hosting: Hosting<'_>) {
     let page = page_of_host(store, host);
     let image: Image = *store.get(page).expect("the page").1;
     let read = SpinePage::from_opened(&image).expect("a spine page");
@@ -679,7 +692,7 @@ fn host_says(store: &mut MemStore, host: &[u8], merks: &[HostedMerk]) {
     for node in read.nodes() {
         let (slot, mut node) = node.expect("a node");
         if node.key == host {
-            node.hosting = Hosting::Merks(HostedMerks::new(merks).expect("one to four Merks"));
+            node.hosting = hosting;
         }
         builder.push(slot, &node).expect("the node has room");
     }
@@ -875,6 +888,292 @@ fn hosts_that_lead_in_a_round_and_a_record_of_more_merks_than_its_element_fail_t
     let (walked, shown) = whole(&later, &fed);
     failed_with(walked, ROUND);
     assert_eq!(shown, last + 1);
+}
+
+/// The nodes of `merk` as a walk of its keys shows them: each key with
+/// its value.
+fn rows_of<L: Lower>(lower: &mut L, merk: &L::Merk, path: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut keys = lower.keys(Some(merk), path).expect("a walk of the keys");
+    let whole = Span {
+        from: None,
+        to: None,
+        ascending: true,
+    };
+    let mut rows = Vec::new();
+    let ended = lower.values(&mut keys, whole, &mut |row| {
+        let value = row.value.expect("a row within the span");
+        rows.push((row.key.to_vec(), value.to_vec()));
+        Ok(true)
+    });
+    assert!(ended.expect("the rows are read"));
+    rows
+}
+
+/// The spine pages among `pages` of `store`.
+fn spine_among(
+    store: &MemStore,
+    pages: impl IntoIterator<Item = PageNumber>,
+) -> BTreeSet<PageNumber> {
+    let pages = pages.into_iter();
+    pages
+        .filter(|page| store.page(*page).expect("a page")[0] == PageKind::Spine.code())
+        .collect()
+}
+
+/// The names of a grove, but that every Merk of an element is given the
+/// prefix of the element's own path.
+struct OneName;
+
+impl Names for OneName {
+    fn hosted(&mut self, value: &[u8], own: [u8; 32]) -> Result<Vec<[u8; 32]>, Stop> {
+        let named = GroveNames.hosted(value, own)?;
+        Ok(vec![own; named.len()])
+    }
+}
+
+#[test]
+fn the_merks_of_a_state_are_found_by_their_prefixes() {
+    let (_dir, db) = grove();
+    let (store, fed) = fed_whole(&db, latest());
+    let read = source(&db, latest());
+    let pages = Asked::of(&store);
+    let every_spine_page = spine_among(&store, store.numbers());
+    let said = |hung: Option<&Hung<SpineMerk>>| format!("{hung:?}");
+
+    let mut lower = Spine::new(&pages, fed.flat_root);
+    let merks = by_prefix(&mut lower, &mut GroveNames).expect("the Merks of the state");
+    // Every subtree that an element leads to, the root Merk and the
+    // namespace of the pending-drop records, which every store has and
+    // whose entry names a Merk with no node that no element hosts: each
+    // once, in the order of their prefixes.
+    let namespace = *grovedb_storage::flat::pending_prefix_drops_namespace();
+    let mut prefixes: Vec<[u8; 32]> = (read.subtrees.iter())
+        .map(|subtree| subtree.prefix)
+        .collect();
+    prefixes.extend([ROOT, namespace]);
+    prefixes.sort_unstable();
+    let held: Vec<[u8; 32]> = merks.iter().map(|(prefix, _)| *prefix).collect();
+    assert_eq!(held, prefixes);
+    assert_eq!((merks.len(), merks.is_empty()), (24, false));
+    let each = std::mem::size_of::<([u8; 32], Hung<SpineMerk>)>();
+    assert_eq!(merks.bytes(), 24 * each);
+    assert!(merks.get(&namespace).is_some_and(|hung| !hung.has_node));
+    // Each is the Merk that RocksDB has under the prefix, node by node.
+    for subtree in &read.subtrees {
+        let hung = merks.get(&subtree.prefix);
+        let hung = hung.unwrap_or_else(|| panic!("no Merk for {subtree:?}"));
+        assert_eq!(
+            (hung.tree_type, hung.has_node),
+            (subtree.tree_type, subtree.has_node),
+            "{subtree:?}"
+        );
+        let nodes = read.merks.get(&subtree.prefix).cloned();
+        let nodes = nodes.unwrap_or_default();
+        assert_eq!(nodes.is_empty(), !subtree.has_node, "{subtree:?}");
+        assert_eq!(
+            rows_of(&mut lower, &hung.merk, &subtree.path),
+            nodes,
+            "{subtree:?}"
+        );
+    }
+    let root = merks.get(&ROOT).expect("the root Merk");
+    assert_eq!(rows_of(&mut lower, &root.merk, &[]), read.merks[&ROOT]);
+    assert!(read.merks[&ROOT].len() > 40);
+    // No Merk under a prefix beside one, nor under that of a path which
+    // the grove has no subtree at.
+    let nowhere = prefix_at(&[b"nowhere"]);
+    assert!(merks.get(&nowhere).is_none());
+    for prefix in &prefixes {
+        let mut beside = *prefix;
+        beside[31] ^= 1;
+        assert!(merks.get(&beside).is_none());
+    }
+
+    // The open by prefix, under lower halves that share what is kept of
+    // the state. The root Merk is named by the entry of its namespace:
+    // no page of a Merk is asked for it.
+    let base = SpineBase::with_a_fringe_of(1);
+    let mut first = Spine::on(&pages, fed.flat_root, &base);
+    pages.asked.take();
+    let found = first.by_prefix(&ROOT, &mut GroveNames).expect("a read");
+    assert_eq!(said(found.as_ref()), said(Some(root)));
+    assert!(spine_among(&store, pages.asked.take()).is_empty());
+    // A Merk that an element hosts: the first such question walks every
+    // host of the state.
+    let leaf = prefix_at(&path(&[b"deep", b"mid", b"low", b"leaf"]));
+    assert!(merks.get(&leaf).is_some_and(|hung| hung.has_node));
+    let found = first.by_prefix(&leaf, &mut GroveNames).expect("a read");
+    assert_eq!(said(found.as_ref()), said(merks.get(&leaf)));
+    assert_eq!(spine_among(&store, pages.asked.take()), every_spine_page);
+    // What it made is kept with the state: another lower half on it
+    // answers every prefix, and asks for no page of a Merk.
+    let mut second = Spine::on(&pages, fed.flat_root, &base);
+    for (prefix, hung) in merks.iter() {
+        let found = second.by_prefix(prefix, &mut GroveNames).expect("a read");
+        assert_eq!(said(found.as_ref()), said(Some(hung)));
+        let mut beside = *prefix;
+        beside[31] ^= 1;
+        let found = second.by_prefix(&beside, &mut GroveNames).expect("a read");
+        assert!(found.is_none());
+    }
+    assert!(spine_among(&store, pages.asked.take()).is_empty());
+    // A lower half that shares nothing walks for the one question, each
+    // time, and answers the same.
+    let mut alone = Spine::new(&pages, fed.flat_root);
+    for asked in [leaf, nowhere, leaf] {
+        let found = alone.by_prefix(&asked, &mut GroveNames).expect("a read");
+        assert_eq!(said(found.as_ref()), said(merks.get(&asked)));
+        assert_eq!(spine_among(&store, pages.asked.take()), every_spine_page);
+    }
+
+    // The Merks by their prefixes say of themselves how many they are.
+    assert_eq!(format!("{merks:?}"), "ByPrefix { merks: 24 }");
+    // A store of no page has no Merk under any prefix.
+    let no_page = MemStore::new();
+    let of_no_page = by_prefix(&mut Spine::new(&no_page, None), &mut GroveNames);
+    assert!(of_no_page.expect("the Merks of no state").is_empty());
+    // The entries of more namespaces than one pass over the entries
+    // reads, none of which names a Merk, are read in passes and leave
+    // the Merks as they are.
+    let (others, mut rows) = v2_grove::namespaces_of_an_aux_record(5_000);
+    // A drop record lies behind the entries in the order of the rows: a
+    // row with a name, of another column, before which the entries end.
+    let dropped = Generation::new(1 << 30).expect("a generation");
+    let drop_record = flat::name_head(Column::Drops.code(), &[0x11; 32], dropped);
+    rows.push((drop_record.to_vec(), Vec::new()));
+    let mut more = store.clone();
+    let more_root = with_rows(&mut more, fed.flat_root, rows);
+    let mut lower_of_more = Spine::new(&more, more_root);
+    let (entries, passes) = entries_shown(&mut lower_of_more, 4_096);
+    assert_eq!(entries, entries_in_the_rows(&more, more_root));
+    assert!(passes > 1, "{passes}");
+    // The namespace of the pending-drop records has its entry behind
+    // more of them than one pass reads: a making that read one pass of
+    // the entries would not hold its Merk.
+    let at = entries.iter().position(|entry| entry.0 == namespace);
+    assert!(at.is_some_and(|at| at > 4_096), "{at:?}");
+    let of_more = by_prefix(&mut lower_of_more, &mut GroveNames);
+    let of_more = of_more.expect("the Merks of the state");
+    let each = |(prefix, hung): (&[u8; 32], &Hung<SpineMerk>)| format!("{prefix:?} {hung:?}");
+    assert_eq!(
+        of_more.iter().map(each).collect::<Vec<_>>(),
+        merks.iter().map(each).collect::<Vec<_>>()
+    );
+    assert!(others.iter().all(|prefix| of_more.get(prefix).is_none()));
+
+    // Names that give two Merks one prefix fail the making by name: the
+    // grove has an element that hosts four.
+    match by_prefix(&mut lower, &mut OneName) {
+        Err(Stop::Failed(error)) => {
+            let said = error.to_string();
+            assert!(said.contains(TWICE), "{said}");
+        }
+        other => panic!("two Merks under one prefix were taken: {other:?}"),
+    }
+}
+
+#[test]
+fn a_subtree_under_an_element_that_is_no_tree_is_walked_and_found_by_its_entry() {
+    let (_dir, db) = empty();
+    put(&db, &[], b"item", item(1));
+    put(&db, &[], b"tree", Element::empty_tree());
+    put(&db, &path(&[b"tree"]), b"in", item(2));
+    put(&db, &path(&[b"tree"]), b"low", Element::empty_tree());
+    put(&db, &path(&[b"tree", b"low"]), b"x", item(3));
+    let (mut store, fed) = fed_whole(&db, latest());
+    // The record under `item` says that a subtree is under it, and the
+    // namespace of its path gets an entry, under a generation of its own,
+    // that names a Merk which no element hosts: the nodes of the Merk of
+    // `tree`.
+    let tree = hosted_by(&store, b"tree");
+    let low = hosted_by(&store, b"low");
+    let own = Generation::new(1 << 30).expect("a generation");
+    let under = prefix_at(&[b"item"]);
+    host_hosts(&mut store, b"item", Hosting::Under);
+    let entry = NamespaceEntry {
+        tree_type: tree.tree_type,
+        columns: Columns::NONE,
+        unlinked: false,
+        unhosted: Some(Unhosted {
+            root: tree.root,
+            own_value_pages: tree.own_value_pages,
+        }),
+    };
+    let mut value = Vec::new();
+    entry.write(&mut value).expect("an entry");
+    let key = flat::name_head(Column::Namespaces.code(), &under, own).to_vec();
+    let flat_root = with_rows(&mut store, fed.flat_root, vec![(key, value)]);
+
+    // The walk shows the subtree with the prefix of its host's path and
+    // with what the entry says, and goes down into it as into any other.
+    let pages = Asked::of(&store);
+    let mut lower = Spine::new(&pages, flat_root);
+    let root = base(&mut lower);
+    let top = root.generations.clone();
+    let (came, ..) = walked(&mut lower, root, usize::MAX);
+    let shown = |came: &Came| {
+        (
+            came.path.clone(),
+            came.under,
+            came.prefix,
+            came.above.clone(),
+            came.generation,
+            came.has_node,
+        )
+    };
+    let below = [top.clone(), vec![own.get()]].concat();
+    assert_eq!(
+        came.iter().map(shown).collect::<Vec<_>>(),
+        [
+            (path(&[b"item"]), true, under, top.clone(), own.get(), true),
+            (
+                path(&[b"item", b"low"]),
+                false,
+                prefix_at(&[&b"item"[..], b"low"]),
+                below,
+                low.generation.get(),
+                true
+            ),
+            (
+                path(&[b"tree"]),
+                false,
+                prefix_at(&[b"tree"]),
+                top.clone(),
+                tree.generation.get(),
+                true
+            ),
+            (
+                path(&[b"tree", b"low"]),
+                false,
+                prefix_at(&[&b"tree"[..], b"low"]),
+                [top, vec![tree.generation.get()]].concat(),
+                low.generation.get(),
+                true
+            ),
+        ]
+    );
+    // Among the Merks by their prefixes it is held once, as its entry
+    // names it, beside the root Merk, the three that hosts name and the
+    // namespace of the pending-drop records.
+    let merks = by_prefix(&mut lower, &mut GroveNames).expect("the Merks of the state");
+    assert_eq!(merks.len(), 6);
+    let held = merks.get(&under).expect("the Merk under the item");
+    assert_eq!((held.generation, held.has_node), (own.get(), true));
+    let nodes = rows_of(&mut lower, &held.merk, &path(&[b"item"]));
+    let keys: Vec<&[u8]> = nodes.iter().map(|(key, _)| &key[..]).collect();
+    assert_eq!(keys, [&b"in"[..], b"low"]);
+    // What lies beside the root Merk counts those two nodes once, by the
+    // entry, and not once more where the walk shows the Merk: with them
+    // the node below it, the two of `tree` and the one of its subtree.
+    let beside = lower.beyond(Column::Data, &ROOT, false, usize::MAX, &mut GroveNames);
+    assert_eq!(beside.expect("a count"), 6);
+    // And the open by prefix finds it by that entry, with no walk: a
+    // lower half that has read nothing asks for no page of a Merk.
+    let mut fresh = Spine::new(&pages, flat_root);
+    pages.asked.take();
+    let found = fresh.by_prefix(&under, &mut GroveNames).expect("a read");
+    assert_eq!(format!("{found:?}"), format!("{:?}", Some(held)));
+    assert!(spine_among(&store, pages.asked.take()).is_empty());
 }
 
 /// Writes a Merk that is one way down into `store`, and answers the place
@@ -1194,7 +1493,8 @@ struct Sum {
     deepest: usize,
 }
 
-/// The grove of a trace, walked whole and in pieces.
+/// The grove of a trace, walked whole and in pieces, and its Merks by
+/// their prefixes.
 fn of_a_trace(trace: &Trace) -> Sum {
     let (_dir, db) = empty();
     {
@@ -1208,6 +1508,40 @@ fn of_a_trace(trace: &Trace) -> Sum {
     for most in [1, 64] {
         let in_pieces = walked_by_places(&store, fed.flat_root, most);
         assert_eq!(in_pieces, (came.clone(), read));
+    }
+    // The Merks by their prefixes: each that the walk came to, as it
+    // came to it, and the root Merk.
+    let mut lower = Spine::new(&store, fed.flat_root);
+    let merks = by_prefix(&mut lower, &mut GroveNames).expect("the Merks of the state");
+    // With the root Merk and the namespace of the pending-drop records.
+    assert_eq!(merks.len(), came.len() + 2);
+    assert!(merks.get(&ROOT).is_some());
+    let namespace = *grovedb_storage::flat::pending_prefix_drops_namespace();
+    assert!(merks.get(&namespace).is_some_and(|hung| !hung.has_node));
+    for came in &came {
+        let hung = merks.get(&came.prefix);
+        let hung = hung.unwrap_or_else(|| panic!("no Merk for {came:?}"));
+        assert_eq!(
+            Came {
+                merk: format!("{:?}", hung.merk),
+                ..came.clone()
+            },
+            *came
+        );
+        assert_eq!(
+            (
+                hung.generation,
+                hung.tree_type,
+                hung.has_node,
+                hung.unlinked
+            ),
+            (
+                came.generation,
+                came.tree_type,
+                came.has_node,
+                came.unlinked
+            )
+        );
     }
     Sum {
         subtrees: came.len(),

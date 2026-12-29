@@ -21,6 +21,12 @@
 //!
 //! The pass over the entries is made once on each kind of pages.
 //! `--pool` is the room of the store's pool in MiB.
+//!
+//! Two more counts are of the whole store: the Merks by their prefixes
+//! (`reader::walked::by_prefix`), with the bytes of memory that they
+//! hold, and the flat records of the four columns, with how many
+//! namespaces hold one that no entry among the namespaces names the
+//! column of.
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,14 +39,16 @@ use std::{
 use grovedb::engine::lignin::reader::hosts::GroveNames;
 use grovedb_merk::store::lignin::reader::{
     hosts::{Place, Root, Shown, Walk},
-    Hosts, Spine,
+    walked::{by_prefix, ByPrefix},
+    Hosts, Hung, Spine, SpineMerk,
 };
-use lignin_format::v2::{PageKind, PAGE_SIZE};
+use lignin_format::v2::{flat, rows::Column, PageKind, PAGE_SIZE};
 use lignin_io::StdVfs;
 use lignin_store::v2::{
     Epoch, Error as StoreError, Identity, NodePlace, Options as StoreOptions, PageNumber, Pages,
     Store, View,
 };
+use lignin_tree::flat_rows::FlatRows;
 
 /// The pages of a view, which note each page that they are asked for.
 struct Asked<'s> {
@@ -220,6 +228,58 @@ where
     (shown, unhosted, lines)
 }
 
+/// The Merks of the store by their prefixes.
+fn merks<'v, P: Pages>(pages: &'v P, flat_root: Option<PageNumber>) -> ByPrefix<SpineMerk>
+where
+    P::Pin<'v>: Clone,
+{
+    let mut lower = Spine::new(pages, flat_root);
+    by_prefix(&mut lower, &mut GroveNames).expect("the Merks by their prefixes")
+}
+
+/// The flat records of the four columns: how many there are, how many
+/// namespaces hold one in a column, each counted by its prefix and its
+/// generation, and how many of those no entry among the namespaces names
+/// that column of.
+fn flat_records<'v, P: Pages>(pages: &'v P, flat_root: Option<PageNumber>) -> (u64, u64, u64)
+where
+    P::Pin<'v>: Clone,
+{
+    let mut lower = Spine::new(pages, flat_root);
+    let mut named = HashSet::new();
+    let last = lower.entries(None, usize::MAX, &mut |entry| {
+        for (column, holds) in entry.lines.iter().enumerate() {
+            if *holds {
+                named.insert((entry.prefix, entry.generation, column));
+            }
+        }
+        Ok(true)
+    });
+    assert!(last.expect("the entries are read").is_none());
+    let mut rows = FlatRows::new(pages, flat_root);
+    let (mut records, mut namespaces, mut unnamed) = (0, 0, 0);
+    for (at, column) in Column::RECORDS.iter().enumerate() {
+        let mut on = rows.seek(&[column.code()]).expect("a seek");
+        let mut head = None;
+        while on {
+            let key = rows.key().expect("a row");
+            if key[0] != column.code() {
+                break;
+            }
+            let (_, prefix, generation, _) = flat::split_name(key).expect("a record's name");
+            let this = (*prefix, generation.get(), at);
+            records += 1;
+            if head != Some(this) {
+                namespaces += 1;
+                unnamed += u64::from(!named.contains(&this));
+                head = Some(this);
+            }
+            on = rows.step().expect("a step");
+        }
+    }
+    (records, namespaces, unnamed)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut dir, mut most, mut pool) = (None, 4096_usize, None);
@@ -310,7 +370,31 @@ fn main() {
         store.stats().brought_in - before,
     );
     assert_eq!(
-        (third.records, third.shown, third.prefixes),
-        (first.records, first.shown, first.prefixes)
+        (third.records, third.shown, third.prefixes.len()),
+        (first.records, first.shown, first.prefixes.len())
+    );
+    assert_eq!(third.prefixes, first.prefixes);
+    // 4. The Merks by their prefixes.
+    let began = Instant::now();
+    let held = merks(&view, flat_root);
+    let seconds = began.elapsed().as_secs_f64();
+    assert!(first
+        .prefixes
+        .iter()
+        .all(|prefix| held.get(prefix).is_some()));
+    assert_eq!(held.len() as u64, first.shown - first.under + unhosted);
+    println!(
+        "merks by prefix: merks={} bytes={} bytes_each={} seconds={seconds:.3}",
+        held.len(),
+        held.bytes(),
+        std::mem::size_of::<([u8; 32], Hung<SpineMerk>)>(),
+    );
+    // 5. The flat records, and the entries that name their columns.
+    let began = Instant::now();
+    let (records, namespaces, unnamed) = flat_records(&view, flat_root);
+    println!(
+        "flat records: records={records} namespaces_by_column={namespaces} \
+         of_them_with_no_entry_that_names_the_column={unnamed} seconds={:.3}",
+        began.elapsed().as_secs_f64()
     );
 }
