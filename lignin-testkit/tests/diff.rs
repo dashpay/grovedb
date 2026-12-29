@@ -6165,6 +6165,12 @@ fn a_batch_below_a_kept_record_and_at_it_that_the_candidate_refuses_ends_the_cas
 /// stored records stop the run, at the batch that puts an item over the
 /// indexed tree, on a grove version on which GroveDB does not remove
 /// them itself.
+///
+/// One thing that the rule does to read less is planted wrong as well.
+/// It passes over a tree where the record under its key is byte for
+/// byte the one that stood. Passed over by its element alone, a tree
+/// that a batch makes anew with the root key it had keeps what it
+/// should lose.
 #[test]
 fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
     use grovedb::Element;
@@ -6263,6 +6269,24 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
                 put(&[b"t"], b"d", item(4)),
             ]),
             read,
+        ]);
+        ops
+    };
+    // A tree `t` with two items, made anew by a batch that writes the
+    // key of its root again: the element of the tree is what it was,
+    // and the tree holds one item where it held two.
+    let made_anew_at_its_root = || {
+        let mut ops = a_place();
+        ops.extend([
+            insert(&[], b"t", Element::empty_tree()),
+            insert(&[b"t"], b"a", item(2)),
+            insert(&[b"t"], b"b", item(3)),
+            Op::Commit,
+            Op::Batch(vec![
+                put(&[], b"t", Element::empty_tree()),
+                put(&[b"t"], b"a", item(4)),
+            ]),
+            has_raw(&[b"t"], b"b"),
         ]);
         ops
     };
@@ -6385,6 +6409,7 @@ fn a_line_of_the_rule_that_is_wrong_stops_the_run() {
             ]),
         ),
         (Wrong::TakesWhatAMoveBrought, moves),
+        (Wrong::PassesOverByTheElement, made_anew_at_its_root()),
     ];
     // What does not hold, with the line it is of.
     let mut unlike: Vec<String> = Vec::new();

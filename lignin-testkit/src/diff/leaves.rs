@@ -146,6 +146,12 @@ pub enum Fault {
     /// A tree that a move brought to a key is taken for one written
     /// over the tree that stood there.
     TakesWhatAMoveBrought,
+    /// A tree whose element is the one that stood is passed over,
+    /// also where the record that holds the element is another. The
+    /// element names the root key of the tree and not the hash of what
+    /// the tree holds, so a tree made anew with the root key it had is
+    /// passed over with all that it should lose.
+    PassesOverByTheElement,
 }
 
 /// A subtree as the block held it before a write.
@@ -758,6 +764,9 @@ impl Rule {
                 // of what the tree held, so the tree holds that still,
                 // and nothing came to leave with it.
                 Under::Element(_, record) if record == stood.record => {}
+                Under::Element(is, _)
+                    if pass.fault == Some(Fault::PassesOverByTheElement) && is == stood.element => {
+                }
                 Under::Element(is, _) if is.is_any_tree() => {
                     if !is.uses_non_merk_data_storage() {
                         // Line 2.
