@@ -1296,6 +1296,12 @@ impl Store {
     /// on, so that it is not asked for again, and no call is made for it
     /// and no number here counts it.
     ///
+    /// The places that the call counts are places that the store gave
+    /// up, and no count of bytes that a device has back: a place that
+    /// held no block gives none, and what becomes of the blocks of the
+    /// others is the file system's (`docs/lignindb/v2-store.md`, section
+    /// 14.1, has what ext4, XFS and btrfs made of them).
+    ///
     /// A place is punched exactly where it may be written (S9): it is
     /// free, so nothing that a crash keeps names it, no held state of
     /// the table does, and it is given to nobody; and for as long as the

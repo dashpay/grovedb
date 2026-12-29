@@ -568,7 +568,14 @@ fn a_crash_at_any_moment_of_the_making_of_a_copy_leaves_a_whole_store_or_none_an
 /// Run by hand: `LIGNIN_OTHER_FS` names a directory on another file
 /// system than the one of the temporary directory. It makes the call
 /// through the file layer of the system, where the tests above make it
-/// through a file layer that refuses links.
+/// through a file layer that refuses links. The store is made in the
+/// temporary directory, which `TMPDIR` names, and the checkpoint in the
+/// other one:
+///
+/// ```text
+/// TMPDIR=/mnt/one LIGNIN_OTHER_FS=/mnt/other cargo test -p lignin-store --lib -- --ignored \
+///     --exact v2::write::tests::copied::a_checkpoint_across_two_file_systems_of_the_system_is_made_of_copies
+/// ```
 #[test]
 #[ignore = "needs LIGNIN_OTHER_FS: a directory on another file system than the temporary one"]
 fn a_checkpoint_across_two_file_systems_of_the_system_is_made_of_copies() {

@@ -1266,7 +1266,9 @@ session's reserve (DF13) and the operator's steps of section 7.
   not needed are removed; `Store::give_back`; the reserve is let go where
   that gave no room; a base where the journal asks for one; and
   `Store::give_back` again, which releases the pins and gives back what
-  they held.
+  they held. What the device has back for it is the file system's: on
+  btrfs it may be next to nothing for what a removed checkpoint held
+  (10.3).
 - **An open needs room** (DF9), and so does the open of a checkpoint: a
   session makes a file of the log and one of the journal, and replaces
   its manifest. A checkpoint that cannot be opened for room stands, with
@@ -1317,6 +1319,55 @@ session's reserve (DF13) and the operator's steps of section 7.
   newest state as the image of its number at its place. The walk over
   the records (`lignin_tree::maker::check::Walk`) holds it to the tree.
 
+### 10.3 The file systems
+
+- **ext4 and xfs are the file systems to put a store on.** In the runs
+  of `v2-store.md`, section 14, both gave the device back the blocks of
+  the places that `Store::give_back` punched. On a device of 512 MiB of
+  each that took no write more, the steps of 10.1 punched 2,054 places,
+  8,413,184 bytes at 4,096 a place, and a file that was written behind
+  them took 8,445,952 bytes on ext4 and 8,425,472 on xfs before a write
+  was refused. The release was made at the first look on both. The
+  reserve was not needed, no base was asked for and no session ended,
+  so those steps were not run there.
+- **On btrfs a store passed the same checks, and its size on the device
+  is another matter.** The count of `Store::give_back` is a count of
+  places. btrfs gave the device back the blocks of a place only where
+  the rest of the extent that held them was free as well. So the
+  store's counts of free places and of holes are no counts of the
+  device's room there, and how large a store gets on such a device was
+  not measured. With `nodatacow` a hole cost room when its range was
+  written again.
+- **On btrfs the steps of 10.1 may give a full device next to nothing
+  for what a removed checkpoint held.** The removal of a checkpoint
+  takes the second names of the files that it shared, which frees no
+  block of them, and the files of its own, 12,288 bytes in the run. The
+  room comes with the release of the pin and the punch of what the pin
+  alone held, and those places lie in what was written before the
+  checkpoint was made: most of all in a store that was laid down in one
+  go, as a making lays it down. In the run the punch of the 1,030
+  places that the pin had held was followed by 16,384 bytes more that a
+  file could take, where the punch of 1,024 places that were free
+  without the pin had been followed by 4,194,304. The way out is then
+  more room on the device, or a copy of the store onto ext4 or xfs:
+  `Store::backup` (10.2) where the store's own device still has room
+  for the pin of that call, with its marker, its table and its record,
+  and else the copy of the directory of a store that is closed. With
+  copy on write the word in the marker needs room too: on the full
+  device the first look was refused by name with the pin standing,
+  punched what was free all the same, and the second look released the
+  pin.
+- **Tried,** by hand, through the file layer of the system
+  (`v2-store.md`, section 14, has the table, the figures and what the
+  probe of a device's room is): ext4, xfs, btrfs with copy on write and
+  with `nodatacow`, an overlay with its directories on ext4 and one
+  with them on xfs, and APFS on macOS, where the file layer makes no
+  holes. The full device was run on the first four. A checkpoint whose
+  directory lies on another file system, or on another mount of the
+  same one, is made of copies.
+- **Not shown:** whether what a sync made durable is there behind a
+  power cut, on any of them.
+
 | What | Where |
 | --- | --- |
 | Each operation of a life with checkpoints refused in turn, as an error of the device and as a full one | `lignin-store`: `v2::write::tests::full::a_fault_at_any_operation_of_a_life_with_checkpoints_leaves_no_checkpoint_half_open` |
@@ -1327,3 +1378,5 @@ session's reserve (DF13) and the operator's steps of section 7.
 | A backup beside commits and write-backs, and its restore | `v2::write::tests::backup::a_backup_of_a_store_in_use_and_its_restore_are_whole` |
 | A copy of the bytes of a checkpoint, and a copy that keeps its links | `v2::write::tests::marks::a_copy_of_a_checkpoint_opens_and_a_copy_with_its_links_kept_holds_the_pin` |
 | The making of a copy cut by a crash or refused at any moment | `v2::write::tests::copied` |
+| By hand, on a directory of the file system that is tried: a checkpoint's names, guard, removal and release, and each call of `give_back` against the blocks that the system counts in the page file | `v2::write::tests::file_systems::on_a_given_file_system_a_checkpoint_holds_its_pin_and_its_room_comes_back` |
+| By hand, on a file system that the test fills until no write is taken: the steps, and the bytes that a file written behind them takes | `v2::write::tests::file_systems::on_a_given_device_that_is_full_the_steps_bring_room_back` |
