@@ -77,6 +77,12 @@
 //!   value in pages of its own, the maker's walk holds that to each of
 //!   its values; where that is not said, a range of the Merk is read its
 //!   other way and nothing depends on it, so nothing is held.
+//! - **The rows of the fringe** are those that a walk of the store's own
+//!   pages makes for a fringe of the length that the run is told
+//!   (`grovedb_merk::store::lignin::reader::walked::fringe`): from the
+//!   entries among the namespaces and from the hosts' records, which are
+//!   held above, and from nothing that the load knew. A mark or a drop
+//!   record is a row that a migration does not make.
 //! - **No page of the table is one that nothing names,** and no entry of
 //!   a value page is one that no record names.
 
@@ -87,7 +93,7 @@ use std::{
 };
 
 use grovedb::{
-    engine::lignin::{hosted_by_element, NO_TREE_TYPE},
+    engine::lignin::{hosted_by_element, reader::hosts::GroveNames, NO_TREE_TYPE},
     Element,
 };
 use grovedb_merk::{
@@ -95,7 +101,10 @@ use grovedb_merk::{
     store::lignin::{
         hash::{HashRefusal, MerkHashRules, StatedByWriter},
         kept_root_key,
-        reader::{root_hash, Answer, HashOf, Lower, Record as _, Span, Spine, SpineMerk, Stop},
+        reader::{
+            root_hash, walked::fringe as fringe_of_a_walk, Answer, HashOf, Lower, Record as _,
+            Span, Spine, SpineMerk, Stop,
+        },
     },
     tree::{
         combine_hash, kv_digest_to_kv_hash, node_hash, node_hash_with_big_sum,
@@ -168,6 +177,8 @@ pub(crate) struct Checked {
     pub(crate) rows: [u64; 4],
     /// The entries among the namespaces.
     pub(crate) namespaces: u64,
+    /// The rows of the fringe.
+    pub(crate) fringe_rows: u64,
     /// The pages that the walk reached.
     pub(crate) pages: u64,
     /// How many differences were found.
@@ -827,6 +838,8 @@ struct Walked<'a> {
     named: Named,
     /// The Merk the walk is in: its host, its prefix and its path.
     current: (Option<(u64, usize)>, OfSource),
+    /// The rows of the fringe, as the walk passed them.
+    fringe: Vec<(Vec<u8>, Vec<u8>)>,
     checked: &'a mut Checked,
     /// A read of the source that failed.
     failed: Option<ToolError>,
@@ -946,7 +959,11 @@ impl Walked<'_> {
                     });
                 }
             }
-            Row::Mark { .. } | Row::Bound { .. } | Row::Fringe { .. } | Row::Drop { .. } => {
+            Row::Bound { .. } | Row::Fringe { .. } => {
+                self.checked.fringe_rows += 1;
+                self.fringe.push((key.to_vec(), value.to_vec()));
+            }
+            Row::Mark { .. } | Row::Drop { .. } => {
                 self.checked.differ(|| {
                     format!("the row {} is one that a migration does not make", hex(key))
                 });
@@ -1083,15 +1100,19 @@ impl Walked<'_> {
 /// Walks the pages of the store from their roots, and holds what the
 /// walk passes to `source` and to what `survey` counted. `beside` are
 /// the prefixes that no element leads to whose records the store
-/// carries.
-pub(crate) fn walked<P: Pages>(
+/// carries, and each end of its fringe keeps `fringe` prefixes.
+pub(crate) fn walked<'v, P: Pages>(
     source: &Source,
     survey: &Survey,
     beside: &[Orphan],
-    pages: &P,
+    pages: &'v P,
     flat_root: Option<PageNumber>,
+    fringe: usize,
     checked: &mut Checked,
-) -> Result<(), ToolError> {
+) -> Result<(), ToolError>
+where
+    P::Pin<'v>: Clone,
+{
     let failed = |error: lignin_tree::maker::check::CheckError| {
         ToolError::Migrate(format!(
             "the walk of the pages of the store found what a reader may not find: {error}"
@@ -1109,6 +1130,7 @@ pub(crate) fn walked<P: Pages>(
                 path: Rc::new(Vec::new()),
             },
         ),
+        fringe: Vec::new(),
         checked,
         failed: None,
     };
@@ -1132,6 +1154,7 @@ pub(crate) fn walked<P: Pages>(
     }
     let Walked {
         rows_of,
+        fringe: kept,
         checked,
         failed: source_failed,
         ..
@@ -1287,6 +1310,36 @@ pub(crate) fn walked<P: Pages>(
     if unnamed > 0 {
         checked
             .differ(|| format!("{unnamed} entries of value pages are ones that no record names"));
+    }
+    // The rows of the fringe, against those that a walk of these pages
+    // makes.
+    let mut spine = Spine::new(pages, flat_root);
+    match fringe_of_a_walk(&mut spine, &mut GroveNames, fringe) {
+        Ok(made) => {
+            let made = made.rows();
+            if kept != made {
+                let first = (kept.iter().zip(&made)).position(|(kept, made)| kept != made);
+                let first = first.unwrap_or(kept.len().min(made.len()));
+                let key = |rows: &[(Vec<u8>, Vec<u8>)]| match rows.get(first) {
+                    Some((key, _)) => hex(key),
+                    None => "none".to_owned(),
+                };
+                checked.differ(|| {
+                    format!(
+                        "the store has {} rows of the fringe, and a walk of its pages makes {} \
+                         for a fringe of {fringe} prefixes an end: the first that differ are \
+                         the row {} of the store and the row {} of the walk",
+                        kept.len(),
+                        made.len(),
+                        key(&kept),
+                        key(&made)
+                    )
+                });
+            }
+        }
+        Err(stop) => checked.differ(|| {
+            format!("the walk that makes the fringe of the store's pages gave no answer: {stop}")
+        }),
     }
     Ok(())
 }

@@ -41,13 +41,15 @@ use std::{
 };
 
 use grovedb::{
-    batch::QualifiedGroveDbOp, engine::lignin::NO_TREE_TYPE, reference_path::ReferencePathType,
+    batch::QualifiedGroveDbOp,
+    engine::lignin::{reader::hosts::GroveNames, NO_TREE_TYPE},
+    reference_path::ReferencePathType,
     BackwardsReferences, Element, GroveDb, LigninEngine, RocksDbEngine,
 };
 use grovedb_merk::{
     store::lignin::{
         kept_root_key,
-        reader::{Lower, Record as _, Spine, Stop},
+        reader::{walked::fringe, Lower, Record as _, Spine, Stop},
     },
     tree::{kv::ValueDefinedCostType, TreeNode},
 };
@@ -57,7 +59,7 @@ use grovedb_storage::{
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_format::{
     v2::{
-        flat,
+        check_row, flat,
         rows::{Column, NamespaceEntry, Row, Unhosted},
         spine::{
             Heights, HostedMerk, HostedMerks, Hosting, SpineBuilder, SpinePage, Value, ValueKind,
@@ -71,8 +73,8 @@ use lignin_io::{
     StdVfs, Vfs,
 };
 use lignin_store::v2::{
-    Error as StoreError, First, Image, Load, Options as StoreOptions, PageNumber, Place, Places,
-    Store,
+    Error as StoreError, First, Image, Load, Options as StoreOptions, PageNumber, Pages, Place,
+    Places, Store,
 };
 use lignin_testkit::{
     golden::{
@@ -87,9 +89,9 @@ use lignin_testkit::{
 };
 use lignin_tools::{
     migrate::{migrate, work_dir, Migration, Unreachable, WORK_DATABASE},
-    Outcome,
+    Outcome, PAGE_FRINGE,
 };
-use lignin_tree::maker::{check::Walk as PageWalk, BulkParams};
+use lignin_tree::maker::{check::Walk as PageWalk, mem::MemStore, BulkParams};
 use lignindb::{txn::Subtree, Options};
 
 type Rocks = GroveDb<RocksDbEngine>;
@@ -216,6 +218,7 @@ fn migration(source: &Path, target: &Path) -> Migration {
         unreachable: Unreachable::Leave,
         memory_limit: None,
         trial_page_store: true,
+        page_fringe: PAGE_FRINGE,
     }
 }
 
@@ -1004,6 +1007,154 @@ fn a_store_that_a_run_left_whole_is_held_to_the_source_before_it_is_named() {
     verified(&target);
 }
 
+/// The rows of the bound and of the fringe in the flat tree of `pages`,
+/// as the maker's check walk passes them.
+fn fringe_rows<P: Pages>(pages: &P, flat_root: Option<PageNumber>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows = Vec::new();
+    let mut walk = PageWalk::new(pages);
+    let walked = walk.flat(flat_root.expect("a flat tree"), &mut |key, value| {
+        let row = check_row(key, value);
+        if matches!(row, Ok(Row::Bound { .. } | Row::Fringe { .. })) {
+            rows.push((key.to_vec(), value.to_vec()));
+        }
+    });
+    walked.expect("the flat tree is walked");
+    rows
+}
+
+/// A migration writes the rows of the fringe by the function that makes
+/// them for every maker of a store, with as many prefixes an end as it is
+/// told. They are the rows that a walk of the store's own pages makes,
+/// and to the byte the rows that the feeder of the test kit writes for
+/// the same grove, the generations above each prefix among them; and
+/// what lies beside a subtree is answered from them as from the
+/// feeder's. A store that an
+/// earlier run left whole with another length is found by its rows and
+/// is not named.
+#[test]
+fn a_migration_writes_the_rows_of_the_fringe_as_every_maker_of_a_store_does() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = dir.path().join("rocksdb");
+    small(&source);
+    for length in [PAGE_FRINGE, 2, 0] {
+        let target = dir.path().join(format!("pages-{length}"));
+        let told = Migration {
+            page_fringe: length,
+            ..migration(&source, &target)
+        };
+        let (outcome, out) = ran(&told);
+        assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+        let store = verified(&target);
+        let view = store.view();
+        let flat_root = view.table().head().flat_root;
+        let kept = fringe_rows(&view, flat_root);
+        let mut spine = Spine::new(&view, flat_root);
+        let walked = fringe(&mut spine, &mut GroveNames, length).expect("a fringe");
+        assert_eq!(kept, walked.rows(), "a fringe of {length}");
+        for line in ["migrate: loaded", "migrate: compared"] {
+            assert_eq!(word(&out, line, "fringe_rows"), kept.len() as u64, "{out}");
+        }
+        assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+        // The bound of each end of the three lines, and the prefixes that
+        // the ends keep. With two an end those are two at each end of the
+        // data line, and at each end of the aux line the root Merk's, the
+        // one prefix that has an aux record.
+        let prefixes = kept.len() - 6;
+        match length {
+            0 => assert_eq!(prefixes, 0),
+            2 => assert_eq!(prefixes, 2 + 2 + 1 + 1),
+            _ => assert!(prefixes > 6, "{prefixes}"),
+        }
+
+        // The feeder is given the same grove and writes the same rows,
+        // to the byte: the two makers come to the subtrees of a grove in
+        // one order, so the generations above a prefix are the same.
+        let db = rocks(&source);
+        let mut fed_to = MemStore::new();
+        let fed = feed(
+            &db,
+            GroveVersion::latest(),
+            &mut fed_to,
+            BulkParams::DEFAULT,
+            90,
+            Some(length),
+        );
+        let fed = fed.expect("the grove is fed");
+        let of_the_feeder = fringe_rows(&fed_to, fed.flat_root);
+        assert_eq!(kept, of_the_feeder, "a fringe of {length}");
+
+        // What lies beside a subtree: every data record and every aux
+        // record of the grove lies before the last of all prefixes, and
+        // each count is the one that the feeder's store gives.
+        let data = spine.beyond(Column::Data, &[0xff; 32], true, usize::MAX, &mut GroveNames);
+        let all = NODES + word(&out, "migrate: loaded", "flat_and_unlinked");
+        assert_eq!(data.expect("a count") as u64, all, "{out}");
+        let aux = spine.beyond(Column::Aux, &[0xff; 32], true, usize::MAX, &mut GroveNames);
+        assert_eq!(aux.expect("a count"), 5);
+        let mut of_feeder = Spine::new(&fed_to, fed.flat_root);
+        let mut asked: Vec<[u8; 32]> = vec![[0; 32], [0xff; 32], prefix_of(&[b"a"])];
+        let prefix_in = |key: &Vec<u8>| <[u8; 32]>::try_from(key.get(3..35)?).ok();
+        asked.extend(kept.iter().filter_map(|(key, _)| prefix_in(key)));
+        for prefix in &asked {
+            for back in [false, true] {
+                for limit in [1, 2, 5, usize::MAX] {
+                    for line in [Column::Data, Column::Aux, Column::Meta] {
+                        let here = spine.beyond(line, prefix, back, limit, &mut GroveNames);
+                        let there = of_feeder.beyond(line, prefix, back, limit, &mut GroveNames);
+                        assert_eq!(
+                            here.expect("a count"),
+                            there.expect("a count"),
+                            "{line:?} back {back} limit {limit}, a fringe of {length}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A store that a run left whole with two prefixes an end is not the
+    // store of a run that is told three: its rows are not those that the
+    // walk makes for that length, and it is not named. Told two again,
+    // the run names it.
+    let target = dir.path().join("pages-of-two");
+    let two = Migration {
+        page_fringe: 2,
+        ..migration(&source, &target)
+    };
+    stopped(&two, "migrate: loaded");
+    let three = Migration {
+        page_fringe: 3,
+        ..two.clone()
+    };
+    let (outcome, out) = ran(&three);
+    assert_eq!(outcome, Ok(Outcome::NotSound), "{out}");
+    assert!(differs(&out, "rows of the fringe"), "{out}");
+    let work = work_dir(&target).expect("a work directory");
+    assert!(work.exists() && !target.exists());
+    let (outcome, out) = ran(&two);
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    assert_eq!(word(&out, "migrate: compared", "differing"), 0, "{out}");
+    verified(&target);
+
+    // A store that its maker gave no row of the fringe, as the feeder
+    // makes one where it is told no length, is not named either: the
+    // walk makes rows, and the store has none to hold against the first
+    // of them.
+    let target = dir.path().join("pages-of-none");
+    stopped(&migration(&source, &target), "migrate: loaded");
+    let work = work_dir(&target).expect("a work directory");
+    let database = work.join(WORK_DATABASE);
+    std::fs::remove_dir_all(&database).expect("the store of the run is removed");
+    fed_with(&source, &database, Change::Nothing, None);
+    let (outcome, out) = ran(&migration(&source, &target));
+    assert_eq!(outcome, Ok(Outcome::NotSound), "{out}");
+    assert!(differs(&out, "the store has 0 rows of the fringe"), "{out}");
+    assert!(differs(&out, "the row none of the store"), "{out}");
+    let named = out.lines().filter(|line| line.contains("DIFFERS:"));
+    assert_eq!(named.count(), 1, "{out}");
+    assert!(work.exists() && !target.exists());
+}
+
 /// A store that is not its source is not named: the store of an earlier
 /// run is held to a source that was changed since, in each of several
 /// ways, and each is found by what it is. An item that has another value
@@ -1298,6 +1449,12 @@ impl<L: Load> Load for Changed<'_, L> {
 /// Makes a store of pages of the grove in `source` at `database` with
 /// the feeder of the test kit, through a load that makes `change`.
 fn fed_through(source: &Path, database: &Path, change: Change) {
+    fed_with(source, database, change, Some(PAGE_FRINGE));
+}
+
+/// The same, with the rows of a fringe of `fringe` prefixes an end, or
+/// with no row of a fringe.
+fn fed_with(source: &Path, database: &Path, change: Change, fringe: Option<usize>) {
     let db = rocks(source);
     let making = Store::make(Arc::new(StdVfs), database, StoreOptions::default());
     let mut making = making.expect("a making");
@@ -1313,7 +1470,7 @@ fn fed_through(source: &Path, database: &Path, change: Change) {
         &mut changed,
         BulkParams::DEFAULT,
         90,
-        None,
+        fringe,
     );
     let fed = fed.expect("the grove is fed");
     // The namespace goes with its entry and the one row it has.
@@ -1373,6 +1530,12 @@ fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
     let rows_and_no_entry = "has rows and no entry among the namespaces";
     let not_its_columns = "does not name the generation and the columns of its rows";
     let a_row_less = "the store has 1 roots rows, and the survey counted 2";
+    // What an entry of the namespace that names a root brings with it: a
+    // Merk with a root has a node, which is a record of the data line, so
+    // the walk that makes the fringe of the store's pages has the prefix
+    // of the namespace at both ends of that line, and the rows of the
+    // store have it at neither.
+    let other_rows = "rows of the fringe, and a walk of its pages makes";
     let moved: [&str; 5] = [
         under_its_own.as_str(),
         not_of_the_source.as_str(),
@@ -1393,7 +1556,7 @@ fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
         (Change::NoNamespace, &[no_entry, a_row_less]),
         (Change::NamespaceType, &[not_entered]),
         (Change::NamespaceHosted, &[says_hosted]),
-        (Change::NamespaceRoot, &[not_entered]),
+        (Change::NamespaceRoot, &[not_entered, other_rows]),
     ];
     let mut wrong = Vec::new();
     for (change, kinds) in changes {

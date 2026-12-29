@@ -324,6 +324,9 @@ pub struct Migration {
     /// Whether the target is a store of pages, which no engine opens yet
     /// (`--trial-page-store`), and not today's store.
     pub trial_page_store: bool,
+    /// How many prefixes each end of the fringe of a store of pages keeps
+    /// (`docs/lignindb/v2-reader.md`, Q36). Today's store has no fringe.
+    pub page_fringe: usize,
 }
 
 /// What a migration holds beside a commit, the buffer pool and the
