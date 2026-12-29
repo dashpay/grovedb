@@ -79,7 +79,10 @@ use lignin_testkit::{
         plan,
         run::{Runner, STACK_BYTES},
     },
-    maker::feed::feed,
+    maker::{
+        feed::feed,
+        run::{base_of, forest_of, gets, value_at},
+    },
     workload::Op,
 };
 use lignin_tools::{
@@ -1083,47 +1086,145 @@ fn differs(out: &str, found: &str) -> bool {
     (out.lines()).any(|line| line.contains("DIFFERS:") && line.contains(found))
 }
 
-/// A load that hands every page on to the load it is over, some of them
-/// with one thing changed. The first record of the spine it meets whose
-/// value lies outside it states another kind of that value; the first
-/// that hosts a Merk states another type of tree for the first Merk it
-/// hosts; and the first that has a left child states other heights
-/// under that child, each one more. And the entry of the root Merk among
-/// the namespaces states the type of a tree that sums.
+/// What a [`Changed`] load changes of the pages on their way into the
+/// store: one thing, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// Nothing: the store is its maker's.
+    Nothing,
+    /// The first record of the spine whose value lies outside it states
+    /// another kind of that value.
+    Kind,
+    /// The first record that hosts a Merk states another type of tree
+    /// for the first Merk it hosts.
+    HostedType,
+    /// The first record that has a left child states other heights under
+    /// that child, each one more, which no read through the reader
+    /// shows.
+    Heights,
+    /// The entry of the root Merk states the type of a tree that sums.
+    RootType,
+    /// The entry of the root Merk says that it holds no record that no
+    /// node links.
+    RootUnlinked,
+    /// The entry of the tree of flat records states the type of a tree
+    /// of nodes, which the record of its host does not.
+    EntryType,
+    /// The entry of the tree of flat records says that no element hosts
+    /// it.
+    EntryUnhosted,
+    /// The record of a root key that the namespace of the pending-drop
+    /// records keeps lies under the prefix of its own subtree.
+    RootKeyUnderItsOwn,
+    /// The namespace of the pending-drop records has neither its entry
+    /// nor its row.
+    NoNamespace,
+    /// The entry of that namespace states the type of a tree of nodes.
+    NamespaceType,
+    /// The entry of that namespace says that an element hosts it.
+    NamespaceHosted,
+    /// The entry of that namespace names a root: the root Merk's.
+    NamespaceRoot,
+}
+
+/// A load that hands every page on to the load it is over, one of them
+/// with what its [`Change`] names changed.
 struct Changed<'a, L> {
     load: &'a mut L,
-    kinds: usize,
-    types: usize,
-    heights: usize,
-    entries: usize,
+    change: Change,
+    /// How many records and rows were changed.
+    made: usize,
+    /// How many leaves of the flat tree went by.
+    leaves: usize,
 }
 
 impl<L: Load> Changed<'_, L> {
-    /// The leaf of the flat tree in `image`, with the entry of the root
-    /// Merk changed where the leaf holds it.
+    /// The leaf of the flat tree, which holds every row of a small
+    /// grove, with its rows as the change leaves them.
     fn leaf(&mut self, page: PageNumber, place: Place, leaf: &FlatLeaf<'_>) -> Image {
-        let mut builder = FlatLeafBuilder::new(page, leaf.prefix()).expect("a leaf");
-        let mut stated = Vec::new();
-        for entry in leaf.entries() {
+        self.leaves += 1;
+        let (root, namespace) = ([0; 32], *pending_prefix_drops_namespace());
+        let (flat_tree, a) = (prefix_of(&[b"m"]), prefix_of(&[b"a"]));
+        let rows = leaf.entries().map(|entry| {
             let entry = entry.expect("an entry of a leaf that a builder made");
-            let key = [leaf.prefix(), entry.suffix].concat();
-            let of_the_root = matches!(
-                Row::of(&key),
-                Ok(Row::Namespace { prefix, .. }) if *prefix == [0; 32]
-            );
-            let value = match (of_the_root, entry.value) {
-                (true, EntryValue::Whole(value)) => {
-                    let mut entry = NamespaceEntry::read(value).expect("an entry");
-                    entry.tree_type = 1;
-                    stated.clear();
-                    entry.write(&mut stated).expect("an entry");
-                    self.entries += 1;
-                    EntryValue::Whole(&stated)
-                }
-                (_, value) => value,
+            let EntryValue::Whole(value) = entry.value else {
+                panic!("a row of a small grove lies whole in its leaf");
             };
-            let pushed = builder.push_suffix(entry.suffix, &value);
-            pushed.expect("the entry fits as before");
+            ([leaf.prefix(), entry.suffix].concat(), value.to_vec())
+        });
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = rows.collect();
+        let base = rows.iter().find_map(|(key, value)| match Row::of(key) {
+            Ok(Row::Namespace { prefix, .. }) if *prefix == root => {
+                let entry = NamespaceEntry::read(value).expect("an entry");
+                entry.unhosted.and_then(|merk| merk.root)
+            }
+            _ => None,
+        });
+        let mut changed = BTreeMap::new();
+        for (key, value) in &rows {
+            let row = Row::of(key).expect("a row of the format");
+            let (key, value) = match (self.change, row) {
+                (
+                    Change::NoNamespace,
+                    Row::Record { prefix, .. } | Row::Namespace { prefix, .. },
+                ) if *prefix == namespace => {
+                    self.made += 1;
+                    continue;
+                }
+                (
+                    Change::RootKeyUnderItsOwn,
+                    Row::Record {
+                        column: Column::Roots,
+                        prefix,
+                        generation,
+                        key: kept,
+                    },
+                ) if *prefix == namespace && kept == &kept_root_key(&a)[..] => {
+                    let moved = Row::Record {
+                        column: Column::Roots,
+                        prefix: &a,
+                        generation,
+                        key: b"r".as_slice(),
+                    };
+                    self.made += 1;
+                    (moved.key().expect("a row of the roots"), value.clone())
+                }
+                (change, Row::Namespace { prefix, .. }) => {
+                    let mut entry = NamespaceEntry::read(value).expect("an entry");
+                    let stated = entry;
+                    match change {
+                        Change::RootType if *prefix == root => entry.tree_type = 1,
+                        Change::RootUnlinked if *prefix == root => entry.unlinked = false,
+                        Change::EntryType if *prefix == flat_tree => entry.tree_type = 0,
+                        Change::EntryUnhosted if *prefix == flat_tree => {
+                            entry.unhosted = Some(Unhosted::default());
+                        }
+                        Change::NamespaceType if *prefix == namespace => entry.tree_type = 0,
+                        Change::NamespaceHosted if *prefix == namespace => entry.unhosted = None,
+                        Change::NamespaceRoot if *prefix == namespace => {
+                            entry.unhosted = Some(Unhosted {
+                                root: base,
+                                own_value_pages: false,
+                            });
+                        }
+                        _ => {}
+                    }
+                    self.made += usize::from(entry != stated);
+                    let mut value = Vec::new();
+                    entry.write(&mut value).expect("an entry");
+                    (key.clone(), value)
+                }
+                _ => (key.clone(), value.clone()),
+            };
+            changed.insert(key, value);
+        }
+        let first = changed.keys().next().expect("a row");
+        let last = changed.keys().next_back().expect("a row");
+        let shared = &first[..flat::common_prefix_len(first, last)];
+        let mut builder = FlatLeafBuilder::new(page, shared).expect("a leaf");
+        for (key, value) in &changed {
+            let pushed = builder.push(key, &EntryValue::Whole(value));
+            pushed.expect("the row fits in the leaf");
         }
         builder.finish(place).expect("the leaf is whole")
     }
@@ -1149,30 +1250,38 @@ impl<L: Load> Load for Changed<'_, L> {
             let image = self.leaf(page, place, &leaf);
             return self.load.write(page, place, &image);
         }
-        let Ok(spine) = SpinePage::from_opened(image) else {
-            return self.load.write(page, place, image);
+        let of_the_spine = matches!(
+            self.change,
+            Change::Kind | Change::HostedType | Change::Heights
+        );
+        let spine = match SpinePage::from_opened(image) {
+            Ok(spine) if of_the_spine && self.made == 0 => spine,
+            _ => return self.load.write(page, place, image),
         };
         let mut builder = SpineBuilder::new(page);
         for node in spine.nodes() {
             let (slot, mut node) = node.expect("a record of a page that a builder made");
-            if let (0, Value::Outside { page, len, kind }) = (self.kinds, node.value) {
-                let kind = ValueKind([kind.0[0], !kind.0[1]]);
-                node.value = Value::Outside { page, len, kind };
-                self.kinds += 1;
-            }
-            if let (0, Some(mut left)) = (self.heights, node.left) {
-                left.heights = Heights {
-                    left: left.heights.left + 1,
-                    right: left.heights.right + 1,
-                };
-                node.left = Some(left);
-                self.heights += 1;
-            }
             let mut merks: Vec<HostedMerk> = Vec::new();
-            if let (0, Hosting::Merks(hosted)) = (self.types, node.hosting) {
-                merks = hosted.iter().collect();
-                merks[0].tree_type = u8::from(merks[0].tree_type == 0);
-                self.types += 1;
+            match (self.made, self.change, node.value, node.left, node.hosting) {
+                (0, Change::Kind, Value::Outside { page, len, kind }, ..) => {
+                    let kind = ValueKind([kind.0[0], !kind.0[1]]);
+                    node.value = Value::Outside { page, len, kind };
+                    self.made += 1;
+                }
+                (0, Change::Heights, _, Some(mut left), _) => {
+                    left.heights = Heights {
+                        left: left.heights.left + 1,
+                        right: left.heights.right + 1,
+                    };
+                    node.left = Some(left);
+                    self.made += 1;
+                }
+                (0, Change::HostedType, _, _, Hosting::Merks(hosted)) => {
+                    merks = hosted.iter().collect();
+                    merks[0].tree_type = u8::from(merks[0].tree_type == 0);
+                    self.made += 1;
+                }
+                _ => {}
             }
             if let Some(merks) = HostedMerks::new(&merks) {
                 node.hosting = Hosting::Merks(merks);
@@ -1186,87 +1295,188 @@ impl<L: Load> Load for Changed<'_, L> {
     }
 }
 
+/// Makes a store of pages of the grove in `source` at `database` with
+/// the feeder of the test kit, through a load that makes `change`.
+fn fed_through(source: &Path, database: &Path, change: Change) {
+    let db = rocks(source);
+    let making = Store::make(Arc::new(StdVfs), database, StoreOptions::default());
+    let mut making = making.expect("a making");
+    let mut changed = Changed {
+        load: &mut making,
+        change,
+        made: 0,
+        leaves: 0,
+    };
+    let fed = feed(
+        &db,
+        GroveVersion::latest(),
+        &mut changed,
+        BulkParams::DEFAULT,
+        90,
+    );
+    let fed = fed.expect("the grove is fed");
+    // The namespace goes with its entry and the one row it has.
+    let made = match change {
+        Change::Nothing => 0,
+        Change::NoNamespace => 2,
+        _ => 1,
+    };
+    assert_eq!((changed.made, changed.leaves), (made, 1), "{change:?}");
+    let first = First {
+        covers: CommitVersion::EMPTY,
+        counter: fed.counter,
+        flat_root: fed.flat_root,
+    };
+    drop(making.finish(first).expect("the store is made"));
+}
+
 /// A whole store in the work directory is held to what the engine reads
 /// of it, whoever made it. The feeder of the test kit makes a store of
-/// pages of the same grove that is no migration's: it leaves the record
-/// of a root key under the generation of its own subtree, and it enters
-/// no namespace of the pending-drop records. Here some of its pages are
-/// changed on their way into the store as well: a record states another
-/// kind of its value, which lies outside it, a record states another
-/// type of tree for a Merk it hosts, a record states other heights under
-/// its left child, which no read through the reader shows, and the entry
-/// of the root Merk states another type of tree. A run that finds that
-/// store in its work directory names each of the six and does not give
-/// the store its name.
+/// pages of the same grove, in which a subtree has a record of its root
+/// key and the root Merk a record that no node links. A run that finds
+/// that store in its work directory holds it to the source and gives it
+/// its name. Then one thing is changed in the pages on their way into
+/// the store, in a store for each: what a record states of the kind of
+/// its value, of the type of a tree it hosts, or of the heights under a
+/// child; what the entry of the root Merk says of its type, or of
+/// records that no node links; what the entry of a hosted tree says of
+/// its type, or of its host; where the record of a root key lies; and
+/// whether the namespace of the pending-drop records is there, with
+/// what type, hosted by what, and with what root. A run that finds such
+/// a store names every kind of difference that the change brings, and no
+/// other, and does not give the store its name.
 #[test]
 fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
-    small(&source);
     let a = prefix_of(&[b"a"]);
-    raw(&source, a, 'r', b"r", b"k\x07");
-    // The work directory of a run, with the other store in the place of
-    // the one that the run made.
-    stopped(&migration(&source, &target), "migrate: loaded");
-    let work = work_dir(&target).expect("a work directory");
-    let database = work.join(WORK_DATABASE);
-    std::fs::remove_dir_all(&database).expect("the store of the run is removed");
-    {
-        let db = rocks(&source);
-        let making = Store::make(Arc::new(StdVfs), &database, StoreOptions::default());
-        let mut making = making.expect("a making");
-        let mut changed = Changed {
-            load: &mut making,
-            kinds: 0,
-            types: 0,
-            heights: 0,
-            entries: 0,
-        };
-        let fed = feed(
-            &db,
-            GroveVersion::latest(),
-            &mut changed,
-            BulkParams::DEFAULT,
-            90,
-        );
-        let fed = fed.expect("the grove is fed");
-        let changes = [
-            changed.kinds,
-            changed.types,
-            changed.heights,
-            changed.entries,
-        ];
-        assert_eq!(changes, [1; 4]);
-        let first = First {
-            covers: CommitVersion::EMPTY,
-            counter: fed.counter,
-            flat_root: fed.flat_root,
-        };
-        drop(making.finish(first).expect("the store is made"));
-    }
-
-    let (outcome, out) = ran(&migration(&source, &target));
-    assert_eq!(outcome, Ok(Outcome::NotSound), "{out}");
-    assert!(
-        out.contains("holds a store of pages that an earlier run made"),
-        "{out}"
-    );
     let under_its_own = format!(
         "the roots row under the key 72 of the prefix {} lies where the engine keeps no \
          root-key record",
         hex::encode(a)
     );
-    for found in [
+    let of_the_root = "the entry of the root Merk does not state the type of its tree";
+    let of_a_host = "is not what the element and the rows of the subtree say";
+    let not_entered = "the namespace of the pending-drop records is not as the engine enters it";
+    let of_its_value = "the kind that the record states of its value is not the first two bytes";
+    let made_again = "Merk's record, made again from the pages, is not the record of the source";
+    let says_unhosted = "is one that no element hosts, and a record of the spine hosts it";
+    let says_hosted = "is one that an element hosts, and no record of the spine hosts it";
+    let no_entry = "the namespace of the pending-drop records has no entry";
+    // What a root key under the prefix of its own subtree brings with it:
+    // the source has no such record there for the engine, the subtree has
+    // a row under another generation than its host states and no entry,
+    // and the entry of the namespace names a column that has no row.
+    let not_of_the_source = format!(
+        "the roots row under the key 72 of the prefix {} is not the record of the source",
+        hex::encode(a)
+    );
+    let rows_and_no_entry = "has rows and no entry among the namespaces";
+    let not_its_columns = "does not name the generation and the columns of its rows";
+    let a_row_less = "the store has 1 roots rows, and the survey counted 2";
+    let moved: [&str; 5] = [
         under_its_own.as_str(),
-        "the namespace of the pending-drop records has no entry",
-        "the kind that the record states of its value is not the first two bytes of the value",
-        "is not what the element and the rows of the subtree say",
-        "the entry of the root Merk does not state the type of its tree",
-        "Merk's record, made again from the pages, is not the record of the source",
-    ] {
-        assert!(differs(&out, found), "no difference {found:?} in:\n{out}");
+        not_of_the_source.as_str(),
+        of_a_host,
+        rows_and_no_entry,
+        not_its_columns,
+    ];
+    let changes: [(Change, &[&str]); 13] = [
+        (Change::Nothing, &[]),
+        (Change::Kind, &[of_its_value]),
+        (Change::HostedType, &[of_a_host]),
+        (Change::Heights, &[made_again]),
+        (Change::RootType, &[of_the_root]),
+        (Change::RootUnlinked, &[of_the_root]),
+        (Change::EntryType, &[of_a_host]),
+        (Change::EntryUnhosted, &[of_a_host, says_unhosted]),
+        (Change::RootKeyUnderItsOwn, &moved),
+        (Change::NoNamespace, &[no_entry, a_row_less]),
+        (Change::NamespaceType, &[not_entered]),
+        (Change::NamespaceHosted, &[says_hosted]),
+        (Change::NamespaceRoot, &[not_entered]),
+    ];
+    let mut wrong = Vec::new();
+    for (change, kinds) in changes {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+        small(&source);
+        raw(&source, a, 'r', b"r", b"k\x07");
+        let node = raw_record(&source, prefix_of(ROOT), b"a");
+        raw(&source, prefix_of(ROOT), 'd', b"unlinked", &node);
+        // The work directory of a run, with the other store in the place
+        // of the one that the run made.
+        stopped(&migration(&source, &target), "migrate: loaded");
+        let work = work_dir(&target).expect("a work directory");
+        let database = work.join(WORK_DATABASE);
+        std::fs::remove_dir_all(&database).expect("the store of the run is removed");
+        fed_through(&source, &database, change);
+
+        let (outcome, out) = ran(&migration(&source, &target));
+        assert!(
+            out.contains("holds a store of pages that an earlier run made"),
+            "{change:?}:\n{out}"
+        );
+        let named: Vec<&str> = (out.lines())
+            .filter(|line| line.contains("DIFFERS:"))
+            .collect();
+        let each_kind = (kinds.iter()).all(|kind| named.iter().any(|line| line.contains(kind)));
+        let no_other = (named.iter()).all(|line| kinds.iter().any(|kind| line.contains(kind)));
+        // The store as its maker left it gets its name, and no other.
+        let (ends, left) = match kinds.is_empty() {
+            true => (Outcome::Done, !work.exists() && target.exists()),
+            false => (Outcome::NotSound, work.exists() && !target.exists()),
+        };
+        if outcome != Ok(ends) || !each_kind || !no_other || !left {
+            wrong.push(format!(
+                "{change:?}: {outcome:?}, the store is where it has to be: {left}, and the run \
+                 named\n{}",
+                named.join("\n")
+            ));
+        } else if kinds.is_empty() {
+            drop(verified(&target));
+        }
     }
-    assert!(work.exists() && !target.exists());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What reads a store of pages for the measurements and the runs of the
+/// test kit reads a migrated store as it reads one that the feeder made:
+/// the root Merk by its entry among the namespaces, and from it every
+/// Merk below, with the store's counter. Of one grove the two entries
+/// state the same type, columns and unlinked flag of the root Merk, the
+/// two forests hold as many nodes, and the nodes that host nothing have
+/// the same keys and values.
+#[test]
+fn what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (source, migrated) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+    small(&source);
+    let (outcome, out) = ran(&migration(&source, &migrated));
+    assert_eq!(outcome, Ok(Outcome::Done), "{out}");
+    let fed = dir.path().join("fed");
+    fed_through(&source, &fed, Change::Nothing);
+
+    let read = |at: &Path| {
+        let store = verified(at);
+        let view = store.view();
+        let head = view.table().head();
+        let base = base_of(&view, head.flat_root).expect("the entry of the root Merk");
+        let forest = forest_of(&view, head.flat_root, head.counter).expect("a forest");
+        assert!(base.root.is_some(), "{}", at.display());
+        assert_eq!(forest.len() as u64, NODES, "{}", at.display());
+        let values = gets(&forest).into_iter().map(|node| {
+            let place = forest.place(node).expect("a node of the pages has a place");
+            let value = value_at(&view, place).expect("its value");
+            (forest.key(node).to_vec(), value)
+        });
+        let mut values: Vec<(Vec<u8>, Vec<u8>)> = values.collect();
+        values.sort();
+        let row = base.row;
+        ((row.tree_type, row.columns, row.unlinked), values)
+    };
+    let (of_migrated, of_fed) = (read(&migrated), read(&fed));
+    // The seven trees of nodes and the tree of flat records host.
+    assert_eq!(of_migrated.1.len() as u64, NODES - 8);
+    assert_eq!(of_migrated, of_fed);
 }
 
 /// A work directory that holds the database of the other kind of target
