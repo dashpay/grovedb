@@ -603,6 +603,14 @@ pub const WIPE_EMPTY: &str = "crash plans of a crash during a wipe that leave th
 /// in every state it is recovered in. They are no violations.
 pub const LEFT_HASHES: &str = "value hashes a delete left, as the checks named them";
 
+/// The count of the records that a walk listed as left behind and as
+/// records it reached, and that the states which were recovered for the
+/// first time have once for that ([`State::new`]): the keyed children of
+/// a tree that keeps flat records, in a state at a block before one
+/// that wrote a tree of nodes over the tree.
+pub const LISTED_TWICE: &str =
+    "records that the walk of a recovered state listed as reached and as left behind";
+
 /// The most violations a run reports: one defect shows in many states.
 const MAX_VIOLATIONS: usize = 4;
 
@@ -2468,6 +2476,7 @@ impl Run {
         let tally = &mut self.tally;
         tally.count(states_by(taken.actor), 1);
         tally.count("states that a killed process leaves", u64::from(killed));
+        tally.count(LISTED_TWICE, recovered.state.listed_twice);
         match recovered.landing {
             Landing::Point(at) => {
                 tally.count(

@@ -17,7 +17,7 @@ pub type Hash = [u8; 32];
 /// What a database holds at one version: the root hash of its grove, and
 /// every record a walk from the root tree reaches
 /// ([`stored`](crate::diff::state::stored)).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct State {
     /// The root hash of the grove.
     pub root: Hash,
@@ -28,7 +28,24 @@ pub struct State {
     /// Whether the database says of itself that a restore did not finish
     /// (`GroveDb::has_incomplete_restore`).
     pub incomplete_restore: bool,
+    /// How many records the walk listed as left behind that it had listed
+    /// as records it reached, and that are not among [`Self::records`]
+    /// for that ([`Self::new`]). It says how the state was walked and
+    /// nothing of what the database holds: two states are the same
+    /// whatever this number is in each.
+    pub listed_twice: u64,
 }
+
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.digest == other.digest
+            && self.incomplete_restore == other.incomplete_restore
+            && self.records == other.records
+    }
+}
+
+impl Eq for State {}
 
 impl State {
     /// The state with `root` and what `listing` lists.
@@ -39,16 +56,35 @@ impl State {
     /// committed state it says what the first says, and a state that is
     /// read through the transaction that is about to commit it has there
     /// the list of the commit before.
+    ///
+    /// A walk lists what lies under a place that it is told of and does
+    /// not reach as left behind. The keyed children of a tree that keeps
+    /// flat records are nodes under the path of that tree. So a walk that
+    /// is told the place of nodes at that path, which a later block made
+    /// by a tree of nodes written over the tree, lists those children a
+    /// second time, as left behind, in a state in which the tree still
+    /// stands. Such a record is left out here, and counted
+    /// ([`Self::listed_twice`]): one that is left behind where the same
+    /// walk listed the same record as one it reached, in the same
+    /// keyspace of the same subtree, under the same key and with the same
+    /// bytes. A state is then what its database holds whichever places
+    /// its walk was told, and a state that a crash left can be held to
+    /// the state of its block, which was walked before the places of a
+    /// later block were known. A record that is left behind and that the
+    /// walk did not reach stays in the state, and so does one under the
+    /// key of a record that the walk reached with other bytes.
     pub fn new(root: Hash, listing: Listing, incomplete_restore: bool) -> Self {
-        let records: Vec<Record> = (listing.records.into_iter())
+        let listed: Vec<Record> = (listing.records.into_iter())
             .filter(|record| record.keyspace != Keyspace::PendingDrop)
             .collect();
+        let (records, listed_twice) = without_a_record_listed_twice(listed);
         let digest = digest_of(&records);
         Self {
             root,
             records: Arc::new(records),
             digest,
             incomplete_restore,
+            listed_twice,
         }
     }
 
@@ -87,6 +123,37 @@ impl State {
             text(wanted)
         ))
     }
+}
+
+/// `records` without each record that is left behind and that the same
+/// walk listed as one it reached, in the same keyspace of the same
+/// subtree, under the same key and with the same bytes; and how many
+/// those are ([`State::new`]).
+fn without_a_record_listed_twice(mut records: Vec<Record>) -> (Vec<Record>, u64) {
+    if !records.iter().any(|record| record.left_behind) {
+        return (records, 0);
+    }
+    /// Where a record is, and what it is.
+    type Shown<'a> = (&'a [Vec<u8>], Option<u8>, Keyspace, &'a [u8], &'a [u8]);
+    fn shown(record: &Record) -> Shown<'_> {
+        (
+            record.path.as_slice(),
+            record.secondary,
+            record.keyspace,
+            record.key.as_slice(),
+            record.value.as_slice(),
+        )
+    }
+    let twice: Vec<bool> = {
+        let reached = records.iter().filter(|record| !record.left_behind);
+        let reached: BTreeSet<Shown<'_>> = reached.map(shown).collect();
+        let twice = |record: &Record| record.left_behind && reached.contains(&shown(record));
+        records.iter().map(twice).collect()
+    };
+    let left_out = twice.iter().filter(|twice| **twice).count() as u64;
+    let mut twice = twice.into_iter();
+    records.retain(|_| !twice.next().expect("a mark for each record"));
+    (records, left_out)
 }
 
 fn digest_of(records: &[Record]) -> Hash {
@@ -641,6 +708,62 @@ mod tests {
         let with = state(1, vec![record(1, 1), reported]);
         assert_eq!(with.records.len(), 1);
         assert_eq!(with.digest, state(1, vec![record(1, 1)]).digest);
+    }
+
+    /// A record that a walk lists as one it reached and as left behind
+    /// is one record: a state has it once and counts it, and is the
+    /// state of a walk that was not told the place. A record that is
+    /// left behind and that the walk did not reach is in the state, and
+    /// so is one under the key of a record that the walk reached with
+    /// other bytes, in another keyspace, under another path or in a
+    /// secondary tree.
+    #[test]
+    fn a_record_listed_as_reached_and_as_left_behind_is_in_a_state_once() {
+        let left = |key, value| Record {
+            left_behind: true,
+            ..record(key, value)
+        };
+        let reached = || vec![record(1, 1), record(2, 2)];
+        let plain = state(1, reached());
+        let told = state(1, [reached(), vec![left(1, 1), left(2, 2)]].concat());
+        assert_eq!(told.difference(&plain), None);
+        assert_eq!(told, plain);
+        assert_eq!((plain.listed_twice, told.listed_twice), (0, 2));
+        assert_eq!(told.records.len(), 2);
+
+        let with = |other: &Record| state(1, [reached(), vec![other.clone()]].concat());
+        let other_bytes = left(1, 9);
+        let other_key = left(3, 1);
+        let other_path = Record {
+            path: vec![vec![2]],
+            ..left(1, 1)
+        };
+        let other_keyspace = Record {
+            keyspace: Keyspace::Flat,
+            ..left(1, 1)
+        };
+        let secondary = Record {
+            secondary: Some(1),
+            ..left(1, 1)
+        };
+        for other in [
+            other_bytes,
+            other_key,
+            other_path,
+            other_keyspace,
+            secondary,
+        ] {
+            let state = with(&other);
+            assert_eq!(state.listed_twice, 0, "{other:?}");
+            assert!(state.records.contains(&other), "{other:?}");
+            assert!(state.difference(&plain).is_some(), "{other:?}");
+            assert_ne!(state, plain, "{other:?}");
+        }
+        // Nothing but what is left behind is left out.
+        let alone = state(1, vec![left(1, 1)]);
+        assert_eq!((alone.records.len(), alone.listed_twice), (1, 0));
+        let doubled = state(1, vec![record(1, 1), record(1, 1)]);
+        assert_eq!((doubled.records.len(), doubled.listed_twice), (2, 0));
     }
 
     #[test]

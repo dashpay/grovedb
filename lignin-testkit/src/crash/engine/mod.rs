@@ -127,7 +127,11 @@
 //!   the walk reaches are that block's. The walk is told every subtree
 //!   that a walk of the lineage ever reached, so a record that a later
 //!   block wrote, and that the crash took back with the block, is found
-//!   where it was left.
+//!   where it was left. A record that such a walk lists as left behind
+//!   and has listed as one it reached is one record, and a state has it
+//!   once ([`model::State::new`]): the keyed children of a tree that
+//!   keeps flat records are listed so, in a state in which the tree
+//!   stands, once a later block has written a tree of nodes over it.
 //! - **Not before the floor.** No state is at a block before the last one
 //!   that was made durable: by a flush that returned `Ok`, by the creation
 //!   of a checkpoint that returned `Ok`, by a commit that returned `Ok` in

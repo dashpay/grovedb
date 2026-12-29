@@ -384,12 +384,82 @@ pub fn put_item<'db>(
 
 #[cfg(test)]
 mod tests {
+    use grovedb_version::version::GROVE_VERSIONS;
     use lignin_io::sim::{SimConfig, SimVfs};
 
     use super::*;
+    use crate::{
+        diff::{
+            flat_scene::{self, Act, Children, Standing},
+            state::{Keyspace, Place},
+        },
+        workload::{BatchOp, Features, Op, Transactions},
+    };
 
     fn fs() -> Arc<dyn Vfs> {
         Arc::new(SimVfs::new(SimConfig::new(5)))
+    }
+
+    /// A database in which a tree that keeps flat records stands with
+    /// keyed children is read as the same state whether or not the walk
+    /// is told the place that a later block makes when it writes a tree
+    /// of nodes over that tree. Told that place, the walk lists the
+    /// children a second time, as left behind; the state has them once
+    /// and counts them.
+    #[test]
+    fn a_state_is_the_same_told_the_place_that_a_later_block_made_at_a_tree_of_flat_records() {
+        let tuning = Tuning::at_rest(PageSize::MIN);
+        let apply = |db: &Grove, ops: &[Op], version: &GroveVersion| {
+            let mut block = Transactions::new(db);
+            for op in ops {
+                let _ = block.apply(op, version).unwrap();
+            }
+        };
+        for version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(version);
+            // A round of the scene whose set-up is committed and whose
+            // act is a tree of nodes written over the tree by a batch:
+            // the operations to the commit of the set-up, and the act.
+            let over_by_a_batch = |op: &Op| match op {
+                Op::Batch(ops) => matches!(
+                    ops.as_slice(),
+                    [BatchOp::InsertOrReplace { element, .. }] if element.is_any_tree()
+                ),
+                _ => false,
+            };
+            let committed = (Act::TreeOver, Children::Several, Standing::Committed);
+            let (set_up, act) = (1..200)
+                .find_map(|seed| {
+                    let ops = flat_scene::round_of(seed, &features, committed, true)?;
+                    // The first commit is that of the scene's root key.
+                    let mut commits = (ops.iter().enumerate()).filter(|(_, op)| **op == Op::Commit);
+                    let (at, _) = commits.nth(1)?;
+                    let act = ops.get(at + 1).filter(|op| over_by_a_batch(op))?;
+                    Some((ops[..=at].to_vec(), vec![act.clone(), Op::Commit]))
+                })
+                .expect("a round whose act a batch makes right after the set-up's commit");
+
+            let first = open(fs(), db_dir(), &tuning, true).expect("made");
+            apply(&first, &set_up, version);
+            let (before, places) = read_committed(&first, version, &Places::new()).expect("read");
+            apply(&first, &act, version);
+            let (_, later) = read_committed(&first, version, &places).expect("read");
+            let new: Vec<&Place> = later.difference(&places).collect();
+            assert!(
+                new.iter().any(|place| place.data == Keyspace::Nodes),
+                "grove version {}: {new:?}",
+                version.protocol_version
+            );
+
+            let second = open(fs(), db_dir(), &tuning, true).expect("made");
+            apply(&second, &set_up, version);
+            let told: Places = places.union(&later).cloned().collect();
+            let (again, _) = read_committed(&second, version, &told).expect("read");
+            assert_eq!(again.difference(&before), None);
+            assert_eq!(again, before);
+            assert_eq!(before.listed_twice, 0);
+            assert!(again.listed_twice >= 2, "{}", again.listed_twice);
+        }
     }
 
     #[test]
