@@ -457,6 +457,20 @@ pub fn replay(corpus: &Path, selection: &Selection, settings: &Settings) -> Resu
     } else {
         Vec::new()
     };
+    // A replay has one writer, which leaves no cell that names no root
+    // over a Merk whose entry in the subtree directory has one. A build
+    // that checks itself counts the reads of the process below such a
+    // cell (`tree-layout.md` C3), and the replay holds the count at 0.
+    #[cfg(grovedb_engine_seam)]
+    if let Some(met) = grovedb_merk::store::lignin::reader::cells_that_name_no_root_over_one()
+        .filter(|met| *met > 0)
+    {
+        let said = format!(
+            "{met} reads of this process went below a cell that names no root over a Merk \
+             whose entry has one"
+        );
+        return Err(Error::engine("the reader", &said));
+    }
     Ok(Report {
         engine: settings.engine,
         traces,

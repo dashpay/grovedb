@@ -34,11 +34,18 @@
 //!
 //! Both checks read committed state: what a case left in a transaction
 //! that it did not commit is not read.
+//!
+//! A run of a pair has one writer. So a build that checks itself also
+//! holds at 0, at the end of every run, the count of the reads that went
+//! below a cell which names no root over a Merk the subtree directory
+//! holds a root for (`cells_that_name_no_root_over_one` of the reader;
+//! `tree-layout.md` C3). The count is of the process: once a read has met
+//! such a cell, every later run of the process ends on it.
 
 use std::{any::Any, collections::BTreeSet};
 
 use grovedb::{Engine, GroveDb, LigninEngine};
-use grovedb_merk::store::lignin::hash::MerkHashRules;
+use grovedb_merk::store::lignin::{hash::MerkHashRules, reader::cells_that_name_no_root_over_one};
 use grovedb_storage::prefix::build_prefix;
 use grovedb_version::version::GroveVersion;
 #[cfg(doc)]
@@ -163,6 +170,25 @@ fn compared(
     })
 }
 
+/// Holds at 0 what a build that checks itself counted of the reads below
+/// a cell that names no root over a Merk the directory holds a root for
+/// (`met`; `None` in a build that does not count). One writer leaves no
+/// such cell.
+fn no_root_over_one(met: Option<u64>) -> Result<(), Wanting> {
+    match met {
+        None | Some(0) => Ok(()),
+        Some(met) => Err(Wanting {
+            reference: vec![
+                "one writer leaves no cell that names no root over a Merk whose entry has one"
+                    .to_string(),
+            ],
+            candidate: vec![format!(
+                "{met} reads of this process went below such a cell"
+            )],
+        }),
+    }
+}
+
 /// Checks the candidate's store at the end of a run on `grove_version`,
 /// and holds the hashes the rules name against the reference. A candidate
 /// that is not LigninDB's engine is not checked.
@@ -174,6 +200,7 @@ pub(super) fn check<A: Engine, B: Engine>(
     let Some(candidate) = on_lignindb(candidate) else {
         return Ok(Closes::default());
     };
+    no_root_over_one(cells_that_name_no_root_over_one())?;
     let naming = leaves_hashes(grove_version);
     let mut rules = MerkHashRules::for_check(grove_version);
     if naming {
@@ -232,6 +259,27 @@ mod tests {
         golden::record::on_a_deep_stack,
         workload::{Op, StreamEngine, Write},
     };
+
+    /// The count of the reads below a cell that names no root over a
+    /// Merk whose entry has one ends a run where it is not 0, and a build
+    /// that does not count ends none on it.
+    #[test]
+    fn a_read_below_a_cell_that_names_no_root_over_one_ends_a_run() {
+        assert!(no_root_over_one(None).is_ok());
+        assert!(no_root_over_one(Some(0)).is_ok());
+        let wanting = no_root_over_one(Some(3)).expect_err("three such reads");
+        assert_eq!(wanting.candidate.len(), 1);
+        assert!(
+            wanting.candidate[0].starts_with("3 reads"),
+            "{:?}",
+            wanting.candidate
+        );
+        // A build that checks itself counts, and no test of this crate
+        // has two writers that leave such a cell.
+        let counted = cells_that_name_no_root_over_one();
+        assert_eq!(counted.is_some(), cfg!(debug_assertions));
+        assert!(no_root_over_one(counted).is_ok(), "{counted:?}");
+    }
 
     const TOP: &[u8] = b"top";
     const PARENT: &[u8] = b"parent";

@@ -114,7 +114,16 @@ The slot is in it because slot numbers are stable names (S1).
 stores no hash of a hosted Merk's root beside the element: the host's value
 hash already covers it. The root key and the tree type stay where they are
 today, inside the value. The pointer names the root cell in every committed
-state; T3 says when it may be behind inside a transaction.
+state that one writer makes; T3 says when it may be behind inside a
+transaction. Two writers can leave one state in which a cell names no root
+over a Merk whose directory entry has one: a group writes an empty tree over
+a tree, and a commit of the other writer puts the first child into the old
+tree after the group has looked ([`engine.md`](engine.md), "An element
+written over a tree"). GroveDB's callers run one write transaction at a time,
+and no interleaving of one writer's calls makes that state. A cell that names
+a root names the entry's in that state too. A read that goes by the cell
+finds no root there, and a build that checks itself counts such reads
+instead of holding the two against each other.
 
 **C4. A link has the same form whether or not the child is in the same
 page.** Every address is a page id and a slot. So retargeting a link never
@@ -666,7 +675,9 @@ in. Two things follow.
      Whoever needs the root takes it from the directory entry
    - finalize rewrites the element and with it the pointer, and then removes
      the mark (GROVE-11). A commit refuses a transaction that has a mark
-     left (CM1), so in every committed state every pointer is exact
+     left (CM1), so in every committed state every pointer is exact (C3
+     names the one state, of two writers, in which a cell names no root
+     over an entry that has one)
 
    This is the one case in which a stored address may be behind, and it is
    bounded: inside an open transaction of iteration two, in a host that is

@@ -33,7 +33,9 @@ pub use super::{
 };
 pub use aggregate::{prove_aggregate, Over, NO_PROOF};
 pub use keyed::{Keyed, SECONDARY};
-pub use pages::{Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED};
+pub use pages::{
+    cells_that_name_no_root_over_one, Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED,
+};
 pub use prove::{prove, root_hash, Paid, Proof, GONE};
 pub use seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit};
 pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode, BESIDE};

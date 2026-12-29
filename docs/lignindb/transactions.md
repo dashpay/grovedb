@@ -2488,7 +2488,9 @@ it is marked the pointer is not followed, and the root is taken from the
 Merk's directory entry, which its own scope keeps exact at every moment
 (SC2). Finalize rewrites the element, and with it the pointer, before it
 removes the mark. A commit refuses a transaction that has a mark left
-(CM1), so in every committed state the pointer and the entry agree.
+(CM1), so in every committed state the pointer and the entry agree
+(`tree-layout.md` C3 names the one state, of two writers, in which a cell
+names no root over an entry that has one).
 
 Nobody needs to see the mark of another open scope. A mark is set by the
 scope that wrote the Merk below the marked element, and that scope holds
