@@ -5,8 +5,8 @@
 use std::{collections::BTreeMap, io::Write, path::PathBuf, time::Duration};
 
 use super::campaign::{
-    campaign, Act, Acted, Found, Planted, Report, RunReport, Script, Settings, Shape, WIPE_EARLIER,
-    WIPE_EMPTY, WIPE_UNCHANGED,
+    campaign, Act, Acted, Found, Planted, Report, RunReport, Scene, Script, Settings, Shape,
+    WIPE_EARLIER, WIPE_EMPTY, WIPE_UNCHANGED,
 };
 use crate::crash::{campaign::Faults, check::Kind, observe::Sabotage};
 
@@ -41,6 +41,12 @@ options:
                       layer: none, syncs or all (default: by the seed, none
                       for two seeds in four, then syncs, then all). The runs
                       of wipe and planted plant none
+  --flat-records      run, seed: the run takes, as its first stream, the scene
+                      of trees that keep flat records and have keyed
+                      children, which no workload makes. Without it run
+                      gives the scene to the runs whose seeds draw it, one
+                      in four, and names the option with each of them, and
+                      seed makes the run of its seed without the scene
   --ops N             the steps of one lineage (default: 60)
   --stream-ops N      the most operations taken of one stream (default: 60)
   --lineages N        the most lineages of one run: the first, and those
@@ -63,12 +69,13 @@ options:
                       (default: each in turn)
   --quiet             print no line for a run
 
-The streams of a run are a function of its seed and of the options that
-shape a run (--faults, --ops, --stream-ops, --burst). In the first lineage
-of a run with no faults that finds no violation, the operations, their order
-and the blocks they commit follow from the seed, the command and those
-options alone. Where the changes that the background threads of a database
-make to its files fall among the caller's is the machine's to say, and so is
+The streams of a run are a function of its seed and of the options
+that shape a run (--faults, --flat-records, --ops, --stream-ops,
+--burst). In the first lineage of a run with no faults that finds no
+violation, the operations, their order and the blocks they commit
+follow from the seed, the command and those options alone. Where the
+changes that the background threads of a database make to its files
+fall among the caller's is the machine's to say, and so is
 which thread a planted fault fails and the crash state that a later lineage
 begins with: a seed need not give the same crash states twice, nor the same
 operations after a fault or in a later lineage. Where --save names a
@@ -231,7 +238,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         ..Settings::default()
     };
     let mut shape = Shape::default();
-    let (mut defect, mut quiet) = (None, false);
+    let (mut defect, mut quiet, mut flat_records) = (None, false, false);
     while let Some(option) = arguments.next() {
         let mut value = || {
             arguments
@@ -258,6 +265,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
                 let faults = all.into_iter().find(|faults| faults.name() == named);
                 shape.faults = Some(faults.ok_or(format!("`{named}` is no kind of faults"))?);
             }
+            "--flat-records" => flat_records = true,
             "--ops" => shape.ops = number(value()?)?.max(1) as usize,
             "--stream-ops" => shape.stream_ops = number(value()?)?.max(1) as usize,
             "--lineages" => shape.lineages = number(value()?)?.max(1) as usize,
@@ -307,6 +315,20 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         }
         shape.faults = Some(Faults::None);
     }
+    // The scene of trees that keep flat records. `run` gives it to the
+    // runs whose seeds draw it, and `seed` makes a run without it unless
+    // it is told otherwise: the run of a seed is made again by the line
+    // that reported it. A wipe is shown and a planted defect is found
+    // by the runs that showed and found them before there was the scene.
+    shape.scene = match (command, flat_records) {
+        (Command::Run | Command::Seed, true) => Scene::Every,
+        (Command::Run, false) => Scene::Drawn,
+        (Command::Seed, false) => Scene::Never,
+        (Command::Wipe | Command::Planted, false) => Scene::Never,
+        (Command::Wipe | Command::Planted, true) => {
+            return Err("`--flat-records` is an option of run and seed".to_string());
+        }
+    };
     settings.shape = shape;
     Ok(Invocation {
         command,
@@ -332,8 +354,9 @@ fn progress<'o>(out: &'o mut dyn Write, quiet: bool) -> impl FnMut(&RunReport, u
 }
 
 /// The command that makes the workload of `seed` again as a campaign of
-/// `shape` made it. A lineage whose steps are a list is of no command:
-/// the line says so.
+/// `shape` made it, with the option that gives the scene of trees that
+/// keep flat records to a run where the run of `seed` took it. A lineage
+/// whose steps are a list is of no command: the line says so.
 fn again(seed: u64, shape: &Shape) -> String {
     let usual = Shape::default();
     let command = match shape.script {
@@ -346,6 +369,9 @@ fn again(seed: u64, shape: &Shape) -> String {
     let mut line = format!("lignin-crash engine {command} --seed {seed}");
     if let (Some(faults), Script::Drawn) = (shape.faults, shape.script) {
         line += &format!(" --faults {}", faults.name());
+    }
+    if shape.scene.is_taken_by(seed) {
+        line += " --flat-records";
     }
     for (option, value, usual) in [
         ("--ops", shape.ops as u64, usual.ops as u64),
@@ -601,6 +627,7 @@ mod tests {
             max_plans: 5,
             again_one_in: 0,
             faults: Some(Faults::Syncs),
+            scene: Scene::Drawn,
             ..Shape::default()
         };
         assert_eq!(shape, asked);
@@ -610,13 +637,35 @@ mod tests {
         // faults of its seed, and one with an end has no bound on its runs.
         let usual = parse(&arguments("run")).expect("parsed");
         assert_eq!(usual.settings.runs, Some(1));
-        assert_eq!(usual.settings.shape, Shape::default());
+        let drawn = Shape {
+            scene: Scene::Drawn,
+            ..Shape::default()
+        };
+        assert_eq!(usual.settings.shape, drawn);
         assert!(!usual.quiet && usual.defect.is_none());
         let bounded = parse(&arguments("run --points 5")).expect("parsed");
         assert_eq!(bounded.settings.runs, None);
         let seed = parse(&arguments("seed --seed 4")).expect("parsed");
         assert_eq!((seed.settings.seed, seed.settings.runs), (4, Some(1)));
         assert_eq!(seed.command, Command::Seed);
+
+        // The scene of trees that keep flat records: `run` gives it to
+        // the runs whose seeds draw it, `seed` to none, and either to
+        // every run with the option. A wipe and a planted defect have
+        // the runs they had.
+        assert_eq!(seed.settings.shape, Shape::default());
+        for line in ["run --flat-records", "seed --seed 4 --flat-records"] {
+            let with = parse(&arguments(line)).expect("parsed").settings.shape;
+            let every = Shape {
+                scene: Scene::Every,
+                ..Shape::default()
+            };
+            assert_eq!(with, every, "{line}");
+        }
+        for line in ["wipe", "planted"] {
+            let without = parse(&arguments(line)).expect("parsed").settings.shape;
+            assert_eq!(without.scene, Scene::Never, "{line}");
+        }
 
         // The lineages of wipe have their own steps, and neither they nor
         // the runs of planted meet a fault.
@@ -646,7 +695,9 @@ mod tests {
             "run --fast",
             "run --defect log-sync",
             "wipe --faults all",
+            "wipe --flat-records",
             "planted --faults syncs",
+            "planted --flat-records",
             "planted --defect none",
             "planted --points 4",
             "seed --runs 2",
@@ -683,7 +734,14 @@ mod tests {
         assert!(text.contains("seed 1 (grove version "), "{text}");
         assert!(text.contains("1 runs (seeds 1 to 1)"), "{text}");
         assert!(text.contains("distinct crash states a second"), "{text}");
-        let (code, quiet) = said("seed --seed 1 --ops 6 --lineages 1 --plans 2 --again 0 --quiet");
+        // The line of a run that took the scene by its seed names the
+        // option, and `seed` makes that run again with it alone.
+        let scene = Scene::Drawn.is_taken_by(1);
+        let named = text.contains(", with --flat-records, streams scene-flat-records");
+        assert_eq!(named, scene, "{text}");
+        let flat = if scene { " --flat-records" } else { "" };
+        let line = format!("seed --seed 1{flat} --ops 6 --lineages 1 --plans 2 --again 0 --quiet");
+        let (code, quiet) = said(&line);
         assert_eq!(code, 0, "{quiet}");
         assert!(!quiet.contains("seed 1 ("), "{quiet}");
         // The same seed with no fault, the same blocks.
@@ -738,6 +796,23 @@ mod tests {
             "lignin-crash engine wipe --seed 5 --lineages 1 --depth 0"
         );
         assert_eq!((command(&wipe).seed, command(&wipe).shape), (5, wipes));
+        // A run that took the scene by its seed is made again with the
+        // option, and one that did not is made again without it.
+        let drawn = Shape {
+            scene: Scene::Drawn,
+            ..Shape::default()
+        };
+        let takes = (0..).find(|seed| Scene::Drawn.is_taken_by(*seed));
+        let takes = takes.expect("a seed draws the scene");
+        let leaves = (0..).find(|seed| !Scene::Drawn.is_taken_by(*seed));
+        let leaves = leaves.expect("a seed draws no scene");
+        for (seed, option) in [(takes, " --flat-records"), (leaves, "")] {
+            let line = again(seed, &drawn);
+            let expected = format!("lignin-crash engine seed --seed {seed}{option}");
+            assert_eq!(line, expected);
+            let made = command(&line).shape.scene.is_taken_by(seed);
+            assert_eq!(made, seed == takes, "{line}");
+        }
 
         let done = with(vec![found(Kind::NotCommitted, Some((2, 90)))]);
         let mut out = Vec::new();

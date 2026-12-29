@@ -12,6 +12,18 @@
 //! A stream leaves out an operation that GroveDB commits in a
 //! transaction of its own ([`Plan::stream`]).
 //!
+//! **The scene.** A run can take, as its first stream, the scene of
+//! trees that keep flat records and have keyed children
+//! ([`crate::diff::flat_scene`]), which no workload makes
+//! ([`Plan::with_the_scene`]): rounds of the scene in an order that the
+//! seed gives the run, as many as fit whole into the operations taken
+//! of one stream, without the reads that follow the set-up and the act
+//! of a round. Whether a run takes it by its seed is drawn apart
+//! from everything else of the run ([`draws_the_scene`]), and the
+//! streams of its workloads are those of the run without the scene,
+//! after it. The plan says which operations of the stream are of the
+//! act of a round ([`Plan::act`]).
+//!
 //! **The steps** are what a node does to a database beside the blocks it
 //! applies ([`Step`]). A lineage takes them from a list, or draws them:
 //! [`Steps::next`] draws the step that comes next from a generator that
@@ -30,6 +42,7 @@ use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use super::model::Position;
 use crate::{
     crash::campaign::Faults,
+    diff::flat_scene::{self, Act, Children},
     workload::{scopes::rewound_and_made_again, Features, Op, Rng, Workload},
 };
 
@@ -37,6 +50,20 @@ const PLAN: u64 = 0x7665_7230_3420_706c;
 const STREAM: u64 = 0x7665_7230_3420_7374;
 const STEPS: u64 = 0x7665_7230_3420_7370;
 const SCOPES: u64 = 0x7665_7230_3420_7363;
+const FLAT: u64 = 0x7665_7230_3420_666c;
+
+/// Out of this many runs one takes the scene of trees that keep flat
+/// records, where the runs take it by their seeds.
+pub const SCENE_OUT_OF: u64 = 4;
+
+/// Whether the run of `seed` takes the scene of trees that keep flat
+/// records where the runs take it by their seeds, one in
+/// [`SCENE_OUT_OF`]. It is drawn apart from everything else of the run,
+/// so a run that does not take the scene is the run that its seed gave
+/// before there was one.
+pub fn draws_the_scene(seed: u64) -> bool {
+    Rng::derive(seed, FLAT, 0).chance(1, SCENE_OUT_OF)
+}
 
 /// What the streams of the campaign are generated for: everything the
 /// grove version has, a move in a batch and the conversion of a tree in
@@ -57,6 +84,11 @@ pub struct Stream {
     pub seed: u64,
     /// Its operations.
     pub ops: Arc<Vec<Op>>,
+    /// For each operation of the stream of the scene, the act of the
+    /// scene that the operation is of, with the state of the children
+    /// of its tree ([`flat_scene::Round`]). Empty in the stream of a
+    /// workload.
+    pub acts: Arc<Vec<Option<(Act, Children)>>>,
 }
 
 /// What a run applies: a grove version, and streams without end.
@@ -68,6 +100,8 @@ pub struct Plan {
     /// The most operations taken of one stream.
     pub max_stream_ops: usize,
     order: Vec<usize>,
+    /// Whether the first stream is the scene's.
+    scene: bool,
     streams: Vec<Stream>,
 }
 
@@ -83,16 +117,84 @@ impl Plan {
             grove_version,
             max_stream_ops,
             order,
+            scene: false,
             streams: Vec::new(),
+        }
+    }
+
+    /// The plan with the scene of trees that keep flat records as its
+    /// first stream ([`crate::diff::flat_scene`]). The streams of the
+    /// workloads follow it, and are those of the plan without the
+    /// scene, in their order.
+    pub fn with_the_scene(mut self) -> Self {
+        assert!(self.streams.is_empty(), "a stream of the plan is made");
+        self.scene = true;
+        self
+    }
+
+    /// Whether the first stream of the plan is the scene's.
+    pub fn takes_the_scene(&self) -> bool {
+        self.scene
+    }
+
+    /// The stream of the scene: the tree under its root key, and then
+    /// the rounds of the scene in an order drawn from the seed, each
+    /// that still fits whole into the operations taken of one stream.
+    /// Where none fits, the first is taken and cut. Of the reads of a
+    /// round those of its act are taken and the others left out: the
+    /// campaign holds a read to no more than that both databases
+    /// answer it alike, and without them more rounds stand in the
+    /// operations of one stream. The undo scopes of the campaign go
+    /// around stretches of its writes as around those of a workload,
+    /// and none is open across the beginning or the end of an act.
+    fn scene_stream(&self) -> Stream {
+        let seed = Rng::derive(self.seed, FLAT, 1).next_u64();
+        let mut rounds = flat_scene::rounds(seed, &features(self.grove_version));
+        Rng::derive(self.seed, FLAT, 2).shuffle(&mut rounds);
+        let opening = flat_scene::opening().into_iter();
+        let mut taken: Vec<(Op, Option<(Act, Children)>)> = opening.map(|op| (op, None)).collect();
+        let (before, mut too_long) = (taken.len(), None);
+        for round in rounds.into_iter().map(taken_of) {
+            if taken.len() + round.len() <= self.max_stream_ops {
+                taken.extend(round);
+            } else if too_long.is_none() {
+                too_long = Some(round);
+            }
+        }
+        if let (true, Some(round)) = (taken.len() == before, too_long) {
+            taken.extend(round);
+        }
+        taken.truncate(self.max_stream_ops);
+        let mut scopes = Rng::derive(self.seed, FLAT, 3);
+        let (mut ops, mut acts) = (Vec::new(), Vec::new());
+        for stretch in taken.chunk_by(|one, other| one.1 == other.1) {
+            let of = stretch[0].1;
+            let stretch = stretch.iter().map(|(op, _)| op.clone()).collect();
+            let (made, _) = rewound_and_made_again(stretch, &mut scopes);
+            acts.extend(made.iter().map(|_| of));
+            ops.extend(made);
+        }
+        Stream {
+            workload: flat_scene::NAME,
+            seed,
+            ops: Arc::new(ops),
+            acts: Arc::new(acts),
         }
     }
 
     /// The stream `index` of the plan. The workloads of the suite come in
     /// an order drawn from the seed, again and again, each time with
-    /// another seed of its own.
+    /// another seed of its own. In a plan that takes the scene they
+    /// come after the stream of the scene, as they come without it.
     pub fn stream(&mut self, index: usize) -> &Stream {
         while self.streams.len() <= index {
             let made = self.streams.len();
+            if self.scene && made == 0 {
+                let scene = self.scene_stream();
+                self.streams.push(scene);
+                continue;
+            }
+            let made = made - usize::from(self.scene);
             let suite = Workload::suite(features(self.grove_version));
             let workload = &suite[self.order[made % self.order.len()]];
             let seed = Rng::derive(self.seed, STREAM, made as u64).next_u64();
@@ -113,15 +215,55 @@ impl Plan {
                 workload: workload.name(),
                 seed,
                 ops: Arc::new(ops),
+                acts: Arc::default(),
             });
         }
         &self.streams[index]
+    }
+
+    /// The acts of the rounds that the stream of the scene holds, each
+    /// with the state of the children of its tree, in their order. None
+    /// in a plan that does not take the scene.
+    pub fn acts_of_the_scene(&mut self) -> Vec<(Act, Children)> {
+        if !self.scene {
+            return Vec::new();
+        }
+        let mut acts = self
+            .stream(0)
+            .acts
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        acts.dedup();
+        acts
+    }
+
+    /// The act of the scene that the operation at `position` is of, with
+    /// the state of the children of its tree: none in the stream of a
+    /// workload, and none outside the act of a round.
+    pub fn act(&mut self, position: Position) -> Option<(Act, Children)> {
+        let stream = self.stream(position.stream);
+        stream.acts.get(position.op).copied().flatten()
     }
 
     /// The operation at `position`, or `None` at the end of its stream.
     pub fn op(&mut self, position: Position) -> Option<Op> {
         self.stream(position.stream).ops.get(position.op).cloned()
     }
+}
+
+/// What the campaign takes of a round of the scene: each operation with
+/// the act that it is of, without the reads that are of none. So the
+/// set-up of the round, its act with the act's own reads, and every
+/// write, commit and step on the transaction after it stay, in the order
+/// the round has them.
+fn taken_of(round: flat_scene::Round) -> Vec<(Op, Option<(Act, Children)>)> {
+    let (of, acted) = ((round.act, round.state), round.acted);
+    let ops = round.ops.into_iter().enumerate();
+    let ops = ops.map(|(at, op)| (op, acted.contains(&at).then_some(of)));
+    ops.filter(|(op, of)| of.is_some() || !matches!(op, Op::Read(_)))
+        .collect()
 }
 
 /// A fault that a step plants in the file layer under the database: the
@@ -404,6 +546,124 @@ mod tests {
             }
         }
         assert!(early > 0 && late > 0, "{early} and {late} streams");
+    }
+
+    /// One seed in four draws the scene, by the seed alone. A plan that
+    /// takes the scene has its stream first and then the streams of the
+    /// plan without it, operation for operation; the stream of the
+    /// scene begins with the tree under the root key of the scene and
+    /// holds acts of the scene, and over the seeds every act with
+    /// every state of the children stands in such a stream.
+    #[test]
+    fn a_plan_takes_the_scene_first_and_is_the_plan_it_was_after_it() {
+        let drawn = (0..4000).filter(|seed| draws_the_scene(*seed)).count();
+        assert!((800..1200).contains(&drawn), "{drawn}");
+        assert_eq!(draws_the_scene(5), draws_the_scene(5));
+
+        let mut stood = std::collections::BTreeSet::new();
+        for seed in 0..2000 {
+            let mut plain = Plan::of_seed(seed, 60);
+            let mut with = Plan::of_seed(seed, 60).with_the_scene();
+            assert!(with.takes_the_scene() && !plain.takes_the_scene());
+            assert_eq!(
+                with.grove_version.protocol_version,
+                plain.grove_version.protocol_version
+            );
+            if seed < 40 {
+                for index in 0..4 {
+                    let (one, other) = (plain.stream(index).clone(), with.stream(index + 1));
+                    assert_eq!((one.workload, one.seed), (other.workload, other.seed));
+                    assert_eq!(one.ops, other.ops, "seed {seed}, stream {index}");
+                    assert!(one.acts.is_empty() && other.acts.is_empty());
+                    let at = Position {
+                        stream: index + 1,
+                        op: 0,
+                    };
+                    assert_eq!(with.act(at), None);
+                }
+            }
+            let scene = with.stream(0).clone();
+            assert_eq!(scene.workload, flat_scene::NAME);
+            assert_eq!(scene.ops.len(), scene.acts.len());
+            if seed < 40 {
+                let again = Plan::of_seed(seed, 60).with_the_scene().stream(0).clone();
+                assert_eq!(scene.seed, again.seed);
+                assert_eq!((&scene.ops, &scene.acts), (&again.ops, &again.acts));
+            }
+            let writes = |op: &&Op| !matches!(op, Op::Transaction(_));
+            assert_eq!(
+                scene.ops.iter().find(writes),
+                Some(&flat_scene::opening()[0]),
+                "seed {seed}"
+            );
+            let has = features(with.grove_version);
+            let mut acts = 0;
+            for (at, of) in scene.acts.iter().enumerate() {
+                let position = Position { stream: 0, op: at };
+                assert_eq!(with.act(position), *of);
+                let Some((act, state)) = of else { continue };
+                assert_ne!(scene.ops[at], Op::Commit, "seed {seed}, operation {at}");
+                assert!(has.move_element || !matches!(act, Act::Move | Act::MoveAbove));
+                assert!(has.flat_drop || *act != Act::Drop);
+                stood.insert((*act, *state));
+                acts += 1;
+            }
+            assert!(acts > 0, "seed {seed}: no act in the stream of the scene");
+            // A commit comes after the last operation of an act: the act
+            // of a round that was taken whole is committed in the stream.
+            let last = scene.acts.iter().rposition(Option::is_some).unwrap();
+            assert!(scene.ops[last..].contains(&Op::Commit), "seed {seed}");
+        }
+        let every = Act::ALL.len() * Children::ALL.len();
+        assert_eq!(stood.len(), every, "{stood:?}");
+
+        // Where no round fits whole into the operations taken of a
+        // stream, the stream is cut as that of a workload is.
+        let cut = Plan::of_seed(3, 1).with_the_scene().stream(0).clone();
+        let left: Vec<&Op> = cut
+            .ops
+            .iter()
+            .filter(|op| !matches!(op, Op::Transaction(_)))
+            .collect();
+        assert!(
+            left.iter().all(|op| **op == flat_scene::opening()[0]),
+            "{left:?}"
+        );
+        assert!(!left.is_empty());
+    }
+
+    /// Of a round of the scene the campaign leaves out the reads that are
+    /// not of its act, and nothing else: every other operation stands,
+    /// in the round's order, and the operations of the act stand whole,
+    /// its own reads among them, each marked with the act.
+    #[test]
+    fn a_round_is_taken_without_the_reads_that_are_not_of_its_act() {
+        let read = |op: &Op| matches!(op, Op::Read(_));
+        let (mut left_out, mut reads_of_acts) = (0, 0);
+        for version in GROVE_VERSIONS.iter() {
+            for seed in [1, 7] {
+                for round in flat_scene::rounds(seed, &features(version)) {
+                    let of = Some((round.act, round.state));
+                    let taken = taken_of(round.clone());
+                    let stands = |op: &&Op| !read(op);
+                    let kept: Vec<&Op> = taken.iter().map(|(op, _)| op).filter(stands).collect();
+                    let had: Vec<&Op> = round.ops.iter().filter(stands).collect();
+                    assert_eq!(kept, had, "{:?}", round.act);
+                    let marked = taken.iter().filter(|(_, mark)| mark.is_some());
+                    let marked: Vec<&Op> = marked.map(|(op, _)| op).collect();
+                    let acted: Vec<&Op> = round.ops[round.acted.clone()].iter().collect();
+                    assert_eq!(marked, acted, "{:?}", round.act);
+                    assert!(taken.iter().all(|(_, mark)| mark.is_none() || *mark == of));
+                    assert!(taken.iter().all(|(op, mark)| mark.is_some() || !read(op)));
+                    left_out += round.ops.len() - taken.len();
+                    reads_of_acts += acted.iter().filter(|op| read(op)).count();
+                }
+            }
+        }
+        assert!(
+            left_out > 0 && reads_of_acts > 0,
+            "{left_out}, {reads_of_acts}"
+        );
     }
 
     #[test]

@@ -75,6 +75,23 @@
 //! is the third thread of every database of a lineage, as write-back and
 //! the reclaimer are the first two, each with its own loop.
 //!
+//! **The scene of trees that keep flat records.** A run can take, as
+//! its first stream, the scene of trees that keep flat records and have
+//! keyed children, which no workload makes
+//! ([`crate::diff::flat_scene`], [`campaign::Scene`]): rounds of the
+//! scene in an order of the run's own, each a tree with its children
+//! and one act on it, such as an append, a clear, a move, a flat drop,
+//! an element or a tree written over it, a delete, a load of its dump.
+//! A round stands in the stream without the reads that the scene makes
+//! after its set-up and its act: the campaign holds a read to no more
+//! than that both databases answer it alike, and without them more
+//! rounds, and so more acts, stand in the operations of one stream.
+//! `lignin-crash engine run` gives the scene to the runs whose seeds
+//! draw it, one in four, and to no run of `wipe` or `planted`. A block
+//! of the scene is a block like any other, and a state is held to it as
+//! to any other. A report counts what the crashes met of the acts, for
+//! each act ([`campaign::SCENE_RUNS`]).
+//!
 //! # What a committed block is
 //!
 //! A **block** is what one operation that commits published

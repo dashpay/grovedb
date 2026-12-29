@@ -100,6 +100,14 @@
 //! child tree after the act: what the child tree held is a place of an
 //! element written over a tree.
 //!
+//! # The rounds one by one
+//!
+//! A caller that puts the rounds into an order of its own, as the
+//! engine crash campaign does ([`crate::crash::engine`]), takes them
+//! from [`rounds`]: one for every act with every state of the
+//! children, each with where its act is among its operations. They are
+//! dealt apart, from the seed, and no stream of a case has them.
+//!
 //! # What a run counts
 //!
 //! A run follows what the operations that the reference took made of
@@ -111,7 +119,10 @@
 //! a child leaves its record readable, so the state is by the
 //! operations that were taken and not by a read of the tree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use grovedb::Element;
 use grovedb_costs::OperationCost;
@@ -888,6 +899,73 @@ pub fn round_with_a_child_under_a_record_key(
     round_alone(seed, features, set_up, None)
 }
 
+/// One round of the scene by itself, for a caller that puts the rounds
+/// into an order of its own ([`rounds`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Round {
+    /// The act of the round.
+    pub act: Act,
+    /// The children of its tree.
+    pub state: Children,
+    /// Its operations.
+    pub ops: Vec<Op>,
+    /// Where among them the act is, as it is made for good: a round
+    /// that rolls its act back has made it once before.
+    pub acted: Range<usize>,
+}
+
+/// The operations that the rounds of [`rounds`] come after: the tree
+/// under the root key of the scene, committed.
+pub fn opening() -> Vec<Op> {
+    vec![insert(&Vec::new(), ROOT, Element::empty_tree()), Op::Commit]
+}
+
+/// The rounds of the scene one by one, for a caller that puts them
+/// into an order of its own after [`opening`]: one for every act that
+/// a grove version with `features` has, with every state of the
+/// children. Each is under keys of its own and is made as a round of
+/// [`stream`] is, with what the seed draws for it. They are dealt
+/// apart, from the seed, and no stream of a case holds them.
+pub fn rounds(seed: u64, features: &Features) -> Vec<Round> {
+    let mut rng = Rng::derive(seed, FLAT, 8);
+    let mut rounds = Vec::new();
+    for act in Act::ALL.into_iter().filter(|act| act.is_for(features)) {
+        for state in Children::ALL {
+            let (element, kind, other) = match Act::OVER_ANOTHER_TYPE.contains(&act) {
+                true => {
+                    let (element, kind, other) = of_another_type(&mut rng, features, act);
+                    (element, kind, Some(other))
+                }
+                false => {
+                    let kinds = append_tree_kinds(features.private_document_store);
+                    let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
+                    (element, kind, None)
+                }
+            };
+            let set_up = SetUp {
+                act,
+                state,
+                standing: None,
+                with_records: None,
+                beside: false,
+                over: false,
+                cleared: false,
+                under_a_record: false,
+            };
+            let mut ops = Vec::new();
+            let number = rounds.len() as u16;
+            let acted = round(&mut ops, &mut rng, number, set_up, element, kind, other);
+            rounds.push(Round {
+                act,
+                state,
+                ops,
+                acted,
+            });
+        }
+    }
+    rounds
+}
+
 /// How many rounds of a stream put a second child beside a child tree
 /// with an item, and how many put an item at the key of such a child
 /// tree.
@@ -1140,7 +1218,9 @@ struct SetUp {
 /// them. An act that writes a tree of another type over the tree writes
 /// `other` by a batch, and in a round whose tree is not cleared one
 /// time in three after a direct insert of it that GroveDB refuses; what
-/// comes afterwards is appended to a tree of its kind.
+/// comes afterwards is appended to a tree of its kind. Returns where
+/// among `ops` the act is, as it is made for good: a round that rolls
+/// its act back has made it once before.
 fn round(
     ops: &mut Vec<Op>,
     rng: &mut Rng,
@@ -1149,7 +1229,7 @@ fn round(
     element: Element,
     kind: AppendKind,
     other: Option<(Element, AppendKind)>,
-) {
+) -> Range<usize> {
     let SetUp {
         act,
         state,
@@ -1303,7 +1383,11 @@ fn round(
         ops.extend(rolled_back(&acted, rng));
         looks(ops, rng, kind, &above, &key, &first);
     }
-    ops.extend(acted);
+    let acted = {
+        let at = ops.len();
+        ops.extend(acted);
+        at..ops.len()
+    };
 
     // Afterwards. Where a tree of another type was written over the
     // tree, the tree at the key is of that tree's kind.
@@ -1373,6 +1457,7 @@ fn round(
     if let Some((above, key)) = &after {
         looks(ops, rng, kind, above, key, &first);
     }
+    acted
 }
 
 /// A tree of the scene, as the operations that the reference took made
@@ -3623,6 +3708,57 @@ mod tests {
                     let one_kind = was.discriminant() == is.discriminant();
                     assert_eq!(one_kind, act == Act::OtherParameterOver, "{act:?}");
                     assert_eq!(one_kind, kind == other_kind, "{act:?}");
+                }
+            }
+        }
+    }
+
+    /// The rounds one by one: one for every act that the grove version
+    /// has with every state of the children, each with its act where
+    /// it says, before a commit of the round. A round is the round of
+    /// its seed, and meets its act with the state of its children in
+    /// whichever order the rounds come.
+    #[test]
+    fn the_rounds_one_by_one_say_where_their_act_is() {
+        for version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(version);
+            let acts = Act::ALL.into_iter().filter(|act| act.is_for(&features));
+            let of_the_version: Vec<(Act, Children)> = acts
+                .flat_map(|act| Children::ALL.map(|state| (act, state)))
+                .collect();
+            for seed in [1, 7, 23] {
+                let dealt = rounds(seed, &features);
+                assert_eq!(dealt, rounds(seed, &features));
+                assert_ne!(dealt, rounds(seed + 1, &features));
+                let made: Vec<(Act, Children)> =
+                    dealt.iter().map(|round| (round.act, round.state)).collect();
+                assert_eq!(made, of_the_version);
+                let mut order: Vec<&Round> = dealt.iter().collect();
+                Rng::derive(seed, FLAT, 99).shuffle(&mut order);
+                for order in [dealt.iter().collect::<Vec<_>>(), order] {
+                    let mut watch = Watch::default();
+                    for op in &opening() {
+                        watch.saw(op, Answer::Taken);
+                    }
+                    for round in order {
+                        let Round {
+                            act,
+                            state,
+                            ops,
+                            acted,
+                        } = round;
+                        let said = format!("{} on {}, seed {seed}", act.name(), state.name());
+                        assert!(!acted.is_empty() && acted.end < ops.len(), "{said}");
+                        assert!(ops[acted.end..].contains(&Op::Commit), "{said}");
+                        let mut met = None;
+                        for (at, op) in ops.iter().enumerate() {
+                            if acted.contains(&at) && met.is_none() {
+                                met = watch.met(op).map(|(act, state, _)| (act, state));
+                            }
+                            watch.saw(op, Answer::Taken);
+                        }
+                        assert_eq!(met, Some((*act, *state)), "{said}");
+                    }
                 }
             }
         }

@@ -60,8 +60,11 @@ use crate::{
         check::{no_panic, panic_text, Kind, Violation},
         observe::Sabotage,
     },
+    diff::flat_scene,
     golden::run::STACK_BYTES,
-    workload::{apply::Outcome as Applied, Op, Rng, TransactionOp, Transactions},
+    workload::{
+        apply::Outcome as Applied, scopes::writes_the_block, Op, Rng, TransactionOp, Transactions,
+    },
 };
 
 /// A defect planted for a run that must find it.
@@ -100,6 +103,32 @@ pub enum Script {
     Listed(&'static [Step]),
 }
 
+/// Which runs of a campaign take the scene of trees that keep flat
+/// records and have keyed children as their first stream
+/// ([`Plan::with_the_scene`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scene {
+    /// None: a run is the run that its seed gave before there was the
+    /// scene.
+    Never,
+    /// Those whose seed draws it, one in four
+    /// ([`workload::draws_the_scene`]).
+    Drawn,
+    /// Every run.
+    Every,
+}
+
+impl Scene {
+    /// Whether the run of `seed` takes the scene.
+    pub fn is_taken_by(self, seed: u64) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Drawn => workload::draws_the_scene(seed),
+            Self::Every => true,
+        }
+    }
+}
+
 /// How one run goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
@@ -135,6 +164,10 @@ pub struct Shape {
     pub faults: Option<Faults>,
     /// What a lineage does between the operations of its streams.
     pub script: Script,
+    /// Which runs take the scene of trees that keep flat records. None
+    /// by default: a run is then the run that its seed gave before
+    /// there was the scene.
+    pub scene: Scene,
     /// A defect to find.
     pub planted: Option<Planted>,
 }
@@ -154,6 +187,7 @@ impl Default for Shape {
             again_one_in: 16,
             faults: None,
             script: Script::Drawn,
+            scene: Scene::Never,
             planted: None,
         }
     }
@@ -448,6 +482,12 @@ struct Lineage {
     seen: HashMap<u64, Seen>,
     /// What the states that were recovered held, each kept once.
     held: HashMap<(Hash, Hash, bool), Arc<State>>,
+    /// The blocks in which an act of the scene wrote, each by the
+    /// version that its commit makes, with the act.
+    acts: HashMap<u64, flat_scene::Act>,
+    /// The flushes of the pending drops that the stream of the scene
+    /// asked for and that committed, each by the first version it made.
+    drains: HashSet<u64>,
     candidates: u64,
     kept: Vec<Kept>,
     ops: usize,
@@ -525,6 +565,8 @@ struct Session<'s> {
     /// Whether the planted defect has kept a write of this block from the
     /// database that is not crashed.
     forgotten: bool,
+    /// The act of the scene that has written in the block that is open.
+    acted: Option<flat_scene::Act>,
     tuning: Tuning,
 }
 
@@ -620,6 +662,55 @@ pub const MET_BEFORE_A_COMMIT: &str =
 pub const LISTED_TWICE: &str =
     "records that the walk of a recovered state listed as reached and as left behind";
 
+/// The counts of a campaign of which runs take the scene of trees that
+/// keep flat records ([`Scene`]): this one, of the runs that took it.
+///
+/// A crash is **inside an act** of the scene where its image was taken
+/// while a block was being committed in which an operation of the act
+/// of a round had written ([`Plan::act`]), and **inside a drain** where
+/// it was taken during a flush of the pending drops that the stream of
+/// the scene asks for and that committed. The counts are of the
+/// operations of the acts that wrote and that the database took
+/// ([`SCENE_ACTED`]), of the blocks committed with one
+/// ([`SCENE_BLOCKS`]), of the write boundaries inside an act and inside
+/// a drain, and of the states that were recovered for the first time:
+/// those of a crash inside an act ([`SCENE_STATES`]), and those of them
+/// that are at the block of the act ([`SCENE_STATES_AT`]); those of a
+/// crash inside a drain; and those of a crash while a block with an act
+/// is the last one of the lineage that committed it
+/// ([`SCENE_STATES_AFTER`]). [`SCENE_MET`] counts the runs with a state
+/// of a crash inside an act.
+///
+/// Each act has four counts of its own, under its name ("the scene's
+/// flat drop: ..."): the rounds of the act in the streams of the runs,
+/// the operations of the act that wrote and that the database took, the
+/// blocks committed with it, and the states of a crash inside it. A dump
+/// writes nothing, so no block holds one and no crash is inside one: the
+/// round of a dump has its tree, with its children, in the blocks around
+/// it.
+pub const SCENE_RUNS: &str = "runs that took the scene of trees that keep flat records";
+/// See [`SCENE_RUNS`].
+pub const SCENE_MET: &str = "runs with a state of a crash inside an act of the scene";
+/// See [`SCENE_RUNS`].
+pub const SCENE_ACTED: &str = "operations of an act of the scene that the database took";
+/// See [`SCENE_RUNS`].
+pub const SCENE_BLOCKS: &str = "blocks committed with an act of the scene";
+/// See [`SCENE_RUNS`].
+pub const SCENE_BOUNDARIES: &str = "write boundaries inside an act of the scene";
+/// See [`SCENE_RUNS`].
+pub const SCENE_STATES: &str = "states of a crash inside an act of the scene";
+/// See [`SCENE_RUNS`].
+pub const SCENE_STATES_AT: &str =
+    "states of a crash inside an act of the scene that are at the block of the act";
+/// See [`SCENE_RUNS`].
+pub const SCENE_STATES_AFTER: &str =
+    "states of a crash while a block with an act of the scene is the last one";
+/// See [`SCENE_RUNS`].
+pub const SCENE_DRAIN_BOUNDARIES: &str =
+    "write boundaries inside a drain of the drops of the scene";
+/// See [`SCENE_RUNS`].
+pub const SCENE_DRAIN_STATES: &str = "states of a crash inside a drain of the drops of the scene";
+
 /// The most violations a run reports: one defect shows in many states.
 const MAX_VIOLATIONS: usize = 4;
 
@@ -652,6 +743,9 @@ struct Run {
     streams: usize,
     /// Where the planted defect acted.
     acts: Vec<Act>,
+    /// Whether a state of a crash inside an act of the scene was
+    /// recovered.
+    met: bool,
 }
 
 impl Run {
@@ -660,7 +754,10 @@ impl Run {
             seed,
             shape,
             faults: shape.faults.unwrap_or(Faults::of_seed(seed)),
-            plan: Plan::of_seed(seed, shape.stream_ops),
+            plan: match shape.scene.is_taken_by(seed) {
+                true => Plan::of_seed(seed, shape.stream_ops).with_the_scene(),
+                false => Plan::of_seed(seed, shape.stream_ops),
+            },
             // Small pages, so that a grove of a few hundred nodes has many
             // of them; one run in eight has the engine's own size.
             page_size: match seed % 8 {
@@ -678,6 +775,7 @@ impl Run {
             lineages: 0,
             streams: 0,
             acts: Vec::new(),
+            met: false,
         }
     }
 
@@ -686,8 +784,14 @@ impl Run {
         let workloads: Vec<&str> = (0..self.streams)
             .map(|index| self.plan.stream(index).workload)
             .collect();
+        // A run that took the scene is made again with the option that
+        // gives the scene to a run.
+        let scene = match self.plan.takes_the_scene() {
+            true => ", with --flat-records",
+            false => "",
+        };
         format!(
-            "grove version {}, pages of {} bytes, faults {}, streams {}",
+            "grove version {}, pages of {} bytes, faults {}{scene}, streams {}",
             self.plan.grove_version.protocol_version,
             self.page_size.get(),
             self.faults.name(),
@@ -875,6 +979,8 @@ impl Run {
             acted: false,
             seen: HashMap::new(),
             held: HashMap::new(),
+            acts: HashMap::new(),
+            drains: HashSet::new(),
             candidates: 0,
             kept: Vec::new(),
             ops: 0,
@@ -911,6 +1017,12 @@ impl Run {
         }
         self.tally.count("runs", 1);
         self.tally.count(faults_of(self.faults), 1);
+        let scene = self.plan.takes_the_scene();
+        self.tally.count(SCENE_RUNS, u64::from(scene));
+        self.tally.count(SCENE_MET, u64::from(self.met));
+        for (act, _) in self.plan.acts_of_the_scene() {
+            self.tally.count(counts_of(act)[0], 1);
+        }
         RunReport {
             seed: self.seed,
             recipe: self.recipe(),
@@ -1148,6 +1260,7 @@ impl Run {
                 dirty: false,
                 beside: false,
                 forgotten: false,
+                acted: None,
                 tuning,
             };
             self.bursts(lineage, &mut session, &watcher)
@@ -1500,6 +1613,7 @@ impl Run {
         session.dirty = false;
         session.beside = false;
         session.forgotten = false;
+        session.acted = None;
         lineage.attempt += 1;
         lineage.position = lineage.block_start;
     }
@@ -1623,11 +1737,23 @@ impl Run {
             "operations that both databases refused",
             u64::from(live.is_err()),
         );
+        // An operation of the act of a round of the scene that writes,
+        // and that the database took: the block that is open holds the
+        // act.
+        if writes_the_block(op)
+            && live.is_ok()
+            && let Some((act, _)) = self.plan.act(lineage.position)
+        {
+            session.acted = Some(act);
+            self.tally.count(SCENE_ACTED, 1);
+            self.tally.count(counts_of(act)[1], 1);
+        }
         lineage.position.op += 1;
         if op.ends_transaction() {
             session.dirty = false;
             session.beside = false;
             session.forgotten = false;
+            session.acted = None;
             lineage.attempt += 1;
             lineage.block_start = lineage.position;
             lineage.refused = 0;
@@ -1701,6 +1827,17 @@ impl Run {
             made: Made::Commit,
             inside: Vec::new(),
         });
+        // The block of an act of the scene is known by the version that
+        // its commit makes, whatever becomes of the commit: a crash from
+        // here until the commit is done with is inside the act.
+        match session.acted.take() {
+            Some(act) => {
+                lineage.acts.insert(before + 1, act);
+            }
+            None => {
+                lineage.acts.remove(&(before + 1));
+            }
+        }
         lineage.watcher.expecting(|expect| {
             expect.attempt = Some(attempt.clone());
             expect.doing = Doing::Commit;
@@ -1769,6 +1906,10 @@ impl Run {
             Outcome::Published => {
                 lineage.landed(attempt.clone(), session.syncs() && committed.is_ok());
                 self.tally.count("blocks committed", 1);
+                if let Some(act) = lineage.acts.get(&attempt.first) {
+                    self.tally.count(SCENE_BLOCKS, 1);
+                    self.tally.count(counts_of(*act)[2], 1);
+                }
                 lineage.position = next;
                 lineage.block_start = next;
                 lineage.refused = 0;
@@ -1869,6 +2010,7 @@ impl Run {
         session.dirty = false;
         session.beside = false;
         session.forgotten = false;
+        session.acted = None;
         lineage.position = lineage.block_start;
         lineage.refused += 1;
         let faulted = lineage.faulted();
@@ -2000,6 +2142,11 @@ impl Run {
                     made: Made::DropsFlushed,
                     inside: on_the_copy.into_values().collect(),
                 });
+                // A flush that the stream of the scene asks for drains
+                // what the scene dropped.
+                if self.plan.takes_the_scene() && lineage.position.stream == 0 {
+                    lineage.drains.insert(block.first);
+                }
                 lineage.watcher.expecting(|expect| {
                     expect.attempt = Some(block.clone());
                     expect.doing = Doing::DropsFlushed;
@@ -2363,6 +2510,11 @@ impl Run {
                 tally.count("write boundaries", 1);
                 tally.count(boundaries_by(taken.actor), 1);
                 tally.count(boundaries_during(taken.expect.doing), 1);
+                let inside = of_the_scene(lineage, &taken.expect);
+                let an_act = matches!(inside, Some(Inside::Act(_)));
+                tally.count(SCENE_BOUNDARIES, u64::from(an_act));
+                let a_drain = inside == Some(Inside::Drain);
+                tally.count(SCENE_DRAIN_BOUNDARIES, u64::from(a_drain));
                 let after_a_wipe = taken.expect.wiped && taken.expect.doing != Doing::Wipe;
                 tally.count(
                     "write boundaries after a wipe, in the session that made it",
@@ -2516,6 +2668,7 @@ impl Run {
         };
         if first {
             self.record(taken, expect, &recovered, killed);
+            self.record_the_scene(lineage, taken, &recovered);
         }
         let held = &recovered.state;
         let key = (held.root, held.digest, held.incomplete_restore);
@@ -2601,6 +2754,23 @@ impl Run {
                 }
             };
             tally.count(name, 1);
+        }
+    }
+
+    /// Counts, of a state that was recovered for the first time, what
+    /// of the scene its crash was inside of ([`SCENE_RUNS`]).
+    fn record_the_scene(&mut self, lineage: &Lineage, taken: &Taken, recovered: &Recovered) {
+        let at_the_block = matches!(recovered.landing, Landing::Attempt | Landing::InsideAttempt);
+        match of_the_scene(lineage, &taken.expect) {
+            Some(Inside::Act(act)) => {
+                self.met = true;
+                self.tally.count(SCENE_STATES, 1);
+                self.tally.count(counts_of(act)[3], 1);
+                self.tally.count(SCENE_STATES_AT, u64::from(at_the_block));
+            }
+            Some(Inside::Drain) => self.tally.count(SCENE_DRAIN_STATES, 1),
+            Some(Inside::After) => self.tally.count(SCENE_STATES_AFTER, 1),
+            None => {}
         }
     }
 
@@ -2933,6 +3103,73 @@ fn faults_of(faults: Faults) -> &'static str {
         Faults::None => "runs with no fault",
         Faults::Syncs => "runs with failing syncs",
         Faults::All => "runs with faults of every kind",
+    }
+}
+
+/// What of the scene a crash is inside of, or comes after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inside {
+    /// The commit of a block in which this act wrote.
+    Act(flat_scene::Act),
+    /// A flush of the pending drops that the stream of the scene asked
+    /// for.
+    Drain,
+    /// Nothing is being made, and the last block is one in which an
+    /// act wrote.
+    After,
+}
+
+/// What of the scene a crash is inside of, of which `expect` was
+/// expected when its image was taken.
+fn of_the_scene(lineage: &Lineage, expect: &Expect) -> Option<Inside> {
+    match (&expect.attempt, expect.doing) {
+        (Some(attempt), Doing::Commit) => {
+            let act = lineage.acts.get(&attempt.first);
+            act.copied().map(Inside::Act)
+        }
+        (Some(attempt), Doing::DropsFlushed) => {
+            (lineage.drains.contains(&attempt.first)).then_some(Inside::Drain)
+        }
+        (None, _) => {
+            let last = lineage.history.block(expect.latest);
+            let with_an_act = last.made == Made::Commit && lineage.acts.contains_key(&last.first);
+            with_an_act.then_some(Inside::After)
+        }
+        (Some(_), _) => None,
+    }
+}
+
+/// The names of the counts of one act of the scene, by the act's name
+/// ([`flat_scene::Act::name`]): the rounds of the act that the streams
+/// of the runs held, the operations of the act that wrote and that the
+/// database took, the blocks committed with it, and the states of a
+/// crash inside it that were recovered for the first time.
+fn counts_of(act: flat_scene::Act) -> [&'static str; 4] {
+    use flat_scene::Act;
+    macro_rules! by_act {
+        ($act:literal) => {
+            [
+                concat!("the scene's ", $act, ": rounds in the streams of the runs"),
+                concat!("the scene's ", $act, ": operations that the database took"),
+                concat!("the scene's ", $act, ": blocks committed with it"),
+                concat!("the scene's ", $act, ": states of a crash inside it"),
+            ]
+        };
+    }
+    match act {
+        Act::Append => by_act!("append"),
+        Act::Clear => by_act!("clear"),
+        Act::Move => by_act!("move"),
+        Act::MoveAbove => by_act!("move of the tree above"),
+        Act::Drop => by_act!("flat drop"),
+        Act::ItemOver => by_act!("item over it"),
+        Act::TreeOver => by_act!("tree over it"),
+        Act::SameKindOver => by_act!("its own kind over it"),
+        Act::BatchDelete => by_act!("delete by a batch"),
+        Act::Dump => by_act!("dump"),
+        Act::Load => by_act!("dump and load"),
+        Act::OtherKindOver => by_act!("another kind that keeps flat records over it"),
+        Act::OtherParameterOver => by_act!("its own kind with another parameter over it"),
     }
 }
 
@@ -3413,6 +3650,21 @@ mod tests {
         assert!(not_refused(refused, failed, true).is_some());
         assert!(not_refused(taken, refused, true).is_some());
         assert!(not_refused(answered_ok, refused, true).is_some());
+    }
+
+    /// The counts of an act of the scene are under the act's name, and
+    /// no two acts share one.
+    #[test]
+    fn the_counts_of_an_act_of_the_scene_are_under_its_name() {
+        let mut names = HashSet::new();
+        for act in flat_scene::Act::ALL {
+            for name in counts_of(act) {
+                let under = format!("the scene's {}: ", act.name());
+                assert!(name.starts_with(&under), "{name}");
+                assert!(names.insert(name), "{name}");
+            }
+        }
+        assert_eq!(names.len(), 4 * flat_scene::Act::ALL.len());
     }
 
     /// An image of one file with thirty unsynced writes of a few sectors.
