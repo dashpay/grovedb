@@ -13,7 +13,7 @@ use grovedb_merk::{
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 
-use super::super::OpenMerkErrorsCompat;
+use super::super::{open_error, OpenMerkErrorsCompat};
 #[cfg(test)]
 use crate::tests::faultable_reads::FaultableReads;
 use crate::{util::validate_path_segment_lengths, Element, Engine, Error, Transaction};
@@ -60,7 +60,7 @@ where
                 Some(&Element::value_defined_cost_for_serialized_value),
                 grove_version,
             )
-            .map_err(|_| C::parent_must_be_tree())
+            .map_err(|error| open_error(error, |_| C::parent_must_be_tree()))
             .add_cost(cost)
         } else {
             Err(Error::CorruptedPath(

@@ -125,7 +125,7 @@ use crate::{
     reference_path::{
         path_from_reference_path_type, path_from_reference_qualified_path_type, ReferencePathType,
     },
-    util::{validate_path_segment_lengths, TxRef},
+    util::{compat::open_error, validate_path_segment_lengths, TxRef},
     Element, ElementFlags, Engine, Error, GroveDb, Transaction, TransactionArg,
 };
 
@@ -6185,6 +6185,36 @@ impl GroveDb {
     }
 }
 
+/// The error of a batch's open of a subtree's Merk by its root key: the
+/// error of a commit as it is ([`open_error`]), and anything else in the
+/// words of the open.
+fn opened_by_root_key(error: grovedb_merk::Error) -> Error {
+    open_error(error, |e| {
+        Error::CorruptedData(format!("cannot open a subtree with given root key: {e}"))
+    })
+}
+
+/// The error of a batch's read of the element that hosts a subtree it
+/// opens: the error of a commit as it is ([`open_error`]), and anything
+/// else in the words of the open.
+fn host_not_read<B: AsRef<[u8]>>(
+    error: grovedb_merk::Error,
+    parent_path: &SubtreePath<B>,
+    parent_key: &[u8],
+) -> Error {
+    open_error(error, |_| {
+        Error::InvalidPath(format!(
+            "could not get key for parent of subtree for batch at path [{}] for key {}",
+            parent_path
+                .to_vec()
+                .into_iter()
+                .map(|v| hex_to_ascii(&v))
+                .join("/"),
+            hex_to_ascii(parent_key)
+        ))
+    })
+}
+
 impl<E: Engine> GroveDb<E> {
     /// Method to propagate updated subtree root hashes up to GroveDB root
     /// If the pause height is set in the batch apply options
@@ -6907,20 +6937,8 @@ impl<E: Engine> GroveDb<E> {
                     .unwrap_add_cost(&mut cost);
                 let element = cost_return_on_error!(
                     &mut cost,
-                    Element::get_from_storage(&parent_storage, parent_key, grove_version).map_err(
-                        |_| {
-                            Error::InvalidPath(format!(
-                                "could not get key for parent of subtree for batch at path [{}] \
-                                 for key {}",
-                                parent_path
-                                    .to_vec()
-                                    .into_iter()
-                                    .map(|v| hex_to_ascii(&v))
-                                    .join("/"),
-                                hex_to_ascii(parent_key)
-                            ))
-                        }
-                    )
+                    Element::get_from_storage(&parent_storage, parent_key, grove_version)
+                        .map_err(|e| host_not_read(e, &parent_path, parent_key))
                 );
                 if let Some((root_key, tree_type)) = element.root_key_and_tree_type_owned() {
                     Merk::open_layered_with_root_key(
@@ -6930,11 +6948,7 @@ impl<E: Engine> GroveDb<E> {
                         Some(&Element::value_defined_cost_for_serialized_value),
                         grove_version,
                     )
-                    .map_err(|e| {
-                        Error::CorruptedData(format!(
-                            "cannot open a subtree with given root key: {e}"
-                        ))
-                    })
+                    .map_err(opened_by_root_key)
                     .add_cost(cost)
                 } else {
                     Err(Error::CorruptedPath(
@@ -7014,18 +7028,7 @@ impl<E: Engine> GroveDb<E> {
                             .unwrap_add_cost(&mut host_read);
                         let element =
                             Element::get_from_storage(&parent_storage, parent_key, grove_version)
-                                .map_err(|_| {
-                                    Error::InvalidPath(format!(
-                                        "could not get key for parent of subtree for batch at \
-                                         path [{}] for key {}",
-                                        parent_path
-                                            .to_vec()
-                                            .into_iter()
-                                            .map(|v| hex_to_ascii(&v))
-                                            .join("/"),
-                                        hex_to_ascii(parent_key)
-                                    ))
-                                })
+                                .map_err(|e| host_not_read(e, &parent_path, parent_key))
                                 .unwrap_add_cost(&mut host_read);
                         cost += model.host_read_at_open(host_read);
                         cost_return_on_error_no_add!(cost, element).root_key_and_tree_type_owned()
@@ -7039,11 +7042,7 @@ impl<E: Engine> GroveDb<E> {
                         Some(&Element::value_defined_cost_for_serialized_value),
                         grove_version,
                     )
-                    .map_err(|e| {
-                        Error::CorruptedData(format!(
-                            "cannot open a subtree with given root key: {e}"
-                        ))
-                    })
+                    .map_err(opened_by_root_key)
                     .add_cost(cost)
                 } else {
                     Err(Error::CorruptedPath(
@@ -7168,9 +7167,7 @@ impl<E: Engine> GroveDb<E> {
                 Some(&Element::value_defined_cost_for_serialized_value),
                 grove_version,
             )
-            .map_err(|e| {
-                Error::CorruptedData(format!("cannot open a subtree with given root key: {e}"))
-            })
+            .map_err(opened_by_root_key)
             .add_cost(cost)
         } else {
             Err(Error::CorruptedPath(
@@ -7215,9 +7212,7 @@ impl<E: Engine> GroveDb<E> {
                 Some(&Element::value_defined_cost_for_serialized_value),
                 grove_version,
             )
-            .map_err(|e| {
-                Error::CorruptedData(format!("cannot open a subtree with given root key: {e}"))
-            })
+            .map_err(opened_by_root_key)
             .add_cost(cost)
         } else {
             Err(Error::CorruptedPath(
