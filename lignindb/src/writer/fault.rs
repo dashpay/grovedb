@@ -246,10 +246,6 @@ pub(super) enum Fault {
     /// nothing: over pages the Merk holds a record that no node links,
     /// and no one looks for it.
     MadeUnlinkedUnmarked,
-    /// A hand-over keeps the root that an earlier commit of its group
-    /// said of a Merk whose host a later commit left out, also where
-    /// the view has another root of it.
-    RootOfAnEarlierCommit,
     /// A hand-over that is to name a Merk in the record of a host
     /// which no commit states does not state that node itself, with
     /// the way to it: it is refused.
@@ -317,6 +313,134 @@ pub(super) enum Fault {
     /// record of the node names the Merk still, with a Merk behind it
     /// or in a page that the group does not write.
     DropLeavesItsHost,
+    /// A hand-over goes over a Merk that stands no more as over one
+    /// that stands: it brings the way to a node of it that a commit
+    /// stated alone, and to the node that hosts it, through Merks that
+    /// left.
+    LeftMerkGoneOver,
+    /// A commit that states a node of a hosted Merk and writes nothing
+    /// of the node that hosts it states nothing of that node: nothing
+    /// in its group says where the Merk hangs.
+    NoTie,
+    /// A commit that lets a Merk go with no drop of it, below a Merk
+    /// that a move brings under another prefix and that the move does
+    /// not name, says nothing of it: the record of its host names it
+    /// still, and no drop record is stated.
+    LetGoBelowAMoveUnstated,
+    /// The record of a host that a commit brings is looked for by the
+    /// note of its key alone: where nothing is noted, the page's record
+    /// is taken, also of a node that the layer holds a newer record of
+    /// or has removed.
+    HostByTheNoteOfItsKey,
+    /// The tie brings the hosts of the Merks that a commit wrote into
+    /// before the commit makes the records of its hosts: a node whose
+    /// own entry is made whole there is brought as it was committed
+    /// before, and the group would state it twice.
+    TieBeforeTheHosts,
+    /// A group that would state one node twice, by the entry of the
+    /// transaction and by a record that the commit brought, is taken:
+    /// the tie runs before the commit makes the records of its hosts,
+    /// and the group is encoded as it comes.
+    NodeStatedTwice,
+    /// A commit that moves a Merk from under a node which its batch
+    /// leaves as it was, or puts as one that keeps what it hosts, says
+    /// nothing of what that node hosts from then on: its record names
+    /// the Merk still.
+    OldHostUnstated,
+    /// A hand-over keeps what the commits state of a Merk that stands
+    /// no more and that no drop record is over: entries that no root
+    /// of its group reaches.
+    UnderNothingStays,
+    /// A commit that enters or clears a Merk under a node which its
+    /// batch does not write says nothing of what that node hosts from
+    /// then on: its record names no Merk at the place, or the one that
+    /// was there.
+    EnteredMerkUnstated,
+    /// A whole record that keeps what its cell hosts is stated with the
+    /// root that the cell has of each Merk, also where a commit stated
+    /// another root of the Merk since the pages were made.
+    RootOfTheCellStated,
+    /// A hand-over keeps what the commits state of a Merk that stands
+    /// no more under the drop record of a Merk above it, also where
+    /// the root of that record reaches it through no entry of the
+    /// group.
+    UnreachedBelowADropStays,
+    /// A hand-over leaves a node of a Merk that the group drops as its
+    /// page has it, wherever the root of the drop reaches it through
+    /// the pages: also one of which a commit stated what it hosts, so
+    /// that the page names a Merk still which the node hosts no more.
+    HostOfADroppedMerkAsItsPage,
+    /// A hand-over asks the pages for a Merk that the group drops under
+    /// the prefix of its drop record alone: also for one that a move of
+    /// the group brought there, whose nodes the pages have under the
+    /// prefix it came from.
+    DroppedWhereItsRecordSays,
+    /// A commit that drops a Merk leaves the record of the node that
+    /// hosted it as one that keeps what its cell hosts, where its
+    /// batch puts the node so: the layer names the Merk still, and a
+    /// later commit that states the node from that record states the
+    /// Merk as hosted again.
+    DroppedMerkNamedStill,
+    /// A hand-over asks what the root of a drop record reaches through
+    /// the entries of the commits alone: a Merk below a dropped one,
+    /// under a node which the hand-over gives with the way to it, has
+    /// its entries taken as reached by nothing.
+    BelowADropByTheGroupAlone,
+    /// A hand-over gives the drop of a Merk whose host has no entry
+    /// left in the group: under a Merk that stands no more with no
+    /// drop record over it, and under a Merk that a drop takes as the
+    /// pages have it. The page of the host stays and names the dropped
+    /// Merk, beside the drop.
+    DropBesideTheRecordThatNamesIt,
+    /// A hand-over lets the entry of a removed node leave with the
+    /// entries that the root of a drop does not reach, also where an
+    /// entry that is reached hosts the Merk of that node: the pages
+    /// keep the record of the removed node beside the new root.
+    RemovedBelowADropLeaves,
+    /// A hand-over leaves a flat row as a commit stated it, under the
+    /// prefix that a move brought its Merk from, where a second move
+    /// brought the Merk back under the prefix that the pages have it
+    /// under.
+    RowsOfAMoveBackLeft,
+    /// A hand-over looks for such rows only where the commits touched
+    /// a prefix under which nothing stands: a row stays under the
+    /// prefix that a move brought its Merk from, where another Merk
+    /// was entered under that prefix since.
+    RowsLeftWhereAnotherMerkStands,
+    /// A commit is taken that leaves a Merk which no element hosts
+    /// under another prefix than the pages have it under: one that a
+    /// move carries, or one that a move brought and whose host a flat
+    /// record takes. No hand-over states it.
+    MerkWithNoHostMoved,
+    /// A commit is taken that drops or clears a tree above a Merk
+    /// which no element hosts, while the pages name that Merk under
+    /// the node that hosted it: the drop of the tree would take the
+    /// Merk there.
+    TreeAboveAMerkWithNoHostTaken,
+    /// A commit is taken that writes a node into a Merk which no
+    /// element hosts, behind the hand-over of that Merk, and states
+    /// nothing of its entry: the hand-over finds no root for the node.
+    NodeBehindTheHandOverOfAMerkWithNoHost,
+    /// A hand-over looks for the way to a node of a Merk that the group
+    /// drops from the root of the pages alone: where a commit made
+    /// another node the root, over that one, a node under it is taken
+    /// for one that the root does not reach, and its record is stated
+    /// removed under a record that links it.
+    WayFromTheRootOfThePagesAlone,
+    /// A commit that is refused and keeps its transaction leaves a
+    /// Merk of the transaction's own as one that no element hosts,
+    /// where a flat record of the transaction took the node of its
+    /// host: the commit made it so before the refusal.
+    LetGoKeptOverARefusal,
+    /// A put of a node of the pages that keeps what its cell hosts
+    /// states the one Merk whose root its batch moves, or that its
+    /// batch enters, as all that the node hosts, also where the cell
+    /// hosts more: every other Merk of the cell is named no more.
+    PutNamesOneMerkOverItsCell,
+    /// A commit looks for the root of a Merk that a record names under
+    /// the prefix of the record alone: a Merk that a move brought
+    /// under another prefix since is stated with no root.
+    RootByThePrefixOfTheRecord,
 }
 
 #[cfg(test)]
@@ -328,6 +452,15 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn planted(fault: Fault) -> bool {
     PLANTED.with(|planted| planted.get() == Some(fault))
+}
+
+/// The fault that is planted on this thread, for a probe that prints.
+#[cfg(debug_assertions)]
+pub(super) fn planted_now() -> Option<Fault> {
+    #[cfg(test)]
+    return PLANTED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    None
 }
 
 /// Whether `fault` is planted: never, outside a test build.

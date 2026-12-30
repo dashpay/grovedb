@@ -2,6 +2,7 @@
 
 mod carried;
 mod cursors;
+mod fold_model;
 mod gens;
 mod group;
 mod hand_over;

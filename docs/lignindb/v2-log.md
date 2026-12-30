@@ -370,6 +370,9 @@ whoever replays the log, merges a change with the older entry of the same
 identity: a record with the fields the change names replaced, or a change
 that names what both name.
 
+The writer also states, as it is committed, the record of a node that hosts
+a Merk which the group names.
+
 A whole record replaces everything older of its node. Its value is stated
 where the commit wrote it, and kept where the commit did not: the value is
 then that of the next older entry, or of the page.

@@ -395,6 +395,12 @@ pub(super) type Range = (Unit, Box<[u8]>, Option<Box<[u8]>>);
 /// What a batch took out as a whole: a drop, a clear or a move
 /// (`transactions.md` CF5). One entry of the write set, with its own
 /// first-write version.
+///
+/// It is kept for the conflict rule. What a commit states of where a
+/// Merk stands and of what hosts it is not made from it: the commit
+/// holds what stands after it against the view before
+/// ([`super::after`]), and a batch need not have listed what that
+/// finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Took {
     /// Which of its transaction's it is: how many that transaction took
@@ -420,8 +426,13 @@ pub(super) struct Took {
     /// The range of the flat records of a unit that it removed: from
     /// the first key to before the second, or to the end of the unit.
     pub(super) range: Option<Range>,
-    /// The committed Merks whose nodes it took: what the group of the
-    /// commit states a drop record of.
+    /// The committed Merks whose nodes it took, each as its drop
+    /// record states it: what the batch alone knows of the Merk, the
+    /// root that it found. Which Merks stand no more after a commit,
+    /// and what the records of their hosts say, is not decided from
+    /// this list ([`super::after`]): the commit reads it for the drop
+    /// record of a Merk that a batch dropped or cleared, and to refuse
+    /// a drop that leaves the node of its host as it is.
     pub(super) dropped: Vec<Dropped>,
 }
 

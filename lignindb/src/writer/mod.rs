@@ -25,13 +25,40 @@
 //!
 //! # What it does not take yet
 //!
-//! A Merk no element hosts has its entry among the namespaces, and until
-//! that entry is kept a node written into such a Merk behind its first
-//! hand-over makes the hand-over fail.
+//! **A Merk that no element hosts** and that is not the base Merk: a
+//! flat record took the node of its host. It stands by its entry among
+//! the namespaces, under the prefix that the pages have it under, and
+//! no node names it. The writer reads such a Merk and drops it by its
+//! prefix. Until the pages keep its entry:
+//!
+//! - A commit that no hand-over could state of it is refused at the
+//!   commit by its name, as a [`WriterError::Group`]: nothing of the
+//!   commit is published, the transaction is emptied as after a
+//!   conflict, and the session counts it
+//!   ([`Session::refused_with_no_host`]). There are three. A move that
+//!   leaves the Merk under another prefix: one that carries it, and a
+//!   flat record that takes its host where a move brought the Merk
+//!   since the pages. A drop or a clear of a tree above the Merk while
+//!   the pages name it under the node that hosted it, which is until
+//!   the commit that let it go is handed over. A node written into the
+//!   Merk behind its hand-over.
+//! - Behind a commit that drops or clears a tree above it the views
+//!   have the Merk standing no more, and the pages keep its entry.
+//! - A group that states a node with nothing over it in the Merk, and
+//!   in which the flat record takes its host, makes its hand-over fail.
+//!
+//! **A Merk whose host is removed with no drop** stands in the views,
+//! and no page leads to it once the removal is handed over. Its pages
+//! are not reclaimed, and the drop of a Merk that the pages have below
+//! it is not made in the pages. Where the host is removed above a Merk
+//! that no element hosts, in the group that let that Merk go, the
+//! hand-over fails.
 
+mod after;
 mod base;
 mod error;
 mod fault;
+mod fold;
 mod group;
 mod lower;
 mod mem;

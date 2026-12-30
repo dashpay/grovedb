@@ -234,7 +234,7 @@ pub(super) fn row_key(unit: Unit, generation: Generation, key: &[u8]) -> Result<
 
 /// The least key that is above every key which begins with `head`, or
 /// `None` where there is none.
-fn past(head: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn past(head: &[u8]) -> Option<Vec<u8>> {
     let mut past = head.to_vec();
     while let Some(last) = past.pop() {
         if last < u8::MAX {

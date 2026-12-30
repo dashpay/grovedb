@@ -204,10 +204,24 @@ pub(super) struct Commit<'a> {
     /// The hosts that the transaction holds no entry of and whose
     /// record the group states all the same.
     pub(super) brought: &'a [Brought],
-    /// Whether the element of a node whose record states this value
-    /// has this place for a Merk (`Session::has_place`). A debug build
-    /// holds each record that the group states whole to it.
-    pub(super) placed: &'a dyn Fn(&Value, usize) -> bool,
+    /// How many places for a Merk the element of a node has whose
+    /// record states this value (`Session::places_of`): `None` where
+    /// the session is told nothing of it, and for a value that is the
+    /// cell's.
+    pub(super) places: &'a dyn Fn(&Value) -> Option<usize>,
+    /// Counts a record that names a Merk under an element that is no
+    /// tree (`Session::named_under_no_tree`).
+    pub(super) under_no_tree: &'a dyn Fn(),
+    /// Told where the group is refused for a node that it would state
+    /// twice.
+    pub(super) twice: &'a dyn Fn(),
+    /// What the cell of a node hosts in the pages under the view of
+    /// the commit, as a whole record of the node states it: each Merk
+    /// with the root that the commit states of it, else the one that
+    /// the cell has. `None` over pages that are not made of the
+    /// commits, and where the read failed, which the commit answers
+    /// with.
+    pub(super) cell: &'a dyn Fn(Identity, Place) -> Option<Vec<LogMerk>>,
 }
 
 /// Whether the transaction stated the root of a Merk that `record`
@@ -296,6 +310,26 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         }
     }
     for host in commit.brought {
+        // A node is stated once in a group. One of which the
+        // transaction's own entry is stated above is brought by
+        // nothing: the two would say two things of one node, and
+        // whoever reads the group takes the later.
+        let own = match commit.own.get(host.identity) {
+            Some(Entry::Record(record) | Entry::Hashes(record)) => !left_out(record, commit.moved),
+            Some(Entry::Removed(_)) => true,
+            None => false,
+        };
+        if own
+            && commit.laid.iter().any(|(_, laid)| *laid == host.identity)
+            && !planted(Fault::NodeStatedTwice)
+        {
+            (commit.twice)();
+            return Err(WriterError::Group(format!(
+                "the group would state the node {:?} twice: by the entry of the transaction and \
+                 by a record that the commit brought",
+                host.identity
+            )));
+        }
         if named != Some(host.merk) {
             let merk = match &host.kind {
                 Kind::Hosted => MerkEntry::Hosted(host.merk),
@@ -414,7 +448,23 @@ fn node(
         unlinked: false,
     }; 4];
     let hosting = match &record.hosts {
-        Hosts::Cell => LogHosting::Nothing,
+        // A whole record says whole what its node hosts: the log keeps
+        // a value and no hosting. Where the layer keeps none of a node
+        // that has a cell, the cell says it.
+        Hosts::Cell => {
+            let known = record.cell.and_then(|at| (commit.cell)(identity, at));
+            match known.as_deref() {
+                None | Some([]) => LogHosting::Nothing,
+                Some(known) if known.len() > hosted.len() => {
+                    return Err(not_stated("a node that hosts more than four Merks"));
+                }
+                Some(known) => {
+                    hosted[..known.len()].copy_from_slice(known);
+                    let merks = LogMerks::new(&hosted[..known.len()]);
+                    LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)
+                }
+            }
+        }
         Hosts::These(merks) if merks.is_empty() => LogHosting::Nothing,
         Hosts::These(merks) => {
             if merks.len() > hosted.len() {
@@ -422,14 +472,25 @@ fn node(
             }
             for (at, merk) in merks.iter().enumerate() {
                 // The record of a node names a Merk only at a place
-                // that its element has.
-                debug_assert!(
-                    (commit.placed)(&record.value, at),
-                    "the record of the node {:?} names the Merk {:?} at the place {at}, which \
-                     its element has not",
-                    record.key.as_slice(),
-                    merk.generation
-                );
+                // that its element has. One case is let through and
+                // counted: an element that is no tree, and the place
+                // 0, where a subtree was entered under what is no
+                // tree. The frozen form has no such record: there the
+                // host says that something hangs under it and counts
+                // no Merk, and the Merk stands by its entry among the
+                // namespaces. A debug build fails every other place
+                // that an element has not.
+                match (commit.places)(&record.value) {
+                    Some(0) if at == 0 => (commit.under_no_tree)(),
+                    Some(places) => debug_assert!(
+                        at < places,
+                        "the record of the node {:?} names the Merk {:?} at the place {at}, and \
+                         its element has {places}",
+                        record.key.as_slice(),
+                        merk.generation
+                    ),
+                    None => {}
+                }
                 let tree_type = merk.tree_type.as_ref();
                 hosted[at] = LogMerk {
                     tree_type: tree_type
@@ -464,6 +525,41 @@ fn node(
         value,
     };
     group.record(&stated).map_err(refused)
+}
+
+/// A drop record as a test reads it: the generation, the prefix,
+/// whether it names the data column, and its mark of a Merk that may
+/// hold a record which no node links.
+#[cfg(test)]
+pub(super) type Drop = (u64, [u8; 32], bool, bool);
+
+/// The drop records of the group `bytes` of the commit `version`.
+#[cfg(test)]
+pub(super) fn drops(bytes: &[u8], version: u64) -> Result<Vec<Drop>, String> {
+    let fault = |error: Error| format!("the bytes are no group of the log: {error}");
+    let after = version.checked_sub(1).and_then(CommitVersion::new);
+    let start = LogStart {
+        base: 0,
+        after: after.ok_or("a group of no commit")?,
+    };
+    let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+    let mut file = Vec::new();
+    write_file_start(&header, &start, &mut file).map_err(fault)?;
+    file.extend_from_slice(bytes);
+    let (_, _, mut groups) = scan(&file).map_err(fault)?;
+    let (_, group) = groups.next().ok_or("the commit left no group")?;
+    let mut drops = Vec::new();
+    for entry in group.entries() {
+        if let Stated::Dropped(record) = entry {
+            drops.push((
+                record.generation.get(),
+                *record.prefix,
+                record.columns.has(RowColumn::Data),
+                record.unlinked,
+            ));
+        }
+    }
+    Ok(drops)
 }
 
 /// What a group names, for whoever holds the group of a commit to the
@@ -598,6 +694,33 @@ pub(super) fn named(bytes: &[u8], version: u64) -> Result<GroupNamed, String> {
         }
     }
     Ok(out)
+}
+
+/// The roots that the whole records of the group `bytes` state of the
+/// Merks that their nodes host, in the order of the group: of the
+/// commit that published `version`. No API: a test reads it.
+pub(super) fn roots(bytes: &[u8], version: u64) -> Result<Vec<Identity>, String> {
+    let fault = |error: Error| format!("the bytes are no group of the log: {error}");
+    let after = version.checked_sub(1).and_then(CommitVersion::new);
+    let start = LogStart {
+        base: 0,
+        after: after.ok_or("a group of no commit")?,
+    };
+    let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+    let mut file = Vec::new();
+    write_file_start(&header, &start, &mut file).map_err(fault)?;
+    file.extend_from_slice(bytes);
+    let (_, _, mut groups) = scan(&file).map_err(fault)?;
+    let (_, group) = groups.next().ok_or("the commit left no group")?;
+    let mut roots = Vec::new();
+    for entry in group.entries() {
+        if let Stated::Record(record) = entry
+            && let LogHosting::Merks(merks) = record.hosting
+        {
+            roots.extend(merks.iter().filter_map(|merk| Some(merk.root?.0)));
+        }
+    }
+    Ok(roots)
 }
 
 /// The link, where the transaction changed what `named` says of it.
