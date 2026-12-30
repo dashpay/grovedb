@@ -293,7 +293,7 @@ fn named(error: &WriterError) -> String {
     while plain.contains("##") {
         plain = plain.replace("##", "#");
     }
-    plain.chars().take(110).collect()
+    plain
 }
 
 impl Real {
@@ -910,14 +910,8 @@ impl Real {
                 }
             }
         }
-        // What the pages keep of a Merk whose host was removed with no
-        // drop is taken by nothing: the model has no word on it.
-        let orphaned: BTreeSet<&Path> = (world.orphaned.iter())
-            .filter_map(|merk| world.entered.get(merk))
-            .collect();
         for path in &self.used {
-            if world.truth.contains_key(path) || orphaned.iter().any(|gone| path.starts_with(gone))
-            {
+            if world.truth.contains_key(path) {
                 continue;
             }
             let entry = Base::entry(&**pages, prefix(path)).map_err(read)?;
@@ -994,12 +988,6 @@ pub(super) struct Tally {
     /// refusal and what refused: a batch, a commit or a hand-over.
     /// Each with the first history that was refused so.
     pub(super) refused: BTreeMap<String, (usize, History, u64)>,
-    /// The histories that ended at a host which is removed with no
-    /// drop of the Merk under it: that Merk stands on in the views of
-    /// the writer, which has no word for it yet, and the map of the
-    /// model has it no more. They are made as far as that commit, and
-    /// its hand-over where one follows it.
-    pub(super) ended: usize,
     /// The histories that ended before an operation in a Merk that no
     /// element hosts, or below one: the writer takes a read of such a
     /// Merk and its drop by its prefix, and has no pages yet for what
@@ -1038,7 +1026,7 @@ impl Tally {
         if !REFUSALS.iter().any(|known| name.contains(known)) {
             return Err(format!("refused by no name of the writer's: {name}"));
         }
-        let known = self.refused.entry(name);
+        let known = self.refused.entry(name.chars().take(126).collect());
         known.or_insert_with(|| (0, history.to_vec(), written)).0 += 1;
         Ok(())
     }
@@ -1068,15 +1056,16 @@ fn in_unhosted(world: &World, op: &Op) -> bool {
 }
 
 /// Whether `op` takes a tree of `world` above a Merk that no element
-/// hosts: by a drop or a clear of the tree, or with `orphans` by the
-/// removal of its host with no drop.
-fn above_unhosted(world: &World, op: &Op, orphans: bool) -> bool {
+/// hosts: by a drop or a clear of the tree, or by the removal of its
+/// host with no drop where the tree holds nothing and leaves with it.
+fn above_unhosted(world: &World, op: &Op) -> bool {
     let taken: Vec<Path> = match op {
-        Op::ItemOver(path, key) | Op::Remove(path, key, true) if !orphans => {
-            world.under(path, *key)
+        Op::ItemOver(path, key) | Op::Remove(path, key, true) => world.under(path, *key),
+        Op::Remove(path, key, false) => {
+            let under = world.under(path, *key).into_iter();
+            under.filter(|at| !world.holds(at)).collect()
         }
-        Op::Clear(at) | Op::DropByPrefix(at) | Op::Leave(at) if !orphans => vec![at.clone()],
-        Op::Remove(path, key, false) if orphans => world.under(path, *key),
+        Op::Clear(at) | Op::DropByPrefix(at) | Op::Leave(at) => vec![at.clone()],
         _ => return false,
     };
     let unhosted = || (world.truth.iter()).filter(|(_, merk)| !merk.hosted);
@@ -1096,8 +1085,8 @@ enum Went {
     Behind(bool),
     /// The writer refused a hand-over of it by name: nothing follows.
     Refused,
-    /// It ended at a host that is removed with no drop, or where the
-    /// model and the views of the writer differ from there on.
+    /// It ended where the model and the views of the writer differ
+    /// from there on.
     Ended,
 }
 
@@ -1136,11 +1125,11 @@ fn drive(
             }
             tally.behind += 1;
         }
-        if in_unhosted(&world, op) || above_unhosted(&world, op, true) {
+        if in_unhosted(&world, op) {
             tally.unhosted += 1;
             return Ok(Went::Ended);
         }
-        let above = above_unhosted(&world, op, false);
+        let above = above_unhosted(&world, op);
         let before = world.clone();
         let books = real.books();
         world.apply(op, Plant::Nothing);
@@ -1194,11 +1183,6 @@ fn drive(
             }
             tally.hand_overs += 1;
             real.pages_to_the_map(&world).map_err(said)?;
-        }
-        let orphans = |path: &Path, key: &Key| !before.under(path, *key).is_empty();
-        if matches!(op, Op::Remove(path, key, false) if orphans(path, key)) {
-            tally.ended += 1;
-            return Ok(Went::Ended);
         }
     }
     Ok(match refused {
@@ -1536,14 +1520,12 @@ fn every_way(wide: bool, len: usize) -> Vec<u64> {
 /// with a shorter history that is refused so.
 fn told(start: Start, tally: &Tally) -> String {
     let mut told = format!(
-        "{} histories, {} commits, {} hand-overs, {} ended at a host removed with no drop, {} \
-         before a write in a Merk that no element hosts or a host removed above one, {} behind a \
-         tree taken above one, {} operations behind a refused commit, {} refused and taken by the \
-         hosts written",
+        "{} histories, {} commits, {} hand-overs, {} before a write in a Merk that no element \
+         hosts, {} behind a tree taken above one, {} operations behind a refused commit, {} \
+         refused and taken by the hosts written",
         tally.histories,
         tally.commits,
         tally.hand_overs,
-        tally.ended,
         tally.unhosted,
         tally.above_unhosted,
         tally.behind,
@@ -1637,12 +1619,11 @@ fn drawn(start: Start, seed: u64, len: usize) -> (Vec<(Op, bool)>, u64) {
             }
         }
         // The history is drawn as far as it is made ([`drive`]): to an
-        // operation in a Merk that no element hosts, and to one that
-        // takes a tree above such a Merk or removes a host with no
-        // drop. Behind those the model and the views differ, and the
-        // model has two Merks at one path where a move brings a Merk
-        // to the prefix of one that no element hosts.
-        if in_unhosted(&world, &op) || above_unhosted(&world, &op, true) {
+        // operation in a Merk that no element hosts. Behind it the
+        // model and the views differ, and the model has two Merks at
+        // one path where a move brings a Merk to the prefix of one
+        // that no element hosts.
+        if in_unhosted(&world, &op) {
             history.push((op, handed));
             break;
         }
@@ -1650,12 +1631,10 @@ fn drawn(start: Start, seed: u64, len: usize) -> (Vec<(Op, bool)>, u64) {
         // hosts: where the writer refuses its commit, the history goes
         // on from the state before it, and so it is drawn on from
         // there; where the writer takes it, the history ends.
-        if above_unhosted(&world, &op, false) {
+        if above_unhosted(&world, &op) {
             history.push((op, handed));
             continue;
         }
-        let ends =
-            matches!(&op, Op::Remove(path, key, false) if !world.under(path, *key).is_empty());
         world.apply(&op, Plant::Nothing);
         let went = match handed {
             true => world.hand_over(Plant::Nothing),
@@ -1663,9 +1642,6 @@ fn drawn(start: Start, seed: u64, len: usize) -> (Vec<(Op, bool)>, u64) {
         };
         went.expect("the model holds its own histories");
         history.push((op, handed));
-        if ends {
-            break;
-        }
     }
     (history, written)
 }
@@ -1790,31 +1766,6 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
             ],
             0,
         ),
-        // A Merk is dropped, and the host of the Merk above it is
-        // removed with no drop.
-        (
-            Fault::DropBesideTheRecordThatNamesIt,
-            FILLED,
-            vec![
-                (Op::Write(vec![0, 0], 1, false), false),
-                (Op::ItemOver(vec![0], 0), false),
-                (Op::Remove(vec![], 0, false), true),
-            ],
-            0,
-        ),
-        // The same where a move brought the dropped Merk under
-        // another prefix than its drop record names it by.
-        (
-            Fault::DropBesideTheRecordThatNamesIt,
-            FILLED,
-            vec![
-                (Op::Write(vec![0, 0], 1, false), false),
-                (Op::Move(vec![], 0, false), false),
-                (Op::ItemOver(vec![1], 0), false),
-                (Op::Remove(vec![], 1, false), true),
-            ],
-            0b1111,
-        ),
         // A Merk is dropped with a new root, under a node that a
         // commit puts as one that hosts nothing, and a Merk above is
         // cleared: the drop of that one takes the node as its page
@@ -1834,6 +1785,31 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
         // removed, in a batch that writes no host above it.
         (
             Fault::DropBesideTheRecordThatNamesIt,
+            deep,
+            vec![
+                (Op::Write(vec![0, 0, 1], 1, false), false),
+                (Op::Remove(vec![0, 0], 1, true), false),
+                (Op::Remove(vec![0], 1, true), false),
+                (Op::ItemOver(vec![], 0), false),
+                (Op::RollBack, true),
+            ],
+            0b11101,
+        ),
+        // What the commits state of a Merk whose drop is withheld so
+        // leaves the group with the drop.
+        (
+            Fault::UnderNothingStays,
+            deep,
+            vec![
+                (Op::Write(vec![0, 0, 1], 1, false), false),
+                (Op::ItemOver(vec![0, 0], 1), false),
+                (Op::Clear(vec![0]), false),
+                (Op::Write(vec![0], 0, false), true),
+            ],
+            0b1111,
+        ),
+        (
+            Fault::UnderNothingStays,
             deep,
             vec![
                 (Op::Write(vec![0, 0, 1], 1, false), false),

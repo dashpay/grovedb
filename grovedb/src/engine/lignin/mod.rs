@@ -496,12 +496,14 @@ impl LigninEngine {
         let under_no_tree = session.named_under_no_tree();
         let twice = session.refused_stated_twice();
         let by_key = session.refused_links_by_key();
+        let unnamed = session.unnamed_holding();
         Some(format!(
             "{pages} pages; refused: {over_hand_overs} transactions over two hand-overs, \
              {unstated_hosts} hand-overs for a host that no commit states, {with_no_host} \
              transactions for a Merk that no element hosts, {twice} transactions for a node \
              that their group would state twice, {by_key} hand-overs for a link that names no \
-             node; {under_no_tree} records that name a \
+             node; {unnamed} Merks with something in them that their host names no more; \
+             {under_no_tree} records that name a \
              Merk under an element that is no tree (pages made of one are not in the frozen \
              form); made whole: {hosts} \
              Merks of the pages named in their hosts, {merks} Merks and {rows} rows written \

@@ -543,6 +543,10 @@ pub struct Session {
     /// The hand-overs that were refused for a link that names no node
     /// ([`Self::refused_links_by_key`]).
     refused_links_by_key: AtomicU64,
+    /// The Merks that a commit let go as Merks which no element hosts
+    /// because their host's node was removed, or written without
+    /// them, while they held something ([`Self::unnamed_holding`]).
+    pub(super) unnamed_holding: AtomicU64,
     /// The prefixes of the Merks whose root a commit since the last
     /// hand-over stated where the record of the host names none: the
     /// hand-over has the host name each.
@@ -768,6 +772,7 @@ impl Session {
             named_under_no_tree: AtomicU64::new(0),
             refused_stated_twice: AtomicU64::new(0),
             refused_links_by_key: AtomicU64::new(0),
+            unnamed_holding: AtomicU64::new(0),
             owed_hosts: Mutex::default(),
             touched: Mutex::default(),
             epochs: Mutex::default(),
@@ -1126,23 +1131,30 @@ impl Session {
             true => (under_touched, Vec::new()),
             false => (under_touched.into_iter()).partition(|(_, merk)| stands(merk)),
         };
-        // A Merk that the view has standing and that no node of the
-        // commits hosts is one that the record of its host names no
-        // more: the node is gone, or its record says what it hosts
-        // without the Merk. Where the view has a host of it whose
-        // record says nothing of that, the commits left something
-        // unsaid, and nothing is made of them.
-        for (prefix, merk) in &left {
-            let stands = |merk: Generation| folded.of(merk) != Some(Stood::Nothing);
-            if folded.of(merk.generation) == Some(Stood::Nothing)
-                && !Self::named_no_more(view, under, &group, merk, &stands)?
-            {
-                (self.refused_unstated_hosts).fetch_add(1, Ordering::Relaxed);
-                return Err(format!(
-                    "the commits state no node that hosts the Merk under {prefix:?}, and the \
-                     record of the node that hosted it does not say that it hosts the Merk no more"
-                ));
-            }
+        // No commit leaves a Merk under nothing. One that the node of
+        // its host names no more is taken out by its commit, which
+        // states its drop record, or stands on by an entry of its own
+        // ([`Txn::commit`](super::Txn::commit)). Commits that name
+        // such a Merk all the same left something unsaid, and nothing
+        // is made of them.
+        let nothing = |merk: Generation| folded.of(merk) == Some(Stood::Nothing);
+        if let Some((prefix, _)) = left.iter().find(|(_, merk)| nothing(merk.generation)) {
+            (self.refused_unstated_hosts).fetch_add(1, Ordering::Relaxed);
+            return Err(format!(
+                "the commits state no node that hosts the Merk under {prefix:?}, no entry of it \
+                 and no drop record: it is under nothing"
+            ));
+        }
+        let under_nothing = folded
+            .stood
+            .iter()
+            .find(|(_, stood)| **stood == Stood::Nothing);
+        if let Some((merk, _)) = under_nothing {
+            (self.refused_unstated_hosts).fetch_add(1, Ordering::Relaxed);
+            return Err(format!(
+                "the commits state no node that hosts the Merk of the {merk:?}, no entry of it \
+                 and no drop record: it is under nothing"
+            ));
         }
         // The prefix that the pages have a Merk under which the group
         // drops, with their entry of it: the prefix of its drop
@@ -1171,8 +1183,7 @@ impl Session {
         // A Merk that the group drops is named by the record of its
         // host in the pages until that record is given without it, or
         // goes. Where the hand-over gives no entry of that node, its
-        // page stays as it is and names the Merk: so under a Merk that
-        // stands no more with no drop record over it, and under a Merk
+        // page stays as it is and names the Merk: so under a Merk
         // that a drop takes as the pages have it. The drop of such a
         // Merk leaves the group with everything that the commits state
         // of the Merk (`withheld`): the pages hold it on as they held
@@ -1198,13 +1209,10 @@ impl Session {
             }
         }
         let withheld: RefCell<BTreeSet<Generation>> = RefCell::default();
-        // A Merk that stands no more with no drop record over it, or
-        // with one that is withheld: no root of the group leads to it,
-        // and every entry of it leaves.
+        // A Merk whose drop record is withheld: no root of the group
+        // leads to it, and every entry of it leaves.
         let under_nothing = |generation: Generation| {
-            (folded.of(generation) == Some(Stood::Nothing)
-                || withheld.borrow().contains(&generation))
-                && !planted(Fault::UnderNothingStays)
+            withheld.borrow().contains(&generation) && !planted(Fault::UnderNothingStays)
         };
         // The generations of which a commit stated a flat row under a
         // prefix that the Merk does not stand under now: a move brought
@@ -2035,7 +2043,7 @@ impl Session {
                                 key,
                             };
                             let entries = (group, &*gone);
-                            let way = Self::way_in_view(under, entries, *pages, &root, &record.key);
+                            let way = self.way_in_view(under, entries, *pages, &root, &record.key);
                             let way = way.ok().filter(|(_, found)| *found == Some(identity));
                             way.map(|(way, _)| way)
                         })
@@ -2208,8 +2216,12 @@ impl Session {
     /// the tree: each with the record of its page where no entry of the
     /// layer has it, and the node under the key at its end, or `None`
     /// where the tree has no node under the key.
+    ///
+    /// A link that names no node is followed by its key into no page:
+    /// it is refused by name and counted ([`Self::followed`]).
     #[allow(clippy::type_complexity)]
     fn way_in_view(
+        &self,
         under: &Arc<dyn Epoch>,
         (group, brought): (&Group, &Part),
         pages: Subtree,
@@ -2256,13 +2268,7 @@ impl Session {
             let Some(link) = link else {
                 break None;
             };
-            at = match link.child {
-                Some(child) => (child, link.hint, link.key.clone()),
-                None => match Base::find(&**under, pages, &link.key)? {
-                    Some((child, record)) => (child, record.cell, link.key.clone()),
-                    None => break None,
-                },
-            };
+            at = (self.followed(link, pages)?, link.hint, link.key.clone());
         };
         Ok((way, identity))
     }
@@ -2331,7 +2337,7 @@ impl Session {
                 return Err(lost(subtree, "the Merk has no node"));
             };
             let entries = (group, &*brought);
-            let way = Self::way_in_view(under, entries, pages, &root, &to.key);
+            let way = self.way_in_view(under, entries, pages, &root, &to.key);
             let (way, identity) = way.map_err(|why| lost(subtree, &why))?;
             // The node that is asked for is under its key no more: it
             // is no node of the tree, and nothing is stated.
@@ -2531,8 +2537,8 @@ impl Session {
     /// Merk was stated by no commit of the group, and its record in the
     /// pages did not name the Merk as it is, because the node that
     /// hosted a Merk before a move named it still, or because the
-    /// commits state no node that hosts a Merk and the record of the
-    /// node that hosted it does not say so.
+    /// commits name a Merk and state no node that hosts it, no entry
+    /// of it and no drop record.
     pub fn refused_unstated_hosts(&self) -> u64 {
         self.refused_unstated_hosts.load(Ordering::Relaxed)
     }
@@ -2594,6 +2600,16 @@ impl Session {
     /// a link; no caller is known to reach this.
     pub fn refused_links_by_key(&self) -> u64 {
         self.refused_links_by_key.load(Ordering::Relaxed)
+    }
+
+    /// How many Merks held a node or a flat record when a commit
+    /// removed the node of their host with no drop of them, or wrote
+    /// it with what it hosts and without them. Such a Merk stands on
+    /// by its entry, as one that no element hosts; one that holds
+    /// nothing leaves with the commit and is not counted. No caller is
+    /// known to reach this.
+    pub fn unnamed_holding(&self) -> u64 {
+        self.unnamed_holding.load(Ordering::Relaxed)
     }
 
     /// The node that the link `link` of a record names, for the
@@ -2787,12 +2803,13 @@ impl Session {
     }
 
     /// Holds what the fold says of the Merks that the commits name to
-    /// the newest view, in a debug build. The two differ in two cases,
-    /// which the views have no word for: a Merk whose host was removed
-    /// with no drop stands in the view, with what is below it, and is
-    /// under nothing for the fold; and a Merk that no element hosts,
+    /// the newest view, in a debug build. The two differ in one case,
+    /// which the views have no word for: a Merk that no element hosts,
     /// below a tree that was dropped or cleared, stands by its entry
-    /// for the fold and stands no more in the view.
+    /// for the fold and stands no more in the view. A Merk that is
+    /// under nothing for the fold stands in no view: a commit takes
+    /// out, or lets go as one that no element hosts, what the node of
+    /// its host names no more ([`Txn::commit`]).
     #[cfg(debug_assertions)]
     fn fold_held_to_the_view(view: &View, folded: &Folded<Generation, Identity>) {
         Self::held_to_the_view(view, &folded.stood, &folded.hosts);
@@ -2819,8 +2836,7 @@ impl Session {
             let in_view = standing.get(merk).copied().unwrap_or(false);
             let known = match stood {
                 Stood::Stands => in_view || !hosts.contains_key(merk),
-                Stood::Nothing => true,
-                Stood::Under(_) => !in_view,
+                Stood::Nothing | Stood::Under(_) => !in_view,
             };
             debug_assert!(
                 known,
@@ -2901,77 +2917,6 @@ impl Session {
             Ok(stood) => Self::held_to_the_view(view, &stood, folding.hosts()),
             Err(_) => *void = true,
         }
-    }
-
-    /// Whether no record names the Merk `merk` any more, as the view
-    /// has its host: nothing stands where its host was, no node is
-    /// under the key of its host, or the record of the node there, the
-    /// layer's or else the one of the pages, hosts no such Merk: by
-    /// what it names, or by its cell where it keeps that. Where the
-    /// record names the Merk, the same is asked of the Merk that the
-    /// node is in, which `stands` has to say stands no more: what is
-    /// below a Merk that no record names is named by a record that
-    /// nothing leads to.
-    fn named_no_more(
-        view: &View,
-        under: &Arc<dyn Epoch>,
-        layer: &Group,
-        merk: &Standing,
-        stands: &dyn Fn(Generation) -> bool,
-    ) -> Result<bool, String> {
-        let mut of = merk.generation;
-        let mut host = merk.host.clone();
-        // No Merk is as many deep as the view has Merks.
-        for _ in 0..=view.subtrees.stands.len() {
-            let Some(hosted_by) = &host else {
-                return Ok(true);
-            };
-            let above = match view.subtrees.stands.get(hosted_by.subtree.as_bytes()) {
-                Some(Some(above)) => above,
-                Some(None) => return Ok(true),
-                None => return Ok(false),
-            };
-            // The node under the key, with its record where the layer
-            // has one, and the place of its cell.
-            let (identity, hosts, cell) = match view.nodes.noted(above.generation, &hosted_by.key) {
-                Some(None) => return Ok(true),
-                Some(Some(identity)) => match layer.get(identity) {
-                    Some(Entry::Removed(_)) => return Ok(true),
-                    Some(Entry::Record(record) | Entry::Hashes(record)) => {
-                        (identity, Some(&record.hosts), record.cell)
-                    }
-                    None => (identity, None, None),
-                },
-                None => {
-                    let found = match above.pages {
-                        Some(pages) => Base::find(&**under, pages, &hosted_by.key)?,
-                        None => None,
-                    };
-                    match found {
-                        Some((identity, record)) => (identity, None, record.cell),
-                        None => return Ok(true),
-                    }
-                }
-            };
-            let names = match (hosts, cell) {
-                (Some(Hosts::These(hosted)), _) => {
-                    hosted.iter().any(|named| named.generation == of)
-                }
-                (Some(Hosts::Cell) | None, Some(at)) => {
-                    let hosted = Below::hosted(&**under, identity, at)?;
-                    hosted.iter().any(|named| named.generation == of)
-                }
-                (Some(Hosts::Cell) | None, None) => false,
-            };
-            if !names {
-                return Ok(true);
-            }
-            if stands(above.generation) {
-                return Ok(false);
-            }
-            (of, host) = (above.generation, above.host.clone());
-        }
-        Ok(false)
     }
 
     /// Whether a commit since the last hand-over touched the prefix

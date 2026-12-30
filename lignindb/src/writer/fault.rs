@@ -308,6 +308,12 @@ pub(super) enum Fault {
     /// is committed as one that the node hosts still: no node names
     /// it, and it has no entry among the namespaces.
     TakenHostKeepsItsMerk,
+    /// A Merk whose host's node its transaction removed with no drop
+    /// of the Merk, or wrote with what the node hosts and without the
+    /// Merk, is committed as one that the node hosts still: no record
+    /// names it, no drop record is stated of it, and it has no entry
+    /// among the namespaces.
+    GoneHostKeepsItsMerk,
     /// A hosted Merk that a commit drops while the node that hosts it
     /// stays as it is, unwritten by the transaction, is committed: the
     /// record of the node names the Merk still, with a Merk behind it
@@ -347,9 +353,8 @@ pub(super) enum Fault {
     /// nothing of what that node hosts from then on: its record names
     /// the Merk still.
     OldHostUnstated,
-    /// A hand-over keeps what the commits state of a Merk that stands
-    /// no more and that no drop record is over: entries that no root
-    /// of its group reaches.
+    /// A hand-over keeps what the commits state of a Merk whose drop
+    /// record it withholds: entries that no root of its group reaches.
     UnderNothingStays,
     /// A commit that enters or clears a Merk under a node which its
     /// batch does not write says nothing of what that node hosts from
@@ -387,9 +392,8 @@ pub(super) enum Fault {
     /// its entries taken as reached by nothing.
     BelowADropByTheGroupAlone,
     /// A hand-over gives the drop of a Merk whose host has no entry
-    /// left in the group: under a Merk that stands no more with no
-    /// drop record over it, and under a Merk that a drop takes as the
-    /// pages have it. The page of the host stays and names the dropped
+    /// left in the group, under a Merk that a drop takes as the pages
+    /// have it. The page of the host stays and names the dropped
     /// Merk, beside the drop.
     DropBesideTheRecordThatNamesIt,
     /// A hand-over lets the entry of a removed node leave with the

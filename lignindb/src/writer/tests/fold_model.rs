@@ -174,9 +174,6 @@ enum Plant {
     /// The entry of a record that no node links stays in the group
     /// for a Merk that stands no more.
     UnlinkedStays,
-    /// A Merk whose host is no node any more stands on where no drop
-    /// record names it.
-    StandsWithNoHost,
     /// A Merk that stands no more is named in the node that is under
     /// the key of its host now, in whatever Merk stands under the
     /// prefix now.
@@ -192,6 +189,10 @@ enum Plant {
     /// A whole record of a node states what its cell in the pages
     /// hosts, also a Merk that a move took from under it since.
     StaleCell,
+    /// The removal of a host with no drop of the Merk under it states
+    /// nothing of that Merk: no drop record of one that holds
+    /// nothing, and no entry of one that holds a node or a record.
+    RemovedHostUnsaid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +211,9 @@ enum Op {
     /// A flat record under the key of a node, which it takes.
     RecordOver(Path, Key),
     /// The node under a key removed; `false` where it hosts a Merk and
-    /// the Merk is not dropped with it.
+    /// the batch does not drop the Merk with it: one that holds
+    /// nothing leaves all the same, and one that holds a node or a
+    /// record stands on, hosted by no element.
     Remove(Path, Key, bool),
     /// A Merk dropped by its prefix alone.
     DropByPrefix(Path),
@@ -249,9 +252,6 @@ struct World {
     /// The nodes that an outstanding commit stated with nothing over
     /// them.
     alone: BTreeSet<N>,
-    /// The Merks whose host was removed with no drop, and those below
-    /// them: nothing takes what the pages hold of them.
-    orphaned: BTreeSet<G>,
     next: (G, N),
     levels: usize,
     /// How many Merks a node hosts at most.
@@ -282,7 +282,6 @@ impl World {
             wrote: BTreeMap::new(),
             unlinked: BTreeSet::new(),
             alone: BTreeSet::new(),
-            orphaned: BTreeSet::new(),
             next: (BASE + 1, 1),
             levels,
             places: 1,
@@ -300,6 +299,12 @@ impl World {
     fn under(&self, path: &[Key], key: Key) -> Vec<Path> {
         let places = (0..PLACES).map(|place| below(path, step(key, place)));
         places.filter(|at| self.truth.contains_key(at)).collect()
+    }
+
+    /// Whether the Merk at `at` holds a node or a record.
+    fn holds(&self, at: &[Key]) -> bool {
+        let merk = &self.truth[at];
+        !merk.nodes.is_empty() || !merk.records.is_empty()
     }
 
     /// The Merks that the node `key` of the Merk at `path` hosts, in
@@ -348,8 +353,9 @@ impl World {
                         }
                     }
                     None => {
-                        // A record took the node: what it hosted stands
-                        // by its entry, and is dropped by its prefix.
+                        // A record took the node, or it was removed
+                        // with no drop: what it hosted stands by its
+                        // entry, and is dropped by its prefix.
                         for at in under {
                             if !self.truth[&at].hosted {
                                 ops.push(Op::DropByPrefix(at));
@@ -579,14 +585,24 @@ impl World {
                 }
             }
             Op::Remove(path, key, drop) => {
+                let unsaid = !*drop && plant == Plant::RemovedHostUnsaid;
                 for at in self.under(path, *key) {
-                    if *drop {
-                        commit.said.push(Said::Dropped(self.truth[&at].merk));
+                    // With no drop of it, a Merk that holds nothing
+                    // leaves all the same, and its drop record is
+                    // stated; one that holds a node or a record stands
+                    // on by an entry of its own.
+                    if *drop || !self.holds(&at) {
+                        if !unsaid {
+                            commit.said.push(Said::Dropped(self.truth[&at].merk));
+                        }
                         self.leave(&at, true);
                         self.view.insert(at, None);
                     } else {
-                        let gone = self.leave(&at, true);
-                        self.orphaned.extend(gone);
+                        let merk = self.truth.get_mut(&at).expect("a Merk that stands");
+                        merk.hosted = false;
+                        if !unsaid {
+                            commit.said.push(Said::Entry(merk.merk));
+                        }
                     }
                 }
                 let merk = self.truth.get_mut(path).expect("a Merk that stands");
@@ -795,24 +811,13 @@ impl World {
         for (merk, stood) in &mut folded.stood {
             let at = self.entered.get(merk);
             let seen = at.and_then(|at| self.view.get(at).copied().flatten());
-            match plant {
-                // What the view has under the prefix of the Merk
-                // answers for it.
-                Plant::StandsByPrefix => {
-                    let dropped = folded.dropped.contains(merk);
-                    if !dropped && seen.is_some_and(|seen| standing.contains(&seen)) {
-                        *stood = Stood::Stands;
-                    }
+            // What the view has under the prefix of the Merk answers
+            // for it.
+            if plant == Plant::StandsByPrefix {
+                let dropped = folded.dropped.contains(merk);
+                if !dropped && seen.is_some_and(|seen| standing.contains(&seen)) {
+                    *stood = Stood::Stands;
                 }
-                // The view keeps the Merk under its prefix, and no
-                // name above it was left.
-                Plant::StandsWithNoHost => {
-                    let named = folded.dropped.contains(merk);
-                    if *stood == Stood::Nothing && seen == Some(*merk) && !named {
-                        *stood = Stood::Stands;
-                    }
-                }
-                _ => {}
             }
         }
         for (merk, stood) in &folded.stood {
@@ -1027,12 +1032,13 @@ impl World {
             .keys()
             .filter(|merk| !standing.contains(merk));
         let rows = self.pages.rows.iter().map(|(merk, _)| merk);
-        for merk in beside.chain(rows.filter(|merk| !standing.contains(merk))) {
-            if !self.orphaned.contains(merk) {
-                return Err(format!(
-                    "the pages keep the Merk {merk}, which nothing leads to"
-                ));
-            }
+        if let Some(merk) = beside
+            .chain(rows.filter(|merk| !standing.contains(merk)))
+            .next()
+        {
+            return Err(format!(
+                "the pages keep the Merk {merk}, which nothing leads to"
+            ));
         }
         Ok(())
     }
@@ -1115,8 +1121,6 @@ impl World {
         );
         told.push(906);
         told.extend(self.pages.entries.iter().map(merk));
-        told.push(907);
-        told.extend(self.orphaned.iter().map(merk).filter(|merk| *merk != 0));
         told.push(u32::from(folded.is_none()) + 908);
         if let Some(folded) = &folded {
             for (id, (of, said)) in &folded.nodes {
@@ -1347,10 +1351,10 @@ fn each_rule_that_is_taken_out_is_found() {
         (Plant::NoEntry, filled(3), 2),
         (Plant::DropAlone, filled(2), 2),
         (Plant::UnlinkedStays, filled(2), 3),
-        (Plant::StandsWithNoHost, filled(2), 3),
         (Plant::WayForEvery, filled(2), 3),
         (Plant::OldHostUnstated, filled(2), 3),
         (Plant::StaleCell, filled(2), 3),
+        (Plant::RemovedHostUnsaid, filled(2), 3),
     ]);
 }
 

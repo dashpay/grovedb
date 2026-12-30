@@ -47,12 +47,12 @@
 //! - A group that states a node with nothing over it in the Merk, and
 //!   in which the flat record takes its host, makes its hand-over fail.
 //!
-//! **A Merk whose host is removed with no drop** stands in the views,
-//! and no page leads to it once the removal is handed over. Its pages
-//! are not reclaimed, and the drop of a Merk that the pages have below
-//! it is not made in the pages. Where the host is removed above a Merk
-//! that no element hosts, in the group that let that Merk go, the
-//! hand-over fails.
+//! **A Merk whose host is removed with no drop**, or put with what it
+//! hosts and without the Merk, leaves with that commit where it holds
+//! nothing. One that holds a node or a flat record stands on by an
+//! entry of its own, as a Merk that no element hosts, and is counted
+//! ([`Session::unnamed_holding`]). Where the group of the removal states
+//! a node with nothing over it in a Merk below it, its hand-over fails.
 
 mod after;
 mod base;
