@@ -23,14 +23,12 @@ use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
 };
 
-use lignin_format::CellAddress;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, Brought, Hosts, Key, Record, Small, Value},
-    node::NodeHandle,
+    layer::{Brought, Handle, Hosts, Identity, Key, Record, Small, Value},
 };
 
-use super::cell;
+use super::{cell, named, named_at};
 use crate::{
     txn::{
         Batch, BatchError, HostName, HostPut, Hosted, MerkWrite, NodePut, RootPut, Subtree,
@@ -88,11 +86,12 @@ impl Under {
                 right: None,
                 value: Value::Cell,
                 value_len: 1,
-                cell: Some(cell(slot as u16 + 1)),
+                cell: cell(slot as u16 + 1).place,
                 brought: Brought::default(),
                 hosts: Hosts::Cell,
                 changed: Default::default(),
                 other_length: false,
+                spare: Default::default(),
             };
             nodes.insert((subtree(p), key), (record, value));
         }
@@ -121,6 +120,7 @@ impl Under {
                     position: 0,
                 }),
                 root_key: Some(vec![0]),
+                merk: None,
             }),
             H => Some(PagesEntry {
                 id: 9,
@@ -128,6 +128,7 @@ impl Under {
                 tree_type: vec![0],
                 host: None,
                 root_key: Some(vec![host_key(0)]),
+                merk: None,
             }),
             _ => None,
         }
@@ -163,12 +164,11 @@ impl Under {
         }
     }
 
-    /// The node whose cell has the address that `identity` is the
-    /// identity of.
-    fn page(&self, identity: lignin_tree::layer::Identity) -> Option<Record> {
-        let address = cell_of(identity)?;
-        let of_cell =
-            |(record, _): &&(Record, u8)| record.cell.is_some_and(|cell| cell.address() == address);
+    /// The node of the pages that `identity` is the identity of.
+    fn page(&self, identity: Identity) -> Option<Record> {
+        let of_cell = |(record, _): &&(Record, u8)| {
+            record.cell.is_some_and(|cell| named_at(cell) == identity)
+        };
         self.nodes
             .values()
             .find(of_cell)
@@ -177,16 +177,17 @@ impl Under {
 }
 
 impl Base for Under {
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
-        Ok(self.found(subtree, key).map(|(record, _)| record.clone()))
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String> {
+        let found = self.found(subtree, key);
+        Ok(found.map(|(record, _)| (named(record), record.clone())))
     }
 
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String> {
         let found = self.found(subtree, key).map(|(record, _)| record.clone());
-        Ok(found.filter(|record| record.cell == Some(at)))
+        Ok(found.filter(|record| record.cell == at.place))
     }
 
-    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+    fn value(&self, subtree: Subtree, key: &[u8], _at: Handle) -> Result<Vec<u8>, String> {
         let found = self.found(subtree, key).map(|(_, value)| vec![*value]);
         found.ok_or_else(|| "no cell".to_owned())
     }
@@ -212,12 +213,12 @@ impl Base for Under {
         &self,
         subtree: Subtree,
         host: &HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<PagesHosted, String> {
         Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
 
-    fn hosts_any(&self, host: &HostName, _at: Option<NodeHandle>) -> Result<bool, String> {
+    fn hosts_any(&self, host: &HostName, _at: Option<Handle>) -> Result<bool, String> {
         // What a node of H hosts is its first: no cell names a root at
         // a later position.
         Ok(host.position == 0 && Self::hosts(host))
@@ -238,7 +239,7 @@ impl Pages for Under {
         &self,
         subtree: Subtree,
         key: &[u8],
-        _hint: Option<NodeHandle>,
+        _hint: Option<Handle>,
         with_value: bool,
     ) -> Result<Option<Record>, WriterError> {
         let found = self.found(subtree, key);
@@ -251,7 +252,7 @@ impl Pages for Under {
         }))
     }
 
-    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<Handle>, WriterError> {
         Ok(None)
     }
 
@@ -263,12 +264,12 @@ impl Pages for Under {
         &self,
         subtree: Subtree,
         host: &HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<PagesHosted, WriterError> {
         Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
 
-    fn hosts_any(&self, host: &HostName, at: Option<NodeHandle>) -> Result<bool, WriterError> {
+    fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, WriterError> {
         Base::hosts_any(self, host, at).map_err(WriterError::Base)
     }
 
@@ -306,8 +307,8 @@ impl Pages for Under {
         Ok(super::neighbour(nodes, from, back))
     }
 
-    fn handle(&self, node: &Record) -> Option<NodeHandle> {
-        node.cell
+    fn handle(&self, node: &Record) -> Option<Handle> {
+        node.cell.map(|place| Handle::at(named(node), place))
     }
 
     fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
@@ -398,7 +399,7 @@ enum Took {
 
 /// A put that waits: the stamp its handle was opened under, the prefix,
 /// the key, the value, and where the handle read a node under the key.
-type Waiting = ((u64, u64), usize, u8, u8, Option<NodeHandle>);
+type Waiting = ((u64, u64), usize, u8, u8, Option<Handle>);
 
 /// What a transaction did, as the map takes it.
 #[derive(Debug, Clone, Copy)]
@@ -589,18 +590,19 @@ impl<'s> Case<'s> {
         txn: &Txn<'_>,
         p: usize,
         key: u8,
-    ) -> Result<(Option<u8>, Option<NodeHandle>), WriterError> {
+    ) -> Result<(Option<u8>, Option<Handle>), WriterError> {
         let read = txn.read(self.under, subtree(p), None, &[key], None, true)?;
         Ok(match read.1 {
             Read::None => (None, None),
             Read::Page(node) => {
                 let value = node.brought.get().expect("the value was asked for")[0];
-                (Some(value), node.cell)
+                let at = node.cell.map(|place| Handle::at(named(&node), place));
+                (Some(value), at)
             }
             Read::Entry(identity, record) => {
-                let value = txn.value_of(self.under, subtree(p), &record)?;
-                let no_cell = cell_of(identity).map(NodeHandle::of_no_cell);
-                (Some(value[0]), record.cell.or(no_cell))
+                let value = txn.value_of(self.under, subtree(p), identity, &record)?;
+                let place = record.cell;
+                (Some(value[0]), Some(Handle { identity, place }))
             }
         })
     }
@@ -620,7 +622,7 @@ impl<'s> Case<'s> {
         p: usize,
         key: u8,
         value: u8,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<(), WriterError> {
         let (key_bytes, value_bytes, hash) = ([key], [value], [value; 32]);
         let nodes = [NodePut {
@@ -633,7 +635,7 @@ impl<'s> Case<'s> {
             hosted: Hosted::Keep,
             value: ValuePut::Value(&value_bytes),
             stale: Stale::NONE,
-            at,
+            at: at.map(Handle::carried),
         }];
         // The Merk has a node from here on: its change set says so, as
         // every change set of a Merk states its root.
@@ -729,7 +731,7 @@ impl<'s> Case<'s> {
             hosted: Hosted::Set(&hosted),
             value: ValuePut::Value(&value),
             stale: Stale::NONE,
-            at,
+            at: at.map(Handle::carried),
         }];
         let merks = [MerkWrite {
             subtree: subtree(H),
@@ -747,7 +749,7 @@ impl<'s> Case<'s> {
                 key: &key,
                 position: 0,
             },
-            read,
+            read: read.map(Handle::carried),
             below: &[],
         }];
         let batch = Batch {
@@ -900,7 +902,7 @@ impl<'s> Case<'s> {
                     from: subtree(p),
                     to: subtree(q),
                     host: under_h(q),
-                    read: moving.and_then(|(_, _, read_host, _)| read_host),
+                    read: (moving.and_then(|(_, _, read_host, _)| read_host)).map(Handle::carried),
                     below: &[],
                 },
             ],
@@ -936,7 +938,7 @@ impl<'s> Case<'s> {
                 false => ValuePut::Value(&value_bytes),
             },
             stale: Stale::NONE,
-            at,
+            at: at.map(Handle::carried),
         }];
         let moved_to = moving.map(|(_, q, ..)| q);
         let (host_value, host_hash, host_hosts) = match moved_to {
@@ -953,7 +955,7 @@ impl<'s> Case<'s> {
             hosted: Hosted::Set(&host_hosts),
             value: ValuePut::Value(&host_value),
             stale: Stale::NONE,
-            at: moving.and_then(|(.., at_host)| at_host),
+            at: (moving.and_then(|(.., at_host)| at_host)).map(Handle::carried),
         }];
         let above_hosts = [subtree(above.map_or(H, |(_, p, _)| p))];
         let above_bytes = [above_value.unwrap_or_default()];
@@ -968,7 +970,7 @@ impl<'s> Case<'s> {
             hosted: Hosted::Set(&above_hosts),
             value: ValuePut::Value(&above_bytes),
             stale: Stale::NONE,
-            at: above.and_then(|(.., at_above)| at_above),
+            at: (above.and_then(|(.., at_above)| at_above)).map(Handle::carried),
         }];
         let mut merks = Vec::new();
         if let Some((a, ..)) = above {
@@ -2380,8 +2382,8 @@ fn a_merk_of_the_pages_is_read_through_its_host_with_no_ask_of_their_directory()
         let held = match read {
             Read::None => None,
             Read::Page(node) => node.brought.get().map(|held| held[0]),
-            Read::Entry(_, record) => {
-                let held = txn.value_of(&under, subtree(p), &record).unwrap();
+            Read::Entry(identity, record) => {
+                let held = (txn.value_of(&under, subtree(p), identity, &record)).unwrap();
                 Some(held[0])
             }
         };

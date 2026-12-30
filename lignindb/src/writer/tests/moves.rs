@@ -43,12 +43,9 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use lignin_tree::{
-    layer::{cell_of, HostedRoot},
-    node::NodeHandle,
-};
+use lignin_tree::layer::{Handle, HostedRoot};
 
-use super::{cursors::Shown, looks::pages, put, Pages, X};
+use super::{cursors::Shown, looks::pages, named, put, Pages, X};
 use crate::{
     txn::{
         Batch, Column, HostPut, Hosted, MerkWrite, NodePut, RecordWrite, RootPut, Subtree,
@@ -372,12 +369,13 @@ fn apply_as(
 /// The handle of the node under `key` of `subtree`, as a read of the
 /// transaction gives it: what a write that keeps the node's value, and a
 /// move of the tree it hosts, name the read by.
-fn handle(txn: &Txn<'_>, pages: &Pages, subtree: Subtree, key: &[u8]) -> Option<NodeHandle> {
+fn handle(txn: &Txn<'_>, pages: &Pages, subtree: Subtree, key: &[u8]) -> Option<Handle> {
     match txn.read(&Shown(pages), subtree, None, key, None, false) {
-        Ok((_, Read::Entry(identity, record))) => record
-            .cell
-            .or_else(|| cell_of(identity).map(NodeHandle::of_no_cell)),
-        Ok((_, Read::Page(record))) => record.cell,
+        Ok((_, Read::Entry(identity, record))) => Some(Handle {
+            identity,
+            place: record.cell,
+        }),
+        Ok((_, Read::Page(record))) => (record.cell).map(|place| Handle::at(named(&record), place)),
         Ok((_, Read::None)) | Err(_) => None,
     }
 }
@@ -385,7 +383,7 @@ fn handle(txn: &Txn<'_>, pages: &Pages, subtree: Subtree, key: &[u8]) -> Option<
 /// The handle that a move of the tree under the host key of index
 /// `host` names: of the read of the node that hosts it, or none where
 /// the transaction wrote that node itself.
-fn read_of_host(txn: &Txn<'_>, pages: &Pages, host: usize, tree: &Tree) -> Option<NodeHandle> {
+fn read_of_host(txn: &Txn<'_>, pages: &Pages, host: usize, tree: &Tree) -> Option<Handle> {
     match tree.host_is_own {
         true => None,
         false => handle(txn, pages, X, HOSTS[host]),
@@ -733,7 +731,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                     from: outer(host),
                     to: outer(other),
                     host: at_host(other),
-                    read: read_of_host(via!(), &pages, host, &tree),
+                    read: read_of_host(via!(), &pages, host, &tree).map(Handle::carried),
                     below: match tree.under {
                         Some(_) => &pairs,
                         None => &[],
@@ -759,7 +757,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                         from: outer(host),
                         to: outer(other),
                         host: at_host(other),
-                        read: reads.0,
+                        read: reads.0.map(Handle::carried),
                         below: match one.under {
                             Some(_) => &one_pairs,
                             None => &[],
@@ -769,7 +767,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                         from: outer(other),
                         to: outer(host),
                         host: at_host(host),
-                        read: reads.1,
+                        read: reads.1.map(Handle::carried),
                         below: match two.under {
                             Some(_) => &two_pairs,
                             None => &[],
@@ -802,7 +800,7 @@ fn a_history_of_moves(seed: u64, reached: &mut Reached) -> Result<usize, String>
                         from: outer(host),
                         to: outer(other),
                         host: at_host(other),
-                        read,
+                        read: read.map(Handle::carried),
                         below: match tree.under {
                             Some(_) => &pairs,
                             None => &[],
@@ -1176,7 +1174,7 @@ fn a_committed_node_is_shown_where_a_tree_was_dropped() -> bool {
             from: outer(0),
             to: outer(1),
             host: at_host(1),
-            read: handle(&txn, &pages, X, HOSTS[0]),
+            read: handle(&txn, &pages, X, HOSTS[0]).map(Handle::carried),
             below: &[],
         },
     ];
@@ -1257,7 +1255,7 @@ fn what_hangs_is_stated_across_a_move(committed: bool) -> [(Option<bool>, bool);
         from: outer(0),
         to: outer(1),
         host: at_host(1),
-        read,
+        read: read.map(Handle::carried),
         below: &[],
     }];
     let changes = [Change {

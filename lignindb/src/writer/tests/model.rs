@@ -25,14 +25,12 @@ use std::{
     sync::Arc,
 };
 
-use lignin_format::CellAddress;
 use lignin_tree::{
     hash::Stale,
-    layer::{cell_of, of_cell, Brought, Hosts, Identity, Key, Link, Record, Side, Small, Value},
-    node::NodeHandle,
+    layer::{Brought, Handle, Hosts, Identity, Key, Link, Record, Side, Small, Value},
 };
 
-use super::cell;
+use super::{cell, named as named_of};
 use crate::{
     savepoint::SavepointError,
     txn::{
@@ -158,7 +156,7 @@ struct Records {
 /// node in a cell.
 struct World {
     records: Records,
-    cells: BTreeMap<(M, u8), NodeHandle>,
+    cells: BTreeMap<(M, u8), Handle>,
 }
 
 impl World {
@@ -184,12 +182,10 @@ impl World {
         }
     }
 
-    /// The node whose cell has the address that `identity` is the
-    /// identity of.
+    /// The node of the pages that `identity` is the identity of.
     fn page(&self, identity: Identity) -> Option<Record> {
-        let address = cell_of(identity)?;
         let mut cells = self.cells.iter();
-        let ((m, key), _) = cells.find(|(_, cell)| cell.address() == address)?;
+        let ((m, key), _) = cells.find(|(_, cell)| cell.identity == identity)?;
         self.record(*m, *key)
     }
 
@@ -199,8 +195,8 @@ impl World {
         let right = rec.right.map(|(child, hash)| {
             let hint = self.cells.get(&(m, child)).copied();
             Link {
-                child: hint.and_then(|hint| of_cell(hint.address())),
-                hint,
+                child: hint.map(|hint| hint.identity),
+                hint: hint.and_then(|hint| hint.place),
                 key: Key::new(&[child]),
                 side: Side {
                     hash,
@@ -218,11 +214,12 @@ impl World {
             right,
             value: Value::Cell,
             value_len: rec.value.len() as u32,
-            cell: self.cells.get(&(m, key)).copied(),
+            cell: self.cells.get(&(m, key)).and_then(|cell| cell.place),
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
             other_length: false,
+            spare: Default::default(),
         })
     }
 
@@ -235,16 +232,17 @@ impl World {
 }
 
 impl Base for World {
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
-        Ok(Self::named(key).and_then(|key| self.record(M::of(subtree), key)))
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String> {
+        let found = Self::named(key).and_then(|key| self.record(M::of(subtree), key));
+        Ok(found.map(|record| (named_of(&record), record)))
     }
 
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
-        let found = self.find(subtree, key)?;
-        Ok(found.filter(|record| record.cell == Some(at)))
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String> {
+        let found = self.find(subtree, key)?.map(|(_, record)| record);
+        Ok(found.filter(|record| record.cell == at.place))
     }
 
-    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+    fn value(&self, subtree: Subtree, key: &[u8], _at: Handle) -> Result<Vec<u8>, String> {
         let key = Self::named(key).ok_or("no such key")?;
         let rec = self.records.nodes.get(&(M::of(subtree), key));
         rec.map(|rec| rec.value.clone())
@@ -275,7 +273,7 @@ impl Base for World {
         &self,
         subtree: Subtree,
         host: &crate::txn::HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<crate::writer::PagesHosted, String> {
         Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
@@ -309,6 +307,7 @@ impl World {
                 position: 0,
             }),
             root_key: None,
+            merk: None,
         })
     }
 }
@@ -321,7 +320,7 @@ impl Pages for World {
         &self,
         subtree: Subtree,
         key: &[u8],
-        _hint: Option<NodeHandle>,
+        _hint: Option<Handle>,
         with_value: bool,
     ) -> Result<Option<Record>, WriterError> {
         // A hint is followed only to the cell of the key, and the cell
@@ -346,7 +345,7 @@ impl Pages for World {
         &self,
         subtree: Subtree,
         host: &crate::txn::HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<crate::writer::PagesHosted, WriterError> {
         Ok(super::hosted_as_entered(Self::entered(subtree), host))
     }
@@ -394,17 +393,17 @@ impl Pages for World {
         Ok(super::neighbour(nodes.chain(flat), from, back))
     }
 
-    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Handle>, WriterError> {
         let m = M::of(subtree);
         let root = self.records.flat.get(&m.root());
         let cell = Self::named(key)
             .filter(|key| root.is_some_and(|root| *root == [*key]))
             .and_then(|key| self.cells.get(&(m, key)));
-        Ok(cell.map(NodeHandle::address))
+        Ok(cell.copied())
     }
 
-    fn handle(&self, node: &Record) -> Option<NodeHandle> {
-        node.cell
+    fn handle(&self, node: &Record) -> Option<Handle> {
+        node.cell.map(|place| Handle::at(named_of(node), place))
     }
 
     fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
@@ -418,9 +417,9 @@ struct Shown {
     key: u8,
     rec: Rec,
     /// The handle that names the node.
-    at: NodeHandle,
+    at: Handle,
     /// The place the read states of the next node.
-    next: Option<NodeHandle>,
+    next: Option<Handle>,
     /// The node's identity, and the identity its link names.
     identity: Option<Identity>,
     child: Option<Identity>,
@@ -430,10 +429,6 @@ struct Shown {
     version: u64,
 }
 
-fn no_cell(identity: Identity) -> Option<NodeHandle> {
-    cell_of(identity).map(NodeHandle::of_no_cell)
-}
-
 /// Reads the node under `key` of `m` through `txn`, by `hint` where one
 /// is given.
 fn show(
@@ -441,7 +436,7 @@ fn show(
     world: &World,
     m: M,
     key: u8,
-    hint: Option<NodeHandle>,
+    hint: Option<Handle>,
 ) -> Result<Option<Shown>, String> {
     let read = txn.read(world, m.subtree(), m.host(), &[key], hint, true);
     let (version, read) = read.map_err(|error| format!("a read of {m:?}{key} failed: {error}"))?;
@@ -461,12 +456,13 @@ fn shown_of(
     let (record, at, identity) = match read {
         Read::None => return Ok(None),
         Read::Page(record) => {
-            let at = record.cell.ok_or("a page's node has no cell")?;
-            (Arc::new(record), at, of_cell(at.address()))
+            let place = record.cell.ok_or("a page's node has no cell")?;
+            let at = Handle::at(named_of(&record), place);
+            (Arc::new(record), at, Some(at.identity))
         }
         Read::Entry(identity, record) => {
-            let at = record.cell.or_else(|| no_cell(identity));
-            (record, at.ok_or("an entry has no handle")?, Some(identity))
+            let place = record.cell;
+            (record, Handle { identity, place }, Some(identity))
         }
     };
     if *record.key != [key] {
@@ -478,7 +474,7 @@ fn shown_of(
     if record.left.is_some() {
         return Err(format!("{m:?}{key} is shown with a left link"));
     }
-    let value = txn.value_of(world, m.subtree(), &record);
+    let value = txn.value_of(world, m.subtree(), at.identity, &record);
     let value = value.map_err(|error| format!("the value of {m:?}{key}: {error}"))?;
     if value.len() != record.value_len as usize {
         return Err(format!(
@@ -492,10 +488,12 @@ fn shown_of(
         },
         None => None,
     };
-    let next = record
-        .right
-        .as_ref()
-        .and_then(|link| link.hint.or_else(|| link.child.and_then(no_cell)));
+    let next = record.right.as_ref().and_then(|link| {
+        link.child.map(|identity| Handle {
+            identity,
+            place: link.hint,
+        })
+    });
     Ok(Some(Shown {
         key,
         rec: Rec {
@@ -593,7 +591,7 @@ struct Put {
     rec: Rec,
     child: Option<[u8; 1]>,
     keep: bool,
-    at: Option<NodeHandle>,
+    at: Option<Handle>,
     /// The version the handle read the node at.
     read: u64,
 }
@@ -635,7 +633,7 @@ struct HeldNode {
     /// the transaction the read was made in.
     stamp: (u64, u64),
     life: u64,
-    at: NodeHandle,
+    at: Handle,
     /// The version the read was made at, and the value it found.
     read: u64,
     value: Vec<u8>,
@@ -1137,7 +1135,7 @@ struct Case<'s> {
     /// record keys that the commit of each version wrote.
     committed: Vec<(Records, BTreeSet<At>)>,
     /// Every handle that a read gave for a key.
-    hints: BTreeMap<(M, u8), Vec<NodeHandle>>,
+    hints: BTreeMap<(M, u8), Vec<Handle>>,
     /// How often a commit made the node of a key anew: under a key that
     /// had none, or after it removed the one the key had.
     lives: BTreeMap<(M, u8), u32>,
@@ -1148,7 +1146,7 @@ struct Case<'s> {
     /// The handles that were known where a transaction rewound, each
     /// with the life of the transaction it rewound in: a read of that
     /// life by one of them is a read by a handle from before a rewind.
-    rewound: Vec<Vec<(u64, NodeHandle)>>,
+    rewound: Vec<Vec<(u64, Handle)>>,
     /// The transaction that is checked: `TXNS` for a new one.
     checked: usize,
     /// How often every transaction was checked: the cursors of one of
@@ -1620,7 +1618,7 @@ impl<'s> Case<'s> {
                         false => ValuePut::Value(&put.rec.value),
                     },
                     stale: Stale::NONE,
-                    at: put.at,
+                    at: put.at.map(Handle::carried),
                 });
                 puts.collect()
             })

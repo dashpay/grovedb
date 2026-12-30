@@ -24,6 +24,7 @@ mod cases;
 mod checkpoint;
 mod deletes;
 mod full_pages;
+mod hand_overs;
 #[cfg(feature = "unsafe-dump-load")]
 mod hatch;
 mod hosted;

@@ -34,7 +34,6 @@ use lignindb::txn::{Cursor, StandIns, Subtree, Unit, WriteTxn};
 
 use super::{
     access::{column, fault, Failure, Prefix, Seek},
-    directory::keeps_flat_records,
     left::Left,
     place::{Marked, Place},
     LigninChangeSet, LigninNodeStore, LigninWriter, Mode, MODEL,
@@ -533,7 +532,7 @@ impl<'db> FlatStore for LigninNodeStore<'db> {
         let mut cost = OperationCost::default();
         match with_nodes() {
             Ok(None) => {}
-            Ok(Some(entry)) => return self.clear_nodes(keeps_flat_records(&entry.tree_type)),
+            Ok(Some(entry)) => return self.clear_nodes(entry.keeps_flat_records()),
             Err(error) => return Err(error).wrap_with_cost(cost),
         }
         cost_return_on_error!(&mut cost, self.data().clear());

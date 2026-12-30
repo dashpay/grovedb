@@ -3,15 +3,16 @@
 use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 
 use super::{
-    ids::{page_of, Generation, IdMap, Identity},
+    ids::{Generation, IdMap, Identity},
     ordered::Ordered,
     record::{Entry, Key},
     shared::Shared,
 };
 
-/// One bit for each page: whether a part holds a record of a node of the
-/// page. A reader that asks for no hash looks into the part only where
-/// the bit of the node's page is set.
+/// One bit for each page: whether a group holds a record of a node whose
+/// record lies in the page. A reader that walks pages and asks for no
+/// hash looks into the group only where the bit of the page it reads is
+/// set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bits {
     words: Vec<u64>,
@@ -35,21 +36,18 @@ impl Bits {
     }
 }
 
-/// The entries of a transaction, or of the commits of a group: the
-/// records and the hashes, each by identity, the bit of each page, and
-/// for each Merk its changed nodes in the order of their keys.
+/// The entries of a transaction: the records and the hashes, each by
+/// identity, and for each Merk its changed nodes in the order of their
+/// keys.
 ///
 /// A node is among the records or among the hashes, never both. An entry
 /// among the hashes is of a node whose record is its page's but for its
 /// hashes; where such a node gets a record, the entry among the hashes
-/// goes. A bit may be set for a page of which the part holds no record:
-/// that costs a reader one lookup, and an unset bit over a record is
-/// what must not be.
+/// goes.
 #[derive(Debug, Clone, Default)]
 pub struct Part {
     records: IdMap<Entry>,
     hashes: IdMap<Entry>,
-    bits: Bits,
     keys: BTreeMap<(Generation, Key), Option<Identity>>,
 }
 
@@ -68,22 +66,17 @@ impl Part {
     /// as one that differs in hashes alone, or that it is gone.
     #[inline]
     pub fn get(&self, identity: Identity) -> Option<&Entry> {
-        if self.bits.get(page_of(identity))
-            && let Some(entry) = self.records.get(&identity)
-        {
-            return Some(entry);
+        match self.records.get(&identity) {
+            Some(entry) => Some(entry),
+            None => self.hashes.get(&identity),
         }
-        self.hashes.get(&identity)
     }
 
     /// What the part holds of the node `identity` for a reader that asks
     /// for no hash: its record, or that it is gone.
     #[inline]
     pub fn record(&self, identity: Identity) -> Option<&Entry> {
-        match self.bits.get(page_of(identity)) {
-            true => self.records.get(&identity),
-            false => None,
-        }
+        self.records.get(&identity)
     }
 
     /// Puts `entry` as what the part holds of `identity`, and gives back
@@ -92,17 +85,12 @@ impl Part {
     /// from its page's in more than hashes still.
     pub fn put(&mut self, identity: Identity, entry: Entry) -> Option<Entry> {
         let entry = match entry {
-            Entry::Hashes(record)
-                if self.bits.get(page_of(identity)) && self.records.contains_key(&identity) =>
-            {
-                Entry::Record(record)
-            }
+            Entry::Hashes(record) if self.records.contains_key(&identity) => Entry::Record(record),
             entry => entry,
         };
         if entry.is_hashes() {
             return self.hashes.insert(identity, entry);
         }
-        self.bits.set(page_of(identity));
         let before = self.records.insert(identity, entry);
         match before {
             Some(before) => Some(before),
@@ -224,8 +212,14 @@ impl Part {
 }
 
 /// The entries of the commits of a group, as one version has them: the
-/// records and the hashes, each by identity, the bit of each page, and
-/// for each Merk its changed nodes in the order of their keys.
+/// records and the hashes, each by identity, the bit of each page that
+/// held the record of a node when its entry was laid, and for each Merk
+/// its changed nodes in the order of their keys.
+///
+/// A bit may be set for a page of which the group holds no record: that
+/// costs a reader one lookup. A record of the group whose page has no
+/// bit is what must not be, so whoever gives the records of a group
+/// other places makes its bits anew.
 ///
 /// Nothing changes a group. A later version of it is a group of its own
 /// that shares with this one everything the commits between them did not
@@ -249,6 +243,16 @@ fn of_merk(merk: Generation) -> Option<Identity> {
     Identity::new(merk.get())
 }
 
+/// The page in which the record of the node of `entry` lies, as the
+/// entry has its place: none for a node that has no record in a page.
+fn page_of(entry: &Entry) -> Option<u32> {
+    let place = match entry {
+        Entry::Record(record) | Entry::Hashes(record) => record.cell,
+        Entry::Removed(gone) => gone.1,
+    };
+    place.map(|place| place.page().get())
+}
+
 impl Group {
     /// Whether the group holds nothing.
     pub const fn is_empty(&self) -> bool {
@@ -266,22 +270,25 @@ impl Group {
     /// record as one that differs in hashes alone, or that it is gone.
     #[inline]
     pub fn get(&self, identity: Identity) -> Option<&Entry> {
-        if self.bits.get(page_of(identity))
-            && let Some(entry) = self.records.get(identity)
-        {
-            return Some(entry);
+        match self.records.get(identity) {
+            Some(entry) => Some(entry),
+            None => self.hashes.get(identity),
         }
-        self.hashes.get(identity)
     }
 
     /// What the group holds of the node `identity` for a reader that asks
     /// for no hash: its record, or that it is gone.
     #[inline]
     pub fn record(&self, identity: Identity) -> Option<&Entry> {
-        match self.bits.get(page_of(identity)) {
-            true => self.records.get(identity),
-            false => None,
-        }
+        self.records.get(identity)
+    }
+
+    /// Whether the group may hold a record of a node whose record lies
+    /// in the page `page`: a reader that has that page in hand and asks
+    /// for no hash looks into the group only then.
+    #[inline]
+    pub fn holds_in(&self, page: u32) -> bool {
+        self.bits.get(page)
     }
 
     /// What is noted of `key` in the Merk `merk`: `Some(None)` where the
@@ -318,18 +325,18 @@ impl Group {
             ..
         } = part;
         for (identity, entry) in records {
-            let page = page_of(identity);
-            self.records.insert(identity, entry);
-            if !self.bits.get(page) {
+            if let Some(page) = page_of(&entry)
+                && !self.bits.get(page)
+            {
                 Arc::make_mut(&mut self.bits).set(page);
             }
+            self.records.insert(identity, entry);
         }
         for (identity, entry) in hashes {
             // An entry among the hashes of a node that has a record is
             // put as its record: the node's record differs from its
             // page's in more than hashes still.
-            let has_record =
-                self.bits.get(page_of(identity)) && self.records.get(identity).is_some();
+            let has_record = self.records.get(identity).is_some();
             match (has_record, entry) {
                 (true, Entry::Hashes(record)) => {
                     self.records.insert(identity, Entry::Record(record));
@@ -452,6 +459,7 @@ mod tests {
             hosts: Hosts::Cell,
             changed: Default::default(),
             other_length: false,
+            spare: Default::default(),
         })
     }
 

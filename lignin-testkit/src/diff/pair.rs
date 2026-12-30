@@ -70,6 +70,7 @@ pub struct Side<E: StreamEngine> {
     name: String,
     open: Box<Open<E>>,
     keeps_nothing: bool,
+    sets_the_size: bool,
     both_cursors: bool,
     seen: Option<Box<Shown<E>>>,
     planted: Option<Box<Planted<E>>>,
@@ -92,6 +93,7 @@ impl<E: StreamEngine> Side<E> {
             name: name.to_string(),
             open: Box::new(open),
             keeps_nothing: false,
+            sets_the_size: false,
             both_cursors: false,
             seen: None,
             planted: None,
@@ -105,11 +107,41 @@ impl<E: StreamEngine> Side<E> {
     /// writes today are none of such a candidate
     /// ([`Family::MovedFlatHost`], [`Family::DumpedBesideNodes`],
     /// [`Family::LoadedBesideNodes`]): an answer of one ends the run.
+    /// One it has as well, on the grove versions 1 to 3: it refuses a
+    /// child put beside a child tree that holds an element
+    /// ([`Family::ChildBesideAChildTree`]).
     /// Its stored records are listed by both cursors
     /// ([`Side::listed_by_both_cursors`]).
     pub fn keeping_nothing(mut self) -> Self {
         self.keeps_nothing = true;
         self.listed_by_both_cursors()
+    }
+
+    /// Whether this side is LigninDB written through the writer that
+    /// keeps nothing ([`Side::keeping_nothing`]).
+    pub fn keeps_nothing(&self) -> bool {
+        self.keeps_nothing
+    }
+
+    /// This side, as the writer that keeps nothing in a run that sets
+    /// the size at which it hands its commits over, or with `false` at
+    /// the size that the engine has. Only where the run sets the size
+    /// is the refusal of a commit whose transaction read before the
+    /// last two hand-overs an open difference of the side, at which a
+    /// case ends and is counted
+    /// ([`Tally::read_before_two_hand_overs`]): at the engine's own
+    /// size an answer of it ends the run.
+    #[must_use]
+    pub fn handing_over_at_a_set_size(mut self, set: bool) -> Self {
+        self.sets_the_size = set;
+        self
+    }
+
+    /// Whether this side is the writer that keeps nothing in a run that
+    /// sets the size of its hand-overs
+    /// ([`Side::handing_over_at_a_set_size`]).
+    pub fn sets_the_size(&self) -> bool {
+        self.keeps_nothing && self.sets_the_size
     }
 
     /// This side, with the data of a tree that keeps flat records and
@@ -441,6 +473,21 @@ pub struct Tally {
     /// [`Family::AppendedOverKeptRecords`]), at which the candidate
     /// answered as the copy of the reference that the case keeps.
     pub computed_alike: u64,
+    /// The cases that ended at the commit of a block which the
+    /// reference took and the writer that keeps nothing refused for a
+    /// transaction that read before the last two hand-overs: an open
+    /// difference of that writer in a run that sets the size of a
+    /// hand-over ([`Side::handing_over_at_a_set_size`]), and in no
+    /// other.
+    pub read_before_two_hand_overs: u64,
+    /// The cases that ended at an operation which the reference took
+    /// and the writer that keeps nothing refused for a Merk that no
+    /// element hosts, by the name of the refusal: a move that would
+    /// leave such a Merk under another prefix than the pages have it
+    /// under; a drop or a clear of a tree above such a Merk before the
+    /// commit that let it go is handed over; a node written into such
+    /// a Merk behind its hand-over. Open differences of that writer.
+    pub with_no_host: [u64; 3],
 }
 
 /// By what the steps of a run were judged: the answer that the
@@ -491,6 +538,10 @@ impl Tally {
         self.copied += other.copied;
         self.reference_ended += other.reference_ended;
         self.computed_alike += other.computed_alike;
+        self.read_before_two_hand_overs += other.read_before_two_hand_overs;
+        for (sum, more) in self.with_no_host.iter_mut().zip(other.with_no_host) {
+            *sum += more;
+        }
     }
 }
 
@@ -860,7 +911,11 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     let mut run = compared(
         case,
         (&reference_db, &fresh, reference.planted.as_deref()),
-        (&candidate_db, candidate.planted.as_deref()),
+        (
+            &candidate_db,
+            candidate.planted.as_deref(),
+            candidate.sets_the_size(),
+        ),
         (&copy, rule, candidate.held_to_a_copy),
         stored_check,
         interrupted,
@@ -911,18 +966,87 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     Ok(run)
 }
 
+/// Whether the writer that keeps nothing has, on `grove_version`, the
+/// open difference of a child put beside a child tree that holds an
+/// element ([`Family::ChildBesideAChildTree`]): on the grove versions
+/// 1 to 3, which take a keyed child under a tree that keeps flat
+/// records.
+fn the_writer_refuses_a_child_beside(
+    grove_version: &grovedb_version::version::GroveVersion,
+) -> bool {
+    grove_version.protocol_version <= 3
+}
+
+/// The words of the refusal of a commit whose transaction read before
+/// the last two hand-overs, by the writer that keeps nothing
+/// (`lignindb::writer::Txn::commit`).
+const READ_BEFORE_TWO_HAND_OVERS: &str =
+    "the transaction holds nodes that it read before the last two hand-overs";
+
+/// Whether the engines answered `op` as RocksDB and the writer that
+/// keeps nothing answer the commit of a block whose transaction read
+/// before the last two hand-overs
+/// ([`Tally::read_before_two_hand_overs`]): `op` is the commit of the
+/// block, `reference` took it, and `candidate` refused it, with the
+/// words of that refusal among its remarks `said`. Only with `sized`:
+/// the candidate is that writer, in a run that sets the size at which
+/// it hands over.
+fn refused_over_two_hand_overs(
+    sized: bool,
+    op: &Op,
+    reference: &Step,
+    candidate: &Step,
+    said: &[String],
+) -> bool {
+    sized
+        && matches!(op, Op::Commit)
+        && !reference.failed()
+        && candidate.failed()
+        && said
+            .iter()
+            .any(|remark| remark.contains(READ_BEFORE_TWO_HAND_OVERS))
+}
+
+/// The words of the three refusals of a commit by the writer that
+/// keeps nothing for a Merk that no element hosts
+/// (`lignindb::writer::Txn::commit`), in the order of
+/// [`Tally::with_no_host`].
+const WITH_NO_HOST: [&str; 3] = [
+    "is hosted by no element, and a move brought it under that prefix",
+    "is dropped or cleared, and no element hosts that Merk",
+    "which no element hosts, behind its hand-over",
+];
+
+/// Which of the three refusals for a Merk that no element hosts
+/// ([`Tally::with_no_host`]) the writer that keeps nothing answered an
+/// operation with, where the reference took the operation: by the
+/// words of the refusal among the candidate's remarks `said`. Only
+/// with `keeps_nothing`: the candidate is that writer.
+fn refused_with_no_host(
+    keeps_nothing: bool,
+    reference: &Step,
+    candidate: &Step,
+    said: &[String],
+) -> Option<usize> {
+    if !keeps_nothing || reference.failed() || !candidate.failed() {
+        return None;
+    }
+    let named = |words: &&str| said.iter().any(|remark| remark.contains(*words));
+    WITH_NO_HOST.iter().position(named)
+}
+
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
     reference: (&'db GroveDb<A>, &Fresh<'_, A>, Option<&Planted<A>>),
-    candidate: (&'db GroveDb<B>, Option<&Planted<B>>),
+    candidate: (&'db GroveDb<B>, Option<&Planted<B>>, bool),
     copy: (&'db OnceCell<(tempfile::TempDir, GroveDb<A>)>, Rule, bool),
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
     (keeps_nothing, by_both_cursors): (bool, bool),
 ) -> Result<Run, Error> {
     let (mut reference_db, fresh, planted_in_the_reference) = reference;
-    let (candidate_db, planted) = candidate;
+    let (candidate_db, planted, sets_the_size) = candidate;
     let (copy, mut rule, held_to_a_copy) = copy;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
@@ -1257,7 +1381,14 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // engines store are compared: what differs there ends the run.
         let mut alike_before = false;
         let may_be_refused = matches!(touch, Some(Touch::Moved | Touch::PutBeside));
-        if may_be_refused && !keeps_nothing && !matches!(stored_check, Stored::Never) {
+        // The writer that keeps nothing refuses such a child as
+        // LigninDB does today, on the grove versions it is the
+        // writer's on, and nothing else of the two.
+        let the_writers_too = keeps_nothing
+            && matches!(touch, Some(Touch::PutBeside))
+            && the_writer_refuses_a_child_beside(case.grove_version);
+        let looked_for = !keeps_nothing || the_writers_too;
+        if may_be_refused && looked_for && !matches!(stored_check, Stored::Never) {
             let reference = (reference_db, &reference_runner);
             let beside = match (copy_runner.as_ref(), copy.get()) {
                 (Some(runner), Some((_, db))) => Some((db, runner)),
@@ -1560,7 +1691,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         flat_scene::refused_the_move(&was.step, &is.step, &is.remarks, roots.1);
                     (alike && refused).then_some(Family::MovedFlatHost)
                 }
-                Some(Touch::PutBeside) if !keeps_nothing => {
+                Some(Touch::PutBeside) if !keeps_nothing || the_writers_too => {
                     let alike = alike_before && roots.0.is_some() && roots.0 == roots.1;
                     let refused =
                         flat_scene::refused_the_child(&was.step, &is.step, &is.remarks, roots.1);
@@ -1592,6 +1723,27 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 }
                 _ => None,
             });
+            // The commit of a block that the reference took and the
+            // writer that keeps nothing refused for a transaction that
+            // read before the last two hand-overs, in a run that sets
+            // the size of a hand-over: the case ends here, counted.
+            let said = is.remarks.as_slice();
+            if family.is_none()
+                && refused_over_two_hand_overs(sets_the_size, op, &was.step, &is.step, said)
+            {
+                tally.read_before_two_hand_overs = 1;
+                return ended(tally, None, None, false);
+            }
+            // An operation that the reference took and the writer that
+            // keeps nothing refused by one of its three names for a
+            // Merk that no element hosts: the case ends here, counted
+            // by the name.
+            if family.is_none()
+                && let Some(name) = refused_with_no_host(keeps_nothing, &was.step, &is.step, said)
+            {
+                tally.with_no_host[name] = 1;
+                return ended(tally, None, None, false);
+            }
             // A read whose cursor stepped back from past the last key of
             // a subtree, where the reference alone had a record behind
             // it, a write that both engines refuse, or a write that the
@@ -2870,6 +3022,8 @@ mod tests {
             copied: 19,
             reference_ended: 20,
             computed_alike: 22,
+            read_before_two_hand_overs: 23,
+            with_no_host: [24, 25, 26],
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -2900,6 +3054,8 @@ mod tests {
                 copied: 38,
                 reference_ended: 40,
                 computed_alike: 44,
+                read_before_two_hand_overs: 46,
+                with_no_host: [48, 50, 52],
             }
         );
     }
@@ -3046,5 +3202,55 @@ mod tests {
         };
         assert_eq!(held.tally.judged, judged);
         assert_eq!((held.tally.copies, held.tally.copied), (1, 3));
+    }
+
+    /// The refusal of a commit whose transaction read before the last
+    /// two hand-overs is the open difference only in a run that sets
+    /// the size of a hand-over, only at the commit of a block that the
+    /// reference took, and only in the words of that refusal.
+    #[test]
+    fn a_commit_refused_over_two_hand_overs_is_the_open_difference_in_a_sized_run_alone() {
+        let step_of = |outcome: Outcome| Step {
+            cost: Default::default(),
+            outcome,
+            root_hash: Some([1; 32]),
+            proof: None,
+        };
+        let taken = || step_of(Outcome::Returned(Value::Nothing));
+        let refused = || step_of(Outcome::Failed("StorageError".to_string()));
+        let said = vec![format!(
+            "commit failed: lignindb: the commit is no group of the log: \
+             {READ_BEFORE_TWO_HAND_OVERS}"
+        )];
+        let other = vec!["commit failed: lignindb: a commit beside it wrote its keys".to_string()];
+        let commit = Op::Commit;
+        let is_it = refused_over_two_hand_overs;
+        assert!(is_it(true, &commit, &taken(), &refused(), &said));
+        // Not at the size that the engine has.
+        assert!(!is_it(false, &commit, &taken(), &refused(), &said));
+        // Not for another refusal, nor where no word is said.
+        assert!(!is_it(true, &commit, &taken(), &refused(), &other));
+        assert!(!is_it(true, &commit, &taken(), &refused(), &[]));
+        // Not where the reference refused the commit too, nor where the
+        // candidate took it.
+        assert!(!is_it(true, &commit, &refused(), &refused(), &said));
+        assert!(!is_it(true, &commit, &taken(), &taken(), &said));
+        // Not at another operation than the commit of the block.
+        let drain = Op::FlushPendingDrops;
+        assert!(!is_it(true, &drain, &taken(), &refused(), &said));
+    }
+
+    /// The refusal of a child beside a child tree that holds an element
+    /// is the writer's on the grove versions 1 to 3 and on no later
+    /// one.
+    #[test]
+    fn the_writer_has_the_refusal_of_a_child_beside_on_grove_versions_1_to_3_alone() {
+        let versions = grovedb_version::version::GROVE_VERSIONS;
+        assert!(versions.len() >= 5);
+        for grove_version in versions.iter() {
+            let number = grove_version.protocol_version;
+            let the_writers = the_writer_refuses_a_child_beside(grove_version);
+            assert_eq!(the_writers, (1..=3).contains(&number), "{number}");
+        }
     }
 }

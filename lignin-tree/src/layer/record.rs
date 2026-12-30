@@ -5,7 +5,92 @@ use std::sync::{Arc, OnceLock};
 use lignin_format::v2::spine::Lengths;
 
 use super::ids::{Generation, Identity};
-use crate::{inline::InlineBytes, node::NodeHandle};
+use lignin_format::{
+    v2::{PageNumber, Slot},
+    CellAddress, PageId, SlotId,
+};
+
+use crate::{
+    inline::InlineBytes,
+    node::{Lease, NodeHandle},
+};
+
+/// Where the record of a node lies in the pages under the layer: a page
+/// number and a slot. A place that is kept outside a page is a hint: the
+/// pages are written again and a record moves, so whoever follows one
+/// holds the record there to the identity it looks for.
+pub type Place = lignin_format::v2::NodePlace;
+
+/// What names a node outside a page: its identity, and where its record
+/// was last seen. The identity is the name. The place is a hint, and a
+/// node that has no record in a page yet has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Handle {
+    /// The node.
+    pub identity: Identity,
+    /// Where its record was last seen.
+    pub place: Option<Place>,
+}
+
+impl Handle {
+    /// The node `identity`, whose record was last seen at `place`.
+    pub const fn at(identity: Identity, place: Place) -> Self {
+        Self {
+            identity,
+            place: Some(place),
+        }
+    }
+
+    /// The node `identity`, which has no record in a page.
+    pub const fn of_no_cell(identity: Identity) -> Self {
+        Self {
+            identity,
+            place: None,
+        }
+    }
+
+    /// Whether the handle is of a node with no record in a page, as far
+    /// as whoever made the handle knew.
+    pub const fn has_no_cell(&self) -> bool {
+        self.place.is_none()
+    }
+
+    /// The handle as the seams of a batch carry it: a [`NodeHandle`]
+    /// under the lease that no reader of the pages of the store beside
+    /// this one is given ([`Lease::NO_CELL`]), so nothing follows it as
+    /// a place of that store. [`Self::of_carried`] reads it back.
+    pub fn carried(self) -> NodeHandle {
+        let (page, slot, placed) = match self.place {
+            Some(place) => (place.page().get(), place.slot().index(), PLACED),
+            None => (1, 0, 0),
+        };
+        let page = PageId::new(page).unwrap_or(PageId::MIN);
+        let slot = SlotId::from_index(slot).unwrap_or(SlotId::MIN);
+        let address = CellAddress::new(page, slot);
+        NodeHandle::of(address, self.identity.get() | placed, Lease::NO_CELL)
+    }
+
+    /// The handle that `at` carries ([`Self::carried`]), or `None` for a
+    /// handle of another kind: one of a cell of the store beside this
+    /// one names no node here.
+    pub fn of_carried(at: NodeHandle) -> Option<Self> {
+        if !at.has_no_cell() {
+            return None;
+        }
+        let identity = Identity::new(at.departures() & !PLACED)?;
+        let place = match at.departures() & PLACED != 0 {
+            true => {
+                let page = PageNumber::new(at.page().get())?;
+                Some(Place::new(page, Slot::new(at.slot().index())?))
+            }
+            false => None,
+        };
+        Some(Self { identity, place })
+    }
+}
+
+/// The bit of a carried handle that says that it holds a place.
+const PLACED: u64 = 1 << 63;
 
 /// A hash of Merk: of a value, of a key with its value, or of a child.
 pub type Hash = [u8; 32];
@@ -16,6 +101,13 @@ pub type Key = InlineBytes<38>;
 /// The feature of a node or the aggregate of a link, as Merk gave the
 /// bytes: in place up to 30 bytes.
 pub type Small = InlineBytes<30>;
+
+/// Room in a record that holds nothing: a place of the new store takes
+/// fewer bytes than a handle of the store beside it did, and the size
+/// that a record is allocated at is one that was measured ([`Record`]).
+/// A field that a record gains takes its bytes from here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spare([u64; 6]);
 
 /// What a link states of the child it leads to, beside which node that
 /// is: Merk's hash part of the link.
@@ -38,7 +130,7 @@ pub struct Link {
     pub child: Option<Identity>,
     /// Where the child's cell was last seen, as a hint: a reader follows
     /// it only while the cell there has this identity.
-    pub hint: Option<NodeHandle>,
+    pub hint: Option<Place>,
     /// The child's key.
     pub key: Key,
     /// What the link states of the child.
@@ -69,7 +161,7 @@ pub struct Root {
     /// The identity of the root node.
     pub identity: Identity,
     /// Where its cell was last seen, as a hint.
-    pub hint: Option<NodeHandle>,
+    pub hint: Option<Place>,
     /// Its key.
     pub key: Key,
 }
@@ -264,7 +356,7 @@ pub struct Record {
     /// The length of the node's value, wherever its bytes are.
     pub value_len: u32,
     /// The node's cell in the pages under the layer, if it has one.
-    pub cell: Option<NodeHandle>,
+    pub cell: Option<Place>,
     /// The bytes of the cell's value, where the value is the cell's and a
     /// reader brought them.
     pub brought: Brought,
@@ -280,6 +372,8 @@ pub struct Record {
     /// until its page is written again, and a reader of rows has such a
     /// node from the layer.
     pub other_length: bool,
+    /// Room that holds nothing ([`Spare`]).
+    pub spare: Spare,
 }
 
 impl Record {
@@ -427,7 +521,7 @@ pub enum Entry {
     /// alone.
     Hashes(Arc<Record>),
     /// The node is gone. Its key, and its cell if it had one.
-    Removed(Arc<(Key, Option<NodeHandle>)>),
+    Removed(Arc<(Key, Option<Place>)>),
 }
 
 impl Entry {
@@ -497,6 +591,7 @@ mod tests {
             hosts: Hosts::Cell,
             changed: Changed::NOTHING,
             other_length: false,
+            spare: Default::default(),
         }
     }
 

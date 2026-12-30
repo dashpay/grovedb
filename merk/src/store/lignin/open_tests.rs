@@ -13,6 +13,7 @@ use lignindb::txn::{Column, NodeView, Subtree, SubtreeView, TxnError, Unit, Writ
 
 use super::{
     access::{fault, read_record_with_root, Reads},
+    is_indexed_primary, keeps_flat_records,
     tests::{apply, version, Lignin, Outcome, NO_VALUE_DEFINED_COST},
     tree_type_bytes, tree_type_from_bytes, LigninBatch, LigninEntry, LigninHost, LigninHosted,
     LigninNodeStore, LigninSnapshot, LigninSubtree, LigninView, LigninWriter,
@@ -1011,6 +1012,46 @@ fn every_tree_type_is_kept_in_the_directory_as_bytes_that_give_it_back() {
         tree_type_from_bytes(b"merk"),
         Err(Error::UnknownTreeType(_))
     ));
+}
+
+/// Whether a subtree keeps flat records, and whether it is the primary
+/// of an indexed tree, is asked of the kind that the bytes of its tree
+/// type begin with. The bytes of every tree type answer as the tree
+/// type does, and so does their first byte alone, with or without
+/// anything behind it. Bytes that begin with no tree type answer no.
+#[test]
+fn what_is_asked_of_a_kind_alone_is_answered_by_the_first_byte() {
+    let entry_of = |bytes: &[u8]| LigninEntry {
+        root_key: None,
+        tree_type: bytes.to_vec(),
+        host: None,
+    };
+    let mut kinds = 0;
+    for discriminant in 0..=u8::MAX {
+        let Ok(kind) = TreeType::try_from(discriminant) else {
+            for bytes in [&[discriminant][..], &[discriminant, 3]] {
+                assert!(!keeps_flat_records(bytes) && !is_indexed_primary(bytes));
+                assert!(!entry_of(bytes).is_of_a_tree());
+            }
+            continue;
+        };
+        kinds += 1;
+        let (flat, indexed) = (kind.uses_non_merk_data_storage(), kind.is_indexed_primary());
+        let whole = tree_type_bytes(kind);
+        for bytes in [whole.as_slice(), &whole[..1], &[discriminant, 9, 9]] {
+            assert_eq!(keeps_flat_records(bytes), flat, "{kind}");
+            assert_eq!(is_indexed_primary(bytes), indexed, "{kind}");
+            let entry = entry_of(bytes);
+            assert_eq!(entry.keeps_flat_records(), flat, "{kind}");
+            assert_eq!(entry.is_indexed_primary(), indexed, "{kind}");
+            assert!(entry.is_of_a_tree(), "{kind}");
+        }
+    }
+    assert!(kinds >= 22, "every tree type was asked: {kinds}");
+    for bytes in [&b""[..], b"merk"] {
+        assert!(!keeps_flat_records(bytes) && !is_indexed_primary(bytes));
+        assert!(!entry_of(bytes).is_of_a_tree());
+    }
 }
 
 /// A subtree that is entered deeper than the directory takes is refused

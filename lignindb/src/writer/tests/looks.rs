@@ -8,10 +8,7 @@
 
 use std::sync::atomic::Ordering;
 
-use lignin_tree::{
-    layer::{Entry, HostedRoot},
-    node::NodeHandle,
-};
+use lignin_tree::layer::{Entry, Handle, HostedRoot};
 
 use super::{cell, put, Asked, Pages, X, Y, Z};
 use crate::txn::Unit;
@@ -265,10 +262,10 @@ fn a_drop_under_a_node_is_held_to_the_node_and_dated_at_its_read() {
     let session = Session::over(3).unwrap();
     let pages = pages();
     let txn = session.begin();
-    let drop_under = |subtree, host, read: Option<NodeHandle>| SubtreeWrite::DropUnder {
+    let drop_under = |subtree, host, read: Option<Handle>| SubtreeWrite::DropUnder {
         subtree,
         host,
-        read,
+        read: read.map(Handle::carried),
     };
     let refused = apply(
         &txn,
@@ -1336,7 +1333,7 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
     let hosted = [Y];
     // The subtree under `Z`, which the node `h` of `X` hosts, goes to
     // `Y` under a new node `k` of `X`.
-    let moved = |txn: &Txn<'_>, read: Option<NodeHandle>, stamp: (u64, u64)| {
+    let moved = |txn: &Txn<'_>, read: Option<Handle>, stamp: (u64, u64)| {
         let host = NodePut {
             hosted: Hosted::Set(&hosted),
             ..put(b"k", &[3; 32], ValuePut::Value(b"tree"), None)
@@ -1349,7 +1346,7 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
                 key: b"k",
                 position: 0,
             },
-            read,
+            read: read.map(Handle::carried),
             below: &[],
         }];
         let nodes = [host];
@@ -1386,7 +1383,7 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
 
     // No read is named: of a node that the transaction did not write,
     // and of one that it wrote with a value of its own.
-    let back = |txn: &Txn<'_>, read: Option<NodeHandle>, stamp: (u64, u64)| {
+    let back = |txn: &Txn<'_>, read: Option<Handle>, stamp: (u64, u64)| {
         let host = NodePut {
             hosted: Hosted::Set(&[Z]),
             ..put(b"h", &[5; 32], ValuePut::Value(b"tree"), None)
@@ -1399,7 +1396,7 @@ fn a_move_is_dated_at_the_read_of_the_node_that_hosted_the_subtree() {
                 key: b"h",
                 position: 0,
             },
-            read,
+            read: read.map(Handle::carried),
             below: &[],
         }];
         let nodes = [host];
@@ -1589,7 +1586,7 @@ fn a_moved_merk_has_its_root_under_its_new_prefix_before_the_commit() {
             key: b"k",
             position: 0,
         },
-        read: Some(cell(1)),
+        read: Some(cell(1).carried()),
         below: &[],
     }];
     apply(&txn, &pages, &moves, &[merk(X, &[host], &[])], &[]).expect("the subtree is moved");

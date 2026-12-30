@@ -57,6 +57,13 @@ pub enum WriterError {
     /// The commit cannot be stated as a group of the log: the
     /// transaction is empty afterwards, and nothing was published.
     Group(String),
+    /// A subtree is entered with a tree type that the pages under the
+    /// layer cannot name: they keep one byte of it.
+    TreeType(String),
+    /// The commits since the last hand-over were not made into pages:
+    /// they stay in the layer as they were, and the pages under it are
+    /// the same.
+    HandOver(String),
 }
 
 impl fmt::Display for WriterError {
@@ -80,6 +87,8 @@ impl fmt::Display for WriterError {
             Self::ScopesOpen => fmt::Display::fmt(&crate::savepoint::SavepointError::ScopesOpen, f),
             Self::ReadOnly => f.write_str("the transaction reads one version and takes no write"),
             Self::Group(why) => write!(f, "the commit is no group of the log: {why}"),
+            Self::TreeType(why) => write!(f, "the pages take no such tree type: {why}"),
+            Self::HandOver(why) => write!(f, "the commits were not made into pages: {why}"),
         }
     }
 }

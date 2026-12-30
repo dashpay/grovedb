@@ -1,9 +1,12 @@
 //! The writer held to small Merks whose pages are a map.
 
+mod after;
 mod carried;
 mod cursors;
+mod fold_model;
 mod gens;
 mod group;
+mod hand_over;
 mod hosts;
 mod left_out;
 mod looks;
@@ -21,17 +24,16 @@ mod unordered;
 use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
-use lignin_format::{CellAddress, PageId, SlotId};
+use lignin_format::v2::{PageNumber, Slot};
 use lignin_tree::{
     hash::Stale,
     layer::{
-        of_cell, Brought, Entry, HostedMerk, HostedRoot, Hosts, Key, Link, Record, Root, Side,
-        Small, Value,
+        Brought, Entry, Handle, HostedMerk, HostedRoot, Hosts, Identity, Key, Link, Place, Record,
+        Root, Side, Small, Value,
     },
-    node::{Lease, NodeHandle},
 };
 
 use super::{
@@ -62,10 +64,24 @@ struct Pages {
     root_of_z: Option<Vec<u8>>,
 }
 
-fn cell(slot: u16) -> NodeHandle {
-    static LEASE: OnceLock<Lease> = OnceLock::new();
-    let address = CellAddress::new(PageId::new(1).unwrap(), SlotId::new(slot).unwrap());
-    NodeHandle::of(address, 0, *LEASE.get_or_init(Lease::take))
+/// The node whose record lies in the slot `slot` of page 1 of the pages
+/// of a test: its identity is made of the page and the slot, which is
+/// how these pages give identities and no rule of the writer.
+fn cell(slot: u16) -> Handle {
+    let page = PageNumber::new(1).unwrap();
+    let place = Place::new(page, Slot::new(usize::from(slot)).unwrap());
+    Handle::at(named_at(place), place)
+}
+
+/// The identity that the pages of a test give the node at `place`.
+fn named_at(place: Place) -> Identity {
+    let page = u64::from(place.page().get());
+    Identity::new((page << 16) | place.slot().index() as u64).unwrap()
+}
+
+/// The identity of the node of the pages that `record` is of.
+fn named(record: &Record) -> Identity {
+    named_at(record.cell.expect("a record of the pages has a place"))
 }
 
 fn side(hash: u8) -> Side {
@@ -94,8 +110,8 @@ impl Pages {
     ) {
         let at = cell(slot);
         let left = left.map(|(slot, key)| Link {
-            child: of_cell(cell(slot).address()),
-            hint: Some(cell(slot)),
+            child: Some(cell(slot).identity),
+            hint: cell(slot).place,
             key: Key::new(key),
             side: side(1),
         });
@@ -108,11 +124,12 @@ impl Pages {
             right: None,
             value: Value::Cell,
             value_len: value.len() as u32,
-            cell: Some(at),
+            cell: at.place,
             brought: Brought::default(),
             hosts: Hosts::Cell,
             changed: Default::default(),
             other_length: false,
+            spare: Default::default(),
         };
         self.nodes
             .insert((subtree, key.to_vec()), (record, value.to_vec()));
@@ -124,21 +141,21 @@ impl Pages {
 }
 
 impl Base for Pages {
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String> {
         self.read();
         let found = self.nodes.get(&(subtree, key.to_vec()));
-        Ok(found.map(|(record, _)| record.clone()))
+        Ok(found.map(|(record, _)| (named(record), record.clone())))
     }
 
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String> {
         self.read();
         let found = self.nodes.get(&(subtree, key.to_vec()));
         Ok(found
             .map(|(record, _)| record.clone())
-            .filter(|record| record.cell == Some(at)))
+            .filter(|record| record.cell == at.place && named(record) == at.identity))
     }
 
-    fn value(&self, subtree: Subtree, key: &[u8], _at: NodeHandle) -> Result<Vec<u8>, String> {
+    fn value(&self, subtree: Subtree, key: &[u8], _at: Handle) -> Result<Vec<u8>, String> {
         self.read();
         let found = self.nodes.get(&(subtree, key.to_vec()));
         found
@@ -171,7 +188,7 @@ impl Base for Pages {
         &self,
         subtree: Subtree,
         host: &HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<PagesHosted, String> {
         Ok(hosted_as_entered(self.entered(subtree), host))
     }
@@ -197,6 +214,7 @@ impl Pages {
                 position: 0,
             }),
             root_key: self.root_of_z.clone(),
+            merk: None,
         });
         below.or_else(|| {
             (subtree == X).then(|| PagesEntry {
@@ -205,6 +223,7 @@ impl Pages {
                 tree_type: vec![0],
                 host: None,
                 root_key: self.root_of_x.clone(),
+                merk: None,
             })
         })
     }
@@ -266,8 +285,9 @@ fn hosted_as_entered(entry: Option<PagesEntry>, host: &HostName) -> PagesHosted 
             tree_type,
             ..
         }) => PagesHosted::Merk {
-            root_key,
+            root_key: Some(root_key),
             tree_type,
+            merk: None,
         },
         _ => PagesHosted::Nothing,
     }
@@ -285,13 +305,13 @@ impl super::Pages for Asked<'_> {
         &self,
         _subtree: Subtree,
         _key: &[u8],
-        _hint: Option<NodeHandle>,
+        _hint: Option<Handle>,
         _with_value: bool,
     ) -> Result<Option<Record>, WriterError> {
         Err(WriterError::Base("no node is read here".to_owned()))
     }
 
-    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+    fn root_at(&self, _subtree: Subtree, _key: &[u8]) -> Result<Option<Handle>, WriterError> {
         Ok(None)
     }
 
@@ -303,7 +323,7 @@ impl super::Pages for Asked<'_> {
         &self,
         subtree: Subtree,
         host: &HostName,
-        _at: Option<NodeHandle>,
+        _at: Option<Handle>,
     ) -> Result<PagesHosted, WriterError> {
         Ok(hosted_as_entered(self.0.entered(subtree), host))
     }
@@ -353,8 +373,8 @@ impl super::Pages for Asked<'_> {
         ))
     }
 
-    fn handle(&self, node: &Record) -> Option<NodeHandle> {
-        node.cell
+    fn handle(&self, node: &Record) -> Option<Handle> {
+        node.cell.map(|place| Handle::at(named(node), place))
     }
 
     fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
@@ -369,7 +389,7 @@ fn put<'a>(
     key: &'a [u8],
     hash: &'a [u8; 32],
     value: ValuePut<'a>,
-    at: Option<NodeHandle>,
+    at: Option<Handle>,
 ) -> NodePut<'a> {
     NodePut {
         key,
@@ -381,7 +401,7 @@ fn put<'a>(
         hosted: Hosted::Keep,
         value,
         stale: Stale::NONE,
-        at,
+        at: at.map(Handle::carried),
     }
 }
 
@@ -399,7 +419,7 @@ fn apply(
     pages: &Pages,
     nodes: &[NodePut<'_>],
     removed: &[&[u8]],
-) -> Result<Vec<NodeHandle>, WriterError> {
+) -> Result<Vec<Handle>, WriterError> {
     let merk = MerkWrite {
         subtree: X,
         nodes,
@@ -417,8 +437,8 @@ fn apply(
         .map(|applied| applied.nodes)
 }
 
-fn record_of(txn: &Txn<'_>, at: NodeHandle) -> Option<Entry> {
-    txn.node(of_cell(at.address()).unwrap())
+fn record_of(txn: &Txn<'_>, at: Handle) -> Option<Entry> {
+    txn.node(at.identity)
 }
 
 #[test]
@@ -441,18 +461,12 @@ fn a_node_that_is_made_is_read_by_its_handle_and_by_its_key_and_committed() {
         (&*record.key, &record.value),
         (&b"a"[..], &Value::Bytes(b"one"[..].into()))
     );
-    assert_eq!(
-        txn.noted(X, b"a").unwrap(),
-        Some(of_cell(made[0].address()))
-    );
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(Some(made[0].identity)));
     // Nobody else reads it before the commit.
     let other = session.begin();
     assert_eq!(other.noted(X, b"a").unwrap(), None);
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
-    assert_eq!(
-        other.noted(X, b"a").unwrap(),
-        Some(of_cell(made[0].address()))
-    );
+    assert_eq!(other.noted(X, b"a").unwrap(), Some(Some(made[0].identity)));
     assert!(record_of(&other, made[0]).is_some());
     assert!(txn.is_empty());
     assert_eq!(txn.commit(), Ok(Committed::Empty));
@@ -496,11 +510,8 @@ fn a_write_of_a_page_s_node_is_among_the_hashes_until_more_than_a_hash_changes()
         panic!("a stated value is a record");
     };
     assert_eq!(record.value, Value::Bytes(b"eins"[..].into()));
-    assert_eq!(record.cell, Some(cell(1)));
-    assert_eq!(
-        txn.noted(X, b"a").unwrap(),
-        Some(of_cell(cell(1).address()))
-    );
+    assert_eq!(record.cell, cell(1).place);
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(Some(cell(1).identity)));
     // A node that has a record keeps having one, whatever is written.
     apply(
         &txn,
@@ -537,10 +548,7 @@ fn a_removed_node_is_gone_by_its_key_and_a_node_made_under_the_key_is_another() 
     );
     let made = made.unwrap();
     assert!(made[0].has_no_cell());
-    assert_eq!(
-        txn.noted(X, b"a").unwrap(),
-        Some(of_cell(made[0].address()))
-    );
+    assert_eq!(txn.noted(X, b"a").unwrap(), Some(Some(made[0].identity)));
     assert!(matches!(record_of(&txn, cell(1)), Some(Entry::Removed(_))));
     // A keep with nothing to keep is refused.
     apply(&txn, &pages, &[], &[b"a"]).unwrap();
@@ -764,31 +772,6 @@ fn undo_scopes_are_a_second_stack_and_a_savepoint_inside_one_poisons() {
     assert_eq!(txn.commit(), Ok(Committed::Published(1)));
 }
 
-#[test]
-fn a_cell_of_a_page_that_the_session_was_not_made_over_is_refused() {
-    // The session lies over no page, so the cell of page 1 has an
-    // identity that the session gives to a node it makes.
-    let session = Session::over(1).unwrap();
-    let mut pages = Pages::default();
-    pages.cell(1, b"a", b"one", None);
-    let txn = session.begin();
-    let stated = || put(b"a", &[2; 32], ValuePut::Value(b"eins"), None);
-    let by_key = apply(&txn, &pages, &[stated()], &[]);
-    assert!(matches!(by_key, Err(WriterError::Base(_))), "{by_key:?}");
-    let mut hinted = stated();
-    hinted.at = Some(cell(1));
-    let by_handle = apply(&txn, &pages, &[hinted], &[]);
-    assert!(
-        matches!(by_handle, Err(WriterError::Base(_))),
-        "{by_handle:?}"
-    );
-    assert!(txn.is_empty());
-    // Over the page, both are taken.
-    let session = Session::over(2).unwrap();
-    let txn = session.begin();
-    assert!(apply(&txn, &pages, &[stated()], &[]).is_ok());
-}
-
 /// A put of a node that its handle made takes its identity with no read
 /// of the pages where the transaction is as the handle read it, and is
 /// looked for by its key where it is not.
@@ -818,7 +801,7 @@ fn a_node_that_its_handle_made_is_looked_for_only_under_a_changed_stamp() {
         };
         let applied = txn.apply(&batch, &staged, &pages).unwrap();
         assert!(applied.nodes[0].has_no_cell());
-        of_cell(applied.nodes[0].address())
+        Some(applied.nodes[0].identity)
     };
     let before = txn.stamp();
     let first = made(before, b"a");
@@ -1039,7 +1022,7 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let below = merk(Y, FIRST, &[], RootPut::Set(Some(b"r")));
     let applied = apply(&[4; 32], AFTER, Some(below), &[]);
     let root = Root {
-        identity: of_cell(applied.nodes[1].address()).unwrap(),
+        identity: applied.nodes[1].identity,
         hint: None,
         key: Key::new(b"r"),
     };
@@ -1076,7 +1059,7 @@ fn a_host_states_the_merks_it_hosts_from_the_batch_on_that_changes_one() {
     let below = merk(Y, SECOND, &[], RootPut::Set(Some(b"s")));
     let applied = apply(&[5; 32], None, Some(below), &[]);
     let moved = Root {
-        identity: of_cell(applied.nodes[1].address()).unwrap(),
+        identity: applied.nodes[1].identity,
         hint: None,
         key: Key::new(b"s"),
     };
@@ -1154,7 +1137,7 @@ fn a_view_that_is_held_reads_what_it_read_whatever_is_committed_after_it() {
         };
         txn.apply(&flat, &Staged::at(txn.stamp()), &pages).unwrap();
         assert!(matches!(txn.commit(), Ok(Committed::Published(_))));
-        of_cell(made[0].address()).unwrap()
+        made[0].identity
     };
     let hash_of = |view: &super::View, node| {
         let entry = view.nodes().get(node).expect("the view holds the node");
@@ -1201,7 +1184,7 @@ fn a_commit_that_fails_in_its_lay_leaves_the_published_view_as_it_was() {
             ..Batch::default()
         };
         txn.apply(&flat, &Staged::at(txn.stamp()), &pages).unwrap();
-        of_cell(made[0].address()).unwrap()
+        made[0].identity
     };
     let first = session.begin();
     stage(&first, b"a", b"one");

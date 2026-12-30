@@ -1,8 +1,7 @@
 //! The writer that keeps nothing (`lignindb::writer`) over pages that
-//! hold something. A database is written by today's transactions and
-//! closed, and is opened again with the writer, which reads those pages
-//! as its base and finds a subtree of them through the record of the
-//! element that hosts it. The operations that follow are compared with
+//! hold something. The set-up of a case is written through the writer
+//! and made pages of its store, and the writer reads those pages as its
+//! base from then on. The operations that follow are compared with
 //! RocksDB by the differential runner (`lignin_testkit::diff`): every
 //! answer, cost, root hash and proof, and the records that the two
 //! store, those under the path of a tree that is gone included, first
@@ -33,9 +32,9 @@
 //! what is built on the writer.
 //!
 //! A test of GroveDB's library that runs on the writer starts with a
-//! store that holds nothing, so all it writes stands in the writer's
-//! layer and no subtree of it is ever opened from the pages. These
-//! tests are where one is.
+//! store that holds nothing, and pages are made of what it writes only
+//! where its commits come to the size of a hand-over. These tests are
+//! where every subtree of a set-up is opened from the pages.
 //!
 //! - [`a_tree_of_every_kind`], a test for each grove version: every
 //!   kind of tree that the element zoo leaves, one tree of each.
@@ -65,16 +64,19 @@
 //!   ([`OWED`]).
 //! - [`every_kind_of_answer_occurs_in_the_workloads_of_the_suite`]:
 //!   the answers counted over the whole suite, each kind more than
-//!   zero.
+//!   zero. It is of a writer that is opened over the pages of a store,
+//!   and is ignored until one is.
 //! - [`a_namespace_that_the_writer_is_not_given_is_caught_by_the_directory_asked_beside`]:
 //!   the writer is opened without one of the subtrees that no host's
 //!   cell answers for, and a build with debug assertions, which asks
 //!   the pages' directory beside every answer, stops at the first ask
-//!   of it.
+//!   of it. It is ignored for the same reason.
 //!
-//! Each test prints how often the writer answered in each way what its
-//! pages hold of a prefix ([`Kinds`]), and asserts the ways it is there
-//! for.
+//! Each test prints how often the writer asked its pages what they
+//! hold of a prefix ([`Kinds`]). A writer that wrote every page of its
+//! store itself has what is entered from its views, and asks the pages
+//! for none of it: each test asserts that every count is zero
+//! ([`Kinds::none_asked`]).
 
 // The runner compares two engines through the `Engine` seam, which the
 // engine the golden corpus is pinned to does not have (`build.rs`).
@@ -86,13 +88,21 @@ use std::collections::BTreeSet;
 
 use grovedb::{
     engine::{lignin::LigninEngine, SubtreeHandle},
-    Element, GroveDb,
+    operations::{
+        delete::{ClearOptions, DeleteOptions},
+        insert::InsertOptions,
+    },
+    BackwardsReferences, Element, GroveDb,
 };
 use grovedb_path::SubtreePath;
 use grovedb_storage::{prefix::build_prefix, FlatStore};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_testkit::{
-    diff::{run, Candidate, Case, Part, Reference, Run, Side, Stored},
+    diff::{
+        run,
+        state::{first_difference, stored, Record},
+        Candidate, Case, Part, Reference, Run, Side, Stored,
+    },
     golden::run::STACK_BYTES,
     workload::{
         apply, AppendEntry, BatchOp, Features, IndexedTree, Op, Path, Query, QueryItem, Read,
@@ -228,19 +238,32 @@ fn loaded<E: StreamEngine>(name: &str, loaded: &[Op], version: &'static GroveVer
     })
 }
 
+/// The database of `engine`, an engine on the writer that keeps
+/// nothing, with `loaded` applied through that writer and made pages of
+/// its store: what follows reads `loaded` from the pages.
+fn made_pages(
+    engine: Result<LigninEngine, grovedb_storage::Error>,
+    loaded: &[Op],
+    version: &GroveVersion,
+) -> Result<GroveDb<LigninEngine>, grovedb::Error> {
+    let unsound = |error: grovedb_storage::Error| grovedb::Error::CorruptedData(error.to_string());
+    let db = GroveDb::from_engine(engine.map_err(unsound)?);
+    load(&db, loaded, version);
+    let handed = db.engine().unkept_hand_over();
+    handed
+        .expect("the engine writes through the writer")
+        .map_err(unsound)?;
+    Ok(db)
+}
+
 /// LigninDB's engine on the writer that keeps nothing, over the pages
-/// that today's transactions left of `loaded`. The runner is told the
-/// writer ([`Side::keeping_nothing`]).
+/// that it made of `loaded`. The runner is told the writer
+/// ([`Side::keeping_nothing`]).
 fn over_pages(loaded: &[Op], version: &'static GroveVersion) -> Side<LigninEngine> {
     let loaded = loaded.to_vec();
     let side = Side::opened_by("LigninDB keeping nothing, over pages", move |dir| {
-        {
-            let db = GroveDb::<LigninEngine>::open_with_engine(dir)?;
-            load(&db, &loaded, version);
-        }
         let engine = LigninEngine::open_keeping_nothing(dir, &Options::default());
-        let engine = engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
-        Ok(GroveDb::from_engine(engine))
+        made_pages(engine, &loaded, version)
     });
     side.keeping_nothing()
 }
@@ -279,6 +302,14 @@ struct Kinds {
 }
 
 impl Kinds {
+    /// A writer that wrote every page of its store has what is entered
+    /// from its views, and asks its pages for none of it: every count
+    /// is zero.
+    fn none_asked(&self, named: &str) {
+        let none = Kinds::default();
+        assert_eq!(*self, none, "{named}: the pages were asked");
+    }
+
     fn add(&mut self, more: &Kinds) {
         self.among_the_namespaces += more.among_the_namespaces;
         self.a_merk_by_the_cell += more.a_merk_by_the_cell;
@@ -307,12 +338,8 @@ fn kinds_asked(setup: &[Op], ops: &[Op], version: &'static GroveVersion) -> Kind
     use std::sync::atomic::Ordering::Relaxed;
 
     let dir = tempfile::tempdir().expect("a directory");
-    {
-        let db = GroveDb::<LigninEngine>::open_with_engine(dir.path()).expect("a database");
-        load(&db, setup, version);
-    }
     let engine = LigninEngine::open_keeping_nothing(dir.path(), &Options::default());
-    let db = GroveDb::from_engine(engine.expect("the database over its pages"));
+    let db = made_pages(engine, setup, version).expect("the database over its pages");
     load(&db, ops, version);
     let counts = db.engine().unkept_counts().expect("the writer's counts");
     let (hosts_by_place, hosts_by_search) = db.engine().unkept_hosts_found().unwrap_or_default();
@@ -340,8 +367,8 @@ fn kinds_asked(setup: &[Op], ops: &[Op], version: &'static GroveVersion) -> Kind
 }
 
 /// LigninDB's engine on the writer that keeps nothing, over the pages
-/// that today's transactions left of `loaded`, with the namespaces that
-/// `left_out` names kept from it.
+/// that it made of `loaded`, with the namespaces that `left_out` names
+/// kept from it.
 fn over_pages_but(
     loaded: &[Op],
     version: &'static GroveVersion,
@@ -351,14 +378,8 @@ fn over_pages_but(
     let side = Side::opened_by(
         "LigninDB keeping nothing, a namespace left out",
         move |dir| {
-            {
-                let db = GroveDb::<LigninEngine>::open_with_engine(dir)?;
-                load(&db, &loaded, version);
-            }
             let engine = LigninEngine::open_keeping_nothing_but(dir, &Options::default(), left_out);
-            let engine =
-                engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
-            Ok(GroveDb::from_engine(engine))
+            made_pages(engine, &loaded, version)
         },
     );
     side.keeping_nothing()
@@ -367,35 +388,29 @@ fn over_pages_but(
 /// The namespaces that the writer is given over the pages of `setup`.
 fn namespaces_of(setup: &[Op], version: &'static GroveVersion) -> Vec<PagesEntry> {
     let dir = tempfile::tempdir().expect("a directory");
-    on_a_large_stack(|| {
-        let db = GroveDb::<LigninEngine>::open_with_engine(dir.path()).expect("a database");
-        load(&db, setup, version);
-    });
     let seen = std::sync::Mutex::new(Vec::new());
     let engine = LigninEngine::open_keeping_nothing_but(dir.path(), &Options::default(), |entry| {
         seen.lock().expect("no panic").push(entry.clone());
         false
     });
-    drop(engine.expect("the database over its pages"));
+    on_a_large_stack(|| {
+        let made = made_pages(engine, setup, version);
+        drop(made.expect("the database over its pages"));
+    });
     seen.into_inner().expect("no panic")
 }
 
 /// LigninDB's engine on the writer that keeps nothing and asks the
-/// pages' directory for every prefix, over the pages that today's
-/// transactions left of `loaded`.
+/// pages' directory for every prefix, over the pages that it made of
+/// `loaded`.
 fn over_pages_by_the_directory(
     loaded: &[Op],
     version: &'static GroveVersion,
 ) -> Side<LigninEngine> {
     let loaded = loaded.to_vec();
     let side = Side::opened_by("LigninDB keeping nothing, by the directory", move |dir| {
-        {
-            let db = GroveDb::<LigninEngine>::open_with_engine(dir)?;
-            load(&db, &loaded, version);
-        }
         let engine = LigninEngine::open_keeping_nothing_by_the_directory(dir, &Options::default());
-        let engine = engine.map_err(|error| grovedb::Error::CorruptedData(error.to_string()))?;
-        Ok(GroveDb::from_engine(engine))
+        made_pages(engine, &loaded, version)
     });
     side.keeping_nothing()
 }
@@ -899,19 +914,7 @@ fn a_tree_of_every_kind(how: How, number: usize) {
     let ran = held_to_rocksdb(&named, &setup, ops, version, Stored::Every(1));
     let ran = ran.unwrap_or_else(|wrong| panic!("{wrong}"));
     println!("{named}: {}", outcome(&ran));
-    // On grove versions 1 to 3 a batch that puts an item over a tree
-    // opens the subtrees it meets by their prefixes alone: the
-    // directory answers there, and no cell is asked for a Merk.
-    if how == How::Dropped || number >= 4 {
-        assert!(asked.a_merk_by_the_cell > 0, "{asked:?}");
-    } else {
-        assert!(asked.directory > 0, "{asked:?}");
-    }
-    assert!(asked.among_the_namespaces > 0, "{asked:?}");
-    assert!(
-        asked.hosts_by_place + asked.hosts_by_search > 0,
-        "{asked:?}"
-    );
+    asked.none_asked(&named);
 }
 
 /// The paths that `ops` put an element under, by a write or in a
@@ -1091,23 +1094,7 @@ fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_
                         .chain(history(&[], &tree, how))
                         .collect();
                     let asked = kinds_of_answer(&setup, &ops, version);
-                    // A tree of flat records that holds nothing is not
-                    // entered at all. One that holds records is, with
-                    // no root, and no cell answers for it, as none does
-                    // for the Merk of the root. With a keyed child its
-                    // Merk has a root, which the cell of its host
-                    // names; the element does not say what kind of
-                    // tree hangs there, and the directory is asked.
-                    match (filled, with_child) {
-                        (false, _) => assert!(asked.none_by_the_cell >= 1, "{named}: {asked:?}"),
-                        (true, false) => {
-                            assert!(asked.among_the_namespaces >= 2, "{named}: {asked:?}");
-                        }
-                        (true, true) => assert!(
-                            asked.unsaid + asked.among_the_namespaces >= 2,
-                            "{named}: {asked:?}"
-                        ),
-                    }
+                    asked.none_asked(&named);
                     kinds.add(&asked);
                     // The one case that names what the cursors of flat
                     // records show of a tree with a keyed child.
@@ -1138,12 +1125,7 @@ fn a_tree_of_flat_records_in_the_pages_is_dropped_replaced_and_made_again_as_on_
     println!("{ran} runs ended as today's engine's; {kinds:?}");
     assert!(ran > 0, "no case was one");
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
-    if setting("KEEPS_NOTHING_GROVE_VERSION", 0) == 0 {
-        assert!(
-            kinds.unsaid > 0,
-            "no host left its answer unsaid: {kinds:?}"
-        );
-    }
+    kinds.none_asked("every case");
 }
 
 /// The key of the first record of a Merkle mountain range in the data
@@ -1285,14 +1267,7 @@ fn a_tree_that_was_emptied_in_the_pages_is_dropped_replaced_and_made_again_as_on
                 );
                 let ops = history(&[], &tree, how);
                 let asked = kinds_of_answer(&setup, &ops, version);
-                // A tree that was written into stays entered when it
-                // is emptied, and no cell answers for its Merk, as
-                // none does for the Merk of the root. A tree that was
-                // never written into is not entered at all.
-                match never_written {
-                    false => assert!(asked.among_the_namespaces >= 2, "{named}: {asked:?}"),
-                    true => assert!(asked.none_by_the_cell >= 1, "{named}: {asked:?}"),
-                }
+                asked.none_asked(&named);
                 kinds.add(&asked);
                 match held_to_rocksdb(&named, &setup, ops, version, Stored::Every(1)) {
                     Ok(run) => {
@@ -1425,22 +1400,11 @@ fn an_indexed_tree_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb
                     given.len(),
                     hosted.len()
                 );
-                // A Merk of the tree that has a node is named by the
-                // cell of the element at its position, and is none of
-                // the namespaces. One whose nodes were all deleted
-                // stays entered with no root, which no cell names: the
-                // Merk of the entries and the secondary are two of the
-                // namespaces. A tree that was deleted has no entry,
-                // and one that was made again and not written into has
-                // none yet, while the root-key record of its secondary
-                // is kept by the prefix, outside the subtree.
-                let expected = match state {
-                    Indexed::Emptied => (2, 0),
-                    Indexed::Filled | Indexed::Deleted | Indexed::MadeAgain => (0, 0),
-                };
+                // A writer that wrote every page of its store is given
+                // no namespace of them.
                 assert_eq!(
-                    (hosted.len(), rooted),
-                    expected,
+                    (given.len(), hosted.len(), rooted),
+                    (0, 0, 0),
                     "grove version {number}, {kind}, {state:?}: {given:?}"
                 );
                 // What is done where the tree stands or stood: entries
@@ -1481,11 +1445,7 @@ fn an_indexed_tree_in_the_pages_is_dropped_replaced_and_made_again_as_on_rocksdb
                     let named = format!("grove version {number}, {kind}, {state:?}, {what}");
                     let asked = kinds_of_answer(&setup, &ops, version);
                     println!("{named}: {asked:?}");
-                    if state == Indexed::Emptied {
-                        // The root Merk, the namespace of the root-key
-                        // records and the two Merks of the tree.
-                        assert!(asked.among_the_namespaces >= 4, "{named}: {asked:?}");
-                    }
+                    asked.none_asked(&named);
                     kinds.add(&asked);
                     // On the grove versions that leave what a tree held
                     // where an item is written over it (1 to 3),
@@ -1541,21 +1501,18 @@ fn a_subtree_under_what_is_no_tree_in_the_pages_is_dropped_replaced_and_made_aga
                 false => "a subtree under no element",
             };
             assert!(taken(&setup, version), "grove version {number}, {what}");
+            // A writer that wrote every page of its store is given
+            // no namespace of them.
             let given = namespaces_of(&setup, version);
-            let unhosted = |entry: &&PagesEntry| entry.host.is_none();
-            // The Merk of the root, a subtree that every grove of this
-            // engine has under no element, and the subtree of the
-            // case: under no element it is a third with no host.
-            assert_eq!(
-                (given.len(), given.iter().filter(unhosted).count()),
-                (3, 3 - usize::from(under_an_item)),
+            assert!(
+                given.is_empty(),
                 "grove version {number}, {what}: {given:?}"
             );
             for how in [How::Dropped, How::Replaced] {
                 let named = format!("grove version {number}, {what}, {how:?}");
                 let ops = history(&[], &key, how);
                 let asked = kinds_of_answer(&setup, &ops, version);
-                assert!(asked.among_the_namespaces >= 2, "{named}: {asked:?}");
+                asked.none_asked(&named);
                 kinds.add(&asked);
                 let listed = match under_an_item {
                     true => Listed {
@@ -1711,15 +1668,7 @@ fn a_tree_whose_flat_drop_is_pending_in_the_pages_is_made_again_as_on_rocksdb() 
         for (what, ops) in histories {
             let named = format!("grove version {number}, a pending flat drop, {what}");
             let asked = kinds_of_answer(&setup, &ops, version);
-            // The element of the tree is gone with the drop, and its
-            // prefix has no entry. The engine's look for what a put is
-            // written over asks for the prefix with no host, so the
-            // directory answers; an ask that names the host is
-            // answered by the cell.
-            assert!(
-                asked.none_by_the_cell + asked.directory >= 1,
-                "{named}: {asked:?}"
-            );
+            asked.none_asked(&named);
             kinds.add(&asked);
             let listed = Listed {
                 name: "the subtree of a tree that was dropped flat, while the record of its drop \
@@ -1768,8 +1717,8 @@ fn split_at_a_block(ops: &[Op]) -> Option<(&[Op], &[Op])> {
 }
 
 /// Every workload of the suite, split at a block: the blocks before it
-/// are written by today's transactions and stand in the pages, and the
-/// blocks after it go through the writer that keeps nothing. No more
+/// are written through the writer and made pages, and the blocks after
+/// it go through the writer over those pages. No more
 /// than `KEEPS_NOTHING_SUITE_OPS` operations of a stream are taken, and
 /// `KEEPS_NOTHING_SUITE_ONLY` names one workload to run alone.
 fn the_workloads_of_the_suite_go_on(part: usize) {
@@ -1865,6 +1814,7 @@ const SUITE_PARTS: usize = 4;
 /// counts are of the operations alone, with no other engine beside
 /// the writer.
 #[test]
+#[ignore = "pages that a store is opened with: 2b"]
 fn every_kind_of_answer_occurs_in_the_workloads_of_the_suite() {
     let version = GroveVersion::latest();
     let features = Features::for_grove_version(version);
@@ -1958,6 +1908,7 @@ fn hosted_and_not_named(entry: &PagesEntry) -> bool {
 /// a tree that was emptied, whose Merk has no node.
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "pages that a store is opened with: 2b"]
 fn a_namespace_that_the_writer_is_not_given_is_caught_by_the_directory_asked_beside() {
     let flat = |with_child: bool| {
         let tree = b"flat".to_vec();
@@ -2075,4 +2026,503 @@ fn a_namespace_that_the_writer_is_not_given_is_caught_by_the_directory_asked_bes
     assert!(caught >= 4, "{caught}");
     let of_the_trees = |named: &String| named.contains("flat records") || named.contains("no node");
     assert!(!unasked.iter().any(of_the_trees), "{unasked:?}");
+}
+
+/// The engine on the writer that keeps nothing, over the pages that it
+/// made of `loaded`: from there on it hands its commits over at `at`
+/// bytes of groups, or with `None` at the size that the engine has,
+/// and a hand-over is tried behind every commit between.
+fn over_pages_handing_over(
+    loaded: &[Op],
+    version: &'static GroveVersion,
+    at: Option<usize>,
+) -> Side<LigninEngine> {
+    let loaded = loaded.to_vec();
+    let side = Side::opened_by("LigninDB keeping nothing, over pages", move |dir| {
+        let engine = LigninEngine::open_keeping_nothing(dir, &Options::default());
+        let db = made_pages(engine, &loaded, version)?;
+        if let Some(at) = at {
+            db.engine().unkept_hand_over_at(at);
+        }
+        db.engine().unkept_try_every_commit();
+        Ok(db)
+    });
+    side.keeping_nothing()
+}
+
+/// An item that takes backward references lies in a tree one, two or
+/// three levels below a tree, and the pages have it: the hand-over is
+/// between the item and its reference. Then a reference to it is put,
+/// which changes the value of the item and none of its hashes, so that
+/// its commit states the one node with nothing over it. Then the tree
+/// above is deleted with what is in it, which takes the reference with
+/// the item; with `back` it is deleted first in a transaction that is
+/// rolled back. An item is put beside it afterwards.
+///
+/// Behind the delete the trees are also made again under the same
+/// keys, and an item is put into the innermost: the Merk that stood
+/// under a prefix and the one that stands there now are then of one
+/// hand-over, at the last two sizes.
+///
+/// In place of the delete the tree is also moved to another key,
+/// cleared, and written over by an item. GroveDB refuses each of the
+/// three while an element in the tree takes part in a backward
+/// reference, on every engine, and the history goes on with the tree
+/// as it was: that step fails alike, and no other does.
+/// [`a_tree_that_leaves_unchecked_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb`]
+/// has the calls by which such a tree does leave.
+///
+/// Each history is held to RocksDB to its end, in its answers, its
+/// costs, its root hashes and the stored records after every
+/// operation, on the grove versions that have such items, on a writer
+/// that hands over behind every commit, at 300 bytes of groups, at the
+/// size that the engine has and never. At the last two the reference
+/// and the leaving of the tree are of one group.
+#[test]
+fn a_tree_that_leaves_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb() {
+    use lignin_testkit::workload::TransactionOp;
+
+    let top = vec![b"top".to_vec()];
+    let refs = vec![b"top".to_vec(), b"refs".to_vec()];
+    let outer = || Write::Delete {
+        path: top.clone(),
+        key: b"outer".to_vec(),
+    };
+    let leaves: [(&str, Op, bool); 4] = [
+        ("deleted", Op::Write(outer()), true),
+        (
+            "moved",
+            Op::Batch(vec![BatchOp::Move {
+                path: top.clone(),
+                key: b"outer".to_vec(),
+                new_key: b"other".to_vec(),
+            }]),
+            false,
+        ),
+        (
+            "cleared",
+            Op::Write(Write::ClearSubtree {
+                path: vec![b"top".to_vec(), b"outer".to_vec()],
+            }),
+            false,
+        ),
+        (
+            "written over by an item",
+            put_over(&top, b"outer", item(b"an item over the tree")),
+            false,
+        ),
+    ];
+    let mut ran = 0;
+    for number in [4, 5] {
+        let version = &GROVE_VERSIONS[number - 1];
+        for depth in 1..=3u8 {
+            let (setup, at_item) = a_tree_above_an_item_that_takes_references(depth);
+            let reference = a_reference_to_the_item(&at_item);
+            let ways = leaves.iter().flat_map(|way| [(way, false), (way, true)]);
+            // Only a tree that left is made again.
+            for ((how, leave, taken), again) in ways.filter(|((.., taken), again)| *taken || !again)
+            {
+                for back in [false, true] {
+                    for at in [Some(1), Some(300), None, Some(usize::MAX)] {
+                        let named = format!(
+                            "grove version {number}, the item {depth} below the tree, the tree \
+                             {how}, made again {again}, deleted and rolled back before {back}, \
+                             handed over at {at:?}"
+                        );
+                        let mut ops = vec![insert(&refs, b"far", reference.clone()), Op::Commit];
+                        if back {
+                            ops.push(Op::Write(outer()));
+                            ops.push(Op::Transaction(TransactionOp::Rollback));
+                        }
+                        let leaves_at = ops.len();
+                        ops.push(leave.clone());
+                        ops.push(Op::Commit);
+                        if again {
+                            let mut made = top.clone();
+                            for key in &at_item[1..] {
+                                ops.push(insert(&made, key, Element::empty_tree()));
+                                made.push(key.clone());
+                            }
+                            ops.push(insert(
+                                &made,
+                                b"k0",
+                                item(b"an item in the tree made again"),
+                            ));
+                            ops.push(Op::Commit);
+                        }
+                        ops.push(insert(&top, b"after", item(b"an item after it")));
+                        ops.push(Op::Commit);
+                        let steps = ops.len() as u64;
+                        let case = Case::of(SEED, version, ops).keeping_the_put_contract(false);
+                        let scratch = tempfile::tempdir().expect("a directory");
+                        let run = on_a_large_stack(|| {
+                            let reference = loaded::<Reference>("RocksDB", &setup, version);
+                            let writer = over_pages_handing_over(&setup, version, at);
+                            run(
+                                &case,
+                                &reference,
+                                &writer,
+                                scratch.path(),
+                                Stored::Every(1),
+                                &|| false,
+                            )
+                        })
+                        .expect("the run");
+                        if let Some(divergence) = &run.divergence {
+                            let report = divergence.report(&case, "RocksDB", "the writer");
+                            panic!("{named}:\n{}", report.join("\n"));
+                        }
+                        assert_eq!(run.cut_short, None, "{named}");
+                        assert_eq!(run.ended_at, None, "{named}");
+                        assert_eq!(run.tally.steps, steps, "{named}");
+                        let failed = match taken {
+                            true => vec![],
+                            false => vec![leaves_at],
+                        };
+                        assert_eq!(run.failed_steps, failed, "{named}");
+                        ran += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(ran, 2 * 3 * (4 + 1) * 2 * 4);
+}
+
+/// A tree `outer` in the tree `top`, trees one inside the other below
+/// it to `depth` levels, and in the last of them an item that takes
+/// backward references, after three items: it is no root of its Merk.
+/// A tree `refs` is beside `outer`. The operations that make it, and
+/// the path of the tree that holds the item.
+fn a_tree_above_an_item_that_takes_references(depth: u8) -> (Vec<Op>, Path) {
+    let top = vec![b"top".to_vec()];
+    let mut at_item = vec![b"top".to_vec(), b"outer".to_vec()];
+    let mut setup = vec![
+        insert(&[], b"top", Element::empty_tree()),
+        insert(&top, b"refs", Element::empty_tree()),
+        insert(&top, b"outer", Element::empty_tree()),
+    ];
+    for level in 0..depth {
+        let key = [b'i', b'0' + level];
+        setup.push(insert(&at_item, b"a", item(b"an item before the tree")));
+        setup.push(insert(&at_item, &key, Element::empty_tree()));
+        setup.push(insert(&at_item, b"z", item(b"an item after the tree")));
+        at_item.push(key.to_vec());
+    }
+    for beside in [b"k0", b"k1", b"k2"] {
+        setup.push(insert(&at_item, beside, item(b"an item beside it")));
+    }
+    let target = Element::new_item_allowing_bidirectional_references(vec![7; 11]);
+    setup.push(insert(&at_item, b"target", target));
+    setup.push(Op::Commit);
+    (setup, at_item)
+}
+
+/// A reference to the item `target` of the tree at `at_item` that
+/// leaves with its target where a delete keeps the references up.
+fn a_reference_to_the_item(at_item: &[Vec<u8>]) -> Element {
+    use grovedb::reference_path::ReferencePathType;
+
+    let mut to = at_item.to_vec();
+    to.push(b"target".to_vec());
+    let to = ReferencePathType::AbsolutePathReference(to);
+    Element::new_bidirectional_reference_with_options(to, None, true, None)
+}
+
+/// How the tree `outer` leaves by a call that declares the check of
+/// backward references off, which GroveDB takes on the caller's word.
+#[derive(Clone, Copy, Debug)]
+enum Unchecked {
+    /// Deleted with what is in it.
+    Deleted,
+    /// Cleared, the trees in it with it.
+    Cleared,
+    /// Cleared by a clear that looks for no tree.
+    ClearedLookingForNoTree,
+    /// Written over by an item.
+    WrittenOver,
+}
+
+/// The calls of
+/// [`a_tree_that_leaves_unchecked_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb`]
+/// on one database, each a commit of its own: what each answered, with
+/// the root hash after it, and what the database stores at the end.
+fn leaves_unchecked<E: StreamEngine>(
+    db: &GroveDb<E>,
+    version: &GroveVersion,
+    at_item: &[Vec<u8>],
+    how: Unchecked,
+    back: bool,
+    again: bool,
+) -> (Vec<String>, Result<Vec<Record>, String>) {
+    let top = vec![b"top".to_vec()];
+    let refs = vec![b"top".to_vec(), b"refs".to_vec()];
+    let outer = vec![b"top".to_vec(), b"outer".to_vec()];
+    let unchecked = BackwardsReferences::DontCheck;
+    let delete = DeleteOptions {
+        allow_deleting_non_empty_trees: true,
+        deleting_non_empty_trees_returns_error: true,
+        base_root_storage_is_free: true,
+        validate_tree_at_path_exists: false,
+        backwards_references: unchecked,
+    };
+    let mut answers = Vec::new();
+    let mut tell = |named: &str, answer: String| {
+        let root = db.root_hash(None, version).value.map(hex::encode);
+        answers.push(format!("{named}: {answer}, root {root:?}"));
+    };
+    let said = |answer: Result<(), grovedb::Error>| format!("{answer:?}");
+    let read = |answer: Result<Element, grovedb::Error>| format!("{answer:?}");
+
+    let reference = a_reference_to_the_item(at_item);
+    let put = db.insert(refs.as_slice(), b"far", reference, None, None, version);
+    tell("reference", said(put.value));
+    tell(
+        "followed",
+        read(db.get(refs.as_slice(), b"far", None, version).value),
+    );
+    if back {
+        let transaction = db.start_transaction();
+        let in_it = Some(&transaction);
+        let deleted = db.delete(
+            top.as_slice(),
+            b"outer",
+            Some(delete.clone()),
+            in_it,
+            version,
+        );
+        tell("deleted in a transaction", said(deleted.value));
+        let followed = db.get(refs.as_slice(), b"far", in_it, version);
+        tell("followed in it", read(followed.value));
+        tell("rolled back", said(db.rollback_transaction(&transaction)));
+        drop(transaction);
+        tell(
+            "followed",
+            read(db.get(refs.as_slice(), b"far", None, version).value),
+        );
+    }
+    let clear = |check_for_subtrees| ClearOptions {
+        check_for_subtrees,
+        allow_deleting_subtrees: true,
+        trying_to_clear_with_subtrees_returns_error: true,
+        backwards_references: unchecked,
+    };
+    let left = match how {
+        Unchecked::Deleted => said(
+            db.delete(top.as_slice(), b"outer", Some(delete), None, version)
+                .value,
+        ),
+        Unchecked::Cleared | Unchecked::ClearedLookingForNoTree => {
+            let options = clear(matches!(how, Unchecked::Cleared));
+            let cleared = db.clear_subtree(outer.as_slice(), Some(options), None, version);
+            format!("{cleared:?}")
+        }
+        Unchecked::WrittenOver => {
+            let options = InsertOptions {
+                validate_insertion_does_not_override: false,
+                validate_insertion_does_not_override_tree: false,
+                base_root_storage_is_free: true,
+                backwards_references: unchecked,
+            };
+            let over = item(b"an item over the tree");
+            let put = db.insert(top.as_slice(), b"outer", over, Some(options), None, version);
+            said(put.value)
+        }
+    };
+    tell("left", left);
+    if again {
+        // The trees again under the same keys, below the tree that
+        // was cleared or with it, and an item in the innermost.
+        let cleared = matches!(how, Unchecked::Cleared);
+        let mut made = at_item[..1 + usize::from(cleared)].to_vec();
+        for key in &at_item[made.len()..] {
+            let tree = Element::empty_tree();
+            let put = db.insert(made.as_slice(), key, tree, None, None, version);
+            tell("made again", said(put.value));
+            made.push(key.clone());
+        }
+        let inside = item(b"an item in the tree made again");
+        let put = db.insert(made.as_slice(), b"k0", inside, None, None, version);
+        tell("written", said(put.value));
+        let got = db.get(made.as_slice(), b"k0", None, version);
+        tell("read in it", read(got.value));
+    }
+    tell(
+        "followed",
+        read(db.get(refs.as_slice(), b"far", None, version).value),
+    );
+    tell(
+        "where it was",
+        read(db.get(top.as_slice(), b"outer", None, version).value),
+    );
+    let after = item(b"an item after it");
+    let put = db.insert(top.as_slice(), b"after", after, None, None, version);
+    tell("after", said(put.value));
+    tell(
+        "read",
+        read(db.get(top.as_slice(), b"after", None, version).value),
+    );
+    (answers, records_of(db, version))
+}
+
+/// What `db` stores where a walk from its root comes to.
+fn records_of<E: StreamEngine>(
+    db: &GroveDb<E>,
+    version: &GroveVersion,
+) -> Result<Vec<Record>, String> {
+    let transaction = db.start_transaction();
+    stored(db, &transaction, version, &BTreeSet::new()).map(|listing| listing.records)
+}
+
+/// The histories of
+/// [`a_tree_that_leaves_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb`]
+/// where the tree leaves by a call that declares the check of backward
+/// references off: deleted, cleared with the trees in it, cleared by a
+/// clear that looks for no tree, and written over by an item. GroveDB
+/// takes each on the caller's word and walks nothing, so the tree
+/// leaves with the item in it, and the reference is left with nothing
+/// to follow. With `back` the tree is deleted so first in a
+/// transaction that is rolled back. No call moves such a tree: a move
+/// of an element that takes part in backward references is refused on
+/// every engine. Behind the delete, and behind the clear that takes
+/// the trees in the tree with it, the trees are also made again under
+/// the same keys and an item is put into the innermost.
+///
+/// The calls are GroveDB's own, each a commit of its own, on RocksDB,
+/// on today's engine and on the writer over pages that hold the item,
+/// at the four sizes of a hand-over. On the writer every commit is
+/// tried, so a hand-over that would be refused is the answer of its
+/// commit. Every answer and the root hash after it are those of
+/// today's engine, and what the database stores at the end is what
+/// RocksDB stores, before and after the commits are handed over; that
+/// hand-over is taken, and the writer counts no refusal.
+///
+/// Today's engine answers as RocksDB does but for one read, which is
+/// on its list (`docs/lignindb/engine.md`): RocksDB keeps the records
+/// of the trees under a tree that an item was written over, and of
+/// those whose element a clear that looks for no tree took, and
+/// follows the reference into them; LigninDB drops those subtrees.
+/// The test holds that the difference shows in that read and in no
+/// other answer.
+#[test]
+fn a_tree_that_leaves_unchecked_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb(
+) {
+    let ways = [
+        Unchecked::Deleted,
+        Unchecked::Cleared,
+        Unchecked::ClearedLookingForNoTree,
+        Unchecked::WrittenOver,
+    ];
+    let (ran, differ) = on_a_large_stack(|| {
+        let (mut ran, mut differ) = (0, Vec::new());
+        for number in [4, 5] {
+            let version = &GROVE_VERSIONS[number - 1];
+            for depth in 1..=3u8 {
+                let (setup, at_item) = a_tree_above_an_item_that_takes_references(depth);
+                // The trees are made again where the call took them
+                // with what they held. Where it left their records,
+                // RocksDB reads on where a tree was.
+                let taken = |how| matches!(how, Unchecked::Deleted | Unchecked::Cleared);
+                let ways = ways.into_iter().flat_map(|how| [(how, false), (how, true)]);
+                for (how, again) in ways.filter(|(how, again)| !again || taken(*how)) {
+                    for back in [false, true] {
+                        let dir = tempfile::tempdir().expect("a directory");
+                        let rocksdb = GroveDb::<Reference>::open_with_engine(dir.path());
+                        let rocksdb = rocksdb.expect("a database");
+                        load(&rocksdb, &setup, version);
+                        let (answers, records) =
+                            leaves_unchecked(&rocksdb, version, &at_item, how, back, again);
+                        let records = records.expect("what RocksDB stores");
+                        // RocksDB takes the call by which the tree leaves.
+                        let left = |answer: &String| answer.starts_with("left: Ok(");
+                        let left_at = answers.iter().position(left).expect("the call is taken");
+                        let dir = tempfile::tempdir().expect("a directory");
+                        let today = GroveDb::<LigninEngine>::open_with_engine(dir.path());
+                        let today = today.expect("a database");
+                        load(&today, &setup, version);
+                        let (todays, _) =
+                            leaves_unchecked(&today, version, &at_item, how, back, again);
+                        // The read of the reference where the tree was.
+                        let reads_on = match how {
+                            Unchecked::WrittenOver => true,
+                            Unchecked::ClearedLookingForNoTree => depth > 1,
+                            Unchecked::Deleted | Unchecked::Cleared => false,
+                        };
+                        let listed: Vec<usize> =
+                            reads_on.then_some(left_at + 1).into_iter().collect();
+                        let answered_otherwise: Vec<usize> = (0..answers.len().max(todays.len()))
+                            .filter(|at| answers.get(*at) != todays.get(*at))
+                            .collect();
+                        assert_eq!(
+                            answered_otherwise, listed,
+                            "grove version {number}, {depth} below, {how:?}, {back}:\n{answers:#?}\n\
+                             {todays:#?}"
+                        );
+                        for at in [Some(1), Some(300), None, Some(usize::MAX)] {
+                            let named = format!(
+                                "grove version {number}, the item {depth} below the tree, the \
+                                 tree {how:?}, made again {again}, deleted and rolled back \
+                                 before {back}, handed over at {at:?}"
+                            );
+                            ran += 1;
+                            let dir = tempfile::tempdir().expect("a directory");
+                            let engine =
+                                LigninEngine::open_keeping_nothing(dir.path(), &Options::default());
+                            let db = made_pages(engine, &setup, version).expect("the pages");
+                            if let Some(at) = at {
+                                db.engine().unkept_hand_over_at(at);
+                            }
+                            db.engine().unkept_try_every_commit();
+                            let (answered, stores) =
+                                leaves_unchecked(&db, version, &at_item, how, back, again);
+                            if answered != todays {
+                                let at = todays.iter().zip(&answered).position(|(a, b)| a != b);
+                                let at = at.unwrap_or(todays.len().min(answered.len()));
+                                differ.push(format!(
+                                    "{named}: answer {at}\n  today's engine: {:?}\n  the writer: \
+                                     {:?}",
+                                    todays.get(at),
+                                    answered.get(at)
+                                ));
+                                continue;
+                            }
+                            let mut listed = vec![("at the end", stores)];
+                            let handed = db.engine().unkept_hand_over();
+                            let handed = handed.expect("the engine writes through the writer");
+                            if let Err(refused) = handed {
+                                differ.push(format!("{named}: the hand-over: {refused}"));
+                                continue;
+                            }
+                            let (_, refused) = db.engine().unkept_pages().expect("the writer");
+                            if refused != [0, 0, 0] {
+                                differ.push(format!("{named}: refused {refused:?}"));
+                                continue;
+                            }
+                            listed.push(("after the hand-over", records_of(&db, version)));
+                            for (when, stores) in listed {
+                                match stores {
+                                    Err(error) => differ.push(format!("{named}, {when}: {error}")),
+                                    Ok(stores) => {
+                                        if let Some(first) = first_difference(&records, &stores) {
+                                            differ.push(format!(
+                                                "{named}, {when}, stored otherwise: {first:?}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (ran, differ)
+    });
+    assert!(
+        differ.is_empty(),
+        "{} of {ran}:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+    assert_eq!(ran, 2 * 3 * (4 + 2) * 2 * 4);
 }

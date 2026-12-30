@@ -207,6 +207,273 @@ pub(super) enum Fault {
     /// No rule: a commit ends where it has laid its nodes and not yet
     /// its flat records ([`fail_where_planted`]).
     CommitFailsInItsLay,
+    /// A node of the pages that is removed by the place its handle told
+    /// is stated with no place. The model is over no pages that a
+    /// hand-over makes: the tests of the hand-over plant this and the
+    /// four after it.
+    RemovedWithNoPlace,
+    /// The root of a Merk that is a node of the pages which no commit
+    /// changed is stated with no place.
+    RootOfPagesUnplaced,
+    /// The root of a Merk that is dropped, where it is a node of the
+    /// pages, is stated with no place.
+    DroppedRootUnplaced,
+    /// A hand-over leaves the hosts as the commits stated them: a Merk
+    /// that was entered apart from the put of its host is named by no
+    /// record.
+    MadeMerkUnnamed,
+    /// Over pages that hold only what the session handed over, the
+    /// pages are asked all the same what is entered under a prefix.
+    PagesSayWhatIsEntered,
+    /// A Merk that the commits of the session made and a hand-over
+    /// wrote is taken to hold no node where the layer notes none.
+    NoNodeOfAMadeMerk,
+    /// A hand-over leaves a node that the root of its Merk does not
+    /// reach as the commits stated it: an entry of the group, or a
+    /// record of the pages.
+    UnlinkedLeftAsEntries,
+    /// A hand-over passes over a record of the pages that no node
+    /// links any more where the layer holds an entry of it that the
+    /// group does not state: one that no commit stated, or one of
+    /// which the hand-over took the statement back.
+    UnlinkedAsItWasLeft,
+    /// A node that a change set leaves with no link to it is asked for
+    /// a host among everything that its record links, also a node that
+    /// the root which the change set states reaches: the batch is
+    /// refused for a host that stays in its tree.
+    LeftWithWhatTheTreeKeeps,
+    /// A hand-over looks for what the root does not reach in every
+    /// marked Merk that stands no more, also in one that nothing of the
+    /// group leads to: it states the root that the pages have of such a
+    /// Merk removed, where the record that the pages keep of its host
+    /// names that root.
+    LeftMerkLookedThroughAsThePagesTakeIt,
+    /// A hand-over does not look for what the root does not reach in
+    /// a Merk that stands no more below a drop, where an entry that is
+    /// reached hosts it: a record of the pages that the root which the
+    /// group states of the Merk does not reach stays in its page.
+    UnreachedOfAHostedMerkLeft,
+    /// A commit that lets a Merk with no root go asks what the
+    /// transaction and its view note of the Merk, and not the pages: a
+    /// node of the pages that a change set left with no link to it,
+    /// and neither put nor removed, is taken out with the Merk.
+    NodeOfThePagesUnasked,
+    /// A hand-over tells the new pages the host of a Merk only where it
+    /// wrote the Merk for the first time: a Merk that the record of its
+    /// host names at another place since is looked for at the old one.
+    HostsToldOnce,
+    /// A hand-over takes a group that states a root of a Merk which
+    /// does not link the root that the pages have of it, where that
+    /// root is neither removed nor stated as a flat record: its record
+    /// stays in a page where no reader finds it.
+    RootOfThePagesLeft,
+    /// A change set that is told tight and makes a node which none of
+    /// its nodes links, and which is not the root it states, marks
+    /// nothing: over pages the Merk holds a record that no node links,
+    /// and no one looks for it.
+    MadeUnlinkedUnmarked,
+    /// A hand-over that is to name a Merk in the record of a host
+    /// which no commit states does not state that node itself, with
+    /// the way to it: it is refused.
+    WayNotBrought,
+    /// A hand-over looks for the key of a root that a commit of its
+    /// group stated in the root of the pages alone: a root that the
+    /// commits made, wrote, or moved the Merk to has no key there, and
+    /// no way is found through its Merk.
+    RootKeyOfThePagesAlone,
+    /// A commit that states a Merk anew keeps nothing of it for the
+    /// hand-over: the record of its host in the pages names the Merk
+    /// with the tree type and at the place it had before.
+    StatedAnewUnnamed,
+    /// A change set that leaves a node which hosts a Merk with no link
+    /// to it is taken: the commit is published, and the hand-over,
+    /// which keeps such a node as a flat record, is refused for a
+    /// record that would host a Merk.
+    LeftHostTaken,
+    /// A batch that leaves a node which hosts a Merk with no link to it
+    /// is refused where it is read, whatever a commit outside wrote
+    /// since: a transaction that such a commit has met is told of a
+    /// host and not of the conflict.
+    LeftHostBeforeAConflict,
+    /// A batch that leaves a node which hosts a Merk with no link to it,
+    /// and that was taken because a commit outside had met the
+    /// transaction, is committed where that mark went with the rollback
+    /// of another write scope: the commit is published, and no
+    /// hand-over makes it into pages.
+    LeftHostCommitted,
+    /// A commit that states a node of a Merk and nothing of the node
+    /// that hosts the Merk keeps nothing of it for the hand-over: the
+    /// group reaches the root of the Merk through no entry, and is
+    /// refused.
+    HostLeftOutUnowed,
+    /// The page store in memory has the maker write a write-back into
+    /// the store itself and not into a copy of it: a write-back that
+    /// fails after its pages are written leaves the numbers and the
+    /// places it was given as given.
+    WriteBackIntoTheStore,
+    /// A hand-over that is only tried is carried out in the page store
+    /// itself and not in a copy that is let go: the store holds pages
+    /// of commits that the session still takes for outstanding.
+    TrialIntoTheStore,
+    /// A node that a move of its batch takes a Merk from, and that the
+    /// batch puts with what it hosts, keeps what its cell hosts: its
+    /// page names the Merk still, beside the node that hosts it now.
+    OldHostKeepsItsCell,
+    /// A hand-over takes the node under the key of a host for the host
+    /// of a Merk that stands no more, also where another Merk was
+    /// entered since under the prefix of the Merk that the host was
+    /// in: it names the Merk in a node of that other Merk.
+    LeftMerkHandedOver,
+    /// A transaction that goes onto the pages of another epoch is not
+    /// answered what those pages hold under a prefix which it asked of
+    /// the pages before, also where the pages hold only what the
+    /// session handed over: its commit behind a hand-over beside it
+    /// fails for a prefix that was not asked.
+    PagesOfAnotherEpochUnasked,
+    /// A Merk whose host's node a flat record of its transaction took
+    /// is committed as one that the node hosts still: no node names
+    /// it, and it has no entry among the namespaces.
+    TakenHostKeepsItsMerk,
+    /// A Merk whose host's node its transaction removed with no drop
+    /// of the Merk, or wrote with what the node hosts and without the
+    /// Merk, is committed as one that the node hosts still: no record
+    /// names it, no drop record is stated of it, and it has no entry
+    /// among the namespaces.
+    GoneHostKeepsItsMerk,
+    /// The read of the cell of a node that a commit removes, for what
+    /// the node hosted, fails.
+    CellOfAGoneHostUnread,
+    /// A hosted Merk that a commit drops while the node that hosts it
+    /// stays as it is, unwritten by the transaction, is committed: the
+    /// record of the node names the Merk still, with a Merk behind it
+    /// or in a page that the group does not write.
+    DropLeavesItsHost,
+    /// A hand-over goes over a Merk that stands no more as over one
+    /// that stands: it brings the way to a node of it that a commit
+    /// stated alone, and to the node that hosts it, through Merks that
+    /// left.
+    LeftMerkGoneOver,
+    /// A commit that states a node of a hosted Merk and writes nothing
+    /// of the node that hosts it states nothing of that node: nothing
+    /// in its group says where the Merk hangs.
+    NoTie,
+    /// A commit that lets a Merk go with no drop of it, below a Merk
+    /// that a move brings under another prefix and that the move does
+    /// not name, says nothing of it: the record of its host names it
+    /// still, and no drop record is stated.
+    LetGoBelowAMoveUnstated,
+    /// The record of a host that a commit brings is looked for by the
+    /// note of its key alone: where nothing is noted, the page's record
+    /// is taken, also of a node that the layer holds a newer record of
+    /// or has removed.
+    HostByTheNoteOfItsKey,
+    /// The tie brings the hosts of the Merks that a commit wrote into
+    /// before the commit makes the records of its hosts: a node whose
+    /// own entry is made whole there is brought as it was committed
+    /// before, and the group would state it twice.
+    TieBeforeTheHosts,
+    /// A group that would state one node twice, by the entry of the
+    /// transaction and by a record that the commit brought, is taken:
+    /// the tie runs before the commit makes the records of its hosts,
+    /// and the group is encoded as it comes.
+    NodeStatedTwice,
+    /// A commit that moves a Merk from under a node which its batch
+    /// leaves as it was, or puts as one that keeps what it hosts, says
+    /// nothing of what that node hosts from then on: its record names
+    /// the Merk still.
+    OldHostUnstated,
+    /// A hand-over keeps what the commits state of a Merk whose drop
+    /// record it withholds: entries that no root of its group reaches.
+    UnderNothingStays,
+    /// A commit that enters or clears a Merk under a node which its
+    /// batch does not write says nothing of what that node hosts from
+    /// then on: its record names no Merk at the place, or the one that
+    /// was there.
+    EnteredMerkUnstated,
+    /// A whole record that keeps what its cell hosts is stated with the
+    /// root that the cell has of each Merk, also where a commit stated
+    /// another root of the Merk since the pages were made.
+    RootOfTheCellStated,
+    /// A hand-over keeps what the commits state of a Merk that stands
+    /// no more under the drop record of a Merk above it, also where
+    /// the root of that record reaches it through no entry of the
+    /// group.
+    UnreachedBelowADropStays,
+    /// A hand-over leaves a node of a Merk that the group drops as its
+    /// page has it, wherever the root of the drop reaches it through
+    /// the pages: also one of which a commit stated what it hosts, so
+    /// that the page names a Merk still which the node hosts no more.
+    HostOfADroppedMerkAsItsPage,
+    /// A hand-over asks the pages for a Merk that the group drops under
+    /// the prefix of its drop record alone: also for one that a move of
+    /// the group brought there, whose nodes the pages have under the
+    /// prefix it came from.
+    DroppedWhereItsRecordSays,
+    /// A commit that drops a Merk leaves the record of the node that
+    /// hosted it as one that keeps what its cell hosts, where its
+    /// batch puts the node so: the layer names the Merk still, and a
+    /// later commit that states the node from that record states the
+    /// Merk as hosted again.
+    DroppedMerkNamedStill,
+    /// A hand-over asks what the root of a drop record reaches through
+    /// the entries of the commits alone: a Merk below a dropped one,
+    /// under a node which the hand-over gives with the way to it, has
+    /// its entries taken as reached by nothing.
+    BelowADropByTheGroupAlone,
+    /// A hand-over gives the drop of a Merk whose host has no entry
+    /// left in the group, under a Merk that a drop takes as the pages
+    /// have it. The page of the host stays and names the dropped
+    /// Merk, beside the drop.
+    DropBesideTheRecordThatNamesIt,
+    /// A hand-over lets the entry of a removed node leave with the
+    /// entries that the root of a drop does not reach, also where an
+    /// entry that is reached hosts the Merk of that node: the pages
+    /// keep the record of the removed node beside the new root.
+    RemovedBelowADropLeaves,
+    /// A hand-over leaves a flat row as a commit stated it, under the
+    /// prefix that a move brought its Merk from, where a second move
+    /// brought the Merk back under the prefix that the pages have it
+    /// under.
+    RowsOfAMoveBackLeft,
+    /// A hand-over looks for such rows only where the commits touched
+    /// a prefix under which nothing stands: a row stays under the
+    /// prefix that a move brought its Merk from, where another Merk
+    /// was entered under that prefix since.
+    RowsLeftWhereAnotherMerkStands,
+    /// A commit is taken that leaves a Merk which no element hosts
+    /// under another prefix than the pages have it under: one that a
+    /// move carries, or one that a move brought and whose host a flat
+    /// record takes. No hand-over states it.
+    MerkWithNoHostMoved,
+    /// A commit is taken that drops or clears a tree above a Merk
+    /// which no element hosts, while the pages name that Merk under
+    /// the node that hosted it: the drop of the tree would take the
+    /// Merk there.
+    TreeAboveAMerkWithNoHostTaken,
+    /// A commit is taken that writes a node into a Merk which no
+    /// element hosts, behind the hand-over of that Merk, and states
+    /// nothing of its entry: the hand-over finds no root for the node.
+    NodeBehindTheHandOverOfAMerkWithNoHost,
+    /// A hand-over looks for the way to a node of a Merk that the group
+    /// drops from the root of the pages alone: where a commit made
+    /// another node the root, over that one, a node under it is taken
+    /// for one that the root does not reach, and its record is stated
+    /// removed under a record that links it.
+    WayFromTheRootOfThePagesAlone,
+    /// A commit that is refused and keeps its transaction leaves a
+    /// Merk of the transaction's own as one that no element hosts,
+    /// where a flat record of the transaction took the node of its
+    /// host: the commit made it so before the refusal.
+    LetGoKeptOverARefusal,
+    /// A put of a node of the pages that keeps what its cell hosts
+    /// states the one Merk whose root its batch moves, or that its
+    /// batch enters, as all that the node hosts, also where the cell
+    /// hosts more: every other Merk of the cell is named no more.
+    PutNamesOneMerkOverItsCell,
+    /// A commit looks for the root of a Merk that a record names under
+    /// the prefix of the record alone: a Merk that a move brought
+    /// under another prefix since is stated with no root.
+    RootByThePrefixOfTheRecord,
 }
 
 #[cfg(test)]
@@ -218,6 +485,15 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn planted(fault: Fault) -> bool {
     PLANTED.with(|planted| planted.get() == Some(fault))
+}
+
+/// The fault that is planted on this thread, for a probe that prints.
+#[cfg(debug_assertions)]
+pub(super) fn planted_now() -> Option<Fault> {
+    #[cfg(test)]
+    return PLANTED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    None
 }
 
 /// Whether `fault` is planted: never, outside a test build.

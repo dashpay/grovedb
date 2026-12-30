@@ -289,7 +289,7 @@ struct Kept {
 
 impl Kept {
     fn of(entry: &LigninEntry) -> Self {
-        let indexed = (entry.tree_type()).is_ok_and(|tree| tree.is_indexed_primary());
+        let indexed = entry.is_indexed_primary();
         let first = entry.host.as_ref().is_some_and(|at| at.position == 0);
         Self {
             hosted: entry.host.is_some(),

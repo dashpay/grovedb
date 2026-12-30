@@ -12,7 +12,7 @@
 //! writer's own: where the moves are planned against what stands, and
 //! where each is made.
 
-use lignin_tree::{layer::Record, node::NodeHandle};
+use lignin_tree::layer::{Handle, Identity, Record};
 
 use super::{
     cell, hosted_as_entered,
@@ -97,14 +97,14 @@ fn moved_to<'a>(
     from: Subtree,
     to: Subtree,
     host: HostPut<'a>,
-    read: Option<NodeHandle>,
+    read: Option<Handle>,
     below: &'a [(Subtree, Subtree)],
 ) -> SubtreeWrite<'a> {
     SubtreeWrite::Move {
         from,
         to,
         host,
-        read,
+        read: read.map(Handle::carried),
         below,
     }
 }
@@ -113,7 +113,7 @@ fn moved_to<'a>(
 /// at its first place, with what the move names below.
 pub(super) fn moving<'a>(
     from: Subtree,
-    read: Option<NodeHandle>,
+    read: Option<Handle>,
     below: &'a [(Subtree, Subtree)],
 ) -> SubtreeWrite<'a> {
     moved_to(from, T, at_k(0), read, below)
@@ -649,20 +649,21 @@ impl Deeper {
                 position: 0,
             }),
             root_key: Some(b"n".to_vec()),
+            merk: None,
         }
     }
 }
 
 impl Base for Deeper {
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String> {
         self.0.find(subtree, key)
     }
 
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String> {
         self.0.node(subtree, key, at)
     }
 
-    fn value(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Vec<u8>, String> {
+    fn value(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Vec<u8>, String> {
         self.0.value(subtree, key, at)
     }
 
@@ -690,7 +691,7 @@ impl Base for Deeper {
         &self,
         subtree: Subtree,
         host: &HostName,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<PagesHosted, String> {
         match subtree == D {
             true => Ok(hosted_as_entered(Some(self.under()), host)),

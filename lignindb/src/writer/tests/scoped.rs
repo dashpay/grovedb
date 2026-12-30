@@ -11,7 +11,7 @@ use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
 };
 
-use lignin_tree::{layer::Record, node::NodeHandle};
+use lignin_tree::layer::{Handle, Identity, Record};
 
 use super::{
     cursors::Shown,
@@ -153,15 +153,15 @@ const UNREAD: &str = "the directory is not read";
 struct Unread(Pages);
 
 impl Base for Unread {
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String> {
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String> {
         self.0.find(subtree, key)
     }
 
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String> {
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String> {
         self.0.node(subtree, key, at)
     }
 
-    fn value(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Vec<u8>, String> {
+    fn value(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Vec<u8>, String> {
         self.0.value(subtree, key, at)
     }
 
@@ -189,7 +189,7 @@ impl Base for Unread {
         &self,
         subtree: Subtree,
         host: &HostName,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<PagesHosted, String> {
         self.0.hosted(subtree, host, at)
     }

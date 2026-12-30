@@ -1,31 +1,48 @@
 //! What the writer reads of the pages under its layer.
 
-use lignin_tree::{layer::Record, node::NodeHandle};
+use lignin_tree::layer::{Handle, Identity, Record};
 
 use super::stands::{PagesEntry, PagesHosted};
 use crate::txn::{HostName, Subtree, Unit};
 
-/// The pages under a layer, at the one version they have while the
-/// session lives. Each answer is of that version, whatever the layer
-/// holds.
+/// The pages under a layer, as one epoch has them. Each answer is of
+/// that epoch, whatever the layer holds.
 ///
 /// A node is answered as its whole record, with its value named as the
 /// cell's and not read, each link with the child's identity, key and
-/// place, and its own cell.
+/// place, and its own place. A read by key answers the node's identity
+/// with it: the record of a page holds it, and a place says nothing of
+/// which node lies there.
 pub trait Base: Sync {
+    /// Which epoch of the pages this is: how many hand-overs made it.
+    /// Pages that never change are the epoch 0, which the trait
+    /// provides.
+    fn epoch(&self) -> u64 {
+        0
+    }
+
     /// The node under `key` in the Merk of `subtree`.
-    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Record>, String>;
+    fn find(&self, subtree: Subtree, key: &[u8]) -> Result<Option<(Identity, Record)>, String>;
 
     /// The node under `key` in the Merk of `subtree`, whose cell is at
     /// `at`.
-    fn node(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Option<Record>, String>;
+    fn node(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Option<Record>, String>;
 
     /// The value of the node under `key` in the Merk of `subtree`, whose
     /// cell is at `at`.
-    fn value(&self, subtree: Subtree, key: &[u8], at: NodeHandle) -> Result<Vec<u8>, String>;
+    fn value(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Vec<u8>, String>;
 
     /// The flat record under `key` in `unit`.
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
+
+    /// The bytes of the flat record of the data column that stands for
+    /// the node of `record`, whose value is `value`, where no node of
+    /// its Merk links it and the pages keep such a node so. Pages that
+    /// keep a node as a record of its Merk whatever links it make none,
+    /// which is what the trait provides.
+    fn unlinked(&self, _record: &Record, _value: &[u8]) -> Result<Vec<u8>, String> {
+        Err("these pages keep no node as a flat record".to_owned())
+    }
 
     /// The keys of the flat records of `unit` at or after `start` and
     /// before `end`, or to the end of the unit with no `end`, in their
@@ -50,7 +67,7 @@ pub trait Base: Sync {
         &self,
         subtree: Subtree,
         host: &HostName,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<PagesHosted, String>;
 
     /// Whether the cell of the node under the key of `host` names the
@@ -62,9 +79,15 @@ pub trait Base: Sync {
     /// is found as [`Self::hosted`] finds it. An answer of `true` for
     /// a cell that names none costs a look in the directory and
     /// changes no answer, which is what the trait provides.
-    fn hosts_any(&self, _host: &HostName, _at: Option<NodeHandle>) -> Result<bool, String> {
+    fn hosts_any(&self, _host: &HostName, _at: Option<Handle>) -> Result<bool, String> {
         Ok(true)
     }
+
+    /// Takes the word that `host` hosts the subtree under `subtree`:
+    /// the session says it of a Merk that a hand-over wrote into these
+    /// pages. Pages that find a subtree by its prefix need none, which
+    /// is what the trait provides.
+    fn told(&self, _subtree: Subtree, _host: &HostName) {}
 
     /// Every subtree that the pages have entered below the Merk of
     /// `subtree`, at any depth, each with what they hold of it: what a

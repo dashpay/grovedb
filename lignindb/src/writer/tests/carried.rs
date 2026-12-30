@@ -8,13 +8,13 @@
 //!
 //! The trees are those of [`super::refused`].
 
-use lignin_tree::layer::{cell_of, Entry, Record};
+use lignin_tree::layer::{Entry, Record};
 
 use super::{
     cell,
     group::{holds, Held},
     looks::{apply, merk, pages},
-    put,
+    named, put,
     refused::{element, enter, leaf, make, moving, rooted, P, T, TO_P, TO_T, W},
     Asked, Pages, X, Z,
 };
@@ -65,14 +65,12 @@ pub(super) fn commit_held(session: &Session, pages: &Pages, txn: &Txn<'_>, versi
     let before = session.view();
     assert_eq!(txn.commit(), Ok(Committed::Published(version)));
     let after = session.view();
-    // The record of a node of the pages, by the cell that its identity
-    // is the identity of.
+    // The record of a node of the pages, by the identity that the pages
+    // of a test give the node at its place.
     let page = |identity| {
-        let address = cell_of(identity)?;
-        let of_cell = |(record, _): &&(Record, Vec<u8>)| {
-            record.cell.is_some_and(|cell| cell.address() == address)
-        };
-        let found = pages.nodes.values().find(of_cell);
+        let of_node =
+            |(record, _): &&(Record, Vec<u8>)| record.cell.is_some() && named(record) == identity;
+        let found = pages.nodes.values().find(of_node);
         found.map(|(record, _)| record.clone())
     };
     holds(session, &before, &after, &page).expect("the group gives the view")

@@ -462,7 +462,10 @@ pub struct HostPut<'a> {
     /// The host's key in that Merk.
     pub key: &'a [u8],
     /// The position of the entered subtree among those the host hosts:
-    /// its place in the host's [`Hosted::Set`].
+    /// its place in the host's [`Hosted::Set`]. The caller owes that
+    /// place: every put of the host that says what it hosts names the
+    /// subtree at this position. A put that names it at another is not
+    /// refused, and the subtree is found no more.
     pub position: u8,
 }
 

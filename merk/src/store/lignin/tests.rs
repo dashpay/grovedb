@@ -112,12 +112,12 @@ pub(super) const SIZE: PageSize = PageSize::MIN;
 
 /// The tree type the Merks of a database of these tests are entered with
 /// when it is made.
-const TREE_TYPE: &[u8] = b"merk";
+pub(super) const TREE_TYPE: &[u8] = b"merk";
 
 /// The subtrees that every database of these tests has entered when it is
 /// made, as Merks that stand alone: those whose 32 bytes are all one byte
 /// below this. A test that enters a subtree itself names another.
-const ENTERED: u8 = 200;
+pub(super) const ENTERED: u8 = 200;
 
 /// How a commit of a write transaction ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

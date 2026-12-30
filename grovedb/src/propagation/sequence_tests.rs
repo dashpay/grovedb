@@ -428,24 +428,55 @@ fn end_in_one_grove<S: std::fmt::Debug, T: PartialEq + std::fmt::Debug>(
     Ok(())
 }
 
-/// Runs `cases` generated sequences for each kind of tree: they write the
-/// trees of that kind and of the kind after it, three levels deep.
-fn sequences_end_in_one_grove(cases: u32) {
-    for kind in 0..KINDS {
-        let config = ProptestConfig {
-            cases,
-            max_shrink_iters: 300,
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        };
-        let mut runner = proptest::test_runner::TestRunner::new(config);
-        let sequences = prop::collection::vec(step(kind), 1..80);
-        let held = runner.run(&sequences, |steps| both_end_in_one_grove(&steps));
-        if let Err(failed) = held {
-            panic!("the trees of kind {kind}: {failed}");
+/// The runner of `cases` generated sequences. With a seed it draws the
+/// sequences of that seed, which are the same in every run; with none
+/// it draws others in every run.
+fn runner(cases: u32, seed: Option<u64>) -> proptest::test_runner::TestRunner {
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+
+    let config = ProptestConfig {
+        cases,
+        max_shrink_iters: 300,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    match seed {
+        Some(seed) => {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&seed.to_le_bytes());
+            let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
+            TestRunner::new_with_rng(config, rng)
         }
+        None => TestRunner::new(config),
     }
 }
+
+/// Runs `cases` generated sequences that write the trees of `kind` and
+/// of the kind after it, three levels deep: those of `seed`, or with no
+/// seed ones that the run draws.
+fn sequences_of_a_kind_end_in_one_grove(kind: u8, cases: u32, seed: Option<u64>) {
+    let mut runner = runner(cases, seed);
+    let sequences = prop::collection::vec(step(kind), 1..80);
+    let held = runner.run(&sequences, |steps| both_end_in_one_grove(&steps));
+    if let Err(failed) = held {
+        panic!("the trees of kind {kind}, with the seed {seed:?}: {failed}");
+    }
+}
+
+/// Runs `cases` generated sequences for each kind of tree, which the
+/// run draws.
+fn sequences_end_in_one_grove(cases: u32) {
+    for kind in 0..KINDS {
+        sequences_of_a_kind_end_in_one_grove(kind, cases, None);
+    }
+}
+
+/// Sequences that every run of
+/// [`a_sequence_of_writes_that_stop_and_hold_their_elements_ends_in_the_same_grove`]
+/// makes before the ones it draws: each a kind of tree, a seed, and how
+/// many sequences of that seed.
+#[cfg(grovedb_test_engine = "lignin")]
+const HELD: [(u8, u64, u32); 3] = [(0, 1, 6), (5, 2, 6), (10, 3, 6)];
 
 #[test]
 fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_one_by_one() {
@@ -461,7 +492,12 @@ fn a_sequence_of_writes_that_stop_ends_in_the_grove_of_the_same_writes_carried_o
 #[cfg(grovedb_test_engine = "lignin")]
 #[test]
 fn a_sequence_of_writes_that_stop_and_hold_their_elements_ends_in_the_same_grove() {
-    crate::engine::lignin::holding_from_the_start(|| sequences_end_in_one_grove(6));
+    crate::engine::lignin::holding_from_the_start(|| {
+        for (kind, seed, cases) in HELD {
+            sequences_of_a_kind_end_in_one_grove(kind, cases, Some(seed));
+        }
+        sequences_end_in_one_grove(6);
+    });
 }
 
 /// The kinds of tree that the sequences above do not write: the five that
@@ -719,27 +755,67 @@ mod other_kinds {
         end_in_one_grove(grove(&GROVE_V5), grove(&GROVE_V6), steps, counted, checked)
     }
 
-    fn sequences_end_in_one_grove(cases: u32) {
-        let config = ProptestConfig {
-            cases,
-            max_shrink_iters: 300,
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        };
-        let mut runner = proptest::test_runner::TestRunner::new(config);
+    /// Runs `cases` generated sequences: those of `seed`, or with no
+    /// seed ones that the run draws.
+    fn sequences_end_in_one_grove(cases: u32, seed: Option<u64>) {
+        let mut runner = runner(cases, seed);
         let sequences = prop::collection::vec(step(), 1..60);
         let taken = RefCell::new(BTreeSet::new());
         let held = runner.run(&sequences, |steps| both_end_in_one_grove(&steps, &taken));
         if let Err(failed) = held {
-            panic!("{failed}");
+            panic!("with the seed {seed:?}: {failed}");
         }
     }
+
+    /// Sequences that every run of
+    /// [`a_sequence_of_writes_to_flat_and_indexed_trees_ends_in_the_grove_of_grove_version_5`]
+    /// makes before the ones it draws: each a seed, and how many
+    /// sequences of that seed. The last sequence of each has a commit
+    /// that states a node of a Merk and nothing of the node that hosts
+    /// it.
+    const SEEDED: [(u64, u32); 3] = [(2, 6), (10, 8), (7, 17)];
 
     /// Each grove is made on its own grove version, so the trees that the
     /// writes of grove version 6 find were made by writes that stopped.
     #[test]
     fn a_sequence_of_writes_to_flat_and_indexed_trees_ends_in_the_grove_of_grove_version_5() {
-        sequences_end_in_one_grove(48);
+        for (seed, cases) in SEEDED {
+            sequences_end_in_one_grove(cases, Some(seed));
+        }
+        sequences_end_in_one_grove(48, None);
+    }
+
+    /// One transaction puts an entry of an indexed tree in a batch with
+    /// appends, puts an element under an entry of another indexed tree,
+    /// and removes the first entry again: its commit states nodes of
+    /// the Merks of the first tree, whose hashes are as they were, and
+    /// nothing of the node that hosts them.
+    #[test]
+    fn an_entry_that_one_transaction_puts_and_removes_again_ends_in_one_grove() {
+        let entry = |kind: u8, key: u8| Write::Entry {
+            kind,
+            key,
+            number: 0,
+        };
+        let append = |kind: u8, under: bool| Write::Append {
+            kind,
+            under,
+            index: 0,
+        };
+        let steps = [
+            Other::Batch(vec![
+                entry(2, 3),
+                append(0, false),
+                append(1, false),
+                append(3, true),
+            ]),
+            Other::Savepoint,
+            Other::Inside { kind: 3, value: 0 },
+            Other::Leave { kind: 2, key: 3 },
+            Other::Commit,
+        ];
+        let taken = RefCell::new(BTreeSet::new());
+        both_end_in_one_grove(&steps, &taken).expect("the two groves are one");
     }
 
     /// A step that both grove versions refuse holds nothing, and a
@@ -786,6 +862,6 @@ mod other_kinds {
     #[test]
     fn a_sequence_of_writes_to_flat_and_indexed_trees_that_hold_their_elements_ends_in_the_same_grove(
     ) {
-        crate::engine::lignin::holding_from_the_start(|| sequences_end_in_one_grove(12));
+        crate::engine::lignin::holding_from_the_start(|| sequences_end_in_one_grove(12, None));
     }
 }

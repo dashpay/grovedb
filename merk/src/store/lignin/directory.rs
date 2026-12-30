@@ -118,8 +118,26 @@ pub struct LigninEntry {
 /// those are (`lignindb::txn::FlatKinds`), and so is a check of its
 /// database that holds the data column of each subtree to the tree type
 /// of its entry (`lignindb::Db::check_kinds_by`).
+///
+/// It is asked of the kind alone, which the first byte names: the bytes
+/// of a tree type that has a parameter answer it with or without that
+/// parameter behind them.
 pub fn keeps_flat_records(tree_type: &[u8]) -> bool {
-    tree_type_from_bytes(tree_type).is_ok_and(|tree_type| tree_type.uses_non_merk_data_storage())
+    kind_of(tree_type).is_some_and(|kind| kind.uses_non_merk_data_storage())
+}
+
+/// Whether `tree_type`, the bytes a subtree is entered with, is of the
+/// primary of an indexed tree ([`TreeType::is_indexed_primary`]). It is
+/// asked of the kind alone, as [`keeps_flat_records`] is.
+pub fn is_indexed_primary(tree_type: &[u8]) -> bool {
+    kind_of(tree_type).is_some_and(|kind| kind.is_indexed_primary())
+}
+
+/// The kind of tree that the bytes of a tree type begin with. Where the
+/// kind has a parameter, the one this answers with says nothing: only
+/// what holds of every tree of the kind is asked of it.
+fn kind_of(tree_type: &[u8]) -> Option<TreeType> {
+    TreeType::try_from(*tree_type.first()?).ok()
 }
 
 impl LigninEntry {
@@ -127,6 +145,25 @@ impl LigninEntry {
     /// one for it ([`tree_type_bytes`]).
     pub fn tree_type(&self) -> Result<TreeType, Error> {
         tree_type_from_bytes(&self.tree_type)
+    }
+
+    /// Whether the subtree is of a tree that keeps its data as flat
+    /// records, by the kind that its bytes begin with
+    /// ([`keeps_flat_records`]).
+    pub fn keeps_flat_records(&self) -> bool {
+        keeps_flat_records(&self.tree_type)
+    }
+
+    /// Whether the subtree is the primary of an indexed tree, by the
+    /// kind that its bytes begin with ([`is_indexed_primary`]).
+    pub fn is_indexed_primary(&self) -> bool {
+        is_indexed_primary(&self.tree_type)
+    }
+
+    /// Whether the bytes of the subtree's tree type begin with a tree
+    /// type at all.
+    pub fn is_of_a_tree(&self) -> bool {
+        kind_of(&self.tree_type).is_some()
     }
 }
 

@@ -41,6 +41,9 @@ options:
   --scratch DIR       where databases are created (default: the temporary
                       directory)
   --grove-version N   only cases of this grove version
+  --workloads NAMES   only the workloads named, by the names a case reports
+                      them with, with commas between: a case takes its
+                      streams from them alone. A scene is no workload
   --max-ops N         the most operations a case takes from one workload
                       (default: 1500)
   --keep-the-drop-contract
@@ -91,8 +94,8 @@ options:
                       on may take (default: 300)
   --no-shrink         leave a stream the engines differ on as it is
 
-A case is a function of its seed and of --grove-version, --max-ops,
---keep-the-drop-contract, --no-put-contract, --no-scenes,
+A case is a function of its seed and of --grove-version, --workloads,
+--max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes,
 --no-plain-delete-scene and --no-undo-scopes, and, where it took the scene
 of trees that keep flat records, of --under-record-keys, so `case` takes
 them as the run had them. A case of fuzz that took that scene is the case of
@@ -148,6 +151,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut flat_records = None;
     let mut under_record_keys = false;
     let mut grove_version = None;
+    let mut workloads: Option<String> = None;
     let mut shrink_time = None;
     while let Some(option) = arguments.next() {
         let mut value = || {
@@ -170,6 +174,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--jobs" => settings.jobs = number(value()?)?.max(1) as usize,
             "--scratch" => settings.scratch = PathBuf::from(value()?),
             "--grove-version" => grove_version = Some(number(value()?)?),
+            "--workloads" => workloads = Some(value()?),
             "--max-ops" => settings.shape.max_ops_per_stream = number(value()?)?.max(1) as usize,
             "--keep-the-drop-contract" => settings.shape.keeps_the_drop_contract = true,
             "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
@@ -212,6 +217,10 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         let number =
             u32::try_from(number).map_err(|_| format!("`{number}` is no grove version"))?;
         settings.shape = settings.shape.for_grove_version(number)?;
+    }
+    if let Some(names) = workloads {
+        let names: Vec<&str> = names.split(',').collect();
+        settings.shape = settings.shape.of_workloads(&names)?;
     }
     match command {
         Command::Fuzz if fault.is_some() => {
@@ -417,7 +426,7 @@ fn write_again(out: &mut dyn Write, case: &Case) {
     let _ = writeln!(
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
-         --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+         --workloads, --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
          --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
          --keeps-nothing of this run)",
         case.seed
@@ -554,6 +563,39 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
          end), {} ended at an answer of one, {} with something of one passed over",
         tally.clean, tally.ended, tally.passed
     );
+    if candidate.keeps_nothing() {
+        let ended = tally.families.answers_of(Family::ChildBesideAChildTree);
+        let cases = summary.progress.cases;
+        let share = 100.0 * ended as f64 / cases.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: {ended} of {cases} ended at its \
+             refusal of a child beside a child tree that holds an element, grove versions 1 to \
+             3 ({share:.1} in a hundred)"
+        );
+    }
+    if candidate.sets_the_size() {
+        let ended = tally.read_before_two_hand_overs;
+        let cases = summary.progress.cases;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: {ended} of {cases} ended at its \
+             refusal of a commit whose transaction read before the last two hand-overs, which \
+             RocksDB takes; an open difference only where the run sets the size of a hand-over"
+        );
+    }
+    if candidate.keeps_nothing() {
+        let [moved, above, behind] = tally.with_no_host;
+        let cases = summary.progress.cases;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: of {cases}, {moved} ended at its \
+             refusal of a move that would leave a Merk which no element hosts under another \
+             prefix, {above} at its refusal of a drop or a clear of a tree above such a Merk \
+             before a hand-over, {behind} at its refusal of a node written into such a Merk \
+             behind its hand-over, each of which RocksDB takes"
+        );
+    }
     let [nothing, places, failed] = tally.reference_checks;
     if nothing + places + failed > 0 {
         let _ = writeln!(
@@ -684,6 +726,25 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             family.name()
         );
     }
+    let over = tally.read_before_two_hand_overs > 0;
+    if over {
+        let _ = writeln!(
+            out,
+            "  the case ended at step {}, at the commit of a transaction that read before the \
+             last two hand-overs, which RocksDB takes and the writer that keeps nothing refuses: \
+             an open difference only where the run sets the size of a hand-over",
+            tally.steps.saturating_sub(1)
+        );
+    }
+    if tally.with_no_host != [0; 3] {
+        let _ = writeln!(
+            out,
+            "  the case ended at step {}, at an operation that RocksDB takes and the writer that \
+             keeps nothing refuses for a Merk that no element hosts: an open difference of that \
+             writer",
+            tally.steps.saturating_sub(1)
+        );
+    }
     if let Some(check) = ran.reference_check {
         let _ = writeln!(
             out,
@@ -733,18 +794,18 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
         || !ran.passed_past_the_last_key.is_empty()
         || !ran.passed_dumps.is_empty();
     let Some(divergence) = ran.divergence else {
-        let _ = match ran.ended_at {
-            None if passed => writeln!(
+        let _ = match (ran.ended_at.is_some() || over, passed) {
+            (false, true) => writeln!(
                 out,
                 "the engines answered the same but for the answers that were passed over"
             ),
-            None => writeln!(out, "the engines answered the same"),
-            Some(_) if passed => writeln!(
+            (false, false) => writeln!(out, "the engines answered the same"),
+            (true, true) => writeln!(
                 out,
                 "the engines answered the same up to that answer but for the answers that were \
                  passed over, and the case was not run further"
             ),
-            Some(_) => writeln!(
+            (true, false) => writeln!(
                 out,
                 "the engines answered the same up to that answer, and the case was not run further"
             ),
@@ -792,6 +853,18 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Fuzz => {
             let fuzzed = fuzz_and_report(&reference, &candidate, settings, out)?;
             if *keeps_nothing {
+                let (at, tried) = super::engines::hand_overs();
+                let at = at.map_or("the engine's size".to_string(), |at| {
+                    format!("{at} bytes of groups ({})", super::engines::HAND_OVER_AT)
+                });
+                let tried = match tried {
+                    true => "a hand-over was tried behind every commit between".to_string(),
+                    false => format!(
+                        "no hand-over was tried between ({})",
+                        super::engines::HAND_OVERS_ALONE
+                    ),
+                };
+                let _ = writeln!(out, "the writer handed its commits over at {at}; {tried}");
                 let met = met.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(
                     out,
@@ -920,8 +993,35 @@ mod tests {
             parse(&arguments("fuzz --shrink-seconds 7 --no-shrink")).expect("an invocation");
         assert_eq!(neither.settings.shrink, None);
 
+        let aimed =
+            parse(&arguments("fuzz --workloads indexed-writes,wide-ranks")).expect("an invocation");
+        assert_eq!(
+            aimed.settings.shape.workloads,
+            ["indexed-writes", "wide-ranks"]
+        );
+        let unknown = parse(&arguments("case --workloads none-such")).map(|_| ());
+        assert_eq!(unknown, Err("there is no workload `none-such`".to_string()));
+        // The workloads are named beside the rounds under a key of a
+        // record, in a run and in the case of a run.
+        let both = "fuzz --keeps-nothing --under-record-keys --workloads wide-ranks,conversions";
+        let both = parse(&arguments(both)).expect("an invocation");
+        assert!(both.keeps_nothing && both.settings.shape.flat_under_record_keys);
+        assert_eq!(both.settings.shape.workloads, ["wide-ranks", "conversions"]);
+        let again = "case --seed 9 --workloads wide-ranks --flat-records --under-record-keys \
+                     --keeps-nothing";
+        let again = parse(&arguments(again)).expect("an invocation");
+        let case = Case::generate(again.settings.seed, &again.settings.shape);
+        assert!(case.flat_scene.is_some() && case.flat_under_record_keys);
+        let scenes = usize::from(case.scene.is_some()) + 1;
+        let of_workloads = &case.sources[..case.sources.len() - scenes];
+        assert!(!of_workloads.is_empty());
+        assert!(of_workloads
+            .iter()
+            .all(|source| source.workload == "wide-ranks"));
+
         let fuzz = parse(&arguments("fuzz")).expect("an invocation");
         assert_eq!(fuzz.settings.duration, Some(Duration::from_secs(60)));
+        assert!(fuzz.settings.shape.workloads.is_empty());
         assert_eq!(fuzz.settings.stored, Stored::Every(STORED_EVERY));
         let seeded = parse(&arguments("seeded --fault loaded-byte:9")).expect("an invocation");
         assert_eq!(seeded.command, Command::Seeded);
@@ -1164,7 +1264,7 @@ mod tests {
         assert!(text.contains("\nthe stream was not shrunk: no database any more\n"));
         assert!(text.ends_with(
             "to run the case again: lignin-diff case --seed 0x9 (with the --grove-version, \
-             --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+             --workloads, --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
              --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
              --keeps-nothing of this run)\n"
         ));

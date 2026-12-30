@@ -1,8 +1,9 @@
 //! The writer that keeps nothing (`lignindb::writer`), held to today's
 //! engine on the reference workload: the same blocks are applied to two
-//! copies of one loaded database, one written by today's transaction and
-//! one through the writer, and every operation's answer and cost and the
-//! root hash after every block are compared. A second run makes each
+//! databases with one load, one written by today's transaction and one
+//! through the writer, which made pages of the load, and every
+//! operation's answer and cost and the root hash after every block are
+//! compared. A second run makes each
 //! operation in a write scope of its transaction, which merges, and
 //! some first in one that is rolled back.
 
@@ -35,17 +36,17 @@ fn next_block(stream: &mut Stream) -> Vec<Op> {
     block
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a directory");
-    for entry in std::fs::read_dir(from).expect("a directory") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a kind").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
+/// A database on the writer that keeps nothing, in the new directory
+/// `at`, with what `load` writes through it made pages of its store:
+/// what follows reads the load from the pages.
+fn unkept_with(at: &Path, load: impl FnOnce(&Grove)) -> Grove {
+    let unkept = LigninEngine::open_keeping_nothing(at, &Options::default());
+    let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database on the writer"));
+    load(&unkept);
+    if let Some(handed) = unkept.engine().unkept_hand_over() {
+        handed.expect("the load is made pages");
     }
+    unkept
 }
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -65,7 +66,7 @@ fn operations_in_write_scopes_hash_and_cost_as_on_todays_transaction() {
     blocks_hash_and_cost_as_on_todays_transaction(true);
 }
 
-/// Applies the blocks to both copies and compares. With `scoped` each
+/// Applies the blocks to both databases and compares. With `scoped` each
 /// operation is made in a write scope that merges, and every third
 /// first in one that is rolled back.
 fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
@@ -80,24 +81,24 @@ fn blocks_hash_and_cost_as_on_todays_transaction(scoped: bool) {
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
     let mut stream = documents.stream(SEED);
-    {
-        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
-        let db: Grove = GroveDb::from_engine(engine);
-        // The block that sets the contract up, and the load.
+    // The block that sets the contract up, and the load.
+    let load = |db: &Grove, stream: &mut Stream| {
         for _ in 0..=loaded_blocks {
             let transaction = db.start_transaction();
-            for op in next_block(&mut stream) {
-                let applied = apply(&db, &op, Some(&transaction), version);
+            for op in next_block(stream) {
+                let applied = apply(db, &op, Some(&transaction), version);
                 applied.value.expect("an operation of the load");
             }
             (db.commit_transaction(transaction).value).expect("the commit of a loaded block");
         }
+    };
+    let unkept = unkept_with(&unkept, |db| load(db, &mut documents.stream(SEED)));
+    {
+        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
+        load(&GroveDb::from_engine(engine), &mut stream);
     }
-    copy_dir(&kept, &unkept);
     let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the loaded database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the loaded database"));
     for block in 0..blocks {
         let ops = next_block(&mut stream);
         let (here, there) = (kept.start_transaction(), unkept.start_transaction());
@@ -217,12 +218,9 @@ fn a_tree_that_a_later_operation_writes_into_is_dropped_as_on_todays_transaction
     for commit_each in [false, true] {
         let scratch = tempfile::tempdir().expect("a directory");
         let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-        drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-        copy_dir(&kept, &unkept);
-        let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+        let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
         let kept: Grove = GroveDb::from_engine(kept);
-        let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-        let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+        let unkept = unkept_with(&unkept, |_| {});
         let (mut here, mut there) = (kept.start_transaction(), unkept.start_transaction());
         for (at, op) in ops.iter().enumerate() {
             let place = format!("commit each {commit_each}, operation {at}: {op:?}");
@@ -307,12 +305,9 @@ fn a_tree_that_two_transactions_enter_one_after_the_other_is_as_on_todays_transa
     ]);
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    let unkept = unkept_with(&unkept, |_| {});
     // One operation on both, through a transaction of each.
     macro_rules! same {
         ($op:expr, $here:expr, $there:expr, $place:expr $(,)?) => {{
@@ -497,12 +492,9 @@ fn a_keyed_child_beside_flat_records_is_walked_on_one_line_and_deleted_as_on_tod
     let in_tree: &[&[u8]] = &[b"bulk"];
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    drop(LigninEngine::open_with(&kept, &Options::default()).expect("a new database"));
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    let unkept = unkept_with(&unkept, |_| {});
     let alike = |stage: &str| {
         let (wanted, got) = (walked(&kept, in_tree), walked(&unkept, in_tree));
         assert_eq!(got, wanted, "the cursor of the nodes, {stage}");
@@ -577,22 +569,19 @@ fn the_flat_records_of_a_tree_are_read_by_key_and_by_cursor_as_on_todays_engine(
     };
     let scratch = tempfile::tempdir().expect("a directory");
     let (kept, unkept) = (scratch.path().join("kept"), scratch.path().join("unkept"));
-    {
-        let engine = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
-        let db: Grove = GroveDb::from_engine(engine);
+    let load = |db: &Grove| {
         // Two values fill the buffer of the tree, which is then made a
         // chunk and emptied.
         let tree = grovedb::Element::empty_bulk_append_tree(1).expect("a chunk power");
         (db.insert(nowhere, b"bulk", tree, None, None, version))
             .unwrap()
             .expect("a tree");
-        append(&db, 1);
-    }
-    copy_dir(&kept, &unkept);
-    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("the database");
+        append(db, 1);
+    };
+    let kept = LigninEngine::open_with(&kept, &Options::default()).expect("a new database");
     let kept: Grove = GroveDb::from_engine(kept);
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    let unkept: Grove = GroveDb::from_engine(unkept.expect("the copy of the database"));
+    load(&kept);
+    let unkept = unkept_with(&unkept, load);
     // The keys that the cursor of today's engine has shown so far: each
     // is read by key at every stage, also once its record is gone.
     let mut seen: Vec<Vec<u8>> = Vec::new();
@@ -927,19 +916,14 @@ fn move_tree<'db, E: Engine>(
         .expect("a move");
 }
 
-/// A database on RocksDB that `fill` wrote, and a database that `fill`
-/// wrote on today's engine, opened on the writer that keeps nothing:
-/// what `fill` wrote is in the writer's pages.
+/// A database on RocksDB that `fill` wrote, and a database on the
+/// writer that keeps nothing that `fill` wrote through it: what `fill`
+/// wrote is in the writer's pages.
 fn rocksdb_and_unkept(scratch: &Path, fill: impl Fn(&dyn Filled)) -> (Rocks, Grove) {
     let (rocks, unkept) = (scratch.join("rocksdb"), scratch.join("unkept"));
     let rocks = Rocks::open_with_engine(&rocks).expect("a new database");
     fill(&rocks);
-    {
-        let engine = LigninEngine::open_with(&unkept, &Options::default()).expect("a new database");
-        fill(&Grove::from_engine(engine));
-    }
-    let unkept = LigninEngine::open_keeping_nothing(&unkept, &Options::default());
-    (rocks, GroveDb::from_engine(unkept.expect("the database")))
+    (rocks, unkept_with(&unkept, |db| fill(db)))
 }
 
 /// What a database is filled through, on either engine: a tree made
@@ -2149,7 +2133,15 @@ fn kept_by_rocksdb(beneath: Beneath, rocks: &Call, here: &Call) -> bool {
 /// leaves with its element"). There it answers as today's engine does.
 /// A clear takes the records of the tree with the nodes of its
 /// children, a move takes both, and a dump shows both or is refused as
-/// RocksDB refuses it.
+/// RocksDB refuses it. Over its pages the writer also refuses the
+/// second child beside a child tree, with the words of today's engine:
+/// a Merk that no element hosts has its entry among the namespaces, and
+/// the pages under the writer keep none yet. The test counts those
+/// cases and holds them to their number. In such a case the child is
+/// not there afterwards, and the writer answers every later call as
+/// today's engine does, which refuses the same call; but for the dump
+/// of the tree, in which today's engine has a difference of its own.
+/// Any other difference of the writer fails the test.
 ///
 /// **Today's engine** differs from RocksDB in those reads too, and in
 /// three more calls, each of which this test holds to what it says:
@@ -2179,6 +2171,10 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
     // How many cases showed each named difference, and how many ran.
     let (mut kept, mut unlinked_host, mut move_host, mut dump, mut ran) = (0, 0, 0, 0, 0);
     let (mut cleared, mut moved, mut dumped) = (0, 0, 0);
+    // How many cases the writer refused at the second child beside a
+    // child tree.
+    let mut refused_beside = 0;
+    let mut dumps_beside = 0;
     for (number, version) in grovedb_version::version::GROVE_VERSIONS.iter().enumerate() {
         if only != 0 && only != number + 1 {
             continue;
@@ -2227,7 +2223,37 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
                     && differs
                         .iter()
                         .all(|at| kept_by_rocksdb(beneath, &wanted[*at], &got[*at]));
-                if !differs.is_empty() && !as_named {
+                // Over its pages the writer refuses the second child
+                // beside a child tree on the grove versions that take
+                // a keyed child, with the words of today's engine:
+                // counted by itself, and held to its number below.
+                let beside = beneath == Beneath::AChildTree
+                    && number < 3
+                    && differs.first().is_some_and(|at| {
+                        let (call, answer, _) = &got[*at];
+                        call == "a second child"
+                            && answer.contains("that its tree does not reach hosts a Merk")
+                    });
+                refused_beside += usize::from(beside);
+                if beside {
+                    // The child is not there afterwards: what the writer
+                    // answers from there on is what today's engine
+                    // answers, which refuses the same call. The dump of
+                    // the tree is not held to it: there today's engine
+                    // differs by itself.
+                    let dump = |at: usize| act == Act::Dumped && wanted[at].0 == "the act";
+                    let apart = (0..got.len()).find(|at| got[*at] != of_today[*at] && !dump(*at));
+                    if let Some(at) = apart {
+                        wrong.push(format!(
+                            "{named}: after its refusal of the second child the writer answers `{}` \
+                             otherwise than today's engine:\n  today's engine: {} {}\n  the writer: \
+                             {} {}",
+                            got[at].0, of_today[at].1, of_today[at].2, got[at].1, got[at].2
+                        ));
+                    }
+                    dumps_beside += usize::from(got != of_today);
+                }
+                if !differs.is_empty() && !as_named && !beside {
                     let at = differs[0];
                     wrong.push(format!(
                         "{named}: the writer differs in {} calls, first in `{}`:\n  RocksDB: {} {}\n  \
@@ -2293,10 +2319,27 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
         "{ran} cases; with children beneath: {cleared} cleared, {moved} moved, {dumped} dumped as \
          on RocksDB; {kept} with reads of what RocksDB kept under a removed tree; today's engine: \
          {unlinked_host} refuse the second child beside a child tree, {move_host} the move, \
-         {dump} differ in the dump"
+         {dump} differ in the dump; the writer: {refused_beside} refuse the second child beside a \
+         child tree"
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     if only == 0 {
+        // RocksDB takes the second child beside a child tree, and the
+        // writer took it while no pages were made of its commits. Over
+        // pages that are made of them it refuses the call by name, in
+        // these cases and in no other: a Merk that no element hosts has
+        // its entry among the namespaces, and those pages keep none
+        // yet. The count goes to zero with that entry.
+        assert_eq!(
+            refused_beside, 84,
+            "the writer's refusals of a second child beside a child tree"
+        );
+        // Of those cases, the ones whose dump the writer answers
+        // otherwise than today's engine.
+        assert_eq!(
+            dumps_beside, 9,
+            "the dumps after the writer's refusal that are not today's engine's"
+        );
         assert!(ran >= 490, "the cases: {ran}");
         for (count, what) in [
             (cleared, "a clear with children beneath"),
@@ -4251,9 +4294,12 @@ mod a_record_after_a_child_under_its_key {
     use grovedb_merk::element::tree_type::ElementTreeTypeExtensions;
     use grovedb_version::version::GROVE_VERSIONS;
     use lignin_testkit::{
-        diff::{engines::keeping_nothing, run, Case, Reference, Run, Side, Stored},
+        diff::{
+            engines::{keeping_nothing, keeping_nothing_handing_over, Candidate},
+            run, Case, Reference, Run, Side, Stored,
+        },
         golden::run::STACK_BYTES,
-        workload::{AppendEntry, BatchOp, Op, Write},
+        workload::{AppendEntry, BatchOp, Op, TransactionOp, Write},
     };
 
     const ROOT: &[u8] = b"root";
@@ -4278,7 +4324,7 @@ mod a_record_after_a_child_under_its_key {
         ]
     }
 
-    fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub(super) fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
         segments.iter().map(|segment| segment.to_vec()).collect()
     }
 
@@ -4365,7 +4411,7 @@ mod a_record_after_a_child_under_its_key {
         ]
     }
 
-    fn ran(case: &Case) -> Run {
+    fn ran_on(case: &Case, writer: &Side<Candidate>) -> Run {
         let scratch = tempfile::tempdir().expect("a directory");
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -4374,7 +4420,7 @@ mod a_record_after_a_child_under_its_key {
                     run(
                         case,
                         &Side::<Reference>::of("RocksDB"),
-                        &keeping_nothing(),
+                        writer,
                         scratch.path(),
                         Stored::Every(1),
                         &|| false,
@@ -4392,7 +4438,12 @@ mod a_record_after_a_child_under_its_key {
     /// answer, the cost and the root hash of RocksDB on the writer, and
     /// the two hold the same records after each.
     fn alike(named: &str, case: &Case) -> Run {
-        let run = ran(case);
+        alike_on(named, case, &keeping_nothing())
+    }
+
+    /// [`alike`] on the writer as `writer` opens it.
+    pub(super) fn alike_on(named: &str, case: &Case, writer: &Side<Candidate>) -> Run {
+        let run = ran_on(case, writer);
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(case, "RocksDB", "the writer");
             panic!("{named}:\n{}", report.join("\n"));
@@ -4420,6 +4471,7 @@ mod a_record_after_a_child_under_its_key {
                     let named = format!("grove version {}, {name}, {:?}", number + 1, kind.0);
                     let case = Case::of(1, grove_version, ops);
                     let run = alike(&named, &case);
+                    assert_eq!(run.tally.with_no_host, [0; 3], "{named}");
                     if number < 3 {
                         assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
                         taken_whole += 1;
@@ -4433,22 +4485,278 @@ mod a_record_after_a_child_under_its_key {
         );
     }
 
+    /// What follows a child tree under the key of the tree's first
+    /// record, with an item below it, and the append that writes that
+    /// record, each with its name and whether both engines take every
+    /// operation of it on the grove versions that take such a child by
+    /// a batch. The record takes the node of the child, and the child
+    /// stays with what it holds, hosted by no element.
+    ///
+    /// - The child and the append in one transaction, and the append
+    ///   in a later commit than the child, so that a writer which hands
+    ///   every commit over has the child in its pages, named in the
+    ///   record of its host, when the record comes; with the tree
+    ///   committed before the child as well, and an append more.
+    /// - A child that has a child tree of its own, with an item.
+    /// - The tree deleted afterwards, with what is in it.
+    /// - The append taken back by a rollback to a savepoint, and by a
+    ///   rollback of its transaction, and made again.
+    /// - An item put under the key again, behind the record: in the
+    ///   transaction of the record and in a later commit, with an
+    ///   append and with the delete of the tree after it.
+    /// - An item put below the child by its path, behind the record.
+    fn histories_after((element, key, entry): &Kind) -> Vec<(&'static str, bool, Vec<Op>)> {
+        let key = key.as_slice();
+        let made = || {
+            vec![
+                insert(&[], ROOT, Element::empty_tree()),
+                Op::Commit,
+                insert(&[ROOT], TREE, element.clone()),
+            ]
+        };
+        let append = |byte: u8| {
+            Op::Write(Write::Append {
+                path: path(&[ROOT, TREE]),
+                entry: entry(byte),
+            })
+        };
+        let item = || Element::new_item(vec![9; 8]);
+        let child = || {
+            Op::Batch(vec![
+                put(&[ROOT, TREE], key, Element::empty_tree()),
+                put(&[ROOT, TREE, key], b"below", item()),
+            ])
+        };
+        let deeper = || {
+            Op::Batch(vec![
+                put(&[ROOT, TREE], key, Element::empty_tree()),
+                put(&[ROOT, TREE, key], b"below", Element::empty_tree()),
+                put(&[ROOT, TREE, key, b"below"], b"last", item()),
+            ])
+        };
+        let delete_tree = || {
+            Op::Batch(vec![BatchOp::DeleteTree {
+                path: path(&[ROOT]),
+                key: TREE.to_vec(),
+                tree_type: element.tree_type().expect("a tree"),
+            }])
+        };
+        let item_again = || Op::Batch(vec![put(&[ROOT, TREE], key, item())]);
+        let step = |step: TransactionOp| Op::Transaction(step);
+        let history = |ops: Vec<Op>| {
+            let mut history = made();
+            history.extend(ops);
+            history
+        };
+        vec![
+            (
+                "the append in a later commit",
+                true,
+                history(vec![child(), Op::Commit, append(7), Op::Commit]),
+            ),
+            (
+                "the tree, the child and two appends, each in a commit of its own",
+                true,
+                history(vec![
+                    Op::Commit,
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "a child with a child tree, in one transaction with the append",
+                true,
+                history(vec![deeper(), append(7), Op::Commit, append(8), Op::Commit]),
+            ),
+            (
+                "a child with a child tree, the append in a later commit",
+                true,
+                history(vec![
+                    deeper(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "one transaction, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the append in a later commit, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the append rolled back to a savepoint, and its transaction rolled back",
+                true,
+                history(vec![
+                    child(),
+                    step(TransactionOp::SetSavepoint),
+                    append(7),
+                    step(TransactionOp::RollbackToSavepoint),
+                    Op::Commit,
+                    append(8),
+                    step(TransactionOp::Rollback),
+                    append(9),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again in the transaction of the record",
+                false,
+                history(vec![
+                    child(),
+                    append(7),
+                    item_again(),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again in a later commit",
+                false,
+                history(vec![
+                    child(),
+                    Op::Commit,
+                    append(7),
+                    Op::Commit,
+                    item_again(),
+                    Op::Commit,
+                    append(8),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item under the key again, then the tree deleted",
+                true,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    item_again(),
+                    Op::Commit,
+                    delete_tree(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "an item below the child by its path, behind the record",
+                false,
+                history(vec![
+                    child(),
+                    append(7),
+                    Op::Commit,
+                    Op::Batch(vec![put(&[ROOT, TREE, key], b"more", item())]),
+                    Op::Commit,
+                ]),
+            ),
+        ]
+    }
+
+    /// Every history, the two of [`histories`] that write the record
+    /// among them, is as on RocksDB to its end ([`alike_on`]) on a
+    /// writer that hands its commits over at one byte of groups, which
+    /// is behind every commit, at 300 bytes, at the size that the
+    /// engine has, and never, each with a hand-over tried behind every
+    /// commit between.
+    ///
+    /// Three cases the writer ends by its refusal of a drop of a tree
+    /// above a Merk that no element hosts, before the hand-over of the
+    /// commit that let the Merk go: on the grove versions that take
+    /// the child by a batch, the dense tree with the append in a later
+    /// commit and the tree deleted then, handed over at 300 bytes. The
+    /// record took the node of the child in the group that the delete
+    /// of the tree comes into. RocksDB takes the delete; the case ends
+    /// there, counted by the name of the refusal, and is not counted
+    /// as taken whole.
+    #[test]
+    fn a_record_written_after_a_child_under_its_key_is_as_on_rocksdb_at_every_size_of_a_hand_over()
+    {
+        let sizes = [Some(1), Some(300), None, Some(usize::MAX)];
+        let (mut ran, mut taken_whole) = (0, 0);
+        let mut with_no_host = [0u64; 3];
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            for kind in kinds() {
+                let first = histories(&kind)
+                    .into_iter()
+                    .map(|(name, ops)| (name, true, ops));
+                for (name, whole, ops) in first.chain(histories_after(&kind)) {
+                    for at in sizes {
+                        let named = format!(
+                            "grove version {}, {name}, {:?}, handed over at {at:?}",
+                            number + 1,
+                            kind.0
+                        );
+                        let case = Case::of(1, grove_version, ops.clone());
+                        let writer = keeping_nothing_handing_over(at, true);
+                        let run = alike_on(&named, &case, &writer);
+                        ran += 1;
+                        let refused = run.tally.with_no_host;
+                        for (sum, more) in with_no_host.iter_mut().zip(refused) {
+                            *sum += more;
+                        }
+                        if number < 3 && whole && refused == [0; 3] {
+                            assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
+                            taken_whole += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((ran, taken_whole), (5 * 2 * 14 * 4, 3 * 2 * 11 * 4 - 3));
+        // The three are held by the name of their refusal. On the day
+        // that the writer takes the drop of a tree above a Merk which
+        // no element hosts, this fails, and is to: the three end as on
+        // RocksDB then, and are counted with those that are taken
+        // whole.
+        assert_eq!(
+            with_no_host,
+            [0, 3, 0],
+            "the cases that end at a refusal for a Merk that no element hosts, by its name"
+        );
+    }
+
     /// A child tree made again under the key, after the record of its
     /// tree took the node of the child before, with an item under the
     /// key of the item that the child before holds. RocksDB takes the
     /// batch and the commit, and the test holds the writer to its
     /// answers, its costs, its root hashes and the records it holds
     /// after each ([`alike`]), on the grove versions that take a child
-    /// under such a tree by a batch. The writer does not take the batch
-    /// yet: a build with debug assertions stops at its check of a node
-    /// that a handle made (`Txn::made_under_no_node`), and a build
-    /// without them takes the batch and keeps both nodes of the child's
-    /// Merk under the one key, the one before and the one that the batch
-    /// made.
+    /// under such a tree by a batch. The writer does not take the
+    /// history yet. A build with debug assertions stops at the batch, at
+    /// its check of a node that a handle made
+    /// (`Txn::made_under_no_node`). A build without them takes the
+    /// batch, and its transaction has both nodes of the child's Merk
+    /// under the one key, the one before and the one that the batch
+    /// made; the commit of the block is refused: the hand-over that is
+    /// tried behind it refuses the group for the node before, which no
+    /// root reaches, and the commit answers that.
     #[test]
     #[ignore = "a child made again under a key whose record took the node of the one before: a \
-                build without debug assertions takes the batch and keeps both nodes under the \
-                one key"]
+                build with debug assertions stops at the batch, and a build without them \
+                refuses the commit of the block for the node before, which no root reaches"]
     fn a_child_made_again_under_a_key_whose_record_took_its_node_is_as_on_rocksdb() {
         let mut taken_whole = 0;
         for (number, grove_version) in GROVE_VERSIONS.iter().enumerate().take(3) {
@@ -4484,5 +4792,401 @@ mod a_record_after_a_child_under_its_key {
             }
         }
         assert_eq!(taken_whole, 6, "the histories that both engines take whole");
+    }
+}
+
+/// A row of a ranking that a repair leaves in storage and in no Merk.
+///
+/// On grove versions 1 to 4 the repair of an indexed tree's rankings
+/// (`reconcile_indexed_tree_secondaries`) writes its row removals as
+/// one operation of the storage batch, in which a put stands against a
+/// later delete of its key. A removal that rewrote the node of another
+/// row, followed by the removal of that row, leaves the second in
+/// storage as the first removal wrote it, with nothing over it. RocksDB
+/// keeps the record, and the reads of the ranking still read it. The
+/// writer keeps it in its layer, and its hand-over makes a flat row of
+/// it.
+///
+/// Each history runs on RocksDB and on the writer, by the runner that
+/// compares two engines after every operation and their stored records
+/// after every write (`lignin_testkit::diff::run`), with the writer
+/// handing over at the engine's size and behind every commit.
+#[cfg(grovedb_engine_seam)]
+mod a_row_that_a_repair_leaves_in_no_merk {
+    use grovedb::{engine::lignin::LigninEngine, AxisQuery, Element, GroveDb, PathQuery};
+    use grovedb_merk::{element::tree_type::ElementTreeTypeExtensions, proofs::query::IndexAxis};
+    use grovedb_version::version::GROVE_VERSIONS;
+    use lignin_testkit::{
+        diff::{
+            engines::{keeping_nothing, keeping_nothing_handing_over},
+            Case,
+        },
+        golden::run::STACK_BYTES,
+        workload::{BatchOp, IndexedTree, Op, Read, Transactions, Write},
+    };
+    use lignindb::Options;
+
+    use super::a_record_after_a_child_under_its_key::{alike_on, path};
+
+    const ROOT: &[u8] = b"ranked";
+    const TREE: &[u8] = b"by-both";
+    const AXES: [IndexAxis; 3] = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
+
+    fn key(letter: u8, number: u8) -> Vec<u8> {
+        vec![letter, 0, 0, 0, number]
+    }
+
+    /// The tree: it ranks its entries by their counts, their sums and
+    /// their averages.
+    fn tree() -> Element {
+        let axes = AXES.map(|axis| (axis.tag(), None)).to_vec();
+        Element::ProvableCountProvableSumIndexedTree(None, 0, 0, axes, None)
+    }
+
+    /// An amount of the tree, under the key of its number.
+    fn amount(number: u8, sum: i64) -> Op {
+        Op::Write(Write::IndexedInsert {
+            path: path(&[ROOT, TREE]),
+            key: key(b'a', number),
+            element: Element::new_item_with_sum_item(vec![number; 12], sum),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    /// A pot of the tree: an entry that keeps the count and the sum of
+    /// what is put into it.
+    fn pot(number: u8) -> Op {
+        Op::Write(Write::IndexedInsert {
+            path: path(&[ROOT, TREE]),
+            key: key(b'p', number),
+            element: Element::empty_count_sum_tree(),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    fn into(pot: u8, number: u8, sum: i64) -> Op {
+        Op::Write(Write::Insert {
+            path: path(&[ROOT, TREE, &key(b'p', pot)]),
+            key: key(b'i', number),
+            element: Element::new_sum_item(sum),
+        })
+    }
+
+    fn out_of(pot: u8, number: u8) -> Op {
+        Op::Write(Write::Delete {
+            path: path(&[ROOT, TREE, &key(b'p', pot)]),
+            key: key(b'i', number),
+        })
+    }
+
+    /// The entry under a key deleted through the method of the tree.
+    fn gone(letter: u8, number: u8) -> Op {
+        Op::Write(Write::IndexedDelete {
+            path: path(&[ROOT, TREE]),
+            key: key(letter, number),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    fn repair() -> Op {
+        Op::Write(Write::ReconcileIndexed {
+            path: path(&[ROOT, TREE]),
+        })
+    }
+
+    fn made_by_a_batch() -> Op {
+        Op::Batch(vec![BatchOp::InsertOnly {
+            path: path(&[ROOT]),
+            key: TREE.to_vec(),
+            element: tree(),
+        }])
+    }
+
+    fn made() -> Vec<Op> {
+        let root = Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: ROOT.to_vec(),
+            element: Element::empty_tree(),
+        });
+        vec![root, made_by_a_batch()]
+    }
+
+    /// The tree deleted with what it holds.
+    fn deleted() -> Op {
+        Op::Batch(vec![BatchOp::DeleteTree {
+            path: path(&[ROOT]),
+            key: TREE.to_vec(),
+            tree_type: tree().tree_type().expect("a tree"),
+        }])
+    }
+
+    /// An item beside the tree.
+    fn beside(number: u8) -> Op {
+        Op::Write(Write::Insert {
+            path: path(&[ROOT]),
+            key: key(b'b', number),
+            element: Element::new_item(vec![number; 8]),
+        })
+    }
+
+    /// Every ranking of the tree read from its top, as keys and as
+    /// entries.
+    fn rankings_read() -> Vec<Op> {
+        let mut reads = Vec::new();
+        for axis in AXES {
+            let page = AxisQuery::top_k(axis, u16::MAX, 0, false);
+            for query in [page.clone().keys_only(), page] {
+                reads.push(Op::Read(Read::PathQuery {
+                    query: Box::new(PathQuery::new_axis(path(&[ROOT, TREE]), query)),
+                    proven: false,
+                }));
+            }
+        }
+        reads
+    }
+
+    /// A history up to its repair, in the transaction of the repair,
+    /// with the amount whose row the repair leaves: its number and its
+    /// sum.
+    struct Left {
+        named: &'static str,
+        ops: Vec<Op>,
+        amount: (u8, i64),
+    }
+
+    /// The repair leaves a leaf of the ranking by count as it was: the
+    /// removal of the row before it moved the leaf under another node
+    /// and wrote it with nothing changed.
+    fn a_leaf() -> Left {
+        let mut ops = made();
+        ops.extend([
+            amount(34, 8005),
+            amount(35, -873_321),
+            amount(36, 382_674),
+            amount(37, -913_631),
+            pot(38),
+            into(38, 41, -784_449),
+            amount(63, -653_088),
+            amount(65, 632_176),
+            pot(66),
+            amount(90, -787_868),
+            amount(93, -127_657),
+            pot(94),
+            Op::Commit,
+            gone(b'a', 37),
+            gone(b'a', 90),
+            into(66, 111, 824_210),
+            out_of(66, 111),
+            gone(b'p', 38),
+            amount(112, -996_561),
+            repair(),
+        ]);
+        Left {
+            named: "a leaf left as it was",
+            ops,
+            amount: (90, -787_868),
+        }
+    }
+
+    /// The repair leaves a node of the ranking by average as it was,
+    /// with the two children that it had: one of them is a child of
+    /// another node from there on.
+    fn a_node_that_names_one() -> Left {
+        let mut ops = made();
+        ops.extend([
+            amount(36, -849_527),
+            pot(38),
+            into(38, 39, 521_035),
+            amount(37, 43_303),
+            amount(7, -843_876),
+            into(38, 61, 728_057),
+            amount(62, 907_732),
+            amount(64, 151_471),
+            pot(66),
+            amount(65, 730_700),
+            amount(91, -151_865),
+            amount(92, 637_448),
+            amount(93, -687_638),
+            pot(94),
+            Op::Commit,
+            gone(b'a', 65),
+            gone(b'p', 38),
+            amount(112, 602_062),
+            amount(113, 387_494),
+            amount(114, 465_352),
+            repair(),
+        ]);
+        Left {
+            named: "a node left as it was that names a node of the tree",
+            ops,
+            amount: (65, 730_700),
+        }
+    }
+
+    /// What follows the repair, each with its name.
+    ///
+    /// - The commit, behind which the writer hands over.
+    /// - The tree deleted with what it holds: in the commit of the
+    ///   repair and in a later one.
+    /// - The tree deleted and made again under its key, with entries
+    ///   and a repair of its own: both in the commit of the repair,
+    ///   both in a later commit, and each in a commit of its own.
+    /// - The amount of the row put again, so that its rows are written
+    ///   under their keys again; and then deleted again, with a repair
+    ///   behind it.
+    /// - The rankings read, behind the commit and behind a later one.
+    /// - Two commits that write beside the tree and nothing in it.
+    fn histories(left: &Left) -> Vec<(&'static str, Vec<Op>)> {
+        let (number, sum) = left.amount;
+        let with = |more: Vec<Op>| {
+            let mut ops = left.ops.clone();
+            ops.extend(more);
+            ops
+        };
+        let again = || {
+            vec![
+                made_by_a_batch(),
+                amount(120, 5),
+                pot(121),
+                into(121, 122, 9),
+                Op::Commit,
+                amount(123, -7),
+                repair(),
+                Op::Commit,
+            ]
+        };
+        vec![
+            ("the commit", with(vec![Op::Commit])),
+            (
+                "the tree deleted in the commit of the repair",
+                with(vec![deleted(), Op::Commit]),
+            ),
+            (
+                "the tree deleted in a later commit",
+                with(vec![Op::Commit, deleted(), Op::Commit]),
+            ),
+            (
+                "the tree deleted and made again in the commit of the repair",
+                with([vec![deleted()], again()].concat()),
+            ),
+            (
+                "the tree deleted and made again in a later commit",
+                with([vec![Op::Commit, deleted()], again()].concat()),
+            ),
+            (
+                "the tree deleted in a later commit and made again in the one after",
+                with([vec![Op::Commit, deleted(), Op::Commit], again()].concat()),
+            ),
+            (
+                "the amount of the row put again",
+                with(vec![Op::Commit, amount(number, sum), Op::Commit]),
+            ),
+            (
+                "the amount put again, deleted again, and the rankings repaired",
+                with(vec![
+                    Op::Commit,
+                    amount(number, sum),
+                    Op::Commit,
+                    gone(b'a', number),
+                    repair(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the rankings read",
+                with(
+                    [
+                        vec![Op::Commit],
+                        rankings_read(),
+                        vec![amount(124, 3), Op::Commit],
+                        rankings_read(),
+                    ]
+                    .concat(),
+                ),
+            ),
+            (
+                "two commits beside the tree",
+                with(vec![
+                    Op::Commit,
+                    beside(1),
+                    Op::Commit,
+                    beside(2),
+                    Op::Commit,
+                ]),
+            ),
+        ]
+    }
+
+    /// Every history is as on RocksDB to its end, on every grove
+    /// version, with a hand-over at the engine's size and with one
+    /// behind every commit: every operation has the answer, the cost
+    /// and the root hash of RocksDB, and the two hold the same records
+    /// after each.
+    #[test]
+    fn what_follows_a_row_that_a_repair_left_is_as_on_rocksdb() {
+        let mut ran = 0;
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            for left in [a_leaf(), a_node_that_names_one()] {
+                for (named, ops) in histories(&left) {
+                    let named = format!("grove version {}, {}, {named}", number + 1, left.named);
+                    let case = Case::of(1, grove_version, ops);
+                    let writers = [
+                        keeping_nothing(),
+                        keeping_nothing_handing_over(Some(1), true),
+                    ];
+                    for writer in &writers {
+                        alike_on(&named, &case, writer);
+                        ran += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(ran, GROVE_VERSIONS.len() * 2 * 10 * 2);
+    }
+
+    /// The two histories leave what they are named for. On a grove
+    /// version that writes the removals of the repair as one operation,
+    /// the hand-over behind the commit of the repair makes flat rows of
+    /// the nodes that no node links: one in each ranking of the first
+    /// history, and one in the second. On a version that writes each
+    /// removal as an operation of its own it makes none.
+    #[test]
+    fn a_repair_leaves_rows_where_it_writes_its_removals_as_one_operation() {
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            let indexed = &grove_version.grovedb_versions.operations.indexed_axis;
+            let one_operation = indexed.reconcile_secondaries == 0;
+            for (left, rows) in [(a_leaf(), 3), (a_node_that_names_one(), 1)] {
+                let scratch = tempfile::tempdir().expect("a directory");
+                let made = std::thread::scope(|scope| {
+                    let applied = std::thread::Builder::new()
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(scope, || {
+                            let engine = LigninEngine::open_keeping_nothing(
+                                scratch.path(),
+                                &Options::default(),
+                            );
+                            let engine = engine.expect("a new database on the writer");
+                            engine.unkept_hand_over_at(1);
+                            let db: GroveDb<LigninEngine> = GroveDb::from_engine(engine);
+                            let mut transactions = Transactions::new(&db);
+                            for op in left.ops.iter().chain([&Op::Commit]) {
+                                let applied = transactions.apply(op, grove_version).unwrap();
+                                applied.unwrap_or_else(|error| panic!("{op:?}: {error:?}"));
+                            }
+                            drop(transactions);
+                            db.engine().unkept_made_whole().expect("the writer")[3]
+                        });
+                    applied.expect("a thread").join().expect("the history")
+                });
+                let expected = if one_operation { rows } else { 0 };
+                assert_eq!(
+                    made,
+                    expected,
+                    "grove version {}, {}: the nodes made flat rows",
+                    number + 1,
+                    left.named
+                );
+            }
+        }
     }
 }

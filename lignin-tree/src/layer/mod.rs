@@ -15,17 +15,22 @@
 //! Nothing here knows a rule of a transaction or of Merk: a hash is 32
 //! bytes, and a feature and an aggregate are the bytes Merk gave.
 
+mod given;
 mod ids;
 mod ordered;
 mod part;
 mod record;
 mod shared;
 
-pub use ids::{cell_of, of_cell, page_of, Counter, Generation, IdMap, Identity, Seeded, Source};
+pub use given::{
+    Below, Given, GivenError, HostedBelow, MerkStated, ReadFault, RootStated, RowStated, Stated,
+    UnderBelow,
+};
+pub use ids::{Counter, Generation, IdMap, Identity, Seeded, Source};
 pub use ordered::{Ordered, Walk};
 pub use part::{Bits, Group, Layers, Part};
 pub use record::{
-    Brought, Changed, Entry, Hash, HostedMerk, HostedRoot, Hosts, Key, Link, Record, Root, Side,
-    Small, Value,
+    Brought, Changed, Entry, Handle, Hash, HostedMerk, HostedRoot, Hosts, Key, Link, Place, Record,
+    Root, Side, Small, Spare, Value,
 };
 pub use shared::Shared;

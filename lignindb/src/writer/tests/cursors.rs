@@ -9,13 +9,12 @@
 
 use std::{ops::Bound, sync::Arc};
 
-use lignin_format::CellAddress;
-use lignin_tree::{layer::Record, node::NodeHandle};
+use lignin_tree::layer::{Handle, Record};
 
 use super::{
     cell,
     looks::{apply, merk, pages},
-    put, Asked, Pages, X, Y, Z,
+    named as named_of, put, Asked, Pages, X, Y, Z,
 };
 use crate::{
     txn::{
@@ -807,7 +806,7 @@ fn moved(txn: &Txn<'_>, pages: &Pages) -> Result<(), WriterError> {
             key: b"k",
             position: 0,
         },
-        read: Some(cell(1)),
+        read: Some(cell(1).carried()),
         below: &[],
     }];
     let nodes = [host];
@@ -990,7 +989,7 @@ impl crate::writer::Pages for Shown<'_> {
         &self,
         subtree: Subtree,
         key: &[u8],
-        _hint: Option<NodeHandle>,
+        _hint: Option<Handle>,
         with_value: bool,
     ) -> Result<Option<Record>, WriterError> {
         let found = self.0.nodes.get(&(subtree, key.to_vec()));
@@ -1003,7 +1002,7 @@ impl crate::writer::Pages for Shown<'_> {
         }))
     }
 
-    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<CellAddress>, WriterError> {
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Handle>, WriterError> {
         crate::writer::Pages::root_at(&Asked(self.0), subtree, key)
     }
 
@@ -1015,7 +1014,7 @@ impl crate::writer::Pages for Shown<'_> {
         &self,
         subtree: Subtree,
         host: &crate::txn::HostName,
-        at: Option<NodeHandle>,
+        at: Option<Handle>,
     ) -> Result<crate::writer::PagesHosted, WriterError> {
         crate::writer::Pages::hosted(&Asked(self.0), subtree, host, at)
     }
@@ -1047,8 +1046,8 @@ impl crate::writer::Pages for Shown<'_> {
         crate::writer::Pages::neighbour(&Asked(self.0), column, from, back)
     }
 
-    fn handle(&self, node: &Record) -> Option<NodeHandle> {
-        node.cell
+    fn handle(&self, node: &Record) -> Option<Handle> {
+        node.cell.map(|place| Handle::at(named_of(node), place))
     }
 
     fn record(&self, _key: &[u8], node: &Record) -> Option<Record> {
@@ -1094,7 +1093,7 @@ fn a_node_that_a_cursor_shows_is_kept_by_its_handle_as_of_the_cursor_s_open() {
         let came = txn.step(&Asked(&pages), &at, X, Bound::Included(&b"g"[..]), false);
         assert_eq!(came, Ok(Some(b"g".to_vec())), "{since:?}");
         let shown = || match txn.read_at(&Shown(&pages), &at, X, b"g", true) {
-            Ok(Read::Page(node)) => node.cell,
+            Ok(Read::Page(node)) => node.cell.map(|place| Handle::at(named_of(&node), place)),
             other => panic!("{since:?}: the node of the pages, and not {other:?}"),
         };
         let mut handle = shown();
@@ -1147,8 +1146,8 @@ fn a_node_that_a_cursor_shows_is_kept_by_its_handle_as_of_the_cursor_s_open() {
         // What the transaction reads under the key is what was shown.
         let own = txn.read_at(&Shown(&pages), &txn.pin(), X, b"g", true);
         let value = match own {
-            Ok(Read::Entry(_, record)) => {
-                txn.value_of(&Shown(&pages), X, &record).expect("the value")
+            Ok(Read::Entry(identity, record)) => {
+                (txn.value_of(&Shown(&pages), X, identity, &record)).expect("the value")
             }
             other => panic!("{since:?}: the transaction's own node, and not {other:?}"),
         };

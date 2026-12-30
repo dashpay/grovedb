@@ -138,8 +138,9 @@ fn left(if_absent: bool, writes: &[bool]) -> Left {
 /// was entered if it was absent, which holds it to its host at the
 /// commit, as where it was entered; where the record is removed as
 /// where it is put; and where the record is written again afterwards,
-/// which finds no node under the key. The group of the commit has no
-/// record of the host to state the Merk in.
+/// which finds no node under the key. No element hosts the Merk from
+/// that commit on, and its group states the Merk by an entry of its
+/// own.
 #[test]
 fn a_merk_whose_host_a_flat_record_of_its_transaction_took_is_committed() {
     let nodes = |records: &[&[u8]]| [named(&[b"n"]), named(&[b"g", b"h"]), named(records)];
@@ -161,7 +162,7 @@ fn a_merk_whose_host_a_flat_record_of_its_transaction_took_is_committed() {
             };
             assert_eq!(
                 left(if_absent, writes),
-                (Held::InPart, true, nodes(records)),
+                (Held::Whole, true, nodes(records)),
                 "entered if absent: {if_absent}, the writes: {writes:?}"
             );
         }
@@ -217,9 +218,9 @@ fn a_host_that_a_change_set_removed_commits_as_well_with_a_flat_record_under_its
     };
     // The record was put first: the node took it where the session was
     // told the tree type.
-    assert_eq!(left(true, true), (Held::InPart, true, named(&[])));
-    assert_eq!(left(false, true), (Held::InPart, true, named(&[b"k"])));
+    assert_eq!(left(true, true), (Held::Whole, true, named(&[])));
+    assert_eq!(left(false, true), (Held::Whole, true, named(&[b"k"])));
     // The record was put last: it stands.
-    assert_eq!(left(true, false), (Held::InPart, true, named(&[b"k"])));
-    assert_eq!(left(false, false), (Held::InPart, true, named(&[b"k"])));
+    assert_eq!(left(true, false), (Held::Whole, true, named(&[b"k"])));
+    assert_eq!(left(false, false), (Held::Whole, true, named(&[b"k"])));
 }

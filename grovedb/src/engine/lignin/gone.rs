@@ -333,11 +333,7 @@ pub(super) fn gone(
             };
             let own_prefix = prefix_under(path, key);
             let primary = entered(view, own_prefix)?.filter(under);
-            let indexed = (primary.as_ref()).is_some_and(|entry| {
-                entry
-                    .tree_type()
-                    .is_ok_and(|tree| tree.is_indexed_primary())
-            });
+            let indexed = (primary.as_ref()).is_some_and(LigninEntry::is_indexed_primary);
             let mut beside = vec![(own_prefix, primary.is_some())];
             // A secondary is stored under the tag of its axis, and the
             // big sum axis under that of the sum axis: these are all.
