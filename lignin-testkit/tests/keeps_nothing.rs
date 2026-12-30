@@ -4744,16 +4744,19 @@ mod a_record_after_a_child_under_its_key {
     /// batch and the commit, and the test holds the writer to its
     /// answers, its costs, its root hashes and the records it holds
     /// after each ([`alike`]), on the grove versions that take a child
-    /// under such a tree by a batch. The writer does not take the batch
-    /// yet: a build with debug assertions stops at its check of a node
-    /// that a handle made (`Txn::made_under_no_node`), and a build
-    /// without them takes the batch and keeps both nodes of the child's
-    /// Merk under the one key, the one before and the one that the batch
-    /// made.
+    /// under such a tree by a batch. The writer does not take the
+    /// history yet. A build with debug assertions stops at the batch, at
+    /// its check of a node that a handle made
+    /// (`Txn::made_under_no_node`). A build without them takes the
+    /// batch, and its transaction has both nodes of the child's Merk
+    /// under the one key, the one before and the one that the batch
+    /// made; the commit of the block is refused: the hand-over that is
+    /// tried behind it refuses the group for the node before, which no
+    /// root reaches, and the commit answers that.
     #[test]
     #[ignore = "a child made again under a key whose record took the node of the one before: a \
-                build without debug assertions takes the batch and keeps both nodes under the \
-                one key"]
+                build with debug assertions stops at the batch, and a build without them \
+                refuses the commit of the block for the node before, which no root reaches"]
     fn a_child_made_again_under_a_key_whose_record_took_its_node_is_as_on_rocksdb() {
         let mut taken_whole = 0;
         for (number, grove_version) in GROVE_VERSIONS.iter().enumerate().take(3) {
