@@ -4324,7 +4324,7 @@ mod a_record_after_a_child_under_its_key {
         ]
     }
 
-    fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub(super) fn path(segments: &[&[u8]]) -> Vec<Vec<u8>> {
         segments.iter().map(|segment| segment.to_vec()).collect()
     }
 
@@ -4442,7 +4442,7 @@ mod a_record_after_a_child_under_its_key {
     }
 
     /// [`alike`] on the writer as `writer` opens it.
-    fn alike_on(named: &str, case: &Case, writer: &Side<Candidate>) -> Run {
+    pub(super) fn alike_on(named: &str, case: &Case, writer: &Side<Candidate>) -> Run {
         let run = ran_on(case, writer);
         if let Some(divergence) = &run.divergence {
             let report = divergence.report(case, "RocksDB", "the writer");
@@ -4726,6 +4726,11 @@ mod a_record_after_a_child_under_its_key {
             }
         }
         assert_eq!((ran, taken_whole), (5 * 2 * 14 * 4, 3 * 2 * 11 * 4 - 3));
+        // The three are held by the name of their refusal. On the day
+        // that the writer takes the drop of a tree above a Merk which
+        // no element hosts, this fails, and is to: the three end as on
+        // RocksDB then, and are counted with those that are taken
+        // whole.
         assert_eq!(
             with_no_host,
             [0, 3, 0],
@@ -4784,5 +4789,401 @@ mod a_record_after_a_child_under_its_key {
             }
         }
         assert_eq!(taken_whole, 6, "the histories that both engines take whole");
+    }
+}
+
+/// A row of a ranking that a repair leaves in storage and in no Merk.
+///
+/// On grove versions 1 to 4 the repair of an indexed tree's rankings
+/// (`reconcile_indexed_tree_secondaries`) writes its row removals as
+/// one operation of the storage batch, in which a put stands against a
+/// later delete of its key. A removal that rewrote the node of another
+/// row, followed by the removal of that row, leaves the second in
+/// storage as the first removal wrote it, with nothing over it. RocksDB
+/// keeps the record, and the reads of the ranking still read it. The
+/// writer keeps it in its layer, and its hand-over makes a flat row of
+/// it.
+///
+/// Each history runs on RocksDB and on the writer, by the runner that
+/// compares two engines after every operation and their stored records
+/// after every write (`lignin_testkit::diff::run`), with the writer
+/// handing over at the engine's size and behind every commit.
+#[cfg(grovedb_engine_seam)]
+mod a_row_that_a_repair_leaves_in_no_merk {
+    use grovedb::{engine::lignin::LigninEngine, AxisQuery, Element, GroveDb, PathQuery};
+    use grovedb_merk::{element::tree_type::ElementTreeTypeExtensions, proofs::query::IndexAxis};
+    use grovedb_version::version::GROVE_VERSIONS;
+    use lignin_testkit::{
+        diff::{
+            engines::{keeping_nothing, keeping_nothing_handing_over},
+            Case,
+        },
+        golden::run::STACK_BYTES,
+        workload::{BatchOp, IndexedTree, Op, Read, Transactions, Write},
+    };
+    use lignindb::Options;
+
+    use super::a_record_after_a_child_under_its_key::{alike_on, path};
+
+    const ROOT: &[u8] = b"ranked";
+    const TREE: &[u8] = b"by-both";
+    const AXES: [IndexAxis; 3] = [IndexAxis::Count, IndexAxis::Sum, IndexAxis::Avg];
+
+    fn key(letter: u8, number: u8) -> Vec<u8> {
+        vec![letter, 0, 0, 0, number]
+    }
+
+    /// The tree: it ranks its entries by their counts, their sums and
+    /// their averages.
+    fn tree() -> Element {
+        let axes = AXES.map(|axis| (axis.tag(), None)).to_vec();
+        Element::ProvableCountProvableSumIndexedTree(None, 0, 0, axes, None)
+    }
+
+    /// An amount of the tree, under the key of its number.
+    fn amount(number: u8, sum: i64) -> Op {
+        Op::Write(Write::IndexedInsert {
+            path: path(&[ROOT, TREE]),
+            key: key(b'a', number),
+            element: Element::new_item_with_sum_item(vec![number; 12], sum),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    /// A pot of the tree: an entry that keeps the count and the sum of
+    /// what is put into it.
+    fn pot(number: u8) -> Op {
+        Op::Write(Write::IndexedInsert {
+            path: path(&[ROOT, TREE]),
+            key: key(b'p', number),
+            element: Element::empty_count_sum_tree(),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    fn into(pot: u8, number: u8, sum: i64) -> Op {
+        Op::Write(Write::Insert {
+            path: path(&[ROOT, TREE, &key(b'p', pot)]),
+            key: key(b'i', number),
+            element: Element::new_sum_item(sum),
+        })
+    }
+
+    fn out_of(pot: u8, number: u8) -> Op {
+        Op::Write(Write::Delete {
+            path: path(&[ROOT, TREE, &key(b'p', pot)]),
+            key: key(b'i', number),
+        })
+    }
+
+    /// The entry under a key deleted through the method of the tree.
+    fn gone(letter: u8, number: u8) -> Op {
+        Op::Write(Write::IndexedDelete {
+            path: path(&[ROOT, TREE]),
+            key: key(letter, number),
+            tree: IndexedTree::CountSum,
+        })
+    }
+
+    fn repair() -> Op {
+        Op::Write(Write::ReconcileIndexed {
+            path: path(&[ROOT, TREE]),
+        })
+    }
+
+    fn made_by_a_batch() -> Op {
+        Op::Batch(vec![BatchOp::InsertOnly {
+            path: path(&[ROOT]),
+            key: TREE.to_vec(),
+            element: tree(),
+        }])
+    }
+
+    fn made() -> Vec<Op> {
+        let root = Op::Write(Write::Insert {
+            path: Vec::new(),
+            key: ROOT.to_vec(),
+            element: Element::empty_tree(),
+        });
+        vec![root, made_by_a_batch()]
+    }
+
+    /// The tree deleted with what it holds.
+    fn deleted() -> Op {
+        Op::Batch(vec![BatchOp::DeleteTree {
+            path: path(&[ROOT]),
+            key: TREE.to_vec(),
+            tree_type: tree().tree_type().expect("a tree"),
+        }])
+    }
+
+    /// An item beside the tree.
+    fn beside(number: u8) -> Op {
+        Op::Write(Write::Insert {
+            path: path(&[ROOT]),
+            key: key(b'b', number),
+            element: Element::new_item(vec![number; 8]),
+        })
+    }
+
+    /// Every ranking of the tree read from its top, as keys and as
+    /// entries.
+    fn rankings_read() -> Vec<Op> {
+        let mut reads = Vec::new();
+        for axis in AXES {
+            let page = AxisQuery::top_k(axis, u16::MAX, 0, false);
+            for query in [page.clone().keys_only(), page] {
+                reads.push(Op::Read(Read::PathQuery {
+                    query: Box::new(PathQuery::new_axis(path(&[ROOT, TREE]), query)),
+                    proven: false,
+                }));
+            }
+        }
+        reads
+    }
+
+    /// A history up to its repair, in the transaction of the repair,
+    /// with the amount whose row the repair leaves: its number and its
+    /// sum.
+    struct Left {
+        named: &'static str,
+        ops: Vec<Op>,
+        amount: (u8, i64),
+    }
+
+    /// The repair leaves a leaf of the ranking by count as it was: the
+    /// removal of the row before it moved the leaf under another node
+    /// and wrote it with nothing changed.
+    fn a_leaf() -> Left {
+        let mut ops = made();
+        ops.extend([
+            amount(34, 8005),
+            amount(35, -873_321),
+            amount(36, 382_674),
+            amount(37, -913_631),
+            pot(38),
+            into(38, 41, -784_449),
+            amount(63, -653_088),
+            amount(65, 632_176),
+            pot(66),
+            amount(90, -787_868),
+            amount(93, -127_657),
+            pot(94),
+            Op::Commit,
+            gone(b'a', 37),
+            gone(b'a', 90),
+            into(66, 111, 824_210),
+            out_of(66, 111),
+            gone(b'p', 38),
+            amount(112, -996_561),
+            repair(),
+        ]);
+        Left {
+            named: "a leaf left as it was",
+            ops,
+            amount: (90, -787_868),
+        }
+    }
+
+    /// The repair leaves a node of the ranking by average as it was,
+    /// with the two children that it had: one of them is a child of
+    /// another node from there on.
+    fn a_node_that_names_one() -> Left {
+        let mut ops = made();
+        ops.extend([
+            amount(36, -849_527),
+            pot(38),
+            into(38, 39, 521_035),
+            amount(37, 43_303),
+            amount(7, -843_876),
+            into(38, 61, 728_057),
+            amount(62, 907_732),
+            amount(64, 151_471),
+            pot(66),
+            amount(65, 730_700),
+            amount(91, -151_865),
+            amount(92, 637_448),
+            amount(93, -687_638),
+            pot(94),
+            Op::Commit,
+            gone(b'a', 65),
+            gone(b'p', 38),
+            amount(112, 602_062),
+            amount(113, 387_494),
+            amount(114, 465_352),
+            repair(),
+        ]);
+        Left {
+            named: "a node left as it was that names a node of the tree",
+            ops,
+            amount: (65, 730_700),
+        }
+    }
+
+    /// What follows the repair, each with its name.
+    ///
+    /// - The commit, behind which the writer hands over.
+    /// - The tree deleted with what it holds: in the commit of the
+    ///   repair and in a later one.
+    /// - The tree deleted and made again under its key, with entries
+    ///   and a repair of its own: both in the commit of the repair,
+    ///   both in a later commit, and each in a commit of its own.
+    /// - The amount of the row put again, so that its rows are written
+    ///   under their keys again; and then deleted again, with a repair
+    ///   behind it.
+    /// - The rankings read, behind the commit and behind a later one.
+    /// - Two commits that write beside the tree and nothing in it.
+    fn histories(left: &Left) -> Vec<(&'static str, Vec<Op>)> {
+        let (number, sum) = left.amount;
+        let with = |more: Vec<Op>| {
+            let mut ops = left.ops.clone();
+            ops.extend(more);
+            ops
+        };
+        let again = || {
+            vec![
+                made_by_a_batch(),
+                amount(120, 5),
+                pot(121),
+                into(121, 122, 9),
+                Op::Commit,
+                amount(123, -7),
+                repair(),
+                Op::Commit,
+            ]
+        };
+        vec![
+            ("the commit", with(vec![Op::Commit])),
+            (
+                "the tree deleted in the commit of the repair",
+                with(vec![deleted(), Op::Commit]),
+            ),
+            (
+                "the tree deleted in a later commit",
+                with(vec![Op::Commit, deleted(), Op::Commit]),
+            ),
+            (
+                "the tree deleted and made again in the commit of the repair",
+                with([vec![deleted()], again()].concat()),
+            ),
+            (
+                "the tree deleted and made again in a later commit",
+                with([vec![Op::Commit, deleted()], again()].concat()),
+            ),
+            (
+                "the tree deleted in a later commit and made again in the one after",
+                with([vec![Op::Commit, deleted(), Op::Commit], again()].concat()),
+            ),
+            (
+                "the amount of the row put again",
+                with(vec![Op::Commit, amount(number, sum), Op::Commit]),
+            ),
+            (
+                "the amount put again, deleted again, and the rankings repaired",
+                with(vec![
+                    Op::Commit,
+                    amount(number, sum),
+                    Op::Commit,
+                    gone(b'a', number),
+                    repair(),
+                    Op::Commit,
+                ]),
+            ),
+            (
+                "the rankings read",
+                with(
+                    [
+                        vec![Op::Commit],
+                        rankings_read(),
+                        vec![amount(124, 3), Op::Commit],
+                        rankings_read(),
+                    ]
+                    .concat(),
+                ),
+            ),
+            (
+                "two commits beside the tree",
+                with(vec![
+                    Op::Commit,
+                    beside(1),
+                    Op::Commit,
+                    beside(2),
+                    Op::Commit,
+                ]),
+            ),
+        ]
+    }
+
+    /// Every history is as on RocksDB to its end, on every grove
+    /// version, with a hand-over at the engine's size and with one
+    /// behind every commit: every operation has the answer, the cost
+    /// and the root hash of RocksDB, and the two hold the same records
+    /// after each.
+    #[test]
+    fn what_follows_a_row_that_a_repair_left_is_as_on_rocksdb() {
+        let mut ran = 0;
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            for left in [a_leaf(), a_node_that_names_one()] {
+                for (named, ops) in histories(&left) {
+                    let named = format!("grove version {}, {}, {named}", number + 1, left.named);
+                    let case = Case::of(1, grove_version, ops);
+                    let writers = [
+                        keeping_nothing(),
+                        keeping_nothing_handing_over(Some(1), true),
+                    ];
+                    for writer in &writers {
+                        alike_on(&named, &case, writer);
+                        ran += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(ran, GROVE_VERSIONS.len() * 2 * 10 * 2);
+    }
+
+    /// The two histories leave what they are named for. On a grove
+    /// version that writes the removals of the repair as one operation,
+    /// the hand-over behind the commit of the repair makes flat rows of
+    /// the nodes that no node links: one in each ranking of the first
+    /// history, and one in the second. On a version that writes each
+    /// removal as an operation of its own it makes none.
+    #[test]
+    fn a_repair_leaves_rows_where_it_writes_its_removals_as_one_operation() {
+        for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
+            let indexed = &grove_version.grovedb_versions.operations.indexed_axis;
+            let one_operation = indexed.reconcile_secondaries == 0;
+            for (left, rows) in [(a_leaf(), 3), (a_node_that_names_one(), 1)] {
+                let scratch = tempfile::tempdir().expect("a directory");
+                let made = std::thread::scope(|scope| {
+                    let applied = std::thread::Builder::new()
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(scope, || {
+                            let engine = LigninEngine::open_keeping_nothing(
+                                scratch.path(),
+                                &Options::default(),
+                            );
+                            let engine = engine.expect("a new database on the writer");
+                            engine.unkept_hand_over_at(1);
+                            let db: GroveDb<LigninEngine> = GroveDb::from_engine(engine);
+                            let mut transactions = Transactions::new(&db);
+                            for op in left.ops.iter().chain([&Op::Commit]) {
+                                let applied = transactions.apply(op, grove_version).unwrap();
+                                applied.unwrap_or_else(|error| panic!("{op:?}: {error:?}"));
+                            }
+                            drop(transactions);
+                            db.engine().unkept_made_whole().expect("the writer")[3]
+                        });
+                    applied.expect("a thread").join().expect("the history")
+                });
+                let expected = if one_operation { rows } else { 0 };
+                assert_eq!(
+                    made,
+                    expected,
+                    "grove version {}, {}: the nodes made flat rows",
+                    number + 1,
+                    left.named
+                );
+            }
+        }
     }
 }

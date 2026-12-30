@@ -555,6 +555,16 @@ impl LigninEngine {
             .map_err(|error| failed(error.to_string()))
     }
 
+    /// What the hand-overs of the writer that keeps nothing made whole
+    /// ([`Self::unkept_line`]), in the order of that line: the Merks
+    /// named in their hosts, the Merks and the rows written anew, the
+    /// nodes that no node links made flat rows, and the nodes stated on
+    /// a way. No API of this crate ([`Self::open_keeping_nothing`]).
+    #[doc(hidden)]
+    pub fn unkept_made_whole(&self) -> Option<[u64; 5]> {
+        (self.unkept.as_ref()).map(|(session, ..)| session.made_whole())
+    }
+
     /// What the writer that keeps nothing counted, where the engine
     /// writes through it. No API of this crate
     /// ([`Self::open_keeping_nothing`]).
