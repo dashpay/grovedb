@@ -314,6 +314,9 @@ pub(super) enum Fault {
     /// names it, no drop record is stated of it, and it has no entry
     /// among the namespaces.
     GoneHostKeepsItsMerk,
+    /// The read of the cell of a node that a commit removes, for what
+    /// the node hosted, fails.
+    CellOfAGoneHostUnread,
     /// A hosted Merk that a commit drops while the node that hosts it
     /// stays as it is, unwritten by the transaction, is committed: the
     /// record of the node names the Merk still, with a Merk behind it

@@ -267,10 +267,21 @@ pub struct Counts {
     /// and the log has the root of a hosted Merk in the record of its
     /// host.
     pub hosts_brought: AtomicU64,
-    /// Cells that a commit asked what they host, to state it in the
-    /// whole record of their node: the entry of the node keeps what
-    /// its cell hosts, and a record of the log says it whole.
+    /// Cells that a commit asked what they host: to state it in the
+    /// whole record of their node, whose entry keeps what its cell
+    /// hosts while a record of the log says it whole; and to find the
+    /// Merks that a node which the commit removes, or writes with what
+    /// it hosts, names no more, where the layer holds no record of the
+    /// node that says it.
     pub cells_asked: AtomicU64,
+    /// Nodes that a commit asked what they host as they are committed:
+    /// each node that its transaction removed, or wrote with what the
+    /// node hosts and with fewer Merks than the layer's record of it
+    /// names, in a Merk that is committed.
+    pub hosts_asked: AtomicU64,
+    /// Standings of the view that a commit looked at for the Merks
+    /// that such a node hosted.
+    pub standings_asked: AtomicU64,
     /// Hosts that a commit brought into its group for a tie: the node
     /// that hosts a Merk of which the commit states a node, where the
     /// transaction wrote nothing of that node.
