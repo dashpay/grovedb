@@ -166,6 +166,10 @@ struct Written {
     changes: Vec<Change>,
     subs: Vec<Sub>,
     records: Vec<(Unit, [u8; 1], Vec<u8>)>,
+    /// The batch is not tight: a change set of it puts a node and
+    /// leaves it with nothing over it, as a storage batch does that
+    /// keeps a put over a later delete of its key.
+    loose: bool,
 }
 
 /// The node that `spec` is, as a batch puts it.
@@ -255,8 +259,11 @@ fn apply(txn: &Txn<'_>, pages: &Arc<dyn Epoch>, written: &Written) -> Result<(),
         subtrees: &subtrees,
         records: &records,
     };
-    txn.apply(&batch, &Staged::at(txn.stamp()), &**pages)
-        .map(|_| ())
+    let staged = Staged {
+        tight: !written.loose,
+        ..Staged::at(txn.stamp())
+    };
+    txn.apply(&batch, &staged, &**pages).map(|_| ())
 }
 
 /// The root of a Merk and the hash of each of its nodes, as the
@@ -353,7 +360,7 @@ impl Real {
         let session = Session::after(Counter::NONE).over_empty_pages(pages.epoch());
         let real = Self {
             pages,
-            session: session.with_base(prefix(&[])),
+            session: session.with_base(prefix(&[])).held_under_every_prefix(),
             shapes: BTreeMap::from([(super::BASE, Shape::default())]),
             hashes: 0,
             moves: 0,
@@ -579,6 +586,32 @@ impl Real {
                 written
                     .changes
                     .push(self.only(after, path, *key, Hosts::Keep));
+            }
+            Op::Unlink(path, key, put) => {
+                let merk = after.truth[path].merk;
+                // The node as the last batch that wrote it put it: it
+                // links the other node where it was the root.
+                let as_it_was = self.spec(before, path, *key, Some(Hosts::Keep));
+                let over = other(*key);
+                let linked =
+                    (after.truth[path].nodes.get(&over)).is_some_and(|node| !node.unlinked);
+                let hash = self.hash();
+                let shape = self.shapes.get_mut(&merk).expect("a Merk");
+                if linked {
+                    shape.hash.insert(over, hash);
+                }
+                if shape.root == Some(*key) {
+                    shape.rooted(linked.then_some(over), &mut self.moves);
+                }
+                let mut whole = self.whole(after, path);
+                if *put {
+                    whole.puts.push(as_it_was);
+                }
+                written.changes.push(whole);
+                written.loose = true;
+                if host {
+                    written.changes.extend(self.up(after, path, way));
+                }
             }
             Op::ItemOver(path, key) => {
                 for at in before.under(path, *key) {
@@ -1067,6 +1100,9 @@ pub(super) struct Tally {
     /// The drawn histories that went to their end with no commit and
     /// no hand-over refused.
     pub(super) whole: usize,
+    /// The commits that put a node as it was and left it with nothing
+    /// over it.
+    pub(super) left: usize,
 }
 
 /// The refusals that the writer answers a history of the model with,
@@ -1111,6 +1147,7 @@ fn in_unhosted(world: &World, op: &Op) -> bool {
         Op::Make(path, ..)
         | Op::Write(path, ..)
         | Op::Unlinked(path, _)
+        | Op::Unlink(path, ..)
         | Op::ItemOver(path, _)
         | Op::RecordOver(path, _)
         | Op::Remove(path, ..)
@@ -1226,6 +1263,7 @@ fn drive(
             continue;
         }
         tally.commits += 1;
+        tally.left += usize::from(matches!(op, Op::Unlink(.., true)));
         if above {
             // The commit is taken where the pages have the Merk as one
             // that no element hosts. Its hand-over is made, and the
@@ -1587,11 +1625,13 @@ fn every_way(wide: bool, len: usize) -> Vec<u64> {
 /// with a shorter history that is refused so.
 fn told(start: Start, tally: &Tally) -> String {
     let mut told = format!(
-        "{} histories, {} commits, {} hand-overs, {} before a write in a Merk that no element \
-         hosts, {} behind a tree taken above one, {} operations behind a refused commit, {} \
-         refused and taken by the hosts written",
+        "{} histories, {} commits, {} of them of a node that is put as it was with nothing over \
+         it, {} hand-overs, {} before a write in a Merk that no element hosts, {} behind a tree \
+         taken above one, {} operations behind a refused commit, {} refused and taken by the \
+         hosts written",
         tally.histories,
         tally.commits,
+        tally.left,
         tally.hand_overs,
         tally.unhosted,
         tally.above_unhosted,
@@ -1916,6 +1956,79 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
                 (Op::Clear(vec![0]), true),
             ],
             0b10,
+        ),
+        // The one node of a Merk is put as it was and is its root no
+        // more, and the node that hosts the Merk is removed with no
+        // drop: the Merk holds a record, and stands by its entry. No
+        // commit notes a node that is put as it was, and the commit
+        // that lets the Merk go asks the pages.
+        (
+            Fault::NodeOfThePagesUnasked,
+            FILLED,
+            vec![
+                (Op::Unlink(vec![0, 0], 0, true), false),
+                (Op::Remove(vec![0], 0, false), false),
+            ],
+            0b11,
+        ),
+        // A node of the pages is left with nothing over it by a change
+        // set that does not name it, the node over it is removed, and
+        // the node that hosts the Merk is removed with no drop: the
+        // Merk has no root and holds a record, and stands by its
+        // entry.
+        (
+            Fault::NodeOfThePagesUnasked,
+            FILLED,
+            vec![
+                (Op::Write(vec![0, 0], 1, false), true),
+                (Op::Unlink(vec![0, 0], 0, false), false),
+                (Op::Remove(vec![0, 0], 1, true), false),
+                (Op::Remove(vec![0], 0, false), false),
+            ],
+            0b1111,
+        ),
+        // The same node, and a tree above its Merk is dropped by a
+        // later commit of the group: the record of its host is given
+        // with no root of the Merk, and the record of the node in the
+        // pages is stated removed.
+        (
+            Fault::UnreachedOfAHostedMerkLeft,
+            FILLED,
+            vec![
+                (Op::Unlink(vec![0, 0], 0, true), false),
+                (Op::ItemOver(vec![], 0), true),
+            ],
+            0b11,
+        ),
+        // The same history by the other rule that it needs: the
+        // statement of the node is taken back where its Merk stands
+        // no more, the record of its host is given with no root of
+        // the Merk, and the node is a record of the pages that no
+        // root reaches, whatever the layer holds of it.
+        (
+            Fault::UnlinkedAsItWasLeft,
+            FILLED,
+            vec![
+                (Op::Unlink(vec![0, 0], 0, true), false),
+                (Op::ItemOver(vec![], 0), true),
+            ],
+            0b11,
+        ),
+        // The root of a Merk is put as it was and left with nothing
+        // over it, where the node that hosts the Merk is not written,
+        // and a tree above is dropped by a later commit of the group:
+        // nothing of the group leads to the Merk, its entries leave,
+        // and the record of its host in the pages names the root that
+        // the pages have.
+        (
+            Fault::LeftMerkLookedThroughAsThePagesTakeIt,
+            deep,
+            vec![
+                (Op::ItemOver(vec![0, 0], 1), false),
+                (Op::Unlink(vec![0, 0], 1, true), false),
+                (Op::ItemOver(vec![], 0), true),
+            ],
+            0b101,
         ),
         // A tree that keeps flat records is moved, gets a flat record
         // where it lies then, and is moved back; the node it was moved

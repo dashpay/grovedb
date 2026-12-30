@@ -206,6 +206,12 @@ enum Op {
     Write(Path, Key, bool),
     /// A record that no node links, in a tree that keeps flat records.
     Unlinked(Path, Key),
+    /// The item under a key left with nothing over it, in a tree that
+    /// keeps flat records: the node that linked it is written with no
+    /// link to it. With `true` the item is put as it was, and no
+    /// commit states a node that is put as it was; with `false` the
+    /// change set does not name it, and writes the other node.
+    Unlink(Path, Key, bool),
     /// An item over a tree.
     ItemOver(Path, Key),
     /// A flat record under the key of a node, which it takes.
@@ -372,6 +378,11 @@ impl World {
                         ops.push(Op::Remove(path.clone(), key, true));
                         if merk.sort == Sort::Records {
                             ops.push(Op::RecordOver(path.clone(), key));
+                            ops.push(Op::Unlink(path.clone(), key, true));
+                            let over = merk.nodes.get(&other);
+                            if over.is_some_and(|over| !over.unlinked) {
+                                ops.push(Op::Unlink(path.clone(), key, false));
+                            }
                         }
                     }
                     Some(Node {
@@ -548,6 +559,26 @@ impl World {
                     told: Told::Record(Vec::new()),
                 });
                 hashes = false;
+            }
+            Op::Unlink(path, key, _) => {
+                let other = KEYS[usize::from(*key == KEYS[0])];
+                let over = (self.truth[path].nodes.get(&other))
+                    .filter(|node| !node.unlinked)
+                    .map(|node| node.id);
+                let hosted = self.hosted(path, other);
+                let merk = self.truth.get_mut(path).expect("a Merk that stands");
+                let node = merk.nodes.get_mut(key).expect("an item");
+                node.unlinked = true;
+                self.unlinked.insert(node.id);
+                // The other node of the Merk is written, with no link
+                // to this one.
+                if let Some(over) = over {
+                    commit.said.push(Said::Node {
+                        merk: merk.merk,
+                        node: over,
+                        told: Told::Record(hosted),
+                    });
+                }
             }
             Op::ItemOver(path, key) => {
                 for at in self.under(path, *key) {
@@ -888,6 +919,25 @@ impl World {
             }
             stood(*merk) != Stood::Stands && plant == Plant::UnlinkedStays
         });
+        // One that the pages have as a node of its Merk is a node of
+        // it no more, whether a commit stated it or not: a node that
+        // is put as it was is stated by no commit.
+        let mut gone: Vec<(G, N)> = Vec::new();
+        for merk in self.truth.values() {
+            let Some(paged) = self.pages.merks.get(&merk.merk) else {
+                continue;
+            };
+            let unlinked = merk.nodes.iter().filter(|(_, node)| node.unlinked);
+            for (key, node) in unlinked.filter(|(_, node)| paged.contains_key(&node.id)) {
+                gone.push((merk.merk, node.id));
+                rows.push((merk.merk, *key));
+            }
+        }
+        for (merk, node) in gone {
+            if let Some(nodes) = self.pages.merks.get_mut(&merk) {
+                nodes.remove(&node);
+            }
+        }
         self.pages.rows.extend(rows);
         // The maker's rule: every entry that is not a removal is
         // reached from a root of the group, through entries alone.
