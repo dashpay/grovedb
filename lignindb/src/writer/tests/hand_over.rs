@@ -5248,11 +5248,10 @@ fn a_removed_host_is_asked_in_the_pages_of_a_hand_over_that_ended_since_its_batc
     let now = asked_for_the_unnamed(&store);
     assert_eq!(now[0] - before[0], 1);
     // The two Merks that no element hosts, and the two under the node,
-    // stand: each of the two is looked for among them.
-    assert!(
-        (2..=8).contains(&(now[2] - before[2])),
-        "{before:?} {now:?}"
-    );
+    // stand, and each of the two is looked for among them in the order
+    // of their prefixes: the first is found behind the base Merk, the
+    // second behind those two and the other that no element hosts.
+    assert_eq!(now[2] - before[2], 2 + 4, "{before:?} {now:?}");
     assert_eq!(store.session.unnamed_holding(), 2);
     assert_eq!((store.host_of(UNDER), store.host_of(BESIDE)), (None, None));
     store.hand_over();
@@ -5308,11 +5307,9 @@ fn a_host_is_asked_in_the_pages_of_a_hand_over_that_ended_since_the_batch_that_p
     let now = asked_for_the_unnamed(&store);
     assert_eq!(now[0] - before[0], 1, "{before:?} {now:?}");
     // The two Merks that no element hosts, and the three under the
-    // node, stand: the third is looked for among them.
-    assert!(
-        (1..=5).contains(&(now[2] - before[2])),
-        "{before:?} {now:?}"
-    );
+    // node, stand: the third is looked for among them, and its prefix
+    // is the last of the five.
+    assert_eq!(now[2] - before[2], 5, "{before:?} {now:?}");
     assert_eq!(store.session.unnamed_holding(), 1);
     assert_eq!(store.host_of(THIRD), None);
     assert!(store.host_of(UNDER).is_some() && store.host_of(BESIDE).is_some());
@@ -5322,4 +5319,55 @@ fn a_host_is_asked_in_the_pages_of_a_hand_over_that_ended_since_the_batch_that_p
     let found = held.map(|(subtree, key)| store.in_pages(subtree, key));
     assert_eq!(found, [true; 4]);
     assert_eq!(hosted_in_pages(&store, b"h"), 2);
+}
+
+/// A batch moves the second Merk of the node `h` under the node `j`,
+/// behind a Merk that it enters there, and puts `h` as the host of the
+/// first. The cell of `h` names the second by its generation, and the
+/// commit looks for it under the prefixes that the transaction
+/// touched: the one that the Merk was moved from, where the view has
+/// it, the one that it was moved to and the one that was entered. No
+/// other standing is looked at. The Merk stands under its new prefix,
+/// hosted by `j`, and none is let go.
+#[test]
+fn a_merk_moved_from_a_host_that_its_batch_puts_is_looked_for_where_the_transaction_touched() {
+    let store = with_two_merks_under_h();
+    let (txn, pages) = store.begin();
+    let first = HostPut {
+        subtree: ROOT,
+        key: b"j",
+        position: 0,
+    };
+    let subtrees = [
+        move_from_h(&pages, MOVED, 1),
+        SubtreeWrite::Enter {
+            subtree: BESIDE,
+            tree_type: &[0],
+            host: Some(first),
+        },
+    ];
+    let mut new = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+    new.hosted = Hosted::Set(&[BESIDE, BROUGHT]);
+    new.left = link(b"h", &TWO);
+    let nodes = [new, Store::host(&TWO, &[UNDER])];
+    let above = merk(ROOT, &nodes, &[], RootPut::Set(Some(b"j")));
+    Store::apply(&txn, &pages, &[above], &subtrees).expect("a batch");
+    let before = asked_for_the_unnamed(&store);
+    txn.commit().expect("a commit");
+    let now = asked_for_the_unnamed(&store);
+    assert_eq!(
+        [now[0] - before[0], now[2] - before[2]],
+        [1, 3],
+        "{before:?} {now:?}"
+    );
+    assert_eq!(store.session.unnamed_holding(), 0);
+    assert!(store.standing(MOVED).is_none());
+    let host = store
+        .host_of(BROUGHT)
+        .expect("the Merk under its new prefix");
+    assert_eq!(&*host.key, b"j");
+    store.hand_over();
+    assert!(store.in_pages(BROUGHT, b"v") && store.in_pages(UNDER, b"u"));
+    assert_eq!(hosted_in_pages(&store, b"h"), 1);
+    assert_eq!(hosted_in_pages(&store, b"j"), 2);
 }

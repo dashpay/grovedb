@@ -1845,15 +1845,15 @@ impl State {
         }
     }
 
-    /// The prefix under which the Merk of `generation` stands as it is
-    /// committed: the one that a record states of it (`stated`), where
-    /// the Merk stands there still; else one that the transaction
-    /// entered, took out or moved something under, which `touched`
-    /// keeps from one Merk to the next; else the standings of the view
-    /// are walked, as for [`Self::prefix_of`]: for a Merk that a move
-    /// took from the prefix that its record states, or that a cell
-    /// names, and that the transaction did nothing to. Each standing
-    /// that is looked at is counted.
+    /// The prefix that the view has the Merk of `generation` under: the
+    /// one that a record states of it (`stated`), where the view has it
+    /// there still; else one that the transaction touched (`touched`,
+    /// kept from one Merk to the next); else the standings of the view
+    /// are walked, as for [`Self::prefix_of`], for a Merk that a cell
+    /// names and that the transaction did nothing to. A Merk that the
+    /// transaction moved is found under the prefix it was moved from,
+    /// where it stands no more; under the new one it is among the
+    /// transaction's own. Each standing that is looked at is counted.
     fn stands_as_committed_under(
         &self,
         session: &Session,
