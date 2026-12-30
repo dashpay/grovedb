@@ -346,6 +346,137 @@ pub(super) trait Asks<E> {
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, E>;
 }
 
+/// What a hand-over names, kept for the look that holds it to what a
+/// reader had before it ([`Session::changed_no_stored_record`]): the
+/// prefixes that its commits touched, those of the Merks that it names
+/// a node of, those of the rows that it states, and the Merks that it
+/// drops, each with the prefix of its drop record.
+#[derive(Debug, Default)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+struct HandedOver {
+    prefixes: BTreeSet<Subtree>,
+    dropped: Vec<(Generation, Subtree)>,
+}
+
+impl HandedOver {
+    /// Takes what the group of `stated` names over `view`, whose
+    /// commits touched `touched`.
+    fn take(&mut self, view: &View, stated: &Stated, touched: &BTreeSet<Subtree>) {
+        self.prefixes.extend(touched.iter().copied());
+        let of: BTreeSet<Generation> = stated.named().map(|(_, of)| of).collect();
+        for (prefix, stands) in view.subtrees.stands.range(Bound::Unbounded, false) {
+            if let (Some(merk), Ok(prefix)) = (stands, <[u8; 32]>::try_from(prefix))
+                && of.contains(&merk.generation)
+            {
+                self.prefixes.insert(Subtree::new(prefix));
+            }
+        }
+        for key in stated.rows() {
+            if let Ok(Row::Record { prefix, .. }) = Row::of(key) {
+                self.prefixes.insert(Subtree::new(*prefix));
+            }
+        }
+        for (generation, prefix) in stated.dropped() {
+            if let Some(prefix) = prefix {
+                self.prefixes.insert(Subtree::new(prefix));
+                self.dropped.push((generation, Subtree::new(prefix)));
+            }
+        }
+    }
+}
+
+/// The records under one prefix as a reader has them
+/// ([`Session::shown`]): each by its column, as its place among the
+/// columns, and its key.
+#[cfg(debug_assertions)]
+type Records = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
+
+/// The records under each prefix ([`Records`]), with the counts of the
+/// session as they stood before they were read.
+#[cfg(debug_assertions)]
+type Shown = (Vec<u64>, BTreeMap<Subtree, Records>);
+
+/// The pages of one epoch as a read goes to them, for the reader that
+/// holds a hand-over to what stood before it.
+#[cfg(debug_assertions)]
+struct Through<'a>(&'a dyn Epoch);
+
+#[cfg(debug_assertions)]
+impl Pages for Through<'_> {
+    type Node = super::lower::Node;
+    type Error = WriterError;
+
+    fn epoch(&self) -> u64 {
+        Pages::epoch(self.0)
+    }
+
+    fn node(
+        &self,
+        subtree: Subtree,
+        key: &[u8],
+        hint: Option<Handle>,
+        with_value: bool,
+    ) -> Result<Option<Self::Node>, WriterError> {
+        Pages::node(self.0, subtree, key, hint, with_value)
+    }
+
+    fn root_at(&self, subtree: Subtree, key: &[u8]) -> Result<Option<Handle>, WriterError> {
+        Pages::root_at(self.0, subtree, key)
+    }
+
+    fn entry(&self, subtree: Subtree) -> Result<Option<PagesEntry>, WriterError> {
+        Pages::entry(self.0, subtree)
+    }
+
+    fn hosted(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+    ) -> Result<PagesHosted, WriterError> {
+        Pages::hosted(self.0, subtree, host, at)
+    }
+
+    fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, WriterError> {
+        Pages::hosts_any(self.0, host, at)
+    }
+
+    fn beside(
+        &self,
+        subtree: Subtree,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        Pages::beside(self.0, subtree, from, back)
+    }
+
+    fn flat_beside(
+        &self,
+        unit: Unit,
+        from: Bound<&[u8]>,
+        back: bool,
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        Pages::flat_beside(self.0, unit, from, back)
+    }
+
+    fn neighbour(
+        &self,
+        column: Column,
+        from: Subtree,
+        back: bool,
+    ) -> Result<Option<Subtree>, WriterError> {
+        Pages::neighbour(self.0, column, from, back)
+    }
+
+    fn handle(&self, node: &Self::Node) -> Option<Handle> {
+        Pages::handle(self.0, node)
+    }
+
+    fn record(&self, key: &[u8], node: &Self::Node) -> Option<lignin_tree::layer::Record> {
+        Pages::record(self.0, key, node)
+    }
+}
+
 /// The pages as a read goes to them, asked for `1`.
 pub(super) struct OfPages<'a, P: ?Sized>(pub(super) &'a P, pub(super) Asker);
 
@@ -574,6 +705,11 @@ pub struct Session {
     /// prefix is then what the views say, and the pages are not asked
     /// for it.
     made_every_page: bool,
+    /// Whether a hand-over is held to what a reader had under every
+    /// prefix, and not under those alone that it names
+    /// ([`Self::held_under_every_prefix`]).
+    #[cfg(debug_assertions)]
+    every_prefix: bool,
     /// What the hand-overs made whole of groups that were stated in
     /// part: the hosts that were made to name a Merk, the Merks whose
     /// rows were written under another prefix or generation, and those
@@ -641,6 +777,16 @@ type Said = BTreeMap<(u64, u8), Vec<(Subtree, Box<[u8]>)>>;
 /// under, the nodes that the commits named of it, and whether the
 /// group drops it.
 type Unlinked<'a> = (Subtree, Generation, Option<Subtree>, &'a [Identity], bool);
+
+/// What a hand-over is told of the group that it makes pages of: the
+/// Merks that are owed their host, each under its prefix; the prefixes
+/// that the commits of the group touched; and where it notes what it
+/// names, for the check behind it.
+type OfTheGroup<'a> = (
+    &'a [(Subtree, Option<Generation>)],
+    &'a BTreeSet<Subtree>,
+    &'a mut HandedOver,
+);
 
 /// What a session holds that grows while it runs, as counts
 /// ([`Session::holds`]). Nothing takes an entry out of what the newest
@@ -788,6 +934,8 @@ impl Session {
             touched: Mutex::default(),
             epochs: Mutex::default(),
             made_every_page: false,
+            #[cfg(debug_assertions)]
+            every_prefix: false,
             made_whole: Default::default(),
             outstanding: Mutex::default(),
             commit: Mutex::default(),
@@ -842,6 +990,23 @@ impl Session {
         let mut over = self.over_pages(under);
         over.made_every_page = true;
         over
+    }
+
+    /// The session, with every hand-over held to what a reader had
+    /// under every prefix that the views or the pages know, and not
+    /// under those alone that the hand-over names
+    /// ([`Self::changed_no_stored_record`]): for a store that is
+    /// small. A build without debug assertions holds a hand-over to
+    /// nothing.
+    #[cfg(test)]
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    #[must_use]
+    pub(super) fn held_under_every_prefix(mut self) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            self.every_prefix = true;
+        }
+        self
     }
 
     /// A view is read over the pages `under` of the epoch `epoch` from
@@ -904,7 +1069,9 @@ impl Session {
             touched
         };
         let counted = self.made_whole();
-        let made = self.made_of(&view, &under, base, &outstanding, (&owed, &touched), make);
+        let mut named = HandedOver::default();
+        let told = (&owed[..], &touched, &mut named);
+        let made = self.made_of(&view, &under, base, &outstanding, told, make);
         let next = match made {
             Ok(next) => next,
             Err(why) => {
@@ -929,6 +1096,10 @@ impl Session {
             }
         };
         let (next, covered) = next;
+        // What a reader has under the prefixes that the group names,
+        // before the pages of the group are read.
+        #[cfg(debug_assertions)]
+        let stood = self.shown_before(&view, &named);
         // The commits are pages now: the next group is folded anew.
         #[cfg(debug_assertions)]
         {
@@ -986,7 +1157,253 @@ impl Session {
             std::mem::replace(&mut published.view, Arc::new(after))
         };
         drop((before, view));
+        #[cfg(debug_assertions)]
+        self.changed_no_stored_record(stood, &named);
         Ok(true)
+    }
+
+    /// Every count of the session, in the order of its fields.
+    #[cfg(debug_assertions)]
+    fn counters(&self) -> Vec<&AtomicU64> {
+        let counts = &self.counts;
+        let mut all = vec![
+            &counts.hits,
+            &counts.misses,
+            &counts.by_key,
+            &counts.by_key_lost,
+            &counts.by_key_root,
+            &counts.by_key_unplaced,
+            &counts.roots,
+            &counts.roots_by_host,
+            &counts.base_reads_at_writes,
+            &counts.hashes,
+            &counts.records,
+            &counts.made,
+            &counts.removed,
+            &counts.stated,
+            &counts.same,
+            &counts.stated_over_hosts,
+            &counts.applications,
+            &counts.by_key_applications,
+            &counts.made_beside_unreached,
+            &counts.entered,
+            &counts.taken_out,
+            &counts.found,
+            &counts.groups,
+            &counts.groups_without_rows,
+            &counts.groups_without_hosts,
+            &counts.group_bytes,
+            &counts.among_namespaces,
+            &counts.through_hosts,
+            &counts.unsaid_hosts,
+            &counts.hosts_none,
+            &counts.hosts_absent,
+            &counts.nodes_asked,
+            &counts.nodes_worked_out,
+            &counts.hosts_brought,
+            &counts.cells_asked,
+            &counts.hosts_asked,
+            &counts.standings_asked,
+            &counts.ties,
+            &counts.ties_read,
+        ];
+        all.extend(&counts.directory_asks);
+        all
+    }
+
+    /// What a reader has under `subtree` over the view `at`, in every
+    /// column: under each key the record that stands there. A node of
+    /// the data column is given as the record that its maker encodes
+    /// of it, whatever links it ([`Base::unlinked`]), and a flat record
+    /// as its bytes. A node that no node links is a flat row with those
+    /// bytes once a hand-over wrote it, so the two read alike.
+    ///
+    /// It is read as a cursor reads, through a transaction that takes
+    /// no write: the keys by its steps, and each record by the read
+    /// that such a cursor makes on its key.
+    #[cfg(debug_assertions)]
+    fn shown(&self, at: &Arc<View>, subtree: Subtree) -> Result<Records, WriterError> {
+        use super::read::{Flat, Read};
+
+        let mut shown = Records::new();
+        let Some(pages) = at.under.0.as_ref() else {
+            return Ok(shown);
+        };
+        let through = Through(&**pages);
+        let reader = Txn::at_one_version(self);
+        let unread = |what: &str| WriterError::Base(format!("{what} under {subtree:?}"));
+        let flat = |unit: Unit, key: &[u8]| -> Result<Vec<u8>, WriterError> {
+            match reader.flat_at(&through, at, unit, key)? {
+                Flat::Held(Some(bytes)) => Ok(bytes.to_vec()),
+                Flat::Held(None) => Err(unread("a key of the cursor with no record")),
+                Flat::Pages(prefix) => {
+                    let unit = Unit::new(unit.column, prefix);
+                    let row = Base::record(&**pages, unit, key).map_err(WriterError::Base)?;
+                    row.ok_or_else(|| unread("a key of the cursor with no row in the pages"))
+                }
+            }
+        };
+        for (column, of) in Column::ALL.into_iter().enumerate() {
+            let unit = Unit::new(of, subtree);
+            let mut last: Option<Vec<u8>> = None;
+            loop {
+                let from = last.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                let key = match of {
+                    Column::Data => reader.data_step(&through, at, subtree, from, false)?,
+                    _ => reader.flat_step(&through, at, unit, from, false)?,
+                };
+                let Some(key) = key else {
+                    break;
+                };
+                let read = match of {
+                    Column::Data => reader.read_at(&through, at, subtree, &key, true)?,
+                    _ => Read::None,
+                };
+                let record = match read {
+                    Read::Entry(identity, record) => {
+                        let value = reader.value_of_at(&through, at, subtree, identity, &record)?;
+                        Base::unlinked(&**pages, &record, &value).map_err(WriterError::Base)?
+                    }
+                    Read::Page(node) => {
+                        let record = Pages::record(&through, &key, &node);
+                        let record = record.ok_or_else(|| unread("a node that is no cell"))?;
+                        let value = node.value.as_deref();
+                        let value = value.ok_or_else(|| unread("a node read with no value"))?;
+                        Base::unlinked(&**pages, &record, value).map_err(WriterError::Base)?
+                    }
+                    Read::None => flat(unit, &key)?,
+                };
+                shown.insert((column as u8, key.clone()), record);
+                last = Some(key);
+            }
+        }
+        Ok(shown)
+    }
+
+    /// Every prefix that the view `at` or the pages under it know:
+    /// those that the view says something of, and those under which
+    /// the pages may hold a record of a column.
+    #[cfg(debug_assertions)]
+    fn every_prefix_of(at: &View) -> Result<BTreeSet<Subtree>, WriterError> {
+        let mut all = BTreeSet::new();
+        for (prefix, _) in at.subtrees.stands.range(Bound::Unbounded, false) {
+            if let Ok(prefix) = <[u8; 32]>::try_from(prefix) {
+                all.insert(Subtree::new(prefix));
+            }
+        }
+        if let Some(pages) = at.under.0.as_ref() {
+            for column in Column::ALL {
+                let mut from = Subtree::new([0; 32]);
+                all.insert(from);
+                while let Some(next) = Pages::neighbour(&**pages, column, from, false)? {
+                    all.insert(next);
+                    from = next;
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// The prefixes that a hand-over is held under, over the view
+    /// `at`: those that it names, or every one where the session is
+    /// told so ([`Self::held_under_every_prefix`]).
+    #[cfg(debug_assertions)]
+    fn held_under(&self, at: &View, named: &HandedOver) -> BTreeSet<Subtree> {
+        if !self.every_prefix {
+            return named.prefixes.clone();
+        }
+        Self::every_prefix_of(at).unwrap_or_else(|error| {
+            panic!("the prefixes that the pages know at a hand-over are not read: {error}")
+        })
+    }
+
+    /// What a reader has under every prefix that the hand-over is held
+    /// under, over the view `view` that it is made of
+    /// ([`Self::shown`]), with the counts of the session as they stand:
+    /// the look counts as a reader does, and the counts are set back
+    /// behind it.
+    #[cfg(debug_assertions)]
+    fn shown_before(&self, view: &Arc<View>, named: &HandedOver) -> Shown {
+        let counted: Vec<u64> = (self.counters().iter())
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect();
+        let shown = (self.held_under(view, named).into_iter()).map(|prefix| {
+            let shown = self.shown(view, prefix);
+            let shown = shown.unwrap_or_else(|error| {
+                panic!("what stands under {prefix:?} before a hand-over is not read: {error}")
+            });
+            (prefix, shown)
+        });
+        (counted, shown.collect())
+    }
+
+    /// Holds the hand-over that made the newest view to what a reader
+    /// had before it (`stood`): **a hand-over changes no stored
+    /// record.** Under every prefix that it names, each column holds
+    /// the keys that it held, each with the record that it had, as a
+    /// reader over the new pages has them; and the new pages name no
+    /// Merk that the group dropped. A session that is told so is held
+    /// under every prefix that its views or its pages know, before and
+    /// after ([`Self::held_under_every_prefix`]). A debug build asks
+    /// at every hand-over, and a difference is a panic that names the
+    /// prefix, the column and the key.
+    #[cfg(debug_assertions)]
+    fn changed_no_stored_record(&self, (counted, stood): Shown, named: &HandedOver) {
+        let view = self.view();
+        let pages = view.under.0.as_ref();
+        let pages = pages.expect("a hand-over leaves the view over pages");
+        let mut held: BTreeSet<Subtree> = stood.keys().copied().collect();
+        held.extend(self.held_under(&view, named));
+        let nothing = Records::new();
+        for prefix in &held {
+            let before = stood.get(prefix).unwrap_or(&nothing);
+            let after = self.shown(&view, *prefix);
+            let after = after.unwrap_or_else(|error| {
+                panic!("what stands under {prefix:?} after a hand-over is not read: {error}")
+            });
+            if *before == after {
+                continue;
+            }
+            let keys: BTreeSet<&(u8, Vec<u8>)> = before.keys().chain(after.keys()).collect();
+            let differs = |key: &&&(u8, Vec<u8>)| before.get(**key) != after.get(**key);
+            let said = |record: Option<&Vec<u8>>| match record {
+                Some(record) => format!("a record of {} bytes", record.len()),
+                None => "no record".to_owned(),
+            };
+            let shown: Vec<String> = (keys.iter().filter(differs).take(4))
+                .map(|at| {
+                    let (before, after) = (said(before.get(*at)), said(after.get(*at)));
+                    let (column, key) = at;
+                    let column = Column::ALL[usize::from(*column)];
+                    format!(
+                        "the key {key:02x?} of the column {column} had {before} and has {after}"
+                    )
+                })
+                .collect();
+            panic!(
+                "a hand-over changed a stored record: under {prefix:?} a reader had {} records \
+                 and has {}; {}",
+                before.len(),
+                after.len(),
+                shown.join("; ")
+            );
+        }
+        let dropped: BTreeSet<Generation> = named.dropped.iter().map(|(merk, _)| *merk).collect();
+        for prefix in &named.prefixes {
+            let entry = Base::entry(&**pages, *prefix);
+            let entry = entry.unwrap_or_else(|error| {
+                panic!("the entry under {prefix:?} after a hand-over is not read: {error}")
+            });
+            let merk = entry.and_then(|entry| entry.merk);
+            assert!(
+                !merk.is_some_and(|merk| dropped.contains(&merk.generation)),
+                "a hand-over changed a stored record: the new pages name a Merk under \
+                 {prefix:?} that the group dropped"
+            );
+        }
+        for (count, before) in self.counters().iter().zip(counted) {
+            count.store(before, Ordering::Relaxed);
+        }
     }
 
     /// The epoch that `make` makes of the outstanding groups over
@@ -997,7 +1414,7 @@ impl Session {
         under: &Arc<dyn Epoch>,
         base: Subtree,
         outstanding: &Outstanding,
-        (owed, touched): (&[(Subtree, Option<Generation>)], &BTreeSet<Subtree>),
+        (owed, touched, looked): OfTheGroup<'_>,
         make: &mut Make<'_>,
     ) -> Result<(Arc<dyn Epoch>, Counter), String> {
         let fault = |error: lignin_format::v2::Error| format!("the groups of the commits: {error}");
@@ -1712,7 +2129,10 @@ impl Session {
         // whose host has no entry left is withheld, what the commits
         // state of its Merk leaves, and the entries are gone through
         // once more without it.
-        loop {
+        //
+        // The loop gives the Merks that a reached entry hosts, as its
+        // last pass has them.
+        let led_to: BTreeSet<Generation> = loop {
             // What the commits state of a Merk that no root of the
             // group leads to leaves first.
             let nothing: Vec<Identity> = (stated.named())
@@ -1759,14 +2179,37 @@ impl Session {
                 Some(Stood::Under(by)) => by != of && !planted(Fault::UnreachedBelowADropStays),
                 Some(Stood::Stands | Stood::Nothing) | None => false,
             };
+            // A Merk that an entry which is reached hosts leaves as
+            // the group states it: the record of its host is given, and
+            // names the root that the Merk has now. A node of it that
+            // this root does not reach, and that the pages have as a
+            // record, is under no root that the drop takes. Its record
+            // is stated removed with what hangs under it there, as
+            // that of a node of a Merk that the group drops is. The
+            // layer may hold no entry of the Merk any more: the commit
+            // that dropped the tree above took them, and what an
+            // earlier commit of the group stated of its root stands.
+            if !planted(Fault::UnreachedOfAHostedMerkLeft) {
+                let hosted: Vec<Generation> =
+                    (given.iter().copied().filter(|of| below_a_drop(*of))).collect();
+                for generation in hosted {
+                    let Some((pages, _)) = in_pages(generation, base)? else {
+                        continue;
+                    };
+                    let nodes = named.get(&generation).map_or(&[][..], Vec::as_slice);
+                    let merk = (pages, generation, Some(pages), nodes, true);
+                    self.unlinked_as_rows(under, merk, &group, &mut stated, &mut gone)?;
+                }
+            }
             // The entry of a node that is removed is linked by nothing.
             // It stays where an entry that is reached hosts its Merk:
             // the record of that host names the root that the Merk has
             // now, and a record that the pages keep of the removed
             // node would name what hangs under the new root as well.
             let removed_of_given = |identity: Identity, of: Generation| {
+                let entry = gone.get(identity).or_else(|| group.get(identity));
                 given.contains(&of)
-                    && matches!(group.get(identity), Some(Entry::Removed(_)))
+                    && matches!(entry, Some(Entry::Removed(_)))
                     && !planted(Fault::RemovedBelowADropLeaves)
             };
             let leaving: Vec<Identity> = (stated.named())
@@ -1789,10 +2232,10 @@ impl Session {
                 .map(|(merk, _)| *merk)
                 .collect();
             if beside.is_empty() {
-                break;
+                break given;
             }
             withheld.borrow_mut().extend(beside);
-        }
+        };
         for (prefix, merk) in &walked {
             let prefix = *prefix;
             let marked = marks.get(&merk.generation.get().to_be_bytes()).is_some();
@@ -1807,11 +2250,23 @@ impl Session {
         }
         // A Merk that stands no more leaves with every node, as one
         // that the group drops: of a node that its root does not reach
-        // no row is stated.
+        // no row is stated. So of a Merk that the group leads to: by
+        // its own drop record, or through an entry that is reached and
+        // hosts it. A Merk that nothing of the group leads to is taken
+        // as the pages have it, through the record that the pages keep
+        // of its host: what the commits stated of it left above, and
+        // nothing is stated of it here. A record of it that this look
+        // stated removed would be one that the page of its host names.
         if !planted(Fault::UnlinkedLeftAsEntries) {
+            let dropped: BTreeSet<Generation> = (stated.dropped())
+                .map(|(generation, _)| generation)
+                .collect();
             for (prefix, merk) in &left {
                 let marked = marks.get(&merk.generation.get().to_be_bytes()).is_some();
-                if let (true, Some(named)) = (marked, named.get(&merk.generation)) {
+                let led = dropped.contains(&merk.generation)
+                    || led_to.contains(&merk.generation)
+                    || planted(Fault::LeftMerkLookedThroughAsThePagesTakeIt);
+                if let (true, Some(named)) = (marked && led, named.get(&merk.generation)) {
                     let merk = (*prefix, merk.generation, merk.pages, named.as_slice(), true);
                     self.unlinked_as_rows(under, merk, &group, &mut stated, &mut gone)?;
                 }
@@ -1843,6 +2298,9 @@ impl Session {
             for generation in withheld.borrow().iter() {
                 stated.undrop(*generation);
             }
+        }
+        if cfg!(debug_assertions) {
+            looked.take(view, &stated, touched);
         }
         let given = stated
             .seal(&group, &**under)
@@ -1895,6 +2353,13 @@ impl Session {
     /// removed. Each of them is stated as a row with what hangs under
     /// it; its record in the pages is stated removed (`gone`), and an
     /// entry that has no record there is named no more.
+    ///
+    /// The group is what the commits state. An entry of the layer that
+    /// the group does not state is given to nobody: one of a node that
+    /// its transaction wrote as it was, and one of which the looks
+    /// before took the statement back, as they do of an entry that no
+    /// root reaches in a Merk that stands no more. Such a node is a
+    /// record of the pages here, whatever the layer holds of it.
     ///
     /// A change set that is tight states every node that leaves its
     /// tree as removed, and lets go of none. So the Merks that are
@@ -1951,6 +2416,21 @@ impl Session {
                 ahead.extend(links.filter_map(|link| link.child));
             }
         }
+        // A node that the group does not state is as the pages have
+        // it, whatever the layer holds of it. A change set that is not
+        // tight can put a node as it was and leave it with nothing
+        // over it, as a storage batch does that keeps a put over a
+        // later delete of its key: no commit states a node that is
+        // put as it was, and the layer holds its entry. And a node is
+        // left with nothing over it in a Merk that a later commit of
+        // the group takes with a tree above: its statement was taken
+        // back above, the record of its host is given with the root
+        // that the Merk has now, and the node is under no root that
+        // the drop takes.
+        let of_the_pages = |identity: Identity| match planted(Fault::UnlinkedAsItWasLeft) {
+            true => group.get(identity).is_none(),
+            false => !stated.states(identity),
+        };
         // The nodes that it does not reach, each by its identity, with
         // its key.
         let mut loose: Vec<(Identity, Key)> = Vec::new();
@@ -1962,7 +2442,7 @@ impl Session {
             }
         }
         if let Some((pages, identity, key)) = &below {
-            if !reached.contains(identity) && group.get(*identity).is_none() {
+            if !reached.contains(identity) && of_the_pages(*identity) {
                 loose.push((*identity, Key::new(key)));
             }
             // What an entry of the group linked in the pages and links
@@ -1982,7 +2462,7 @@ impl Session {
                 for link in [&before.left, &before.right].into_iter().flatten() {
                     if let Some(child) = link.child
                         && !reached.contains(&child)
-                        && group.get(child).is_none()
+                        && of_the_pages(child)
                     {
                         loose.push((child, link.key.clone()));
                     }
@@ -2028,6 +2508,47 @@ impl Session {
             };
             if reached.contains(&identity) || !seen.insert(identity) {
                 continue;
+            }
+            // The entry is what is stated of the node. One that the
+            // group does not state says what the page says: a page
+            // keeps the feature, the links and the value of a node, and
+            // its two hashes are made from the value.
+            #[cfg(debug_assertions)]
+            if let (true, Some((pages, ..))) = (
+                entry.is_some() && !leaves && !stated.states(identity),
+                &below,
+            ) {
+                let page = Base::find(&**under, *pages, &record.key)?;
+                let page = page.filter(|(found, _)| *found == identity);
+                let same = match page {
+                    Some((_, page)) => {
+                        let side = |link: &Option<Link>| {
+                            (link.as_ref()).map(|link| (link.key.clone(), link.side.clone()))
+                        };
+                        let stated = match &record.value {
+                            Value::Cell => true,
+                            Value::Bytes(bytes) => {
+                                let at = Handle {
+                                    identity,
+                                    place: page.cell,
+                                };
+                                Base::value(&**under, *pages, &record.key, at)? == **bytes
+                            }
+                        };
+                        stated
+                            && page.feature == record.feature
+                            && page.value_len == record.value_len
+                            && side(&page.left) == side(&record.left)
+                            && side(&page.right) == side(&record.right)
+                    }
+                    None => false,
+                };
+                debug_assert!(
+                    same,
+                    "the layer holds an entry of the node under {:?} in {prefix:?} that the group \
+                     does not state, and it is not as the page has the node",
+                    record.key
+                );
             }
             let hangs = [&record.left, &record.right].into_iter().flatten();
             let hangs =

@@ -232,6 +232,32 @@ pub(super) enum Fault {
     /// reach as the commits stated it: an entry of the group, or a
     /// record of the pages.
     UnlinkedLeftAsEntries,
+    /// A hand-over passes over a record of the pages that no node
+    /// links any more where the layer holds an entry of it that the
+    /// group does not state: one that no commit stated, or one of
+    /// which the hand-over took the statement back.
+    UnlinkedAsItWasLeft,
+    /// A node that a change set leaves with no link to it is asked for
+    /// a host among everything that its record links, also a node that
+    /// the root which the change set states reaches: the batch is
+    /// refused for a host that stays in its tree.
+    LeftWithWhatTheTreeKeeps,
+    /// A hand-over looks for what the root does not reach in every
+    /// marked Merk that stands no more, also in one that nothing of the
+    /// group leads to: it states the root that the pages have of such a
+    /// Merk removed, where the record that the pages keep of its host
+    /// names that root.
+    LeftMerkLookedThroughAsThePagesTakeIt,
+    /// A hand-over does not look for what the root does not reach in
+    /// a Merk that stands no more below a drop, where an entry that is
+    /// reached hosts it: a record of the pages that the root which the
+    /// group states of the Merk does not reach stays in its page.
+    UnreachedOfAHostedMerkLeft,
+    /// A commit that lets a Merk with no root go asks what the
+    /// transaction and its view note of the Merk, and not the pages: a
+    /// node of the pages that a change set left with no link to it,
+    /// and neither put nor removed, is taken out with the Merk.
+    NodeOfThePagesUnasked,
     /// A hand-over tells the new pages the host of a Merk only where it
     /// wrote the Merk for the first time: a Merk that the record of its
     /// host names at another place since is looked for at the old one.

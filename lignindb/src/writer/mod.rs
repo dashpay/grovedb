@@ -42,6 +42,15 @@
 //!   the pages name it under the node that hosted it, which is until
 //!   the commit that let it go is handed over. A node written into the
 //!   Merk behind its hand-over.
+//!
+//!   Each of the three depends on when a hand-over ran: of the same
+//!   commits one is taken where a hand-over ran between them, and
+//!   refused where none did. Two stores that are given the same
+//!   commits and hand over at other moments answer differently there,
+//!   which a store whose answers others repeat may not do. They are
+//!   taken here because this writer is reached by tests and by the
+//!   bench alone, and none of the three may stay where it is the
+//!   engine's.
 //! - Behind a commit that drops or clears a tree above it the views
 //!   have the Merk standing no more, and the pages keep its entry.
 //! - A group that states a node with nothing over it in the Merk, and

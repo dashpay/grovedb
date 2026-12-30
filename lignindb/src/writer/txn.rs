@@ -18,6 +18,7 @@ use super::{
     error::WriterError,
     fault::{fail_where_planted, planted, Fault},
     group,
+    over::Epoch,
     read::{Flat, Pages, Read},
     session::{flat_key, Asker, Asks, Counts, FlatPart, OfBase, OfPages, Session, ToldHost, View},
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
@@ -1922,15 +1923,59 @@ impl State {
         Ok(still)
     }
 
-    /// Whether the Merk that stands under `subtree` has a node that the
-    /// pages do not have so: one that the transaction wrote, or one
-    /// that the view notes of the committed Merk. A Merk with no root
-    /// has such a node where a change set left one that no node links,
-    /// until a hand-over makes a flat row of it.
-    fn holds_a_node_beside_the_pages(
+    /// Whether a key finds a node of the Merk that stands under
+    /// `subtree`, which has no root: a node that the pages do not have
+    /// so, which the transaction wrote or the view notes of the
+    /// committed Merk, or a node of the pages that no write removed.
+    ///
+    /// A Merk with no root has such a node where a change set that is
+    /// not tight left one that no node links: one that it put, and one
+    /// of the pages that hung under a node which it removed or wrote
+    /// with no link to it, and that it does not name. Both are found
+    /// by their keys until a hand-over makes flat rows of them.
+    ///
+    /// The pages are asked of a Merk with the mark alone, as a cursor
+    /// asks them ([`Txn::step`]): a change set that is tight removes
+    /// every node that it takes out of its tree, so a Merk with no
+    /// mark and no root has no node in the pages that the transaction
+    /// reads. The steps are as many as the keys that were removed
+    /// before the first node that stays.
+    ///
+    /// A Merk has no mark only while every change set that left it a
+    /// node which no node links put or removed a node
+    /// (`flat-store.md`, "The mark of the Merk"). A debug build holds
+    /// a Merk with no mark to it: where no key finds a node of it by
+    /// the notes, none finds one in the pages either.
+    fn a_key_finds_a_node(&self, session: &Session, subtree: Subtree) -> Result<bool, WriterError> {
+        let marked = match self.under(session, subtree)? {
+            Some(under) => self.may_hold_unreached(&under),
+            None => false,
+        };
+        let unasked = planted(Fault::NodeOfThePagesUnasked);
+        let pages = match marked && !unasked {
+            true => self.view.under.pages(),
+            false => None,
+        };
+        let found = self.a_key_finds_a_node_over(session, subtree, pages)?;
+        if cfg!(debug_assertions) && !marked && !found && !unasked {
+            let pages = self.view.under.pages();
+            assert!(
+                !self.a_key_finds_a_node_over(session, subtree, pages)?,
+                "the Merk under {subtree:?} has no root and no mark, and the pages hold a node of it \
+                 that no write removed"
+            );
+        }
+        Ok(found)
+    }
+
+    /// [`Self::a_key_finds_a_node`], over what the transaction and its
+    /// view note of the Merk and, with `pages`, over the nodes that
+    /// those pages have of it.
+    fn a_key_finds_a_node_over(
         &self,
         session: &Session,
         subtree: Subtree,
+        pages: Option<&Arc<dyn Epoch>>,
     ) -> Result<bool, WriterError> {
         let mut from: Bound<Vec<u8>> = Bound::Unbounded;
         loop {
@@ -1939,11 +1984,18 @@ impl State {
                 Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
                 Bound::Unbounded => Bound::Unbounded,
             };
-            let changed = self.changed_beside(session, subtree, bound, false)?;
-            let Some((_, Some((key, present)))) = changed else {
+            let Some((prefix, changed)) = self.changed_beside(session, subtree, bound, false)?
+            else {
                 return Ok(false);
             };
-            if present {
+            let page = match (prefix, pages) {
+                (Some(prefix), Some(pages)) => Pages::beside(&**pages, prefix, bound, false)?,
+                _ => None,
+            };
+            let Some((key, present)) = changed else {
+                return Ok(page.is_some());
+            };
+            if present || page.is_some_and(|page| page < key) {
                 return Ok(true);
             }
             from = Bound::Excluded(key);
@@ -7012,19 +7064,25 @@ impl<'s> Txn<'s> {
     /// puts it, with what it links; any other is as the transaction
     /// holds it by its key, and a key that the change set removes holds
     /// none. A node that keeps what its record hosts is asked for what
-    /// the record names, whatever the batch drops of it.
+    /// the record names, whatever the batch drops of it. A node that
+    /// the tree of the change set keeps (`kept`) hangs under the node
+    /// by a link that the tree has no more: it is not asked, and
+    /// neither is what hangs under it.
     fn left_hosts(
         &self,
         state: &State,
         base: &dyn Base,
         (subtree, under): (Subtree, &Under),
-        merk: &MerkWrite<'_>,
+        (merk, kept): (&MerkWrite<'_>, &HashSet<&[u8]>),
         key: &[u8],
     ) -> Result<bool, WriterError> {
         let mut ahead: Vec<Key> = vec![Key::new(key)];
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         while let Some(key) = ahead.pop() {
-            if !seen.insert(key.clone()) || merk.removed.iter().any(|removed| **removed == *key) {
+            if !seen.insert(key.clone())
+                || merk.removed.iter().any(|removed| **removed == *key)
+                || kept.contains(&*key)
+            {
                 continue;
             }
             let put = merk.nodes.iter().find(|node| *node.key == *key);
@@ -7559,13 +7617,39 @@ impl<'s> Txn<'s> {
             {
                 left.push(before);
             }
+            // A node that is left is left with what hangs under it as
+            // far as the tree does not reach it. Its record, as the
+            // change set puts it or as it stands, may link a node that
+            // the root which the change set states reaches through the
+            // nodes that it puts: a storage batch that keeps a put
+            // over a later delete of its key hands over the node as
+            // the put wrote it, with the links it had then. Such a
+            // node stays in its tree with what it hosts, and is not
+            // asked.
+            let kept: HashSet<&[u8]> = match (left.is_empty(), merk.root) {
+                (false, RootPut::Set(Some(root))) if !planted(Fault::LeftWithWhatTheTreeKeeps) => {
+                    let puts: HashMap<&[u8], &NodePut<'_>> =
+                        merk.nodes.iter().map(|node| (node.key, node)).collect();
+                    let mut kept = HashSet::new();
+                    let mut ahead = vec![root];
+                    while let Some(key) = ahead.pop() {
+                        if kept.insert(key)
+                            && let Some(put) = puts.get(key)
+                        {
+                            ahead.extend(links_of(put));
+                        }
+                    }
+                    kept
+                }
+                _ => HashSet::new(),
+            };
             // What the batch is refused for is told where all of it is
             // read ([`Self::apply_rest`]).
             for key in left {
                 if planned.left_host.is_some() {
                     break;
                 }
-                if self.left_hosts(state, base, (subtree, &under), merk, key)? {
+                if self.left_hosts(state, base, (subtree, &under), (merk, &kept), key)? {
                     planned.left_host = Some(subtree);
                 }
             }
@@ -8743,7 +8827,7 @@ impl<'s> Txn<'s> {
                 continue;
             }
             if state.root_of(&gone.merk, gone.committed).is_some()
-                || state.holds_a_node_beside_the_pages(self.session, gone.subtree)?
+                || state.a_key_finds_a_node(self.session, gone.subtree)?
                 || state.holds_a_flat_record(self.session, gone.subtree)?
             {
                 continue;
