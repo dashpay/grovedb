@@ -104,18 +104,16 @@
 //!   some writes the error or its words. Such a step is counted and
 //!   passed over where the engines differ in the cost or the error and
 //!   in nothing else, each engine has the root hash it had before the
-//!   write, the blocks have one root hash, and the reference itself
-//!   shows the cause: a copy of the reference, without the node
-//!   records that the reference alone holds at and below the trees
-//!   that a plain delete removed and that none of its elements leads
-//!   to, refuses the write as the candidate
-//!   did, in its words and to the byte of its cost
+//!   write, and the reference itself shows the cause: the copy of
+//!   the reference that the case keeps, which has lost what leaves
+//!   with an element ([`super::leaves`]), refuses the write as the
+//!   candidate did, in its words and to the byte of its cost
 //!   ([`Known::judged_by_a_copy`]). One rule comes before the copy: a
 //!   checked batch that both refuse and that differs in its cost
 //!   alone is of [`Family::KeptRecordsCost`] where that cost is
 //!   computed ([`Known::family_of_cost`]). Nothing else passes such a
-//!   write over: one that the copy refuses otherwise, and one where
-//!   the reference holds no such record, is a divergence. At the next
+//!   write over: one that the copy refuses otherwise is a
+//!   divergence. At the next
 //!   walk every stored record outside the
 //!   family's places is compared; what is in no hash and inside a
 //!   place is not.
@@ -131,14 +129,9 @@
 //!   ([`Known::differs_as_a_taken_write`]): the operation is a write of
 //!   elements that the reference took and the candidate refused, with
 //!   `InvalidPath` or another error; the two blocks had one root hash
-//!   before it, and the candidate's has it still; and of two copies of
-//!   the reference, each given what the reference was given before the
-//!   write, the first takes the write as the reference did and stores
-//!   after it what the reference stores, record for record, and the
-//!   second, from whose block the node records are taken away that it
-//!   holds at and below the trees that a plain delete removed, that
-//!   none of its elements leads to and that the candidate's block does
-//!   not hold, refuses the write as the candidate did, in its words and
+//!   before it, and the candidate's has it still; and the copy of
+//!   the reference that the case keeps refuses the write as the
+//!   candidate did, in its words and
 //!   to the byte of its cost. What the reference's own check answers in
 //!   its block right after the write is kept with the seed and the
 //!   step, and the case is not held to it. A write that one engine
@@ -235,13 +228,10 @@
 //!   read through the transaction of the block that no other family
 //!   takes is of the family only where the reference's engine itself
 //!   shows that cause ([`read_through_the_block`],
-//!   [`Known::family_past_the_last_key`]): the engines differ in the
-//!   result and the cost alone and both returned a value; the blocks
-//!   have one root hash; the reference's block holds node records, at
-//!   or below a tree that a plain delete removed, that none of its
-//!   elements leads to and that the candidate's does not hold; and
-//!   a copy of the reference, asked the same read while those records
-//!   are taken away from its block, answers as the candidate did, in
+//!   [`Known::differs_as_a_read_back`]): the engines differ in the
+//!   result and the cost alone and both returned a value; and the
+//!   copy of the reference that the case keeps, which holds none of
+//!   the records that the delete left, answers as the candidate did, in
 //!   every part and to the byte of the cost. The read is counted and
 //!   passed over, and the case goes on. Any other difference at such a
 //!   read that no other family takes ends the run.
@@ -309,8 +299,7 @@ use super::pair::Part;
 use super::state::Record;
 use super::state::{
     a_node_is_under, a_record_is_under, a_secondary_holds_a_row, node_keys_below, node_keys_under,
-    node_under, nodes_held, nodes_led_to_below, walked_below, Below, Keyspace, NodeKey,
-    NOT_FOLLOWED,
+    node_under, nodes_held, walked_below, Below, Keyspace, NodeKey,
 };
 use crate::golden::step::{Outcome, Proof, Proved, Step, Value, Verification};
 use crate::workload::{
@@ -409,6 +398,25 @@ pub enum Family {
     /// takes and the candidate refuses for a node that hosts a Merk and
     /// that its tree would not reach.
     ChildBesideAChildTree,
+    /// A tree that keeps flat records which one operation puts where
+    /// records stood that leave with their element, and writes into as
+    /// well, or puts again under a tree that the same operation states:
+    /// nothing in the block of the reference tells what stood there
+    /// from what the operation wrote, so the copy of the reference
+    /// cannot lose the one and keep the other
+    /// ([`super::leaves`], "Where the rule cannot tell"). A case ends
+    /// there, counted.
+    WrittenOverAndInto,
+    /// What is stored under a key that a tree which keeps flat records
+    /// wrote a record of its own under, where a child tree stood under
+    /// the key, once the tree itself is gone ([`super::leaves`], line
+    /// 6). It is asked only of the stored records, only where the
+    /// candidate is the writer that keeps nothing, and only in a case
+    /// whose scene has trees with a child under such a key
+    /// ([`super::case::Case::flat_under_record_keys`]): what the two
+    /// store there is passed over, and counted where it differs. It
+    /// has no answer: an answer that differs there ends the run.
+    UnderARecordKey,
 }
 
 /// How many families there are.
@@ -545,7 +553,7 @@ const LAST_VERSION_THAT_LEAVES_THE_OLD_ROWS: u32 = 3;
 
 impl Family {
     /// Every family.
-    pub const ALL: [Family; 19] = [
+    pub const ALL: [Family; 21] = [
         Family::WrittenOver,
         Family::BelowFlatDrop,
         Family::DroppedTree,
@@ -565,11 +573,20 @@ impl Family {
         Family::AppendedOverKeptRecords,
         Family::BelowAClear,
         Family::ChildBesideAChildTree,
+        Family::WrittenOverAndInto,
+        Family::UnderARecordKey,
     ];
 
     /// What a report calls the family.
     pub fn name(self) -> &'static str {
         match self {
+            Family::WrittenOverAndInto => {
+                "a tree that keeps flat records written over records and into by one operation"
+            }
+            Family::UnderARecordKey => {
+                "under a key that a record of a tree that keeps flat records took, once the tree \
+                 is gone"
+            }
             Family::WrittenOver => "an element written over a tree that held elements",
             Family::BelowFlatDrop => "below a tree that was dropped flat",
             Family::DroppedTree => "a tree that was dropped flat, until the drain of its drop",
@@ -677,6 +694,8 @@ impl Family {
             Family::AppendedOverKeptRecords => 16,
             Family::BelowAClear => 17,
             Family::ChildBesideAChildTree => 18,
+            Family::WrittenOverAndInto => 19,
+            Family::UnderARecordKey => 20,
         }
     }
 }
@@ -788,21 +807,28 @@ impl Counts {
                     Family::BelowPlainDelete => "with a read that differs passed over",
                     Family::KeptRecordsCost => "with such a cost passed over",
                     Family::RefusedBelowPlainDelete => "with such a refusal passed over",
-                    Family::SweptByARefusedInsert
-                    | Family::LoadedBesideNodes
-                    | Family::AppendedOverKeptRecords
-                    | Family::ChildBesideAChildTree => "ended there",
                     Family::PastTheLastKey => "with such a read passed over",
                     Family::DumpedBesideNodes => "with such a dump passed over",
-                    _ => "ended at an answer that differs",
+                    // A case ends at such an answer, unless the
+                    // candidate gave the answer of the copy of the
+                    // reference that the case keeps: then it is
+                    // counted, and the case goes on.
+                    _ => "with an answer that differs, at which the case ended or went on",
                 };
-                // How many reads were passed over, where the family is of
-                // reads past the last key.
+                // How many answers were passed over.
                 let reads = match family {
                     Family::PastTheLastKey => format!(", {} such reads in all", self.passed[at]),
                     Family::DumpedBesideNodes => {
                         format!(", {} such dumps in all", self.passed[at])
                     }
+                    Family::BelowPlainDelete
+                    | Family::KeptRecordsCost
+                    | Family::RefusedBelowPlainDelete => String::new(),
+                    _ if self.passed[at] > 0 => format!(
+                        ", {} such answers counted where the candidate answered as the copy of \
+                         the reference",
+                        self.passed[at]
+                    ),
                     _ => String::new(),
                 };
                 format!(
@@ -2381,6 +2407,50 @@ impl Known {
     }
 
     /// Whether the case has dropped a tree flat.
+    /// Whether the case has made a place at which the reference keeps
+    /// records that leave with their element: an element put over a
+    /// tree that held elements, a batch's plain delete that left a
+    /// record, a flat drop, or a clear above a child tree that held an
+    /// element. From the first of them on a run keeps a copy of the
+    /// reference that has lost those records ([`super::leaves`]).
+    pub fn keeps_records(&self) -> bool {
+        let places = [
+            &self.over,
+            &self.cleared,
+            &self.plain_deletes,
+            &self.flat_drops,
+        ];
+        places.iter().any(|places| !places.is_empty())
+    }
+
+    /// The case has a subtree that stays stored under a key which a
+    /// record of its tree took, the tree being gone
+    /// ([`Family::UnderARecordKey`]).
+    pub fn kept_under_a_record_key(&mut self) {
+        self.counts.histories[Family::UnderARecordKey.index()] = 1;
+    }
+
+    /// The case with the seed `seed` stores other records than the
+    /// copy of the reference in a subtree of `family`, which are
+    /// passed over.
+    pub fn stored_differs(&mut self, family: Family, seed: u64) {
+        let at = family.index();
+        if !self.stored[at] {
+            self.stored[at] = true;
+            self.counts.stored[at] = 1;
+            self.counts.stored_seed[at] = Some(seed);
+        }
+    }
+
+    /// Whether every place at which the reference keeps such records
+    /// is of a batch's plain delete: what the copy of the reference
+    /// that the case keeps has lost is then what plain deletes left,
+    /// and nothing else. With an element put over a tree, a flat drop
+    /// or a clear above a child tree in the case, it has lost more.
+    pub fn keeps_records_of_plain_deletes_alone(&self) -> bool {
+        self.over.is_empty() && self.cleared.is_empty() && self.flat_drops.is_empty()
+    }
+
     pub fn dropped_flat(&self) -> bool {
         !self.flat_drops.is_empty()
     }
@@ -2740,6 +2810,7 @@ impl Known {
                 | Family::LoadedBesideNodes
                 | Family::AppendedOverKeptRecords
                 | Family::ChildBesideAChildTree
+                | Family::WrittenOverAndInto
         ) {
             self.counts.histories[family.index()] = 1;
         }
@@ -2754,7 +2825,7 @@ impl Known {
 }
 
 /// The read that `op` asks through the transaction of the block, where
-/// it is one that [`Known::family_past_the_last_key`] judges: any read
+/// it is one that [`Known::differs_as_a_read_back`] judges: any read
 /// but a proof made through an entry point of its own, which is of
 /// committed state and sees nothing of that transaction.
 pub fn read_through_the_block(op: &Op) -> Option<&Read> {
@@ -2764,92 +2835,7 @@ pub fn read_through_the_block(op: &Op) -> Option<&Read> {
     (!matches!(read, Read::Prove(_))).then_some(read)
 }
 
-/// What a run shows of an operation at its step where a copy of the
-/// reference was asked it while the records that a plain delete left
-/// were taken away from the copy's block: what
-/// [`Known::family_by_a_copy`] judges.
-#[derive(Clone, Copy, Debug)]
-pub struct Without<'a> {
-    /// Whether the blocks of the two engines have the same root hash.
-    pub one_root: bool,
-    /// How many node records the reference's block holds with no
-    /// element leading to them, and the candidate's does not hold, at
-    /// and below the trees that a plain delete removed
-    /// ([`Known::left_below_plain_deletes`]): the records that were
-    /// taken away.
-    pub kept: usize,
-    /// The step of the same operation on a copy of the reference that
-    /// held none of them.
-    pub without: &'a Step,
-}
-
 impl Known {
-    /// The node records that `db` holds at and below the trees that a
-    /// batch's plain delete removed in this case, as `transaction` sees
-    /// them now. They are read from the block, and not taken from what
-    /// the case remembers of them ([`Known::left_records`]): the case
-    /// forgets a record wherever an operation may have written it, and
-    /// remembers none of a tree with more records than it lists, while
-    /// the place of a removed tree is never forgotten.
-    pub fn held_below_plain_deletes<'db, E: StreamEngine>(
-        &self,
-        db: &'db Db<E>,
-        transaction: &Tx<'db, E>,
-        grove_version: &GroveVersion,
-    ) -> Result<BTreeSet<NodeKey>, String> {
-        let mut held = BTreeSet::new();
-        for tree in &self.plain_deletes {
-            let below = node_keys_below(db, transaction, tree, usize::MAX, grove_version)?;
-            held.extend(below.into_iter().flatten());
-        }
-        Ok(held)
-    }
-
-    /// Whether the case counts a tree as removed with a record left
-    /// ([`Known::took`]: by a batch's plain delete, or by its delete of
-    /// a tree that keeps flat records); else the reference holds none.
-    pub fn has_removed_a_tree(&self) -> bool {
-        !self.plain_deletes.is_empty()
-    }
-
-    /// The node records that were left in `db` at and below the trees
-    /// that a batch's plain delete removed in this case, as
-    /// `transaction` sees them now: those that the block holds there
-    /// ([`Known::held_below_plain_deletes`]) and that no element leads
-    /// to ([`nodes_led_to_below`]). A record that an element leads to
-    /// is part of a tree that was made again there, written since:
-    /// both engines have to hold it, and it is none that a copy may
-    /// lose.
-    ///
-    /// An error where the walk of what the elements lead to cannot
-    /// follow a link, and on a grove version after the last whose
-    /// writes carry to the root as they are made, where the element
-    /// that hosts a Merk may be behind it: nothing is then said of the
-    /// records that were not reached.
-    pub fn left_below_plain_deletes<'db, E: StreamEngine>(
-        &self,
-        db: &'db Db<E>,
-        transaction: &Tx<'db, E>,
-        grove_version: &GroveVersion,
-    ) -> Result<BTreeSet<NodeKey>, String> {
-        let mut left = self.held_below_plain_deletes(db, transaction, grove_version)?;
-        if left.is_empty() {
-            return Ok(left);
-        }
-        if grove_version.protocol_version > LAST_VERSION_THAT_CARRIES_AT_THE_WRITE {
-            let why = "on this grove version an element may be behind the Merk that it hosts";
-            return Err(format!("{NOT_FOLLOWED}{why}"));
-        }
-        for tree in &self.plain_deletes {
-            for (path, rows, key) in nodes_led_to_below(db, transaction, tree, grove_version)? {
-                if rows.is_none() {
-                    left.remove(&(path, key));
-                }
-            }
-        }
-        Ok(left)
-    }
-
     /// Whether the engines differ at a read as they can where a cursor
     /// steps back from past the last key of its subtree: in the result
     /// or the cost and in no other part, and both returned a value.
@@ -2860,43 +2846,6 @@ impl Known {
             && parts.iter().all(of_the_read)
             && returned(reference)
             && returned(candidate)
-    }
-
-    /// The family of an answer to a read through the transaction of the
-    /// block ([`read_through_the_block`]) that differs in `parts`: that
-    /// of a read past the last key, only where the reference shows the
-    /// cause itself, never by the kind of read alone.
-    ///
-    /// - The engines differ in the result or the cost and in no other
-    ///   part, and both returned a value
-    ///   ([`Known::differs_as_a_read_back`]).
-    /// - The blocks of the two engines have the same root hash.
-    /// - A batch's plain delete of a tree that held something came
-    ///   before the read: the reference's block holds node records, at
-    ///   or below the tree it removed, that none of its elements leads
-    ///   to and that the candidate's does not hold.
-    /// - A copy of the reference, asked the same read while those
-    ///   records are taken away from its block, answered as the
-    ///   candidate did: the same step, in the result, in the cost to
-    ///   the byte and in the proof where the read has one.
-    ///
-    /// So nothing but those records makes the difference. A record of
-    /// another kind that the reference alone holds behind a subtree,
-    /// one under an element that was put over a tree among them, leaves
-    /// the reference's answer different from the candidate's, and the
-    /// read is of no family. So does a record that an element of the
-    /// reference leads to and that the candidate has lost: it is not
-    /// taken away.
-    pub fn family_past_the_last_key(
-        parts: &[Part],
-        reference: &Step,
-        candidate: &Step,
-        shown: &Without<'_>,
-    ) -> Option<Family> {
-        let differs = Self::differs_as_a_read_back(parts, reference, candidate);
-        let nothing_but_left = shown.kept > 0;
-        (differs && nothing_but_left && shown.one_root && shown.without == candidate)
-            .then_some(Family::PastTheLastKey)
     }
 
     /// Whether the engines differ at a write as they can where both
@@ -2937,11 +2886,13 @@ impl Known {
         writes_elements(op) && alone && took && refused
     }
 
-    /// The family whose statement copies of the reference can show for
-    /// a differing answer to `op`: one that a single copy answers
+    /// The family whose statement the copy of the reference that a
+    /// case keeps shows for an answer to `op` in which the reference
+    /// differs from the candidate and the copy does not: that of a
+    /// read back or of a write that both refuse
     /// ([`Known::judged_by_a_copy`]), or that of a write which the
-    /// reference alone took ([`Known::differs_as_a_taken_write`]),
-    /// which takes two. `unchanged` says that each engine has the root
+    /// reference alone took ([`Known::differs_as_a_taken_write`]).
+    /// `unchanged` says that each engine has the root
     /// hash it had before the operation, and `alone` that the blocks
     /// had one root hash before it and the candidate's has it still.
     pub fn shown_by_copies(
@@ -2955,14 +2906,14 @@ impl Known {
         by_one.or(taken.then_some(Family::TakenBelowPlainDelete))
     }
 
-    /// The family whose statement a copy of the reference can show for
-    /// a differing answer to `op`: the engines differ only by the
-    /// records that the reference kept. It is that of a read past the
+    /// The family whose statement the copy of the reference can show
+    /// for a differing answer to `op` by its form: the engines differ
+    /// only by the records that the reference kept. It is that of a read past the
     /// last key for a read through the block's transaction that differs
     /// so ([`Known::differs_as_a_read_back`]), that of a write refused
     /// below a plain delete for a write that both engines refuse
     /// ([`Known::differs_as_a_refused_write`]), and none for any other
-    /// step: no copy is asked about it.
+    /// step.
     pub fn judged_by_a_copy(
         op: &Op,
         parts: &[Part],
@@ -2977,35 +2928,6 @@ impl Known {
             (true, _) => Some(Family::PastTheLastKey),
             (false, true) => Some(Family::RefusedBelowPlainDelete),
             (false, false) => None,
-        }
-    }
-
-    /// The family of a differing answer to `op` that a copy of the
-    /// reference was asked about ([`Known::judged_by_a_copy`]): the
-    /// family of the step's form, only where the reference shows the
-    /// cause itself. The blocks of the two engines have the same root
-    /// hash; the reference's block holds node records, at or below a
-    /// tree that a plain delete removed, that none of its elements
-    /// leads to and that the candidate's does not hold; and the copy,
-    /// asked the same operation while those records are taken away from
-    /// its block, answered with the candidate's step. What the engines
-    /// say in words of a refusal is no part of a step: whoever asked
-    /// the copy compares it as well.
-    pub fn family_by_a_copy(
-        op: &Op,
-        parts: &[Part],
-        (reference, candidate): (&Step, &Step),
-        unchanged: bool,
-        shown: &Without<'_>,
-    ) -> Option<Family> {
-        match Self::judged_by_a_copy(op, parts, reference, candidate, unchanged)? {
-            Family::PastTheLastKey => {
-                Self::family_past_the_last_key(parts, reference, candidate, shown)
-            }
-            family => {
-                let nothing_but_left = shown.kept > 0;
-                (nothing_but_left && shown.one_root && shown.without == candidate).then_some(family)
-            }
         }
     }
 }
@@ -3153,25 +3075,25 @@ mod tests {
         known.came_to_indexed_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         let differs = [record(&[b"t", b"indexed"], 1)];
         let (was, is) = known.passed_over(7, &differs, &[]);
         assert_eq!((was.len(), is.len()), (1, 0));
-        assert_eq!(known.counts().stored, [0; 19]);
+        assert_eq!(known.counts().stored, [0; 21]);
         known.ended_at(Family::IndexedOverIndexed, 11);
         let counts = known.counts();
         assert_eq!(
             counts.answers,
-            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[3], Some(11));
         assert_eq!(
             counts.lines(),
             ["open difference, an indexed tree written over an indexed tree, grove versions 1 to \
-              3: 1 cases made it, 0 with stored records that differ passed over, 1 ended at an \
-              answer that differs (seed 0xb)"]
+              3: 1 cases made it, 0 with stored records that differ passed over, 1 with an \
+              answer that differs, at which the case ended or went on (seed 0xb)"]
         );
     }
 
@@ -3362,13 +3284,13 @@ mod tests {
         known.came_to_insert_only_over_indexed(&over);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.family(&over[0]), None);
         known.ended_at(Family::InsertOnlyOverIndexed, 13);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().answer_seed[5], Some(13));
     }
@@ -3422,7 +3344,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &differs, &differs[..1]);
             assert_eq!((was.len(), is.len()), (2, 1), "{elsewhere:?}");
         }
-        assert_eq!(known.counts().stored, [0; 19]);
+        assert_eq!(known.counts().stored, [0; 21]);
 
         // A stored difference in the dropped tree's own subtree is passed
         // over and counted, but not in the record of its drop.
@@ -3431,7 +3353,7 @@ mod tests {
         assert_eq!((was.len(), is.len()), (1, 1));
         assert_eq!(
             known.counts().stored,
-            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(known.counts().stored_seed[..4], [None, None, Some(7), None]);
         let mut drop_record = record(&[b"a", b"dropped"], 1);
@@ -3772,11 +3694,11 @@ mod tests {
         let counts = known.counts();
         assert_eq!(
             counts.answers,
-            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             counts.histories,
-            [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[4], Some(5));
     }
@@ -3914,14 +3836,14 @@ mod tests {
         let counts = known.counts();
         assert_eq!(
             counts.stored,
-            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.stored_seed[..4], [Some(7), Some(7), None, None]);
         assert_eq!(
             (counts.histories, counts.answers),
             (
-                [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0; 19]
+                [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0; 21]
             )
         );
         assert_eq!(counts.stored_differences(), 2);
@@ -3944,7 +3866,7 @@ mod tests {
             let (was, is) = known.passed_over(7, &reference, &candidate);
             assert_eq!(was, vec![same.clone(), elsewhere]);
             assert_eq!(is, vec![same.clone()]);
-            assert_eq!(known.counts().stored, [0; 19]);
+            assert_eq!(known.counts().stored, [0; 21]);
         }
     }
 
@@ -4253,20 +4175,20 @@ mod tests {
         counts.add(&one.counts());
         assert_eq!(
             counts.answers,
-            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(counts.answer_seed[..4], [Some(9), None, None, None]);
         assert_eq!(counts.answer_differences(), 2);
         assert_eq!(
             counts.histories,
-            [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         let lines = counts.lines();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with(
             "open difference, an element written over a tree that held elements: 2 cases made \
-             it, 0 with stored records that differ passed over, 2 ended at an answer that \
-             differs (seed 0x9)"
+             it, 0 with stored records that differ passed over, 2 with an answer that \
+             differs, at which the case ended or went on (seed 0x9)"
         ));
         assert!(Counts::default().lines().is_empty());
     }
@@ -4291,7 +4213,7 @@ mod tests {
         let family = Some(Family::BelowPlainDelete);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         let of_it: [&[&[u8]]; 2] = [&[b"p", b"t"], &[b"p", b"t", b"below"]];
         for of in of_it {
@@ -4984,7 +4906,7 @@ mod tests {
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
         assert_eq!(of(&known, &batch, &took, &refused, &words), family);
@@ -5042,7 +4964,7 @@ mod tests {
         assert_eq!(of(&known, &put, &took, &refused, &words), None);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.took(&delete, Vec::new(), Vec::new(), true);
         assert_eq!(of(&known, &put, &took, &refused, &words), family);
@@ -5051,7 +4973,7 @@ mod tests {
         known.ended_at(Family::RootKeyLeftBehind, 9);
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -5169,20 +5091,20 @@ mod tests {
         known.passed_an_answer(Family::KeptRecordsCost, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         known.passed_an_answer(Family::BelowPlainDelete, 5);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 
@@ -6276,18 +6198,12 @@ mod tests {
         }
     }
 
-    /// An answer to a read is of the family of a read past the last key
-    /// where a copy of the reference, asked the read without the
-    /// records that a plain delete left, answered as the candidate did:
-    /// in the rows and in the cost to the byte. It is of no family where
-    /// the engines differ in another part or one of them failed, where
-    /// the blocks have two root hashes, where the reference holds no
-    /// such record or the candidate holds one, and where the
-    /// reference's second answer is not the candidate's in the rows or
-    /// by one byte of the cost.
+    /// An answer to a read differs as a read past the last key does
+    /// where the engines differ in the rows and the cost, or in the cost
+    /// alone, and both returned a value. It does not where they differ
+    /// in another part or in none, or where one of them failed.
     #[test]
-    fn a_read_past_the_last_key_is_of_its_family_where_the_reference_without_the_left_records_answers_as_the_candidate(
-    ) {
+    fn a_read_past_the_last_key_differs_in_its_rows_and_its_cost_alone() {
         let loaded = |bytes: u64| OperationCost {
             seek_count: 2,
             storage_loaded_bytes: bytes,
@@ -6296,78 +6212,34 @@ mod tests {
         let both = [Part::Result, Part::Cost];
         let reference = charged(rows_of(&[3, 2, 1]), loaded(971));
         let candidate = charged(rows_of(&[]), loaded(288));
-        fn shown(without: &Step) -> Without<'_> {
-            Without {
-                one_root: true,
-                kept: 1,
-                without,
-            }
-        }
-        let family = |parts: &[Part], shown: &Without<'_>| {
-            Known::family_past_the_last_key(parts, &reference, &candidate, shown)
-        };
-        let of_the_family = Some(Family::PastTheLastKey);
-        assert_eq!(family(&both, &shown(&candidate)), of_the_family);
+        let differs = |parts: &[Part]| Known::differs_as_a_read_back(parts, &reference, &candidate);
+        assert!(differs(&both));
         // The cost alone differs, the candidate the larger.
         let before_the_range = charged(rows_of(&[]), loaded(68));
-        let cost_alone = Known::family_past_the_last_key(
+        assert!(Known::differs_as_a_read_back(
             &[Part::Cost],
             &before_the_range,
-            &candidate,
-            &shown(&candidate),
-        );
-        assert_eq!(cost_alone, of_the_family);
+            &candidate
+        ));
         // Another part differs, or no part.
         for part in [Part::Error, Part::RootHash, Part::Proof, Part::Stored] {
-            assert_eq!(family(&[Part::Result, part], &shown(&candidate)), None);
+            assert!(!differs(&[Part::Result, part]));
         }
-        assert_eq!(family(&[], &shown(&candidate)), None);
+        assert!(!differs(&[]));
         // One of the engines failed.
         let failed = charged(Outcome::Failed("PathKeyNotFound".to_string()), loaded(288));
-        let with_a_failure = |reference: &Step, candidate: &Step| {
-            Known::family_past_the_last_key(&both, reference, candidate, &shown(candidate))
-        };
-        assert_eq!(with_a_failure(&failed, &candidate), None);
-        assert_eq!(with_a_failure(&reference, &failed), None);
-        // Two root hashes; no record that the reference kept; one that
-        // the candidate holds.
-        let two_roots = Without {
-            one_root: false,
-            ..shown(&candidate)
-        };
-        assert_eq!(family(&both, &two_roots), None);
-        let none_kept = Without {
-            kept: 0,
-            ..shown(&candidate)
-        };
-        assert_eq!(family(&both, &none_kept), None);
-        // Without the records the copy of the reference answers another
-        // row, or is charged one byte more or less.
-        assert_eq!(
-            family(&both, &shown(&charged(rows_of(&[1]), loaded(288)))),
-            None
-        );
-        assert_eq!(
-            family(&both, &shown(&charged(rows_of(&[]), loaded(289)))),
-            None
-        );
-        assert_eq!(
-            family(&both, &shown(&charged(rows_of(&[]), loaded(287)))),
-            None
-        );
-        assert_eq!(family(&both, &shown(&reference)), None);
+        assert!(!Known::differs_as_a_read_back(&both, &failed, &candidate));
+        assert!(!Known::differs_as_a_read_back(&both, &reference, &failed));
     }
 
     /// A write that both engines refuse and that differs in the cost or
-    /// the error alone is one that a copy of the reference is asked
-    /// about, and it is of the family of a write refused below a plain
-    /// delete where the copy without the left records answers with the
-    /// candidate's step: a batch of either kind and a direct write
-    /// alike. A write that one engine takes, one that differs in another
-    /// part, one after which a root hash moved, and a write of an aux
-    /// record are not asked about.
+    /// the error alone has the form of a write refused below a plain
+    /// delete: a batch of either kind and a direct write alike. A write
+    /// that one engine takes, one that differs in another part, one
+    /// after which a root hash moved, and a write of an aux record have
+    /// not.
     #[test]
-    fn a_write_that_both_refuse_is_judged_by_a_copy_of_the_reference() {
+    fn a_write_that_both_refuse_has_the_form_of_one_refused_below_a_plain_delete() {
         let refused = |bytes: u64| {
             let cost = OperationCost {
                 seek_count: 1,
@@ -6416,26 +6288,6 @@ mod tests {
         assert_eq!(judged(&direct, &cost, &candidate, true), of_the_family);
         let aux = Op::Write(Write::DeleteAux { key: b"y".to_vec() });
         assert_eq!(judged(&aux, &cost, &candidate, true), None);
-        // The copy without the left records: the candidate's step, or
-        // one byte more.
-        fn shown(without: &Step) -> Without<'_> {
-            Without {
-                one_root: true,
-                kept: 2,
-                without,
-            }
-        }
-        let by_a_copy = |shown: &Without<'_>| {
-            Known::family_by_a_copy(&batch, &cost, (&reference, &candidate), true, shown)
-        };
-        assert_eq!(by_a_copy(&shown(&candidate)), of_the_family);
-        assert_eq!(by_a_copy(&shown(&refused(1))), None);
-        assert_eq!(by_a_copy(&shown(&reference)), None);
-        let two_roots = Without {
-            one_root: false,
-            ..shown(&candidate)
-        };
-        assert_eq!(by_a_copy(&two_roots), None);
     }
 
     /// A read through the transaction of the block is a read, or a read
@@ -6470,70 +6322,14 @@ mod tests {
         assert!(read_through_the_block(&Op::Read(proof)).is_none());
     }
 
-    /// The records that a delete left are told from those that an
-    /// element leads to on a grove version whose writes carry to the
-    /// root as they are made, the fifth being the last. On a later one
-    /// an element may be behind the Merk that it hosts: nothing is said
-    /// of the records, under the name of a link that could not be
-    /// followed. Where the block holds no record at or below a removed
-    /// tree, there is nothing to tell on any version.
-    #[test]
-    fn what_a_delete_left_is_not_told_on_a_grove_version_whose_writes_do_not_carry() {
-        let dir = scratch();
-        let db: GroveDb<RocksDbEngine> = GroveDb::open_with_engine(dir.path()).expect("a database");
-        let version = GroveVersion::latest();
-        assert_eq!(
-            version.protocol_version,
-            LAST_VERSION_THAT_CARRIES_AT_THE_WRITE
-        );
-        let insert = |at: &[&[u8]], key: &[u8], element: Element| {
-            Op::Write(Write::Insert {
-                path: path(at),
-                key: key.to_vec(),
-                element,
-            })
-        };
-        let mut transactions = Transactions::new(&db);
-        for op in [
-            insert(&[], b"p", Element::empty_tree()),
-            insert(&[b"p"], b"t", Element::empty_tree()),
-            insert(&[b"p", b"t"], b"a", Element::new_item(vec![1])),
-            Op::Commit,
-            Op::Batch(vec![BatchOp::Delete {
-                path: path(&[b"p"]),
-                key: b"t".to_vec(),
-            }]),
-            Op::Commit,
-        ] {
-            transactions
-                .apply(&op, version)
-                .unwrap()
-                .unwrap_or_else(|error| panic!("{op:?}: {error}"));
-        }
-        let known = Known {
-            plain_deletes: vec![path(&[b"p", b"t"])],
-            ..Known::default()
-        };
-        let left = |known: &Known, version: &GroveVersion| {
-            known.left_below_plain_deletes(&db, transactions.block(), version)
-        };
-        let the_record: BTreeSet<NodeKey> = [(path(&[b"p", b"t"]), b"a".to_vec())].into();
-        assert_eq!(left(&known, version), Ok(the_record));
-        let mut later = version.clone();
-        later.protocol_version = LAST_VERSION_THAT_CARRIES_AT_THE_WRITE + 1;
-        let said = left(&known, &later).expect_err("a later grove version");
-        assert!(said.starts_with(NOT_FOLLOWED), "{said}");
-        assert_eq!(left(&Known::default(), &later), Ok(BTreeSet::new()));
-    }
-
     /// A write is one that the reference alone took where it writes
     /// elements, the reference took it, the candidate refused it, the
     /// blocks had one root hash before it and the candidate's has it
-    /// still: whatever the error, and whatever else differs. Two copies
-    /// are asked about such a step and no other, and the family ends
-    /// its case and is counted apart.
+    /// still: whatever the error, and whatever else differs. Such a
+    /// step and no other has the form of the family, which ends its
+    /// case and is counted apart.
     #[test]
-    fn a_write_that_the_reference_alone_took_is_asked_of_two_copies_and_ends_its_case() {
+    fn a_write_that_the_reference_alone_took_has_the_form_of_its_family() {
         let step = |outcome: Outcome| Step {
             cost: OperationCost::default(),
             outcome,
@@ -6574,7 +6370,7 @@ mod tests {
                 assert_eq!(shown, family, "{op:?}");
             }
             // The blocks had two root hashes, or the candidate's has
-            // another now: no copy is asked.
+            // another now: the step has not the form.
             assert!(!Known::differs_as_a_taken_write(op, &took, &refused, false));
             let shown = Known::shown_by_copies(op, &parts, (&took, &refused), (false, false));
             assert_eq!(shown, None, "{op:?}");
@@ -6600,11 +6396,11 @@ mod tests {
         known.ended_at(Family::TakenBelowPlainDelete, 4);
         assert_eq!(
             known.counts().histories,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             known.counts().answers,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert!(!known.counts().passed_over());
     }

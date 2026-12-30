@@ -471,4 +471,8 @@ impl StreamEngine for LigninEngine {
     fn is_snapshot_read(transaction: &Transaction<'_, Self>) -> bool {
         transaction.is_snapshot_read()
     }
+
+    fn drops_with_the_element() -> bool {
+        true
+    }
 }

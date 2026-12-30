@@ -108,6 +108,7 @@ pub mod families;
 pub mod flat_scene;
 pub mod fuzz;
 pub mod history;
+pub mod leaves;
 pub mod pair;
 pub mod scenes;
 pub mod shrink;
@@ -119,8 +120,8 @@ pub use self::{
     families::{Counts, Family},
     fuzz::{fuzz, CutShort, Finding, Settings, Summary},
     pair::{
-        run, Divergence, Part, ReferenceCheck, Run, Side, Stored, Tally, BROKEN_IN_THE_INSTRUMENT,
-        UNREAD_BEFORE_A_QUESTION,
+        run, Divergence, Judged, Part, ReferenceCheck, Run, Side, Stored, Tally,
+        BROKEN_IN_THE_INSTRUMENT, COPY_NOT_KEPT, OF_THE_COPY,
     },
     scenes::{Placing, Scene},
     shrink::{shrink, Budget, Shrunk},

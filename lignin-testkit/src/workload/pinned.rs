@@ -177,6 +177,16 @@ mod engine {
     pub trait StreamEngine: Engine {
         /// Whether `transaction` is a snapshot read transaction.
         fn is_snapshot_read(transaction: &Transaction<'_, Self>) -> bool;
+
+        /// Whether the engine drops what was under a tree with the
+        /// tree's element, where RocksDB keeps it
+        /// (`docs/lignindb/engine.md`, "An element written over a
+        /// tree"). The differential fuzzer holds a candidate that does
+        /// to a copy of the reference that has lost those records
+        /// (`diff::leaves`). No engine does unless it says so.
+        fn drops_with_the_element() -> bool {
+            false
+        }
     }
 
     /// A database on engine `E`.

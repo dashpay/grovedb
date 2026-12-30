@@ -103,7 +103,10 @@ on both engines and counted. fuzz and case exit with 1 when the
 engines differ at a step or in a stored record that is of no named open
 difference, and with 0 when the run was made and found no such difference:
 also where a case ended at an answer of a named open difference, which the
-last line then says. seeded exits with 0 when the defect was found in time
+last line then says. fuzz exits with 1 as well, after all its cases, when a
+case ended where the copy of the reference could not be told what left with
+an element: the last line names the first such case. seeded exits with 0
+when the defect was found in time
 and with 1 when it was not. A command that could not be run exits with 2.
 ";
 
@@ -308,25 +311,49 @@ fn left_out_line(tally: &Tally, shape: &Shape) -> Option<String> {
     }
 }
 
-/// What a report says of the steps that a copy of the reference was
-/// asked without the records that a plain delete left (a read past the
-/// last key, a write that both engines refuse): how many, what making
-/// the copies took,
-/// how the copies answered, and how many cases ended because a question
-/// could not be put. Nothing where none was asked.
-fn asked_again_line(tally: &Tally) -> Option<String> {
-    let asked = tally.asked_again;
-    let otherwise = tally.asked_again_otherwise;
-    let as_the_candidate = asked.saturating_sub(otherwise + tally.broken);
-    (asked + tally.broken > 0).then(|| {
+/// What a report says of the cases that ended because the copy of the
+/// reference could not be kept: how many. Nothing where there was none.
+fn broken_line(tally: &Tally) -> Option<String> {
+    let broken = tally.broken;
+    (broken > 0).then(|| {
         format!(
-            "steps asked of a copy of the reference without the records that a plain delete \
-             left: {asked} ({} operations made again for the copies), of which it answered \
-             {as_the_candidate} as the candidate had and {otherwise} otherwise; {} cases broken \
-             in the instrument",
-            tally.made_again, tally.broken
+            "{broken} cases broken in the instrument: the copy of the reference could not be kept"
         )
     })
+}
+
+/// What a report says of the answers that the candidate was held to:
+/// how many steps were judged by the reference's answer, how many by
+/// the one answer of the reference and of its copy that has lost what
+/// leaves with an element, and how many by the copy's alone, where the
+/// reference answered otherwise or its own database had ended; with
+/// the cases that kept such a copy and what making the copies took. A
+/// run prints it whatever the counts are, so that no step judged by
+/// the copy alone is taken for one judged by the reference.
+fn judged_line(tally: &Tally) -> String {
+    let judged = &tally.judged;
+    format!(
+        "steps judged against the reference: {}; against the reference and its copy without \
+         what leaves with an element, which answered alike: {}; against that copy alone: {} \
+         ({} cases kept a copy, {} operations made again for the copies, the reference's own \
+         database ended in {} cases)",
+        judged.against_the_reference,
+        judged.against_both,
+        judged.against_the_copy,
+        tally.copies,
+        tally.copied,
+        tally.reference_ended
+    )
+}
+
+/// What a report says of the steps that a rule which computes the
+/// answer took for its open difference: how many of them the candidate
+/// answered as the copy of the reference that the case keeps.
+fn computed_line(tally: &Tally) -> String {
+    format!(
+        "steps that a rule which computes the answer took, answered as the kept copy: {}",
+        tally.computed_alike
+    )
 }
 
 /// Writes out a stream that was shrunk: every operation it is left with,
@@ -430,14 +457,43 @@ fn write_cut_short(out: &mut dyn Write, cut: &CutShort) {
     write_again(out, &cut.case);
 }
 
+/// What a report says at the end of a run in which a case ended where
+/// the rule of what leaves with an element could not tell what left
+/// ([`Family::WrittenOverAndInto`]): how many such cases there were,
+/// and the seed and the step of the first of `apart`, which lists them
+/// in the order of the seeds. The copy of the reference judges nothing
+/// from there on in such a case, and no case has to come to it, so the
+/// run fails for it at its end. Nothing where there was none.
+fn untold_line<T>(apart: &[(Family, u64, usize, T)]) -> Option<String> {
+    let mut untold = apart
+        .iter()
+        .filter(|(family, ..)| *family == Family::WrittenOverAndInto);
+    let (_, seed, step, _) = untold.next()?;
+    let cases = untold.count() + 1;
+    Some(format!(
+        "{cases} cases ended where the copy of the reference could not be told what left with \
+         an element, which fails the run: the first is seed {seed:#x}, step {step}"
+    ))
+}
+
+/// How a fuzzing run ended.
+struct Fuzzed {
+    /// After how long the engines differed, where they did.
+    differed: Option<Duration>,
+    /// Whether a case ended where the rule of what leaves with an
+    /// element could not tell what left ([`untold_line`]).
+    untold: bool,
+}
+
 /// Fuzzes the two engines and says what came of it. Returns whether the
-/// engines differed, and after how long.
+/// engines differed, and after how long, and whether the run fails at
+/// its end for a case that the copy of the reference could not judge.
 fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     reference: &Side<A>,
     candidate: &Side<B>,
     settings: &Settings,
     out: &mut dyn Write,
-) -> Result<Option<Duration>, Error> {
+) -> Result<Fuzzed, Error> {
     let versions: Vec<String> = settings
         .shape
         .grove_versions
@@ -506,9 +562,11 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
              {nothing} found nothing, {places} reported places, {failed} failed"
         );
     }
-    if let Some(line) = asked_again_line(tally) {
+    if let Some(line) = broken_line(tally) {
         let _ = writeln!(out, "  {line}");
     }
+    let _ = writeln!(out, "  {}", judged_line(tally));
+    let _ = writeln!(out, "  {}", computed_line(tally));
     let _ = writeln!(out, "  {}", progress_line(&summary.progress));
     if let Some(why) = &summary.first_cut_short {
         let _ = writeln!(out, "  the first case cut short: {why}");
@@ -525,14 +583,14 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
             mebibytes(bytes)
         ))
     );
-    match &summary.finding {
+    let differed = match &summary.finding {
         Some(finding) => {
             write_finding(out, finding, reference.name(), candidate.name());
-            Ok(Some(finding.after))
+            Some(finding.after)
         }
         None if summary.progress.tally.families.answer_differences() == 0 => {
             let _ = writeln!(out, "the engines answered the same");
-            Ok(None)
+            None
         }
         None => {
             let _ = writeln!(
@@ -540,9 +598,17 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
                 "the engines answered the same but for the answers of the open differences \
                  counted above"
             );
-            Ok(None)
+            None
         }
+    };
+    let untold = untold_line(&summary.apart);
+    if let Some(line) = &untold {
+        let _ = writeln!(out, "{line}");
     }
+    Ok(Fuzzed {
+        differed,
+        untold: untold.is_some(),
+    })
 }
 
 /// Runs the case of the seed of `settings` once and says what came of it.
@@ -590,9 +656,11 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
     if let Some(line) = left_out_line(&tally, &settings.shape) {
         let _ = writeln!(out, "  {line}");
     }
-    if let Some(line) = asked_again_line(&tally) {
+    if let Some(line) = broken_line(&tally) {
         let _ = writeln!(out, "  {line}");
     }
+    let _ = writeln!(out, "  {}", judged_line(&tally));
+    let _ = writeln!(out, "  {}", computed_line(&tally));
     if let Some(why) = ran.cut_short {
         let _ = writeln!(out, "  cut short {why}");
     }
@@ -722,7 +790,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
     };
     match command {
         Command::Fuzz => {
-            let differed = fuzz_and_report(&reference, &candidate, settings, out)?;
+            let fuzzed = fuzz_and_report(&reference, &candidate, settings, out)?;
             if *keeps_nothing {
                 let met = met.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(
@@ -731,7 +799,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
                      by a commit since the read of their batch"
                 );
             }
-            Ok(u8::from(differed.is_some()))
+            Ok(u8::from(fuzzed.differed.is_some() || fuzzed.untold))
         }
         Command::Case => {
             let differed = match fault {
@@ -743,6 +811,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Seeded => {
             let fault = fault.unwrap_or(SEEDED_FAULT);
             let found = fuzz_and_report(&reference, &StandIn::side(fault), settings, out)?;
+            let found = found.differed;
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
@@ -793,7 +862,7 @@ mod tests {
             fuzz::STORED_EVERY,
             pair::testing::{rocksdb, scratch, stand_in_that_opens},
             shrink::Budget,
-            Divergence, Part, Tally,
+            Divergence, Judged, Part, Tally,
         },
         workload::Op,
     };
@@ -1167,22 +1236,57 @@ mod tests {
         };
         let said = left_out_line(&Tally::default(), &broken).expect("a line");
         assert!(said.starts_with("the cases do not keep the contract of a put"));
-        // What a report says of the reads asked of a copy of the reference.
-        assert_eq!(asked_again_line(&Tally::default()), None);
-        let asked = Tally {
-            asked_again: 7,
-            asked_again_otherwise: 2,
-            made_again: 4_100,
+        // What a report says of the answers that the candidate was held to.
+        let judged = Tally {
+            judged: Judged {
+                against_the_reference: 900,
+                against_both: 70,
+                against_the_copy: 5,
+            },
+            copies: 3,
+            copied: 1_200,
+            reference_ended: 1,
+            ..Tally::default()
+        };
+        assert_eq!(
+            judged_line(&judged),
+            "steps judged against the reference: 900; against the reference and its copy \
+             without what leaves with an element, which answered alike: 70; against that copy \
+             alone: 5 (3 cases kept a copy, 1200 operations made again for the copies, the \
+             reference's own database ended in 1 cases)"
+        );
+        assert!(
+            judged_line(&Tally::default()).starts_with("steps judged against the reference: 0;")
+        );
+        // What a report says of the cases that the copy could not judge.
+        let moved = (Family::MovedFlatHost, 5_u64, 40_usize, ());
+        let untold = |seed: u64, step: usize| (Family::WrittenOverAndInto, seed, step, ());
+        assert_eq!(untold_line::<()>(&[]), None);
+        assert_eq!(untold_line(&[moved]), None);
+        assert_eq!(
+            untold_line(&[moved, untold(0x1f, 7), untold(0x20, 3)]).as_deref(),
+            Some(
+                "2 cases ended where the copy of the reference could not be told what left \
+                 with an element, which fails the run: the first is seed 0x1f, step 7"
+            )
+        );
+        let computed = Tally {
+            computed_alike: 12,
+            ..Tally::default()
+        };
+        assert_eq!(
+            computed_line(&computed),
+            "steps that a rule which computes the answer took, answered as the kept copy: 12"
+        );
+        // What a report says of the cases whose copy could not be kept.
+        assert_eq!(broken_line(&Tally::default()), None);
+        let one = Tally {
             broken: 1,
             ..Tally::default()
         };
         assert_eq!(
-            asked_again_line(&asked).as_deref(),
-            Some(
-                "steps asked of a copy of the reference without the records that a plain delete \
-                 left: 7 (4100 operations made again for the copies), of which it answered 4 as \
-                 the candidate had and 2 otherwise; 1 cases broken in the instrument"
-            )
+            broken_line(&one).as_deref(),
+            Some("1 cases broken in the instrument: the copy of the reference could not be kept")
         );
     }
 }
