@@ -4471,6 +4471,7 @@ mod a_record_after_a_child_under_its_key {
                     let named = format!("grove version {}, {name}, {:?}", number + 1, kind.0);
                     let case = Case::of(1, grove_version, ops);
                     let run = alike(&named, &case);
+                    assert_eq!(run.tally.with_no_host, [0; 3], "{named}");
                     if number < 3 {
                         assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
                         taken_whole += 1;
@@ -4680,11 +4681,22 @@ mod a_record_after_a_child_under_its_key {
     /// is behind every commit, at 300 bytes, at the size that the
     /// engine has, and never, each with a hand-over tried behind every
     /// commit between.
+    ///
+    /// Three cases the writer ends by its refusal of a drop of a tree
+    /// above a Merk that no element hosts, before the hand-over of the
+    /// commit that let the Merk go: on the grove versions that take
+    /// the child by a batch, the dense tree with the append in a later
+    /// commit and the tree deleted then, handed over at 300 bytes. The
+    /// record took the node of the child in the group that the delete
+    /// of the tree comes into. RocksDB takes the delete; the case ends
+    /// there, counted by the name of the refusal, and is not counted
+    /// as taken whole.
     #[test]
     fn a_record_written_after_a_child_under_its_key_is_as_on_rocksdb_at_every_size_of_a_hand_over()
     {
         let sizes = [Some(1), Some(300), None, Some(usize::MAX)];
         let (mut ran, mut taken_whole) = (0, 0);
+        let mut with_no_host = [0u64; 3];
         for (number, grove_version) in GROVE_VERSIONS.iter().enumerate() {
             for kind in kinds() {
                 let first = histories(&kind)
@@ -4701,7 +4713,11 @@ mod a_record_after_a_child_under_its_key {
                         let writer = keeping_nothing_handing_over(at, true);
                         let run = alike_on(&named, &case, &writer);
                         ran += 1;
-                        if number < 3 && whole {
+                        let refused = run.tally.with_no_host;
+                        for (sum, more) in with_no_host.iter_mut().zip(refused) {
+                            *sum += more;
+                        }
+                        if number < 3 && whole && refused == [0; 3] {
                             assert_eq!(run.failed_steps, Vec::<usize>::new(), "{named}");
                             taken_whole += 1;
                         }
@@ -4709,7 +4725,12 @@ mod a_record_after_a_child_under_its_key {
                 }
             }
         }
-        assert_eq!((ran, taken_whole), (5 * 2 * 14 * 4, 3 * 2 * 11 * 4));
+        assert_eq!((ran, taken_whole), (5 * 2 * 14 * 4, 3 * 2 * 11 * 4 - 3));
+        assert_eq!(
+            with_no_host,
+            [0, 3, 0],
+            "the cases that end at a refusal for a Merk that no element hosts, by its name"
+        );
     }
 
     /// A child tree made again under the key, after the record of its
