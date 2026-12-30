@@ -43,7 +43,7 @@
 //! ([`Below::goes_without`]). A store that is opened from its log seals
 //! the same way, so it makes the same pages.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, ops::Bound, sync::Arc};
 
 use lignin_format::{
     v2::{
@@ -213,6 +213,13 @@ impl Stated {
         self.rows.keys().map(|key| &**key)
     }
 
+    /// The least key of a flat row that was said and that is not below
+    /// `from`.
+    pub fn row_from(&self, from: &[u8]) -> Option<&[u8]> {
+        let range = (Bound::Included(from), Bound::Unbounded);
+        (self.rows.range::<[u8], _>(range).next()).map(|(key, _)| &**key)
+    }
+
     /// Takes back what was said of the flat row under `key`: the row is
     /// as the epoch below has it.
     pub fn unsay_row(&mut self, key: &[u8]) {
@@ -242,6 +249,21 @@ impl Stated {
         let dropped = |(_, root): &&(Generation, RootStated)| root.kind == RootKind::Dropped;
         let roots = self.roots.iter().filter(dropped);
         roots.map(|(generation, root)| (*generation, root.prefix))
+    }
+
+    /// Takes back that a commit dropped the Merk `generation`, with
+    /// what was said of its root: whoever is given the group is given
+    /// no drop of it, and what the epoch below holds of the Merk stays
+    /// as it is.
+    pub fn undrop(&mut self, generation: Generation) {
+        let dropped = |(known, root): &(Generation, RootStated)| {
+            *known == generation && root.kind == RootKind::Dropped
+        };
+        if self.roots.iter().any(dropped) {
+            self.roots.retain(|root| !dropped(root));
+            self.rooted.remove(&generation);
+            self.unlinked.remove(&generation);
+        }
     }
 
     /// The nodes that the commits named ([`Self::node`]), each with the
@@ -280,6 +302,13 @@ impl Stated {
             Ok(at) => hosted[at].1 = merk,
             Err(at) => hosted.insert(at, (position, merk)),
         }
+    }
+
+    /// The Merks that were said to hang under the node `host` beside
+    /// what its record says ([`Self::hosts`]).
+    pub fn hosted_beside(&self, host: Identity) -> impl Iterator<Item = Generation> + '_ {
+        let said = self.hosting.get(&host).into_iter().flatten();
+        said.map(|(_, merk)| merk.generation)
     }
 
     /// Whether a Merk was said to hang under the node `host` at
@@ -866,13 +895,22 @@ impl Stated {
                             for known in known {
                                 // A Merk whose root a commit stated is
                                 // one of those that are said here, or
-                                // nothing names its root.
+                                // nothing names its root. A root that
+                                // is stated as the record below names
+                                // it says nothing new: so the record
+                                // of a host that a commit states as it
+                                // is committed, for another of the
+                                // Merks that the node hosts.
                                 let said = |(_, merk): &(u8, MerkStated)| {
                                     merk.generation == known.generation
                                 };
+                                let below = known.root.as_ref().map(|root| root.identity);
+                                let moved = |stated: &Option<Root>| {
+                                    stated.as_ref().map(|root| root.identity) != below
+                                };
                                 if drops && goes(generation, known.generation) {
                                     gone_at.push(hosted.len() - from);
-                                } else if self.rooted.contains_key(&known.generation)
+                                } else if self.rooted.get(&known.generation).is_some_and(moved)
                                     && !extra.iter().any(said)
                                 {
                                     return Err(GivenError::RootUnnamed(
