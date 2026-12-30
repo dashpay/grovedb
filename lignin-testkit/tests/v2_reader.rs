@@ -43,15 +43,17 @@ use std::{
 };
 
 use grovedb::{
-    engine::lignin::reader::ReaderCounts, query_result_type::QueryResultType,
-    reference_path::ReferencePathType, Element, Engine, GroveDb, LigninEngine, PathQuery, Query,
-    QueryItem, RocksDbEngine, SizedQuery, TransactionArg,
+    engine::lignin::reader::{hosts::GroveNames, ReaderCounts},
+    query_result_type::QueryResultType,
+    reference_path::ReferencePathType,
+    Element, Engine, GroveDb, LigninEngine, PathQuery, Query, QueryItem, RocksDbEngine, SizedQuery,
+    TransactionArg,
 };
 use grovedb_costs::{CostResult, OperationCost};
 use grovedb_merk::{
     store::lignin::reader::{
-        HashOf, Lower, Record, Span, Spine, SpineNode, Stop, BESIDE, FLAT_RECORDS, NOT_HOSTED,
-        NO_BASE, UNLINKED,
+        HashOf, Lower, Record, Span, Spine, SpineNode, Stop, FLAT_RECORDS, NOT_HOSTED, NO_BASE,
+        UNLINKED,
     },
     tree::{
         hash::{kv_digest_to_kv_hash, node_hash, NULL_HASH},
@@ -327,7 +329,8 @@ fn a_grove_is_read_through_the_lower_half_as_the_grove_on_rocksdb_has_it() {
     }
 
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     assert!(lower.reads_one_state());
@@ -561,7 +564,8 @@ fn a_page_is_asked_for_once_on_the_way_of_a_read_and_once_in_a_walk() {
     put(&db, &nearly, b"short", item(20, 1));
     others.push(b"short".to_vec());
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -752,7 +756,8 @@ fn a_walk_goes_back_through_value_pages_whose_hints_do_not_hold() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let rows: Rows = (names.iter())
         .map(|name| (name.clone(), Some(kept(&db, &docs, name))))
         .collect();
@@ -920,7 +925,8 @@ fn a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let merk = {
         let mut lower = Spine::new(&counted, fed.flat_root);
@@ -1064,7 +1070,8 @@ fn a_range_that_is_read_in_passes_goes_on_where_the_pass_before_ended() {
 fn a_root_merk_with_no_node_is_read_and_a_store_with_none_is_passed_on() {
     let (_dir, db) = empty();
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
     assert!(lower.root(&base).expect("a root").is_none());
@@ -1099,7 +1106,8 @@ fn a_page_of_another_kind_and_a_value_page_of_other_nodes_fail_the_read() {
         put(&db, &docs, name, item(441, at as u8));
     }
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let counted = Counted::of(&store);
     let mut lower = Spine::new(&counted, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1274,7 +1282,8 @@ fn a_walk_from_the_value_pages_fails_at_what_a_merk_of_its_own_pages_cannot_hold
     put(&db, &mixed, b"b", item(441, 2));
     put(&db, &mixed, b"c", item(441, 3));
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     let chain = own_pages(&store);
     assert!(chain.len() > 3, "{} value pages", chain.len());
 
@@ -1559,7 +1568,8 @@ fn no_walk_goes_deeper_than_a_merk_is_and_links_that_lead_in_a_round_fail_the_re
     put(&db, &[], b"deep", Element::empty_tree());
     put(&db, &[b"deep".to_vec()], b"one", item(8, 0));
     let mut fed_to = MemStore::new();
-    let fed = feed(&db, version(), &mut fed_to, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut fed_to, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     // A store whose element `deep` hosts a Merk that is one way down.
     let with = |nodes: usize, round: bool, of_its_own: bool| {
         let mut store = fed_to.clone();
@@ -1721,7 +1731,8 @@ fn a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on() 
 
     planted(&db, &e, b"ghost", b"one");
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     assert_eq!(fed.counts.unlinked, 1);
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1757,7 +1768,8 @@ fn a_miss_and_a_walk_in_a_merk_with_a_record_that_no_node_links_are_passed_on() 
     // The same in the root Merk.
     planted(&db, &[], b"ghost", b"e");
     let mut store = MemStore::new();
-    let fed = feed(&db, version(), &mut store, BulkParams::DEFAULT, 90).expect("the grove is fed");
+    let fed =
+        feed(&db, version(), &mut store, BulkParams::DEFAULT, 90, None).expect("the grove is fed");
     assert_eq!(fed.counts.unlinked, 2);
     let mut lower = Spine::new(&store, fed.flat_root);
     let base = lower.base().expect("the root Merk");
@@ -1792,8 +1804,7 @@ fn namespaces(prefixes: &[([u8; 32], NamespaceEntry)]) -> (MemStore, Option<Page
 /// under a name. A namespace that no element hosts: the path to it leads
 /// down no element, and Merk's path opens what lies under its prefix. A
 /// path with no namespace holds nothing, whichever side of a namespace
-/// its prefix lies on. A root tree that keeps flat records. And what
-/// lies beside the keys of a Merk.
+/// its prefix lies on. A root tree that keeps flat records.
 #[test]
 fn a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_on() {
     let passed = |read: Result<(), Stop>| match read {
@@ -1833,8 +1844,12 @@ fn a_namespace_that_no_element_hosts_and_a_root_tree_of_flat_records_are_passed_
         };
         let ended = lower.values(&mut keys, all, &mut |_| panic!("a row of nothing"));
         assert!(ended.expect("the walk"));
-        let beside = lower.beside(&mut keys, true, 1).map(drop);
-        assert_eq!(passed(beside), Some(BESIDE));
+        // No namespace of this store has a record: none lies beside.
+        for back in [false, true] {
+            let mut own = || Ok(build_prefix(other.as_slice().into()).value);
+            let beside = lower.beside(&mut keys, back, 1, &mut own, &mut GroveNames);
+            assert_eq!(beside.expect("a count"), 0);
+        }
     }
     assert!(below > 0 && above > 0, "{below} below, {above} above");
 
@@ -1927,7 +1942,10 @@ fn store_of(
         fill: 90,
         budget: usize::MAX,
     };
-    let fed = feed(db, version, &mut making, params, 90).expect("the grove is fed");
+    // A fringe of four prefixes an end: a count beside a subtree is
+    // answered from the rows that the making wrote, and past them from
+    // the records.
+    let fed = feed(db, version, &mut making, params, 90, Some(4)).expect("the grove is fed");
     let first = First {
         covers: CommitVersion::EMPTY,
         counter: fed.counter,
@@ -2118,14 +2136,17 @@ fn the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_throu
         "{read_nothing_of_the_store:?}"
     );
     // The reader answered reads of each kind on the pages of the new
-    // store, on every grove version, and passed few of them on. Among
-    // those are the reads of a cursor that left the keys of its Merk,
-    // which this lower half has a rule of its own for.
+    // store, on every grove version, and passed few of them on. The
+    // reads of a cursor that left the keys of its Merk are not among
+    // those: the lower half answers what lies beside a subtree.
     assert_eq!(versions.len(), GROVE_VERSIONS.len());
     let reader = &all.reader;
     assert!(all.reads > 10_000 && all.proofs > 1_000, "{all:?}");
     assert!(reader.queries > 1_000 && reader.proofs > 1_000, "{all:?}");
-    assert!(reader.passed.contains_key(BESIDE.0), "{all:?}");
+    assert!(
+        !(reader.passed.keys()).any(|rule| rule.contains("left the keys of its Merk")),
+        "{all:?}"
+    );
     // No other rule of the lower half's own is met: every grove of the
     // corpus has a root Merk, and none holds a namespace that no element
     // hosts or a record that no node links.
@@ -2375,6 +2396,97 @@ fn a_range_of_a_merk_with_value_pages_of_its_own_is_charged_as_through_merk() {
             counts.passed_on(),
             counts.passed,
         );
+        assert!(counts.served > 0 && counts.passed_on() == 0, "{counts:?}");
+    }
+}
+
+/// A descending read of a range whose end lies past the last key of its
+/// tree seeks to the end and steps back, from no key. RocksDB's cursor
+/// then stands on a record of another subtree, if the line has one
+/// behind the tree's own, and comes back to the tree's last key; with no
+/// record behind, it stands nowhere and the read answers no row
+/// (`flat-store.md`, "A step from no key"). So the read answers the rows
+/// of every tree but the one whose prefix is the last of the line.
+///
+/// On every grove version, each tree of a grove is read so through
+/// Merk's path, through the reader on today's pages and through the
+/// reader on the pages of the new store, which counts what lies beside
+/// the tree by the prefix that the upper half makes of the read's path;
+/// the three answer and are charged alike, and the rows are those that
+/// RocksDB answers. No read is passed on.
+#[test]
+fn a_descending_range_from_past_the_last_key_answers_as_rocksdb_s_cursor_steps() {
+    let trees: Vec<Vec<u8>> = (0..9).map(|at| format!("tree {at}").into_bytes()).collect();
+    let trios = QueryResultType::QueryPathKeyElementTrioResultType;
+    for (number, v) in GROVE_VERSIONS.iter().enumerate() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().expect("a directory"));
+        let rocks =
+            GroveDb::<RocksDbEngine>::open_with_engine(dirs[0].path()).expect("a grove on RocksDB");
+        let lignin = OnLignin::open_with_engine(dirs[1].path()).expect("a grove on LigninDB");
+        let both = |path: &[&[u8]], key: &[u8], element: Element| {
+            let taken = rocks.insert(path, key, element.clone(), None, None, v);
+            taken.unwrap().expect("the element is put on RocksDB");
+            let taken = lignin.insert(path, key, element, None, None, v);
+            taken.unwrap().expect("the element is put on LigninDB");
+        };
+        for (at, tree) in trees.iter().enumerate() {
+            both(&[], tree, Element::empty_tree());
+            for name in [b"a", b"b", b"c"] {
+                both(&[tree], name, item(20 + at, name[0]));
+            }
+        }
+        assert_eq!(root_of(&lignin, v), root_of(&rocks, v));
+        let (_store, view) = store_of(&rocks, v, dirs[2].path(), number % 2 == 0);
+        // The tree whose prefix is the last of the data line. The root
+        // Merk's prefix is the lowest there is.
+        let prefix_of = |tree: &Vec<u8>| build_prefix([tree.clone()].as_slice().into()).value;
+        let last = trees.iter().max_by_key(|tree| prefix_of(tree));
+        let last = last.expect("a tree");
+
+        let engine = lignin.engine();
+        let epoch = EpochView::new(view, engine.database().version());
+        let before = engine.reader_counts();
+        let rows = |query: &PathQuery, on_rocksdb: bool| {
+            let read = match on_rocksdb {
+                true => rocks.query_raw(query, true, true, true, trios, None, v),
+                false => lignin.query_raw(query, true, true, true, trios, None, v),
+            };
+            read.unwrap().expect("a query").0.len()
+        };
+        let past = b"zzz".to_vec();
+        for tree in &trees {
+            let ranges = [
+                QueryItem::RangeTo(..past.clone()),
+                QueryItem::Range(b"a".to_vec()..past.clone()),
+                QueryItem::RangeAfterTo(b"a".to_vec()..past.clone()),
+            ];
+            for (range, all) in ranges.into_iter().zip([3, 3, 2]) {
+                let what = format!(
+                    "{range:?} descending in {:?}",
+                    String::from_utf8_lossy(tree)
+                );
+                let query = Query::new_single_query_item_with_direction(range, false);
+                let query = PathQuery::new(vec![tree.clone()], SizedQuery::new(query, None, None));
+                alike(&lignin, &epoch, &what, || {
+                    seen(lignin.query_raw(&query, true, true, true, trios, None, v))
+                });
+                // The rows: none in the last tree of the line, and all
+                // of the range in every other, as RocksDB answers.
+                let expected = match tree == last {
+                    true => 0,
+                    false => all,
+                };
+                assert_eq!(rows(&query, true), expected, "on RocksDB: {what}");
+                engine.read_from_epoch(Some(epoch.clone()));
+                let on_the_epoch = rows(&query, false);
+                engine.read_from_epoch(None);
+                assert_eq!(
+                    on_the_epoch, expected,
+                    "on the pages of the new store: {what}"
+                );
+            }
+        }
+        let counts = since(engine, &before);
         assert!(counts.served > 0 && counts.passed_on() == 0, "{counts:?}");
     }
 }

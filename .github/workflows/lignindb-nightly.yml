@@ -224,6 +224,42 @@ jobs:
       - name: Record and compare
         run: .github/scripts/lignin-ci.sh corpus-at-pin ${{ github.event_name == 'pull_request' && '--grove-version 5' || '' }}
 
+  # The pages of the new design, made of every grove of the golden corpus
+  # of the standard scale: the walk over their hosts, the Merks by their
+  # prefixes and what lies beside each subtree, held to the grove on
+  # RocksDB. The test kit's own tests, which every pull request runs, walk
+  # every grove and hold the rest of one grove in eight. This job holds all
+  # of it of every grove at night, and of one grove in 32 on a pull request
+  # that changes this workflow or the script.
+  hosts:
+    name: Hosts of the groves of the corpus
+    runs-on: >-
+      ${{ fromJSON((github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository)
+      && '["self-hosted","Linux","rust-ci"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          clean: false
+      - name: Prepare a persistent runner
+        if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/persistent-runner
+        with:
+          tools: clang cmake
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          cache-on-failure: "false"
+      # Each night a seed of its own, the run's id, for the subtrees that
+      # RocksDB's own cursor is stepped off; the test's last line names it.
+      - name: Walk
+        env:
+          LIGNIN_HOSTS_GROVES: ${{ github.event_name == 'pull_request' && '32' || 'all' }}
+        run: .github/scripts/lignin-ci.sh hosts ${{ github.event_name == 'pull_request' && '1' || github.run_id }}
+
   # libFuzzer on every decoder of lignin-format (FMT-08). It installs a
   # nightly toolchain and cargo-fuzz, so it stays hosted.
   fuzz-decoders:

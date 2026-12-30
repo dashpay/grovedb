@@ -21,11 +21,13 @@
 //! ([`Stop::Passed`]) and made through Merk.
 
 mod aggregate;
+pub mod hosts;
 mod keyed;
 mod pages;
 pub mod prove;
 pub mod seam;
 mod spine;
+pub mod walked;
 
 pub use super::{
     access::Seek,
@@ -37,8 +39,11 @@ pub use pages::{
     cells_that_name_no_root_over_one, Pages, FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED,
 };
 pub use prove::{prove, root_hash, Paid, Proof, GONE};
-pub use seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit};
-pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode, BESIDE};
+pub use seam::{
+    Answer, Hangs, HashOf, Hosts, Hung, Lower, Named, Names, Record, Row, Rule, Scan, Span, Stop,
+    Visit,
+};
+pub use spine::{Spine, SpineBase, SpineKeys, SpineMerk, SpineNode};
 
 // The walks of proofs take the bound from here: they are of the upper
 // half, which names nothing of a store.

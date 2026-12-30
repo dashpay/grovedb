@@ -117,6 +117,16 @@ pub use error::ToolError;
 
 use self::args::Command;
 
+/// How many prefixes each end of the fringe keeps in a store of pages
+/// that `lignin migrate --trial-page-store` makes
+/// (`docs/lignindb/v2-reader.md`, Q36): the command's own choice, which
+/// nothing below it has. It is one length for a state of any size:
+/// whether the length shall grow with the subtrees of a state is a rule
+/// of the task that keeps these rows through commits (PERF-12-U8), and
+/// is made there.
+#[cfg(feature = "migrate")]
+pub const PAGE_FRINGE: usize = 4096;
+
 /// What a subcommand found, for the exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -190,6 +200,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> Result<Outcome, ToolError>
                 unreachable,
                 memory_limit,
                 trial_page_store,
+                page_fringe: PAGE_FRINGE,
             };
             migrate::migrate(&migration, out)
         }

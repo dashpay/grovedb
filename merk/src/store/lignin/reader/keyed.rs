@@ -30,7 +30,7 @@ use super::{
         record_len, refused, LigninView,
     },
     pages::FLAT_RECORDS,
-    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
+    seam::{Answer, HashOf, Lower, Names, Record, Row, Rule, Span, Stop, Visit},
 };
 use crate::{
     cost_model::Keyspace, merk::defaults::ROOT_KEY_KEY, tree::AggregateData, CryptoHash, Error,
@@ -393,6 +393,8 @@ impl<'v> Lower for Keyed<'v> {
         keys: &mut KeyedKeys<'v>,
         back: bool,
         limit: usize,
+        _own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        _names: &mut dyn Names,
     ) -> Result<usize, Stop> {
         let mut line = Marked {
             walk: &mut *keys.walk,

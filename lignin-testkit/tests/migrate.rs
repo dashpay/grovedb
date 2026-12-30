@@ -82,7 +82,7 @@ use lignin_tools::{
         migrate, work_dir, Migration, Unreachable, MARK_TEXT, WORK_DATABASE, WORK_MARK,
         WORK_MARK_NEW,
     },
-    Outcome,
+    Outcome, PAGE_FRINGE,
 };
 use lignindb::{
     commit::NoStaleHashes,
@@ -135,6 +135,7 @@ fn migrated(source: &Path, target: &Path, batch_bytes: usize) -> Result<String, 
         unreachable: Unreachable::Leave,
         memory_limit: None,
         trial_page_store: false,
+        page_fringe: PAGE_FRINGE,
     };
     let mut out = Vec::new();
     let outcome = migrate(&migration, &mut out);
@@ -1038,6 +1039,7 @@ fn migration(source: &Path, target: &Path) -> Migration {
         unreachable: Unreachable::Refuse,
         memory_limit: None,
         trial_page_store: false,
+        page_fringe: PAGE_FRINGE,
     }
 }
 
@@ -2971,6 +2973,7 @@ fn a_database_of_the_environment_is_migrated_and_read_alike() {
         unreachable,
         memory_limit: None,
         trial_page_store: false,
+        page_fringe: PAGE_FRINGE,
     };
     let (outcome, out) = ran(&migration);
     for line in out.lines().filter(|line| line.starts_with("migrate:")) {

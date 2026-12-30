@@ -318,5 +318,129 @@ pub trait Lower {
     /// it needs, and no lower half is asked for a total. A cursor that was
     /// moved off the keys of its Merk is stepped by this, and by nothing
     /// else ([`Place`](super::Place)).
-    fn beside(&mut self, keys: &mut Self::Keys, back: bool, limit: usize) -> Result<usize, Stop>;
+    ///
+    /// The order of the subtrees is that of their prefixes, and a prefix
+    /// is the hash of a path. A lower half that names a Merk without one
+    /// is handed what it needs to make them, and makes none where it is
+    /// not asked: `own` makes the prefix of the subtree of `keys`, and
+    /// `names` the prefixes of what an element hosts.
+    fn beside(
+        &mut self,
+        keys: &mut Self::Keys,
+        back: bool,
+        limit: usize,
+        own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        names: &mut dyn Names,
+    ) -> Result<usize, Stop>;
+}
+
+/// A Merk that hangs from a record or that an entry among the namespaces
+/// names, as the lower half names it.
+#[derive(Debug, Clone)]
+pub struct Hung<M> {
+    /// The Merk's name.
+    pub merk: M,
+    /// The generation of its subtree.
+    pub generation: u64,
+    /// Its tree type, as the one byte its writer gave it.
+    pub tree_type: u8,
+    /// Whether it has a node.
+    pub has_node: bool,
+    /// Whether it holds a record that no node links.
+    pub unlinked: bool,
+}
+
+/// What hangs from a record.
+#[derive(Debug, Clone)]
+pub enum Hangs<M> {
+    /// Nothing.
+    Nothing,
+    /// A subtree, though the record's element is no tree. It has an entry
+    /// among the namespaces, under the prefix of its path
+    /// ([`Hosts::entry`]).
+    Under,
+    /// The Merks that the record's element hosts, by their positions.
+    Merks(Vec<Hung<M>>),
+}
+
+/// Where a search for the next host of a Merk ended.
+#[derive(Debug, Clone)]
+pub enum Scan<R> {
+    /// At a record from which something hangs.
+    Host(R),
+    /// At the end of the Merk.
+    End,
+    /// Behind the record with this key, having read as many records as
+    /// it was given: the search goes on from there.
+    Paused(Vec<u8>),
+}
+
+/// What the entry of a namespace among the namespaces says.
+#[derive(Debug, Clone)]
+pub struct Named<M> {
+    /// The prefix of the namespace.
+    pub prefix: [u8; 32],
+    /// Its generation.
+    pub generation: u64,
+    /// Which columns hold records of it that are no nodes of a Merk: the
+    /// data column, aux, roots and meta, in this order.
+    pub lines: [bool; 4],
+    /// Its Merk holds a record that no node links.
+    pub unlinked: bool,
+    /// Its Merk, where no element hosts it.
+    pub unhosted: Option<Hung<M>>,
+}
+
+/// What a walk over the namespaces of a view asks of a lower half
+/// beside [`Lower`]: the records that something hangs from, in the order
+/// of their keys, and the entries among the namespaces, in the order of
+/// their prefixes.
+///
+/// A record hosts the Merks of its element, each with its generation. No
+/// record holds a prefix: whoever walks makes it of the path. So a walk
+/// goes down from a Merk whose path it knows, host by host, and takes
+/// from the entries what no host leads to: a Merk that no element hosts,
+/// and the flat records of a namespace.
+pub trait Hosts: Lower {
+    /// What hangs from the record `host`.
+    fn hangs(&mut self, host: &Self::Record) -> Result<Hangs<Self::Merk>, Stop>;
+
+    /// The first record of `merk` behind the key `behind`, in the order
+    /// of the keys, from which something hangs; from the first key of
+    /// the Merk with no `behind`. It reads at most `most` records, and one
+    /// where `most` is none, and answers with how many it read. Having
+    /// read that many with no host among them it ends behind the last,
+    /// whether or not the Merk has a record behind that one.
+    fn next_host(
+        &mut self,
+        merk: &Self::Merk,
+        behind: Option<&[u8]>,
+        most: usize,
+    ) -> Result<(Scan<Self::Record>, usize), Stop>;
+
+    /// The entry of the namespace under `prefix`, where it has one.
+    fn entry(&mut self, prefix: &[u8; 32]) -> Result<Option<Named<Self::Merk>>, Stop>;
+
+    /// Shows `visit` the entries among the namespaces in the order of
+    /// their prefixes, those behind the prefix `behind` where one is
+    /// given. Having shown `most` of them, and at least one, it ends
+    /// before the next prefix, and it ends behind an entry at which
+    /// `visit` says so. It then answers the last prefix that it showed:
+    /// a pass goes on behind it. At the end of the entries it answers
+    /// `None`.
+    fn entries(
+        &mut self,
+        behind: Option<&[u8; 32]>,
+        most: usize,
+        visit: &mut dyn FnMut(Named<Self::Merk>) -> Result<bool, Stop>,
+    ) -> Result<Option<[u8; 32]>, Stop>;
+}
+
+/// The names that an upper half alone can make, for whoever walks the
+/// hosts of a view ([`hosts`](super::hosts)).
+pub trait Names {
+    /// The prefixes of the subtrees that the element with the bytes
+    /// `value` hosts, by position, where `own` is the prefix of the
+    /// element's own path.
+    fn hosted(&mut self, value: &[u8], own: [u8; 32]) -> Result<Vec<[u8; 32]>, Stop>;
 }

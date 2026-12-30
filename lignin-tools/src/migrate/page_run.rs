@@ -82,7 +82,9 @@ pub(crate) fn holds_pages(vfs: &dyn Vfs, database: &Path) -> Result<bool, ToolEr
     Ok(entries.iter().any(|entry| of_pages(&entry.name)))
 }
 
-/// What a run into a store of pages holds whatever its source is.
+/// What a run into a store of pages holds whatever its source is. The
+/// fringe of the store is in it: it holds no more prefixes than each of
+/// its six ends keeps, which at the command's 4,096 are a few MiB.
 const FLOOR: u64 = 96 << 20;
 
 /// What a node takes in the builder of the pages beside its key and its
@@ -113,7 +115,8 @@ const KEPT_A_SUBTREE: u64 = 64;
 /// What the load keeps until the rows are written, and the check until
 /// they are walked, of each subtree that has a row of its own, and the
 /// survey of each prefix that no element leads to: the prefix, the
-/// generation and what its entry states.
+/// generation, the generations of the subtrees above it and what its
+/// entry states.
 const KEPT_A_NAMESPACE: u64 = 400;
 
 /// What the load keeps beside the key of each record that no tree links,
@@ -257,7 +260,15 @@ pub(crate) fn looked(
     }
     let looking = Instant::now();
     let mut dry = Dry::default();
-    let fed = feed(source, side, &beside, &mut dry, BulkParams::DEFAULT, true)?;
+    let fed = feed(
+        source,
+        side,
+        &beside,
+        &mut dry,
+        BulkParams::DEFAULT,
+        true,
+        migration.page_fringe,
+    )?;
     faults.extend(fed.faults.iter().cloned());
     let loaded = &fed.loaded;
     writeln!(
@@ -387,6 +398,7 @@ pub(crate) fn made(
                 &mut making,
                 BulkParams::DEFAULT,
                 false,
+                migration.page_fringe,
             )?;
             if fed.loaded != looked.fed.loaded {
                 return Err(refused(format!(
@@ -417,7 +429,8 @@ pub(crate) fn made(
                 out,
                 "migrate: loaded subtrees={} merks={} nodes={} unlinked={} flat_and_unlinked={} \
                  aux={} root_keys={} root_keys_in_the_namespace={} meta={} namespaces={} \
-                 unreachable={} hash_left_out={} hash_kept={} pages={} seconds={:.1}",
+                 fringe_rows={} unreachable={} hash_left_out={} hash_kept={} pages={} \
+                 seconds={:.1}",
                 loaded.subtrees,
                 loaded.merks,
                 loaded.nodes,
@@ -428,6 +441,7 @@ pub(crate) fn made(
                 loaded.kept_root_keys,
                 loaded.rows[3],
                 loaded.namespaces,
+                loaded.fringe_rows,
                 loaded.beside,
                 loaded.hash_left_out,
                 loaded.kept.all(),
@@ -482,13 +496,23 @@ pub(crate) fn made(
         Unreachable::Carry => survey.orphans.as_slice(),
         _ => &[],
     };
-    walked(source, survey, beside, &view, flat_root, &mut checked)?;
+    let fringe = migration.page_fringe;
+    walked(
+        source,
+        survey,
+        beside,
+        &view,
+        flat_root,
+        fringe,
+        &mut checked,
+    )?;
     source.unchanged()?;
     let hashes = &checked.hashes;
     writeln!(
         out,
         "migrate: compared subtrees={} nodes={} records={} data_rows={} aux={} root_keys={} \
-         meta={} namespaces={} pages={} value_hashes_made={} at_insert={} left_hashes={} \
+         meta={} namespaces={} fringe_rows={} pages={} value_hashes_made={} at_insert={} \
+         left_hashes={} \
          stated_references={} stated_flat_trees={} stated_no_element={} differing={} \
          root_hash={} seconds={:.1}",
         checked.subtrees,
@@ -499,6 +523,7 @@ pub(crate) fn made(
         checked.rows[2],
         checked.rows[3],
         checked.namespaces,
+        checked.fringe_rows,
         checked.pages,
         hashes.made,
         hashes.at_insert,

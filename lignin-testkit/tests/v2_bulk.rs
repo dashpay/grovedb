@@ -119,7 +119,7 @@ fn fed(
 ) -> (MemStore, Fed, Measured) {
     let mut store = MemStore::new();
     let params = BulkParams { fill: 90, budget };
-    let fed = feed(db, version, &mut store, params, 90).expect("the grove is fed");
+    let fed = feed(db, version, &mut store, params, 90, None).expect("the grove is fed");
     assert_eq!(store.unwritten(), (0, 0));
     let measured = measure(&store, &fed, Some((db, version))).expect("the pages are the grove");
     assert_eq!(measured.records, fed.counts.nodes);
@@ -153,7 +153,7 @@ fn stored(
         fill: 90,
         budget: usize::MAX,
     };
-    let fed = feed(db, version, &mut making, params, 90).expect("the grove is fed");
+    let fed = feed(db, version, &mut making, params, 90, None).expect("the grove is fed");
     let first = First {
         covers: CommitVersion::EMPTY,
         counter: fed.counter,
@@ -357,6 +357,7 @@ fn fed_whole(db: &GroveDb<RocksDbEngine>) -> (MemStore, Fed) {
         &mut store,
         BulkParams::DEFAULT,
         90,
+        None,
     );
     (store, fed.expect("the grove is fed"))
 }
@@ -490,7 +491,8 @@ fn a_feed_says_whether_the_builder_or_the_source_stopped_it() {
     // The store refuses the first page: the builder's error, by its name.
     let (_dir, db) = empty();
     put(&db, &[], b"only", Element::new_item(vec![7; 40]));
-    let stopped = feed(&db, version, &mut Full, BulkParams::DEFAULT, 90).expect_err("no page");
+    let stopped =
+        feed(&db, version, &mut Full, BulkParams::DEFAULT, 90, None).expect_err("no page");
     assert!(matches!(stopped, FeedError::Make(_)), "{stopped}");
     assert_eq!(
         stopped.to_string(),
@@ -507,7 +509,7 @@ fn a_feed_says_whether_the_builder_or_the_source_stopped_it() {
             path.push(b"t".to_vec());
         }
         let mut store = MemStore::new();
-        let fed = feed(&db, version, &mut store, BulkParams::DEFAULT, 90);
+        let fed = feed(&db, version, &mut store, BulkParams::DEFAULT, 90, None);
         let walked = walk_only(&db, version);
         [fed.expect_err("too deep"), walked.expect_err("too deep")]
             .map(|stopped| (matches!(stopped, FeedError::Source(_)), stopped.to_string()))
@@ -814,7 +816,7 @@ fn history(version: &GroveVersion, first: &Kind, second: &Kind, way: Way) -> Opt
     // What the feeder makes of the grove is the grove, where it takes
     // the grove.
     let mut store = MemStore::new();
-    match feed(&db, version, &mut store, BulkParams::DEFAULT, 90) {
+    match feed(&db, version, &mut store, BulkParams::DEFAULT, 90, None) {
         Ok(fed) => {
             measure(&store, &fed, Some((&db, version))).expect("the pages are the grove");
         }

@@ -50,12 +50,20 @@ use lignin_format::v2::{
     Epoch, Generation, Identity, Image, NodePlace, PageNumber, Slot,
 };
 use lignin_store::v2::{Error as StoreError, Pages};
+use lignin_tree::{
+    flat_rows::FlatRows,
+    fringe::{self, Fringe},
+};
 
 use super::{
     super::refused,
+    hosts::{Root, Walk},
     pages::{FLAT_RECORDS, NOT_HOSTED, NO_BASE, UNLINKED},
-    seam::{Answer, HashOf, Lower, Record, Row, Rule, Span, Stop, Visit},
-    too_deep,
+    seam::{
+        Answer, Hangs, HashOf, Hosts, Hung, Lower, Named, Names, Record, Row, Scan, Span, Stop,
+        Visit,
+    },
+    too_deep, walked,
 };
 use crate::{
     merk::defaults::ROOT_KEY_KEY,
@@ -68,9 +76,6 @@ use crate::{
 
 /// The prefix of the Merk that no element hosts.
 const BASE: [u8; 32] = [0; 32];
-
-/// A cursor that left the keys of its Merk: what lies beside them.
-pub const BESIDE: Rule = Rule("a cursor that left the keys of its Merk");
 
 /// What a record says that keeps its value, in a Merk whose host says
 /// that every value lies in value pages of the Merk's own.
@@ -331,10 +336,34 @@ impl<Pin: Deref<Target = Image> + Clone> Record for SpineNode<Pin> {
 /// What a lower half read of the root Merk of one state: the entry of
 /// its namespace with its generation, and its root key. A lower half that
 /// is made on the same state with it ([`Spine::on`]) reads neither again.
-#[derive(Debug, Default)]
+/// The fringe of the state is kept here too, where a lower half made one
+/// in memory, and the Merks of the state by their prefixes, where a
+/// lower half was asked for one by its prefix. All of it is let go with
+/// this.
+#[derive(Debug)]
 pub struct SpineBase {
     entry: OnceLock<Option<(Generation, NamespaceEntry)>>,
     root_key: OnceLock<Option<Vec<u8>>>,
+    fringe: OnceLock<Fringe>,
+    /// How many prefixes an end of that fringe keeps.
+    fringe_length: usize,
+    merks: OnceLock<walked::ByPrefix<SpineMerk>>,
+}
+
+impl SpineBase {
+    /// What is kept of a state whose fringe in memory, where a lower
+    /// half makes one, keeps `length` prefixes at each end of a line:
+    /// the length is its maker's to say. A state that keeps the rows of
+    /// a fringe is answered from those, whatever their count.
+    pub fn with_a_fringe_of(length: usize) -> Self {
+        Self {
+            entry: OnceLock::new(),
+            root_key: OnceLock::new(),
+            fringe: OnceLock::new(),
+            fringe_length: length,
+            merks: OnceLock::new(),
+        }
+    }
 }
 
 /// The lower half of the reader on the pages of one state of the new
@@ -1186,7 +1215,414 @@ where
         self.visit_from(&pin, &page, root.slot(), 1, span.from, &span, visit)
     }
 
-    fn beside(&mut self, _keys: &mut SpineKeys, _back: bool, _limit: usize) -> Result<usize, Stop> {
-        Err(Stop::Passed(BESIDE))
+    fn beside(
+        &mut self,
+        _keys: &mut SpineKeys,
+        back: bool,
+        limit: usize,
+        own: &mut dyn FnMut() -> Result<[u8; 32], Stop>,
+        names: &mut dyn Names,
+    ) -> Result<usize, Stop> {
+        // The keys of a Merk lie on the data line.
+        let own = own()?;
+        self.beyond(Column::Data, &own, back, limit, names)
+    }
+}
+
+impl<'v, P: Pages> Spine<'v, P>
+where
+    P::Pin<'v>: Clone,
+{
+    /// How many records the line of the column `line` holds in the
+    /// subtrees behind the one under `prefix`, in the order of their
+    /// prefixes, or with `back` in those before it, counted up to `limit`
+    /// (`v2-reader.md`, Q16).
+    ///
+    /// The marks of flat drops beyond the prefix are counted, each one
+    /// record, and the prefixes of the fringe beyond it: from the rows
+    /// of the state where it keeps a fringe, and otherwise from one that
+    /// a walk makes in memory, which [`SpineBase`] keeps. Where
+    /// those do not answer ([`fringe::Beyond::answer`]) the records
+    /// themselves are counted.
+    pub fn beyond(
+        &mut self,
+        line: Column,
+        prefix: &[u8; 32],
+        back: bool,
+        limit: usize,
+        names: &mut dyn Names,
+    ) -> Result<usize, Stop> {
+        let mut rows = FlatRows::new(self.pages, self.flat_root);
+        let marks = fringe::marks_beyond(&mut rows, line, prefix, back, limit).map_err(unread)?;
+        if marks >= limit {
+            return Ok(limit);
+        }
+        let kept = fringe::beyond_in_rows(&mut rows, line, prefix, back, limit).map_err(unread)?;
+        let beyond = match kept {
+            Some(beyond) => Some(beyond),
+            None => self
+                .in_memory(names, |fringe| fringe.beyond(line, prefix, back, limit))?
+                .map(|beyond| beyond.ok_or_else(|| unread(fringe::NO_LINE)))
+                .transpose()?,
+        };
+        match beyond.map(|beyond| beyond.answer(marks, limit)) {
+            Some(fringe::Answer::Count(count)) => Ok(count),
+            // The rows do not say, or there is no fringe to ask: a state
+            // that keeps none, read by a lower half that shares nothing.
+            Some(fringe::Answer::Records) | None => {
+                self.records_beyond(line, prefix, back, limit, marks, names)
+            }
+        }
+    }
+
+    /// The Merk of the subtree under `prefix` in the state of this lower
+    /// half, for whoever has the prefix and no path
+    /// (`docs/lignindb/v2-reader.md`, Q38).
+    ///
+    /// A Merk that no element hosts is named by the entry of its
+    /// namespace: one read by key. Any other is found among the Merks of
+    /// the state by their prefixes ([`walked::by_prefix`]), which a walk
+    /// over every host of the state makes at the first such question.
+    /// They are kept with what the lower halves of the state share and
+    /// are let go with it. A lower half that shares nothing makes them
+    /// for the one question.
+    pub fn by_prefix(
+        &mut self,
+        prefix: &[u8; 32],
+        names: &mut dyn Names,
+    ) -> Result<Option<Hung<SpineMerk>>, Stop> {
+        if let Some(hung) = self.entry(prefix)?.and_then(|named| named.unhosted) {
+            return Ok(Some(hung));
+        }
+        let Some(kept) = self.kept else {
+            return Ok(walked::by_prefix(self, names)?.get(prefix).cloned());
+        };
+        if kept.merks.get().is_none() {
+            // Another lower half on the state may have made them
+            // meanwhile: the same Merks.
+            let _ = kept.merks.set(walked::by_prefix(self, names)?);
+        }
+        let merks = kept.merks.get();
+        Ok(merks.and_then(|merks| merks.get(prefix)).cloned())
+    }
+
+    /// Asks the fringe of the state in memory, which a walk makes where
+    /// there is none yet. It is kept with what the lower halves of the
+    /// state share, and `None` is answered where nothing is shared: such
+    /// a lower half keeps no fringe.
+    fn in_memory<T>(
+        &mut self,
+        names: &mut dyn Names,
+        ask: impl FnOnce(&Fringe) -> T,
+    ) -> Result<Option<T>, Stop> {
+        let Some(kept) = self.kept else {
+            return Ok(None);
+        };
+        if kept.fringe.get().is_none() {
+            // Another lower half on the state may have made it meanwhile:
+            // the same fringe.
+            let _ = (kept.fringe).set(walked::fringe(self, names, kept.fringe_length)?);
+        }
+        Ok(kept.fringe.get().map(ask))
+    }
+
+    /// How many nodes `merk` has, counted up to `most`.
+    fn nodes_of(&mut self, merk: &SpineMerk, most: usize) -> Result<usize, Stop> {
+        let (mut count, mut behind) = (0, None::<Vec<u8>>);
+        while count < most {
+            let (scan, read) = self.next_host(merk, behind.as_deref(), most - count)?;
+            count += read;
+            behind = Some(match scan {
+                Scan::End => break,
+                Scan::Paused(key) => key,
+                Scan::Host(host) => host.key().to_vec(),
+            });
+        }
+        Ok(count)
+    }
+
+    /// The count of [`Self::beyond`] by the records themselves, of which
+    /// `marks` marks are counted already: the flat records of every
+    /// namespace beyond the prefix under the generation that its entry
+    /// names, the nodes of each Merk there that no element hosts, and on
+    /// the data line the nodes of each Merk there that a walk over the
+    /// hosts comes to. It ends where the limit is reached.
+    fn records_beyond(
+        &mut self,
+        line: Column,
+        prefix: &[u8; 32],
+        back: bool,
+        limit: usize,
+        marks: usize,
+        names: &mut dyn Names,
+    ) -> Result<usize, Stop> {
+        let Some(at) = Column::RECORDS.iter().position(|column| *column == line) else {
+            return Err(unread(fringe::NO_LINE));
+        };
+        let beyond = |other: &[u8; 32]| match back {
+            true => other < prefix,
+            false => other > prefix,
+        };
+        let mut count = marks;
+        // The entries, from behind the prefix on, or with `back` up to
+        // it.
+        let mut behind = (!back).then_some(*prefix);
+        loop {
+            let (mut flat, mut merks, mut past) = (Vec::new(), Vec::new(), false);
+            let last = self.entries(behind.as_ref(), walked::PIECE, &mut |named| {
+                if !beyond(&named.prefix) {
+                    past = true;
+                    return Ok(false);
+                }
+                if named.lines[at] {
+                    flat.push((named.prefix, named.generation));
+                }
+                if let (Column::Data, Some(hung)) = (line, named.unhosted)
+                    && hung.has_node
+                {
+                    merks.push(hung.merk);
+                }
+                Ok(true)
+            })?;
+            for (prefix, generation) in flat {
+                let generation = Generation::new(generation)
+                    .ok_or_else(|| unread("an entry states a generation that is none"))?;
+                let head = flat::name_head(line.code(), &prefix, generation);
+                let mut rows = FlatRows::new(self.pages, self.flat_root);
+                count += (rows.count_under(&head, limit - count)).map_err(unread)?;
+                if count >= limit {
+                    return Ok(limit);
+                }
+            }
+            for merk in merks {
+                count += self.nodes_of(&merk, limit - count)?;
+                if count >= limit {
+                    return Ok(limit);
+                }
+            }
+            match last {
+                Some(last) if !past => behind = Some(last),
+                _ => break,
+            }
+        }
+        if line != Column::Data {
+            return Ok(count);
+        }
+        let Some(root) = Root::base(self)? else {
+            return Ok(count);
+        };
+        let mut walk = Walk::new(root);
+        loop {
+            let mut found = Vec::new();
+            let ended = walk.piece(self, names, walked::PIECE, &mut |shown| {
+                // A Merk under an element that is no tree has an entry,
+                // and was counted by it.
+                if !shown.under && shown.hung.has_node && beyond(&shown.prefix) {
+                    found.push(shown.hung.merk);
+                }
+                Ok(())
+            })?;
+            for merk in found {
+                count += self.nodes_of(&merk, limit - count)?;
+                if count >= limit {
+                    return Ok(limit);
+                }
+            }
+            if ended {
+                return Ok(count);
+            }
+        }
+    }
+}
+
+/// What the entry `entry` of the namespace under `prefix` says, in the
+/// terms of the seam.
+fn named(prefix: &[u8; 32], generation: Generation, entry: &NamespaceEntry) -> Named<SpineMerk> {
+    let unhosted = entry.unhosted.map(|unhosted| Hung {
+        merk: SpineMerk {
+            root: unhosted.root,
+            unlinked: entry.unlinked,
+            own_value_pages: unhosted.own_value_pages,
+        },
+        generation: generation.get(),
+        tree_type: entry.tree_type,
+        has_node: unhosted.root.is_some(),
+        unlinked: entry.unlinked,
+    });
+    Named {
+        prefix: *prefix,
+        generation: generation.get(),
+        lines: Column::RECORDS.map(|column| entry.columns.has(column)),
+        unlinked: entry.unlinked,
+        unhosted,
+    }
+}
+
+/// A record on the way of a search for hosts ([`Hosts::next_host`]) that
+/// waits while the records on its left are passed.
+struct Waits {
+    /// Which of the pages of the way holds it.
+    page: usize,
+    slot: Slot,
+    /// It is the `depth`th record on its way from the root of its Merk.
+    depth: usize,
+    /// Where its key begins in the image, and how long the key is.
+    key_at: u16,
+    key_len: u8,
+    right: Option<NodePlace>,
+    /// Whether something hangs from it.
+    hosts: bool,
+}
+
+impl<'v, P: Pages> Hosts for Spine<'v, P>
+where
+    P::Pin<'v>: Clone,
+{
+    fn hangs(&mut self, host: &Self::Record) -> Result<Hangs<SpineMerk>, Stop> {
+        Ok(match host.record()?.hosting().map_err(unread)? {
+            Hosting::Nothing => Hangs::Nothing,
+            Hosting::Under => Hangs::Under,
+            Hosting::Merks(merks) => {
+                let hung = merks.iter().map(|merk| Hung {
+                    merk: SpineMerk {
+                        root: merk.root,
+                        unlinked: merk.unlinked,
+                        own_value_pages: merk.own_value_pages,
+                    },
+                    generation: merk.generation.get(),
+                    tree_type: merk.tree_type,
+                    has_node: merk.root.is_some(),
+                    unlinked: merk.unlinked,
+                });
+                Hangs::Merks(hung.collect())
+            }
+        })
+    }
+
+    fn next_host(
+        &mut self,
+        merk: &SpineMerk,
+        behind: Option<&[u8]>,
+        most: usize,
+    ) -> Result<(Scan<Self::Record>, usize), Stop> {
+        let most = most.max(1);
+        let (mut read, mut behind) = (0, behind);
+        // The pages of the records that wait, in the order the way came
+        // to them, each pinned once, and the records. The search calls
+        // itself for no record: its way is here and not on the stack.
+        let mut pages: Vec<(PageNumber, P::Pin<'v>)> = Vec::new();
+        let mut way: Vec<Waits> = Vec::new();
+        // The record to go down from, and how deep it is.
+        let mut down = merk.root.map(|root| (root, 1));
+        loop {
+            while let Some((place, depth)) = down.take() {
+                if depth > DEEPEST {
+                    return Err(too_deep());
+                }
+                if pages
+                    .last()
+                    .is_none_or(|(number, _)| *number != place.page())
+                {
+                    pages.push((place.page(), self.pin_of(place.page())?));
+                }
+                let at = pages.len() - 1;
+                let pin = &pages[at].1;
+                let page = SpinePage::from_opened(pin).map_err(unread)?;
+                let record = (page.record(place.slot()).map_err(unread)?)
+                    .ok_or_else(|| unread("a link names a slot that holds no record"))?;
+                let key = record.key().map_err(unread)?;
+                let right = record.right_child().map_err(unread)?;
+                if behind.is_some_and(|behind| key <= behind) {
+                    // Every key on the left of a key that is not behind
+                    // `behind` is not behind it either.
+                    down = right.map(|right| (right, depth + 1));
+                    continue;
+                }
+                let left = record.left_child().map_err(unread)?;
+                way.push(Waits {
+                    page: at,
+                    slot: place.slot(),
+                    depth,
+                    key_at: offset_in(pin, key)?,
+                    key_len: key.len() as u8,
+                    right,
+                    hosts: !matches!(record.hosting().map_err(unread)?, Hosting::Nothing),
+                });
+                down = left.map(|left| (left, depth + 1));
+            }
+            let Some(waits) = way.pop() else {
+                return Ok((Scan::End, read));
+            };
+            // The pages below the record are passed, and every key from
+            // here on is behind `behind`.
+            pages.truncate(waits.page + 1);
+            behind = None;
+            read += 1;
+            let pin = &pages[waits.page].1;
+            if waits.hosts {
+                let page = SpinePage::from_opened(pin).map_err(unread)?;
+                let record = (page.record(waits.slot).map_err(unread)?)
+                    .ok_or_else(|| unread("a record left its pinned page"))?;
+                let host = SpineNode::read(pin, &record, waits.slot)?;
+                return Ok((Scan::Host(host), read));
+            }
+            if read == most {
+                let key = &pin[usize::from(waits.key_at)..][..usize::from(waits.key_len)];
+                return Ok((Scan::Paused(key.to_vec()), read));
+            }
+            down = waits.right.map(|right| (right, waits.depth + 1));
+        }
+    }
+
+    fn entry(&mut self, prefix: &[u8; 32]) -> Result<Option<Named<SpineMerk>>, Stop> {
+        let entry = self.namespace(prefix)?;
+        Ok(entry.map(|(generation, entry)| named(prefix, generation, &entry)))
+    }
+
+    fn entries(
+        &mut self,
+        behind: Option<&[u8; 32]>,
+        most: usize,
+        visit: &mut dyn FnMut(Named<SpineMerk>) -> Result<bool, Stop>,
+    ) -> Result<Option<[u8; 32]>, Stop> {
+        let mut rows = FlatRows::new(self.pages, self.flat_root);
+        let mut from = vec![Column::Namespaces.code()];
+        from.extend_from_slice(behind.map_or(&[][..], |behind| &behind[..]));
+        let mut on = rows.seek(&from).map_err(unread)?;
+        // The rows of `behind` itself, one for each generation under it,
+        // are passed.
+        while on && behind.is_some() && rows.key().is_some_and(|key| key.starts_with(&from)) {
+            on = rows.step().map_err(unread)?;
+        }
+        let (mut shown, mut last) = (0, None);
+        while on {
+            let named = {
+                let Some((column, prefix, generation, _)) = rows.key().and_then(flat::split_name)
+                else {
+                    break;
+                };
+                if column != Column::Namespaces.code() {
+                    break;
+                }
+                // The entries of one prefix are shown together: a pass
+                // that goes on behind a prefix has seen all of them.
+                if shown >= most.max(1) && last != Some(*prefix) {
+                    return Ok(last);
+                }
+                let value = match rows.value().map_err(unread)? {
+                    Some(EntryValue::Whole(value)) => value,
+                    _ => return Err(unread("an entry of a namespace is no whole value")),
+                };
+                let entry = NamespaceEntry::read(value).map_err(unread)?;
+                last = Some(*prefix);
+                named(prefix, generation, &entry)
+            };
+            if !visit(named)? {
+                return Ok(last);
+            }
+            shown += 1;
+            on = rows.step().map_err(unread)?;
+        }
+        Ok(None)
     }
 }

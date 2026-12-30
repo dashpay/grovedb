@@ -2,7 +2,8 @@
 //! engine: what it builds, held to the grove and counted.
 //!
 //! ```text
-//! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--store STORE] [--no-source] [--no-check]
+//! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--fringe PREFIXES | --no-fringe] [--store STORE]
+//!         [--no-source] [--no-check]
 //! v2_bulk DIR --only-walk
 //! ```
 //!
@@ -16,6 +17,11 @@
 //!
 //! `--budget` is the builder's budget in MiB; without it the builder
 //! holds the whole grove and lays it out in one piece.
+//!
+//! The rows of the fringe are written with the others
+//! (`v2-flat-page.md`, 8.3): each end of a line keeps `--fringe`
+//! prefixes, 4,096 with no such option. With `--no-fringe` the store has
+//! no such rows, and a reader walks it for what lies beside a subtree.
 //!
 //! With `--store STORE` the pages go to a store of pages in the directory
 //! `STORE` (`lignin_store::v2::Store::make`), which may be missing, empty,
@@ -56,10 +62,15 @@ use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
 /// The walk of a grove goes one call deeper for each tree on a path.
 const STACK_BYTES: usize = 256 << 20;
 
+/// How many prefixes each end of a line keeps in the rows of the fringe,
+/// where the command line names no length.
+const FRINGE: usize = 4096;
+
 struct Options {
     dir: PathBuf,
     fill: u8,
     budget: Option<usize>,
+    fringe: Option<usize>,
     store: Option<PathBuf>,
     source: bool,
     check: bool,
@@ -71,6 +82,7 @@ fn options() -> Options {
         dir: PathBuf::new(),
         fill: 90,
         budget: None,
+        fringe: Some(FRINGE),
         store: None,
         source: true,
         check: true,
@@ -89,6 +101,8 @@ fn options() -> Options {
         match arg.as_str() {
             "--fill" => options.fill = number("--fill") as u8,
             "--budget" => options.budget = Some(number("--budget") << 20),
+            "--fringe" => options.fringe = Some(number("--fringe")),
+            "--no-fringe" => options.fringe = None,
             "--store" => {
                 let dir = args.next().expect("--store takes a directory");
                 options.store = Some(PathBuf::from(dir));
@@ -218,7 +232,8 @@ fn fed<L: Load>(
         budget: options.budget.unwrap_or(usize::MAX),
     };
     let began = Instant::now();
-    let fed = feed(db, version, load, params, options.fill).expect("the grove is fed");
+    let fed =
+        feed(db, version, load, params, options.fill, options.fringe).expect("the grove is fed");
     let fed_in = began.elapsed();
     let (counts, report) = (&fed.counts, &fed.report);
     println!(
@@ -247,6 +262,12 @@ fn fed<L: Load>(
         fed.counter,
         fed_in.as_secs_f64(),
         fed.in_the_builders.as_secs_f64(),
+    );
+    println!(
+        "fed, the fringe: prefixes_an_end={} rows={} bytes={}",
+        (options.fringe).map_or("none".to_string(), |length| length.to_string()),
+        counts.fringe_rows,
+        counts.fringe_bytes,
     );
     for named in &counts.kept_named {
         println!("kept though of the kinds: {named}");

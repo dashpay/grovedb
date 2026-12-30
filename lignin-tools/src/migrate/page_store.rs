@@ -88,8 +88,21 @@
 //! carries it, and the entry says that its namespace holds such
 //! records.
 //!
-//! The store holds no mark, no fringe and no drop record: a source with a
-//! pending drop is refused before anything is written.
+//! # The fringe
+//!
+//! The rows of the fringe (`v2-flat-page.md`, 8.3) lie behind the
+//! entries. They are made by the function that makes them for every
+//! maker of a store (`lignin_tree::fringe::Fringe`), which is told each
+//! subtree once, with the generations of the subtrees above it, from
+//! the top down, and the lines that hold a record of it: a Merk with no
+//! row of its own where the walk leaves it, on the data line where it
+//! has a node, and every other subtree with its rows, on the lines of
+//! the columns that hold one. A prefix that no element leads to has no
+//! subtree above it. Each end keeps as many prefixes as the run is told
+//! ([`feed`]).
+//!
+//! The store holds no mark and no drop record: a source with a pending
+//! drop is refused before anything is written.
 //!
 //! # The look
 //!
@@ -119,9 +132,12 @@ use lignin_format::v2::{
     Counter, Generation, Identity, Image, PageNumber, Place,
 };
 use lignin_store::v2::{Error as StoreError, Load, Places};
-use lignin_tree::maker::{
-    Built, Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn, LinkIn,
-    MakeError, MerkId, MerkIn, NodeIn, Placed,
+use lignin_tree::{
+    fringe::{Fringe, OnLines},
+    maker::{
+        Built, Bulk, BulkParams, BulkReport, FlatBulk, FlatCounts, HostedIn, HostingIn, LinkIn,
+        MakeError, MerkId, MerkIn, NodeIn, Placed,
+    },
 };
 
 use super::{
@@ -275,6 +291,9 @@ pub(crate) struct Loaded {
     pub(crate) row_bytes: u64,
     /// The entries among the namespaces.
     pub(crate) namespaces: u64,
+    /// The rows of the fringe: the bound of each end of each line, and
+    /// the prefixes that the ends keep.
+    pub(crate) fringe_rows: u64,
     /// The records of root keys that are kept in the namespace of the
     /// pending-drop records: every one but the root Merk's.
     pub(crate) kept_root_keys: u64,
@@ -313,6 +332,10 @@ struct Named {
     data: Data,
     /// Where the root of its Merk went, for the root Merk.
     root: Option<Placed>,
+    /// The generations of the subtrees above it, from the top down.
+    above: Vec<Generation>,
+    /// Whether its Merk has a node.
+    has_node: bool,
 }
 
 /// What is carried of the data keyspace of a prefix, beside the nodes of
@@ -408,6 +431,10 @@ struct PageLoad<'a, L: Load> {
     /// The root Merk, ended.
     base: Option<Built>,
     named: BTreeMap<Prefix, Named>,
+    /// The fringe of the store. A subtree that has no row of its own is
+    /// said to it where the walk leaves it, and every other with its
+    /// rows.
+    fringe: Fringe,
     loaded: Loaded,
     faults: Vec<String>,
 }
@@ -553,6 +580,9 @@ impl<L: Load> Visit for PageLoad<'_, L> {
         };
         let hosted = place.host.is_some();
         let has_rows = open.flat_records || has_unlinked || self.side.holds(&place.prefix);
+        // The subtrees that are still entered are those above this one.
+        let above: Vec<Generation> = self.open.iter().map(|open| open.generation).collect();
+        let has_node = open.nodes > 0;
         if has_rows || !hosted {
             let before = self.named.insert(
                 place.prefix,
@@ -565,6 +595,8 @@ impl<L: Load> Visit for PageLoad<'_, L> {
                         Some(_) => Data::Unlinked(open.unlinked),
                     },
                     root: None,
+                    above,
+                    has_node,
                 },
             );
             if before.is_some() {
@@ -574,6 +606,11 @@ impl<L: Load> Visit for PageLoad<'_, L> {
                     place.named()
                 ))?;
             }
+        } else {
+            // No row says which lines this subtree is on: its nodes are
+            // all that it has.
+            let on = OnLines::of(Columns::NONE, has_node);
+            self.fringe.see(&place.prefix, &above, on);
         }
         if hosted {
             let walked = HostedIn {
@@ -691,10 +728,13 @@ impl<L: Load> Stream for PageLoad<'_, L> {
 }
 
 /// Gives the rows of `named` to the builder of the flat tree, in the
-/// order of their keys, and says where its root went.
+/// order of their keys, and says where its root went. Each of `named` is
+/// said to `fringe` with the columns that hold a row of it, and the rows
+/// of the fringe are given last.
 fn rows<L: Load>(
     source: &Source,
     named: &BTreeMap<Prefix, Named>,
+    fringe: &mut Fringe,
     load: &mut L,
     loaded: &mut Loaded,
 ) -> Result<Option<PageNumber>, ToolError> {
@@ -790,6 +830,11 @@ fn rows<L: Load>(
     let mut value = Vec::new();
     for (prefix, subtree) in named {
         let columns = columns.get(prefix).copied().unwrap_or(Columns::NONE);
+        fringe.see(
+            prefix,
+            &subtree.above,
+            OnLines::of(columns, subtree.has_node),
+        );
         let unhosted = (!subtree.hosted).then(|| {
             let placed = subtree.root.unwrap_or(Placed {
                 root: None,
@@ -826,6 +871,11 @@ fn rows<L: Load>(
         flat_bulk.push(load, &name, &value).map_err(made)?;
         loaded.namespaces += 1;
     }
+    // The rows of the fringe lie behind the entries.
+    for (key, value) in fringe.rows() {
+        flat_bulk.push(load, &key, &value).map_err(made)?;
+        loaded.fringe_rows += 1;
+    }
     let (flat_root, counts) = flat_bulk.finish(load).map_err(made)?;
     loaded.flat = counts;
     Ok(flat_root)
@@ -835,7 +885,8 @@ fn rows<L: Load>(
 /// `beside` are the prefixes that no element leads to whose records are
 /// carried, each with the type of the tree its entry states. `looks`
 /// says that a fault of the source does not end the load: it is named,
-/// and the load goes on to name the next.
+/// and the load goes on to name the next. Each end of the store's fringe
+/// keeps `fringe_length` prefixes.
 pub(crate) fn feed<L: Load>(
     source: &Source,
     side: &Side,
@@ -843,6 +894,7 @@ pub(crate) fn feed<L: Load>(
     load: &mut L,
     params: BulkParams,
     looks: bool,
+    fringe_length: usize,
 ) -> Result<Fed, ToolError> {
     let visitor = PageLoad {
         source,
@@ -855,6 +907,7 @@ pub(crate) fn feed<L: Load>(
         left: BTreeMap::new(),
         base: None,
         named: BTreeMap::new(),
+        fringe: Fringe::new(fringe_length),
         loaded: Loaded::default(),
         faults: Vec::new(),
     };
@@ -865,6 +918,7 @@ pub(crate) fn feed<L: Load>(
         mut given,
         base,
         mut named,
+        mut fringe,
         mut loaded,
         mut faults,
         ..
@@ -914,10 +968,12 @@ pub(crate) fn feed<L: Load>(
                 hosted: false,
                 data,
                 root: None,
+                above: Vec::new(),
+                has_node: false,
             },
         );
     }
-    let flat_root = rows(source, &named, load, &mut loaded)?;
+    let flat_root = rows(source, &named, &mut fringe, load, &mut loaded)?;
     // The root Merk's record is the one root key that is not kept in
     // the namespace.
     let own = source.get(Keyspace::Roots, &ROOT, ROOT_KEY)?;
