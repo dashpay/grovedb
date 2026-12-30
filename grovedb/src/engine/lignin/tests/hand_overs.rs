@@ -838,7 +838,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
     assert_eq!(
         refused,
-        [0, 0],
+        [0, 0, 0],
         "refused over two hand-overs, and for a host"
     );
     // Where the writer says the root of the Merk under an element, it
@@ -1175,7 +1175,7 @@ fn way_back(number: usize, at: usize, bulk: bool, back: Back) {
     both("a child at the end", &child(now, &[b"a"], b"at the end"));
     alike("at the end", now);
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
 }
 
 /// Every way back, at every size, under both kinds of tree that keep
@@ -1356,7 +1356,7 @@ fn child_tree(number: usize, at: usize, bulk: bool, with_an_item: bool) {
         let _ = both("keyed children at the end", &children(named));
     }
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
 }
 
 fn child_trees_on(number: usize) {
@@ -1487,7 +1487,7 @@ fn swapped(number: usize, at: usize, back: bool) {
     let put = both("an item under the second key", true, &item(b"empty", b"s"));
     taken(put, "an item under the second key");
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
 }
 
 #[test]
@@ -1629,7 +1629,7 @@ fn left_child(number: usize, at: usize, bulk: bool, apart: bool) {
     assert_eq!(put[0], put[1], "{said}: a keyed child more");
     hand_over("a keyed child more");
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
 }
 
 #[test]
@@ -1758,7 +1758,7 @@ fn appended_behind_a_hand_over(number: usize, at: usize, bulk: bool, two: bool) 
         && refusal.contains(over_two)
     {
         let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-        assert_eq!(refused, [1, 0], "{said}: refused");
+        assert_eq!(refused, [1, 0, 0], "{said}: refused");
         return true;
     }
     assert_eq!(committed[0], committed[1], "{said}: the commit");
@@ -1770,7 +1770,7 @@ fn appended_behind_a_hand_over(number: usize, at: usize, bulk: bool, two: bool) 
     more.unwrap_or_else(|error| panic!("{said}: an append more: {error}"));
     hand_over("an append more");
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
     false
 }
 
@@ -1889,7 +1889,7 @@ fn drained_indexed_tree(at: usize, in_a_transaction: bool) {
     made("an indexed tree under the key again", &[(b"one", 3)]);
     hand_over("the tree made again");
     let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
-    assert_eq!(refused, [0, 0], "{said}: refused");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
 }
 
 #[test]

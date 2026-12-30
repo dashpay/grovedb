@@ -250,7 +250,8 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                 // A case that ended at the commit of a transaction
                 // which read before the last two hand-overs ended at an
                 // open difference too, of the writer that keeps nothing.
-                let over = run.tally.read_before_two_hand_overs > 0;
+                let over =
+                    run.tally.read_before_two_hand_overs > 0 || run.tally.with_no_host != [0; 3];
                 let to_its_end = run.ended_at.is_none() && run.cut_short.is_none() && !over;
                 compared.clean = u64::from(met.is_empty() && to_its_end);
                 compared.ended = u64::from(run.ended_at.is_some() || over);

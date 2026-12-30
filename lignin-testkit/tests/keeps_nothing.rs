@@ -4411,10 +4411,6 @@ mod a_record_after_a_child_under_its_key {
         ]
     }
 
-    fn ran(case: &Case) -> Run {
-        ran_on(case, &keeping_nothing())
-    }
-
     fn ran_on(case: &Case, writer: &Side<Candidate>) -> Run {
         let scratch = tempfile::tempdir().expect("a directory");
         std::thread::scope(|scope| {

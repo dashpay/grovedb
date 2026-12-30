@@ -440,15 +440,17 @@ impl LigninEngine {
     /// how many hand-overs because the node that hosts a Merk was
     /// stated by no commit, its record in the pages did not name the
     /// Merk as it is, and no way to it was found, or because the node
-    /// that hosted a Merk before a move named it still. A hand-over
-    /// that is refused for anything else is in neither count. No API of this
-    /// crate ([`Self::open_keeping_nothing`]).
+    /// that hosted a Merk before a move named it still; and how many
+    /// transactions for a Merk that no element hosts. A hand-over
+    /// that is refused for anything else is in none of the counts. No
+    /// API of this crate ([`Self::open_keeping_nothing`]).
     #[doc(hidden)]
-    pub fn unkept_pages(&self) -> Option<(usize, [u64; 2])> {
+    pub fn unkept_pages(&self) -> Option<(usize, [u64; 3])> {
         let (session, ..) = self.unkept.as_ref()?;
         let refused = [
             session.refused_over_hand_overs(),
             session.refused_unstated_hosts(),
+            session.refused_with_no_host(),
         ];
         Some((self.pages.as_ref()?.len(), refused))
     }
@@ -467,6 +469,16 @@ impl LigninEngine {
     /// pages have them, on the way to a host or to a node that a commit
     /// stated with nothing over it.
     ///
+    /// Refused beside those: the transactions whose group would have
+    /// stated one node twice, by an entry of the transaction and by a
+    /// record that the commit brought. No caller is known to reach it.
+    ///
+    /// Not in the frozen form: the records that the commits stated
+    /// which name a Merk under an element that is no tree. Pages that
+    /// are made of such a record are of this writer alone: the frozen
+    /// form has the host say that something hangs under it, and the
+    /// Merk stand by its entry among the namespaces.
+    ///
     /// Held: the prefixes of which the newest view says what stands
     /// there, those under which nothing stands any more among them; the
     /// names that commits left; the roots and the marks that commits
@@ -477,12 +489,18 @@ impl LigninEngine {
     #[doc(hidden)]
     pub fn unkept_line(&self) -> Option<String> {
         let (session, ..) = self.unkept.as_ref()?;
-        let (pages, [over_hand_overs, unstated_hosts]) = self.unkept_pages()?;
+        let (pages, [over_hand_overs, unstated_hosts, with_no_host]) = self.unkept_pages()?;
         let [hosts, merks, rows, unlinked, on_the_way] = session.made_whole();
         let holds = session.holds();
+        let under_no_tree = session.named_under_no_tree();
+        let twice = session.refused_stated_twice();
         Some(format!(
             "{pages} pages; refused: {over_hand_overs} transactions over two hand-overs, \
-             {unstated_hosts} hand-overs for a host that no commit states; made whole: {hosts} \
+             {unstated_hosts} hand-overs for a host that no commit states, {with_no_host} \
+             transactions for a Merk that no element hosts, {twice} transactions for a node \
+             that their group would state twice; {under_no_tree} records that name a \
+             Merk under an element that is no tree (pages made of one are not in the frozen \
+             form); made whole: {hosts} \
              Merks of the pages named in their hosts, {merks} Merks and {rows} rows written \
              anew, {unlinked} nodes made flat rows, {on_the_way} nodes stated on a way; held: {} \
              prefixes with what stands there, {} names left, {} roots, {} marks, {} prefixes \

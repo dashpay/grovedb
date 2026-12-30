@@ -575,6 +575,18 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
              RocksDB takes; an open difference only where the run sets the size of a hand-over"
         );
     }
+    if candidate.keeps_nothing() {
+        let [moved, above, behind] = tally.with_no_host;
+        let cases = summary.progress.cases;
+        let _ = writeln!(
+            out,
+            "  of the cases of the writer that keeps nothing: of {cases}, {moved} ended at its \
+             refusal of a move that would leave a Merk which no element hosts under another \
+             prefix, {above} at its refusal of a drop or a clear of a tree above such a Merk \
+             before a hand-over, {behind} at its refusal of a node written into such a Merk \
+             behind its hand-over, each of which RocksDB takes"
+        );
+    }
     let [nothing, places, failed] = tally.reference_checks;
     if nothing + places + failed > 0 {
         let _ = writeln!(
@@ -712,6 +724,15 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             "  the case ended at step {}, at the commit of a transaction that read before the \
              last two hand-overs, which RocksDB takes and the writer that keeps nothing refuses: \
              an open difference only where the run sets the size of a hand-over",
+            tally.steps.saturating_sub(1)
+        );
+    }
+    if tally.with_no_host != [0; 3] {
+        let _ = writeln!(
+            out,
+            "  the case ended at step {}, at an operation that RocksDB takes and the writer that \
+             keeps nothing refuses for a Merk that no element hosts: an open difference of that \
+             writer",
             tally.steps.saturating_sub(1)
         );
     }

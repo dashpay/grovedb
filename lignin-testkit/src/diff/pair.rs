@@ -480,6 +480,14 @@ pub struct Tally {
     /// hand-over ([`Side::handing_over_at_a_set_size`]), and in no
     /// other.
     pub read_before_two_hand_overs: u64,
+    /// The cases that ended at an operation which the reference took
+    /// and the writer that keeps nothing refused for a Merk that no
+    /// element hosts, by the name of the refusal: a move that would
+    /// leave such a Merk under another prefix than the pages have it
+    /// under; a drop or a clear of a tree above such a Merk before the
+    /// commit that let it go is handed over; a node written into such
+    /// a Merk behind its hand-over. Open differences of that writer.
+    pub with_no_host: [u64; 3],
 }
 
 /// By what the steps of a run were judged: the answer that the
@@ -531,6 +539,9 @@ impl Tally {
         self.reference_ended += other.reference_ended;
         self.computed_alike += other.computed_alike;
         self.read_before_two_hand_overs += other.read_before_two_hand_overs;
+        for (sum, more) in self.with_no_host.iter_mut().zip(other.with_no_host) {
+            *sum += more;
+        }
     }
 }
 
@@ -994,6 +1005,34 @@ fn refused_over_two_hand_overs(
         && said
             .iter()
             .any(|remark| remark.contains(READ_BEFORE_TWO_HAND_OVERS))
+}
+
+/// The words of the three refusals of a commit by the writer that
+/// keeps nothing for a Merk that no element hosts
+/// (`lignindb::writer::Txn::commit`), in the order of
+/// [`Tally::with_no_host`].
+const WITH_NO_HOST: [&str; 3] = [
+    "is hosted by no element, and a move brought it under that prefix",
+    "is dropped or cleared, and no element hosts that Merk",
+    "which no element hosts, behind its hand-over",
+];
+
+/// Which of the three refusals for a Merk that no element hosts
+/// ([`Tally::with_no_host`]) the writer that keeps nothing answered an
+/// operation with, where the reference took the operation: by the
+/// words of the refusal among the candidate's remarks `said`. Only
+/// with `keeps_nothing`: the candidate is that writer.
+fn refused_with_no_host(
+    keeps_nothing: bool,
+    reference: &Step,
+    candidate: &Step,
+    said: &[String],
+) -> Option<usize> {
+    if !keeps_nothing || reference.failed() || !candidate.failed() {
+        return None;
+    }
+    let named = |words: &&str| said.iter().any(|remark| remark.contains(*words));
+    WITH_NO_HOST.iter().position(named)
 }
 
 /// The steps of [`run`], on the two databases it opened.
@@ -1693,6 +1732,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 && refused_over_two_hand_overs(sets_the_size, op, &was.step, &is.step, said)
             {
                 tally.read_before_two_hand_overs = 1;
+                return ended(tally, None, None, false);
+            }
+            // An operation that the reference took and the writer that
+            // keeps nothing refused by one of its three names for a
+            // Merk that no element hosts: the case ends here, counted
+            // by the name.
+            if family.is_none()
+                && let Some(name) = refused_with_no_host(keeps_nothing, &was.step, &is.step, said)
+            {
+                tally.with_no_host[name] = 1;
                 return ended(tally, None, None, false);
             }
             // A read whose cursor stepped back from past the last key of
@@ -2974,6 +3023,7 @@ mod tests {
             reference_ended: 20,
             computed_alike: 22,
             read_before_two_hand_overs: 23,
+            with_no_host: [24, 25, 26],
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -3005,6 +3055,7 @@ mod tests {
                 reference_ended: 40,
                 computed_alike: 44,
                 read_before_two_hand_overs: 46,
+                with_no_host: [48, 50, 52],
             }
         );
     }
