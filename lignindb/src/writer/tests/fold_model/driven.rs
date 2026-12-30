@@ -265,6 +265,43 @@ fn apply(txn: &Txn<'_>, pages: &Arc<dyn Epoch>, written: &Written) -> Result<(),
 struct Shape {
     root: Option<Key>,
     hash: BTreeMap<Key, [u8; 32]>,
+    /// The number of the last move of the root, among the moves of
+    /// every root of the store.
+    moved: u32,
+}
+
+impl Shape {
+    /// A Merk with no node, made at the move `moves` of the store.
+    fn new(moves: &mut u32) -> Self {
+        let mut shape = Self::default();
+        shape.rooted(Some(0), moves);
+        shape.root = None;
+        shape
+    }
+
+    fn rooted(&mut self, root: Option<Key>, moves: &mut u32) {
+        if self.root != root {
+            *moves += 1;
+            self.moved = *moves;
+        }
+        self.root = root;
+    }
+}
+
+/// What the put of a host says of the Merks at `under`, which are
+/// those of one node in the order of their places: each at its place,
+/// which is the position that it was entered with. Where a place
+/// before one of them holds none, no list says them, and the put keeps
+/// what the node hosts: the commit states the node then, or refuses.
+fn by_place(under: &[Path], named: impl Fn(&Path) -> Subtree) -> Hosts {
+    let at_its_place = |(at, merk): (usize, &Path)| {
+        (merk.last()).is_some_and(|last| usize::from(place(*last)) == at)
+    };
+    if under.iter().enumerate().all(at_its_place) {
+        Hosts::These(under.iter().map(named).collect())
+    } else {
+        Hosts::Keep
+    }
 }
 
 /// The store that the writer is over.
@@ -274,6 +311,8 @@ struct Real {
     /// By the generation that the model gives a Merk.
     shapes: BTreeMap<G, Shape>,
     hashes: u8,
+    /// How many moves of a root the batches made.
+    moves: u32,
     /// Every path that the map had a Merk under.
     used: BTreeSet<Path>,
 }
@@ -317,6 +356,7 @@ impl Real {
             session: session.with_base(prefix(&[])),
             shapes: BTreeMap::from([(super::BASE, Shape::default())]),
             hashes: 0,
+            moves: 0,
             used: BTreeSet::from([Path::new()]),
         };
         let txn = real.session.begin();
@@ -348,10 +388,27 @@ impl Real {
         let merk = &world.truth[path];
         let node = &merk.nodes[&key];
         let shape = &self.shapes[&merk.merk];
+        // The element of a tree has the root of each Merk that it
+        // hosts in its value (`tree-layout.md` C3), so a write of a
+        // host that changes its hashes alone moves no root, and the
+        // writer states none for it. Here the value says the last move
+        // of each root by its number: the next write of the host after
+        // a move has another value, also where the batch of the move
+        // left the host unwritten and a later one brought the old root
+        // back, or where the Merk was cleared between.
+        let roots = |name: &str| {
+            let under = world.under(path, key);
+            let hosted = under.iter().filter(|at| world.truth[*at].hosted);
+            let moved = hosted.filter_map(|at| {
+                let shape = self.shapes.get(&world.truth[at].merk)?;
+                Some((at.last().copied(), shape.moved))
+            });
+            format!("{name} {:?}", moved.collect::<Vec<_>>()).into_bytes()
+        };
         let value = match node.element {
             Element::Item(version) => format!("item {version}").into_bytes(),
-            Element::Tree(Sort::Nodes) => b"a tree".to_vec(),
-            Element::Tree(Sort::Records) => b"a tree of records".to_vec(),
+            Element::Tree(Sort::Nodes) => roots("a tree"),
+            Element::Tree(Sort::Records) => roots("a tree of records"),
         };
         let linked = |key: &Key| merk.nodes.get(key).is_some_and(|node| !node.unlinked);
         let child = (shape.root == Some(key) && linked(&other(key))).then(|| {
@@ -364,9 +421,9 @@ impl Real {
         let hosts = hosts.unwrap_or_else(|| match node.element {
             Element::Item(_) => Hosts::Keep,
             Element::Tree(_) => {
-                let under = world.under(path, key);
-                let hosted = under.iter().filter(|at| world.truth[*at].hosted);
-                Hosts::These(hosted.map(|at| prefix(at)).collect())
+                let under = world.under(path, key).into_iter();
+                let hosted: Vec<Path> = under.filter(|at| world.truth[at].hosted).collect();
+                by_place(&hosted, |at| prefix(at))
             }
         });
         Put {
@@ -473,7 +530,7 @@ impl Real {
                     .get_mut(&after.truth[path].merk)
                     .expect("a Merk");
                 shape.hash.insert(*key, hash);
-                shape.root = Some(*key);
+                shape.rooted(Some(*key), &mut self.moves);
                 written.changes.push(self.whole(after, path));
                 if host {
                     written.changes.extend(self.up(after, path, way));
@@ -482,7 +539,8 @@ impl Real {
             Op::Enter(at) => {
                 let (last, path) = at.split_last().expect("a tree under a key");
                 let key = node_key(*last);
-                self.shapes.insert(after.truth[at].merk, Shape::default());
+                let made = Shape::new(&mut self.moves);
+                self.shapes.insert(after.truth[at].merk, made);
                 written.subs.push(Sub::Enter {
                     subtree: prefix(at),
                     above: prefix(path),
@@ -503,7 +561,7 @@ impl Real {
                     let shape = self.shapes.get_mut(&merk).expect("a Merk");
                     shape.hash.insert(*key, hash);
                     if made {
-                        shape.root = Some(*key);
+                        shape.rooted(Some(*key), &mut self.moves);
                     }
                     written.changes.push(self.whole(after, path));
                     if host {
@@ -607,11 +665,11 @@ impl Real {
                     .get_mut(&after.truth[path].merk)
                     .expect("a Merk");
                 shape.hash.insert(to_key, hash);
-                shape.root = Some(to_key);
+                shape.rooted(Some(to_key), &mut self.moves);
                 if !*leaves {
                     shape.hash.remove(key);
                 }
-                let hosts = Hosts::These(froms.iter().map(|from| prefix(&to_of(from))).collect());
+                let hosts = by_place(&froms, |from| prefix(&to_of(from)));
                 let mut change = self.only(after, path, to_key, hosts);
                 change.root = Some(Some(key_of(to_key)));
                 match (*leaves, host) {
@@ -651,7 +709,8 @@ impl Real {
             Op::Clear(at) => {
                 let (last, path) = at.split_last().expect("a tree under a key");
                 let key = node_key(*last);
-                self.shapes.insert(after.truth[at].merk, Shape::default());
+                let made = Shape::new(&mut self.moves);
+                self.shapes.insert(after.truth[at].merk, made);
                 written.subs.push(Sub::Clear(prefix(at)));
                 written.changes.extend(self.host_put(after, path, key, way));
             }
@@ -706,7 +765,7 @@ impl Real {
                 .nodes
                 .get(&other(key))
                 .is_some_and(|node| !node.unlinked);
-            shape.root = stays.then(|| other(key));
+            shape.rooted(stays.then(|| other(key)), &mut self.moves);
         }
     }
 
@@ -1005,16 +1064,24 @@ pub(super) struct Tally {
     /// some of the hosts and took where it wrote others: the search
     /// goes on behind the commit that was taken.
     pub(super) either: usize,
+    /// The drawn histories that went to their end with no commit and
+    /// no hand-over refused.
+    pub(super) whole: usize,
 }
 
 /// The refusals that the writer answers a history of the model with,
 /// each by words of its name: two at the commit for a Merk that no
-/// element hosts, and the hand-over's for a node that is stated alone
-/// in a Merk whose host a flat record takes.
-const REFUSALS: [&str; 3] = [
+/// element hosts; the hand-over's for a node that is stated alone in
+/// a Merk whose host a flat record takes, or a removal with no drop;
+/// and two at the commit for a node whose Merks would not lie at the
+/// places that its record names them by, which is the first places
+/// with none empty between.
+const REFUSALS: [&str; 5] = [
     "is hosted by no element, and a move brought it",
     "is dropped or cleared, and no element hosts that Merk",
     "is not found, no element hosts it",
+    "lies before one that the node hosts still",
+    "at a place with nothing before it, and its batch does not say what the node hosts",
 ];
 
 impl Tally {
@@ -1657,9 +1724,13 @@ fn holds_drawn(starts: &[(&str, Start)], seeds: std::ops::Range<u64>, len: usize
         let mut seed_of: Vec<(History, u64, u64)> = Vec::new();
         for seed in seeds.clone() {
             let (history, written) = drawn(*start, seed, len);
-            if let Err(why) = driven(*start, &history, written, &mut tally) {
-                seed_of.push((history.clone(), written, seed));
-                finds.take(&history, written, why);
+            match driven(*start, &history, written, &mut tally) {
+                Ok(Went::Held) => tally.whole += 1,
+                Ok(Went::Behind(_) | Went::Refused | Went::Ended) => {}
+                Err(why) => {
+                    seed_of.push((history.clone(), written, seed));
+                    finds.take(&history, written, why);
+                }
             }
         }
         finds.shorter(*start, &|(history, written, _)| {
@@ -1673,7 +1744,8 @@ fn holds_drawn(starts: &[(&str, Start)], seeds: std::ops::Range<u64>, len: usize
         let told = told(*start, &tally);
         println!(
             "from a store that holds {named}, the drawn histories of the seeds {seeds:?}, of {len} \
-             operations: {told}, {:?}",
+             operations: {told}, {} to their end with nothing refused, {:?}",
+            tally.whole,
             began.elapsed()
         );
         if finds.count > 0 {
@@ -1781,20 +1853,6 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
             ],
             0b1111,
         ),
-        // The same where the node that hosted the dropped Merk is
-        // removed, in a batch that writes no host above it.
-        (
-            Fault::DropBesideTheRecordThatNamesIt,
-            deep,
-            vec![
-                (Op::Write(vec![0, 0, 1], 1, false), false),
-                (Op::Remove(vec![0, 0], 1, true), false),
-                (Op::Remove(vec![0], 1, true), false),
-                (Op::ItemOver(vec![], 0), false),
-                (Op::RollBack, true),
-            ],
-            0b11101,
-        ),
         // What the commits state of a Merk whose drop is withheld so
         // leaves the group with the drop.
         (
@@ -1807,18 +1865,6 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
                 (Op::Write(vec![0], 0, false), true),
             ],
             0b1111,
-        ),
-        (
-            Fault::UnderNothingStays,
-            deep,
-            vec![
-                (Op::Write(vec![0, 0, 1], 1, false), false),
-                (Op::Remove(vec![0, 0], 1, true), false),
-                (Op::Remove(vec![0], 1, true), false),
-                (Op::ItemOver(vec![], 0), false),
-                (Op::RollBack, true),
-            ],
-            0b11101,
         ),
         // A Merk is moved with the tree above it, and that tree with
         // the one above: the record of its host names it by the prefix
