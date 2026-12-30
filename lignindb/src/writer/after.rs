@@ -101,7 +101,10 @@ pub(super) struct Changes {
 
 impl Changes {
     /// The Merks of which the commit changes where they stand or what
-    /// hosts them, in the order of their generations.
+    /// hosts them, in the order of their generations. A Merk of the
+    /// list that stands after the commit as it stood before it, under
+    /// the same prefix and the same host, is not among them:
+    /// [`Self::after`] answers for it.
     pub(super) fn iter(&self) -> impl Iterator<Item = &Change> {
         self.all.values().filter(|change| change.changes())
     }
