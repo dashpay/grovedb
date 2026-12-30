@@ -41,6 +41,9 @@ options:
   --scratch DIR       where databases are created (default: the temporary
                       directory)
   --grove-version N   only cases of this grove version
+  --workloads NAMES   only the workloads named, by the names a case reports
+                      them with, with commas between: a case takes its
+                      streams from them alone. A scene is no workload
   --max-ops N         the most operations a case takes from one workload
                       (default: 1500)
   --keep-the-drop-contract
@@ -91,8 +94,8 @@ options:
                       on may take (default: 300)
   --no-shrink         leave a stream the engines differ on as it is
 
-A case is a function of its seed and of --grove-version, --max-ops,
---keep-the-drop-contract, --no-put-contract, --no-scenes,
+A case is a function of its seed and of --grove-version, --workloads,
+--max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes,
 --no-plain-delete-scene and --no-undo-scopes, and, where it took the scene
 of trees that keep flat records, of --under-record-keys, so `case` takes
 them as the run had them. A case of fuzz that took that scene is the case of
@@ -148,6 +151,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut flat_records = None;
     let mut under_record_keys = false;
     let mut grove_version = None;
+    let mut workloads: Option<String> = None;
     let mut shrink_time = None;
     while let Some(option) = arguments.next() {
         let mut value = || {
@@ -170,6 +174,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--jobs" => settings.jobs = number(value()?)?.max(1) as usize,
             "--scratch" => settings.scratch = PathBuf::from(value()?),
             "--grove-version" => grove_version = Some(number(value()?)?),
+            "--workloads" => workloads = Some(value()?),
             "--max-ops" => settings.shape.max_ops_per_stream = number(value()?)?.max(1) as usize,
             "--keep-the-drop-contract" => settings.shape.keeps_the_drop_contract = true,
             "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
@@ -212,6 +217,10 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         let number =
             u32::try_from(number).map_err(|_| format!("`{number}` is no grove version"))?;
         settings.shape = settings.shape.for_grove_version(number)?;
+    }
+    if let Some(names) = workloads {
+        let names: Vec<&str> = names.split(',').collect();
+        settings.shape = settings.shape.of_workloads(&names)?;
     }
     match command {
         Command::Fuzz if fault.is_some() => {
@@ -417,7 +426,7 @@ fn write_again(out: &mut dyn Write, case: &Case) {
     let _ = writeln!(
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
-         --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+         --workloads, --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
          --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
          --keeps-nothing of this run)",
         case.seed
@@ -984,8 +993,35 @@ mod tests {
             parse(&arguments("fuzz --shrink-seconds 7 --no-shrink")).expect("an invocation");
         assert_eq!(neither.settings.shrink, None);
 
+        let aimed =
+            parse(&arguments("fuzz --workloads indexed-writes,wide-ranks")).expect("an invocation");
+        assert_eq!(
+            aimed.settings.shape.workloads,
+            ["indexed-writes", "wide-ranks"]
+        );
+        let unknown = parse(&arguments("case --workloads none-such")).map(|_| ());
+        assert_eq!(unknown, Err("there is no workload `none-such`".to_string()));
+        // The workloads are named beside the rounds under a key of a
+        // record, in a run and in the case of a run.
+        let both = "fuzz --keeps-nothing --under-record-keys --workloads wide-ranks,conversions";
+        let both = parse(&arguments(both)).expect("an invocation");
+        assert!(both.keeps_nothing && both.settings.shape.flat_under_record_keys);
+        assert_eq!(both.settings.shape.workloads, ["wide-ranks", "conversions"]);
+        let again = "case --seed 9 --workloads wide-ranks --flat-records --under-record-keys \
+                     --keeps-nothing";
+        let again = parse(&arguments(again)).expect("an invocation");
+        let case = Case::generate(again.settings.seed, &again.settings.shape);
+        assert!(case.flat_scene.is_some() && case.flat_under_record_keys);
+        let scenes = usize::from(case.scene.is_some()) + 1;
+        let of_workloads = &case.sources[..case.sources.len() - scenes];
+        assert!(!of_workloads.is_empty());
+        assert!(of_workloads
+            .iter()
+            .all(|source| source.workload == "wide-ranks"));
+
         let fuzz = parse(&arguments("fuzz")).expect("an invocation");
         assert_eq!(fuzz.settings.duration, Some(Duration::from_secs(60)));
+        assert!(fuzz.settings.shape.workloads.is_empty());
         assert_eq!(fuzz.settings.stored, Stored::Every(STORED_EVERY));
         let seeded = parse(&arguments("seeded --fault loaded-byte:9")).expect("an invocation");
         assert_eq!(seeded.command, Command::Seeded);
@@ -1228,7 +1264,7 @@ mod tests {
         assert!(text.contains("\nthe stream was not shrunk: no database any more\n"));
         assert!(text.ends_with(
             "to run the case again: lignin-diff case --seed 0x9 (with the --grove-version, \
-             --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
+             --workloads, --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes, \
              --no-plain-delete-scene, --no-undo-scopes, --stored-every, --fault and \
              --keeps-nothing of this run)\n"
         ));

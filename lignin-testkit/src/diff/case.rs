@@ -114,6 +114,12 @@ pub struct Shape {
     /// was. A run has them only where its candidate is the writer that
     /// keeps nothing.
     pub flat_under_record_keys: bool,
+    /// The workloads a case takes its streams from, by their names
+    /// ([`Workload::name`]). Where none is named it is every workload of
+    /// the suite, and a case is the case its seed gave before a workload
+    /// could be named. A scene is no workload, and is drawn as without
+    /// it.
+    pub workloads: Vec<&'static str>,
 }
 
 impl Default for Shape {
@@ -135,6 +141,7 @@ impl Default for Shape {
             flat_scenes_out_of: 4,
             flat_scenes: 0,
             flat_under_record_keys: false,
+            workloads: Vec::new(),
         }
     }
 }
@@ -146,6 +153,25 @@ impl Shape {
             .retain(|grove_version| grove_version.protocol_version == number);
         if self.grove_versions.is_empty() {
             return Err(format!("there is no grove version {number}"));
+        }
+        Ok(self)
+    }
+
+    /// The shape whose cases take their streams from the workloads
+    /// `names` alone ([`Workload::name`]).
+    pub fn of_workloads(mut self, names: &[&str]) -> Result<Self, String> {
+        let suite = Workload::suite(Features::ALL);
+        self.workloads.clear();
+        for name in names {
+            let Some(workload) = suite.iter().find(|workload| workload.name() == *name) else {
+                return Err(format!("there is no workload `{name}`"));
+            };
+            if !self.workloads.contains(&workload.name()) {
+                self.workloads.push(workload.name());
+            }
+        }
+        if self.workloads.is_empty() {
+            return Err("no workload is named".to_string());
         }
         Ok(self)
     }
@@ -314,6 +340,9 @@ impl Plan {
         let mut rng = Rng::derive(seed, CASE, 0);
         let grove_version = shape.grove_versions[rng.index(shape.grove_versions.len())];
         let mut suite = Workload::suite(Features::for_grove_version(grove_version));
+        if !shape.workloads.is_empty() {
+            suite.retain(|workload| shape.workloads.contains(&workload.name()));
+        }
         rng.shuffle(&mut suite);
         suite.truncate(rng.between(1, shape.max_streams.max(1)) as usize);
         let workloads: Vec<(Workload, u64)> = suite
@@ -1312,6 +1341,96 @@ mod tests {
         }
         let refused = Shape::default().for_grove_version(99).unwrap_err();
         assert_eq!(refused, "there is no grove version 99");
+    }
+
+    #[test]
+    fn a_shape_can_name_the_workloads_of_its_cases() {
+        let named = ["indexed-writes", "wide-ranks"];
+        let small = Shape {
+            max_ops_per_stream: 40,
+            ..Shape::default()
+        };
+        let shape = small.clone().of_workloads(&named).expect("two workloads");
+        let mut taken = std::collections::BTreeSet::new();
+        for seed in 0..64 {
+            let case = Case::generate(seed, &shape);
+            let scenes = usize::from(case.scene.is_some()) + usize::from(case.flat_scene.is_some());
+            let of_workloads = &case.sources[..case.sources.len() - scenes];
+            assert!(!of_workloads.is_empty(), "seed {seed}");
+            for source in of_workloads {
+                assert!(
+                    named.contains(&source.workload),
+                    "seed {seed}: {}",
+                    source.workload
+                );
+                taken.insert(source.workload);
+            }
+            // The scene of a case is the one its seed draws without it.
+            assert_eq!(
+                case.scene,
+                Case::generate(seed, &small).scene,
+                "seed {seed}"
+            );
+        }
+        assert_eq!(taken.len(), named.len());
+        let refused = Shape::default().of_workloads(&["no-such"]).unwrap_err();
+        assert_eq!(refused, "there is no workload `no-such`");
+        let refused = Shape::default().of_workloads(&[]).unwrap_err();
+        assert_eq!(refused, "no workload is named");
+    }
+
+    /// The workloads that are named and the rounds under a key of a
+    /// record go together. A case of a shape with both takes its
+    /// streams from the named workloads, with the seeds and the lengths
+    /// that the case without those rounds has, and the stream of the
+    /// scene of trees that keep flat records as the case that names no
+    /// workload has it, with the rounds.
+    #[test]
+    fn the_workloads_that_are_named_and_the_rounds_under_record_keys_go_together() {
+        let named = ["indexed-writes", "wide-ranks"];
+        let every = Shape {
+            max_ops_per_stream: 40,
+            flat_scenes: Shape::default().flat_scenes_out_of,
+            ..Shape::default()
+        };
+        let under = Shape {
+            flat_under_record_keys: true,
+            ..every.clone()
+        };
+        let aimed = every.of_workloads(&named).expect("two workloads");
+        let both = under.clone().of_workloads(&named).expect("two workloads");
+        let mut longer = 0;
+        for seed in 0..64 {
+            let both = Case::generate(seed, &both);
+            let aimed = Case::generate(seed, &aimed);
+            let under = Case::generate(seed, &under);
+            assert!(both.flat_under_record_keys, "seed {seed}");
+            assert!(!aimed.flat_under_record_keys, "seed {seed}");
+            let (flat, others) = both.sources.split_last().expect("the scene");
+            assert_eq!(flat.workload, flat_scene::NAME, "seed {seed}");
+            let scenes = usize::from(both.scene.is_some());
+            for source in &others[..others.len() - scenes] {
+                assert!(
+                    named.contains(&source.workload),
+                    "seed {seed}: {}",
+                    source.workload
+                );
+            }
+            // The other streams are those of the case without the rounds.
+            let (plain, others_aimed) = aimed.sources.split_last().expect("the scene");
+            assert_eq!(others, others_aimed, "seed {seed}");
+            assert_eq!(
+                (both.scene, both.flat_scene),
+                (aimed.scene, aimed.flat_scene)
+            );
+            // The stream of the scene is that of the case which names no
+            // workload: of the same seed, with the rounds in it.
+            assert_eq!(Some(flat), under.sources.last(), "seed {seed}");
+            assert_eq!(flat.seed, plain.seed, "seed {seed}");
+            assert!(flat.ops >= plain.ops, "seed {seed}");
+            longer += usize::from(flat.ops > plain.ops);
+        }
+        assert!(longer > 0);
     }
 
     #[test]
