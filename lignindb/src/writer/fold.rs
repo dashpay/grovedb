@@ -302,8 +302,14 @@ impl<G: Ord + Copy, N: Ord + Copy> Folding<G, N> {
                         (Some((_, before @ Told::Record(_))), Told::Change) => before.clone(),
                         (_, told) => told.clone(),
                     };
-                    self.nodes.insert(*node, (*merk, newest));
-                    stated.insert(*node);
+                    // What the node hosts is asked again only where
+                    // its newest entry says something else than the
+                    // one before: hashes behind hashes, or behind a
+                    // whole record, leave it as it is.
+                    let before = self.nodes.insert(*node, (*merk, newest));
+                    if before.as_ref() != self.nodes.get(node) {
+                        stated.insert(*node);
+                    }
                 }
                 Said::Entry(merk) => {
                     self.named.insert(*merk);

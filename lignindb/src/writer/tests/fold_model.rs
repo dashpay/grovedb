@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::super::fold::{fold, Folded, Named, Said, Stood, Told};
+use super::super::fold::{fold, Folded, Folding, Named, Said, Stood, Told};
 
 mod driven;
 
@@ -776,6 +776,21 @@ impl World {
             self.out.iter().map(|commit| commit.said.clone()).collect();
         let mut folded =
             fold(Some(BASE), &commits, &self.pages).map_err(|fault| format!("{fault:?}"))?;
+        // The fold that takes the commits one by one says the same,
+        // wherever each commit by itself leaves a group.
+        let mut one_by_one = Folding::new();
+        if (commits.iter()).all(|said| one_by_one.take(said, &self.pages).is_ok()) {
+            let stood = one_by_one.stood(Some(BASE), &self.pages);
+            if one_by_one.hosts() != &folded.hosts || stood.as_ref().ok() != Some(&folded.stood) {
+                return Err(format!(
+                    "the fold of the commits one by one says {:?} and {stood:?}, the fold of all \
+                     {:?} and {:?}",
+                    one_by_one.hosts(),
+                    folded.hosts,
+                    folded.stood
+                ));
+            }
+        }
         let standing: BTreeSet<G> = self.truth.values().map(|merk| merk.merk).collect();
         for (merk, stood) in &mut folded.stood {
             let at = self.entered.get(merk);

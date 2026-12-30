@@ -1615,6 +1615,49 @@ fn the_record_that_a_commit_makes_of_a_host_is_the_newest_one_whatever_is_noted_
     ));
 }
 
+/// The hand-over follows the links of the records that it goes over by
+/// the identity of the child, and asks the layer for a node before the
+/// pages. It can, because no commit lays a link that names no node. A
+/// batch that links a key under which no node is, is refused. Where a
+/// planted fault lets the batch lay such a link, the commit cannot
+/// state it and is refused by name, with nothing published. So the
+/// hand-over has no key to look up in the pages, whose record of a node
+/// can be older than the layer's, and its own refusal of such a link
+/// counts nothing.
+#[test]
+fn no_commit_lays_a_link_that_names_no_node() {
+    let attempt = || {
+        let store = Store::new();
+        let mut host = Store::host(&ONE, &[]);
+        host.left = link(b"a", &ONE);
+        let write = merk(
+            ROOT,
+            std::slice::from_ref(&host),
+            &[],
+            RootPut::Set(Some(b"h")),
+        );
+        let committed = store.commit(&[write], &[]);
+        (store, committed)
+    };
+    let (_, refused) = attempt();
+    assert!(
+        matches!(refused, Err(WriterError::Batch(BatchError::NoChild { .. }))),
+        "{refused:?}"
+    );
+    plant(Some(Fault::NoChildLaid));
+    let (store, refused) = attempt();
+    plant(None);
+    match refused {
+        Err(WriterError::Group(why)) => {
+            assert!(why.contains("a link to a key that has no node"), "{why}");
+        }
+        other => panic!("the commit was answered with {other:?}"),
+    }
+    let fresh = Store::new().session.version();
+    assert_eq!(store.session.version(), fresh, "nothing is published");
+    assert_eq!(store.session.refused_links_by_key(), 0);
+}
+
 /// One transaction enters a Merk under the node `h`, puts a node into
 /// it, removes that node, and writes `h` as it was: an entry with
 /// nothing changed, which a group leaves out. Its commit makes that
@@ -1812,6 +1855,68 @@ fn a_merk_that_a_move_lets_go_below_the_moved_one_is_named_by_no_page_after_it()
         assert_eq!(asked(), before, "the views say what is entered");
         store.hand_over();
         assert!(store.in_pages(INNER_MOVED, b"u"));
+        // Before anything drains the pages, a tree is made again at the
+        // old path, down to the key of the Merk that was let go: `h`
+        // in the base Merk, `q` in its Merk, and a Merk under `q`. Each
+        // is a new Merk, with a generation of its own. The row of the
+        // old record lies in the store still, under the old
+        // generation, and nothing under the old path reads it: not
+        // the open of the subtree, not a read of the key, not a range.
+        assert!(store.pages.row(&row).is_some(), "nothing was drained");
+        let enter = [UNDER, INNER].map(|subtree| SubtreeWrite::Enter {
+            subtree,
+            tree_type: &[0],
+            host: Some(hosts[usize::from(subtree == INNER)]),
+        });
+        let mut top = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+        top.hosted = Hosted::Set(&[MOVED]);
+        top.left = link(b"h", &TWO);
+        let again = Store::host(&TWO, &[UNDER]);
+        let nodes = [again, top];
+        let above = merk(ROOT, &nodes, &[], RootPut::Keep);
+        let mut inner = put(b"q", &ONE, ValuePut::Value(b"a tree"), None);
+        inner.hosted = Hosted::Set(&[INNER]);
+        let below = merk(
+            UNDER,
+            std::slice::from_ref(&inner),
+            &[],
+            RootPut::Set(Some(b"q")),
+        );
+        (store.commit(&[above, below], &enter)).expect("the tree again");
+        for handed in [false, true] {
+            if handed {
+                store.hand_over();
+            }
+            let (txn, pages) = store.begin();
+            let holds = txn.holds_nodes(&*pages, INNER).expect("an answer");
+            assert!(
+                !holds,
+                "handed over {handed}: the Merk under the old path holds no node"
+            );
+            if !handed {
+                continue;
+            }
+            let entry = Base::entry(&*pages, INNER).expect("a read of the pages");
+            let made = entry.expect("the subtree is entered").merk;
+            if let Some(made) = made {
+                assert_ne!(made.generation, let_go.generation);
+                assert!(made.root.is_none() && !made.unlinked);
+            }
+            let found = Base::find(&*pages, INNER, b"m").expect("a read of the pages");
+            assert!(found.is_none(), "no node under the key");
+            let read = Base::record(&*pages, Unit::data(INNER), b"m");
+            assert_eq!(
+                read.expect("a read of the pages"),
+                None,
+                "no record under the key"
+            );
+            let keys = Base::flat_keys(&*pages, Unit::data(INNER), &[], None);
+            assert!(
+                keys.expect("a read of the pages").is_empty(),
+                "no record in the range"
+            );
+        }
+        assert!(store.pages.row(&row).is_some(), "nothing was drained");
     };
     assert!(fails_without_its_rule(
         Fault::LetGoBelowAMoveUnstated,

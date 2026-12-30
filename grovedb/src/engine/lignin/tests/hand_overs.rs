@@ -1501,6 +1501,138 @@ fn two_trees_swapped_by_two_moves_in_one_batch_are_handed_over_as_on_the_engine(
     }
 }
 
+/// A tree `in` under the tree `full`, with one record that no node
+/// links, written at the seam with no root, and an item beside it in
+/// `full`. `full` is moved to another key: `in` has no root, the move
+/// names nothing of it, and it is let go with its record. Nothing
+/// drains the pages. Then a tree is made again under the old key, and
+/// a tree `in` in it. Under the old path nothing of the old record is
+/// read: not by a get of its key, not by a query of the tree, not by
+/// the cursor of the engine, which also shows the records that no node
+/// links, and an item put under the same key is the one that is read
+/// from then on. Under the path that the move brought `full` to, the
+/// record is not read either. At every step the same answers, reads
+/// and root hash on both engines, and no refusal.
+fn made_again_where_a_move_let_a_tree_go(number: usize, at: usize) {
+    let version = &GROVE_VERSIONS[number - 1];
+    let (_dir, kept, unkept) = two_groves(at);
+    let groves = [&kept, &unkept];
+    let said = format!("grove version {number}, handed over at {at}");
+    let (parent, full, moved, inner): (&[u8], &[u8], &[u8], &[u8]) =
+        (b"p", b"full", b"moved", b"in");
+    let (loose, beside): (&[u8], &[u8]) = (b"loose", b"r");
+    let old: [&[u8]; 3] = [parent, full, inner];
+    let new: [&[u8]; 3] = [parent, moved, inner];
+    let alike = |what: &str| {
+        let hashes = groves.map(|db| db.root_hash(None, version).unwrap().expect("a root hash"));
+        assert_eq!(hashes[0], hashes[1], "{said}: the root hashes {what}");
+        for path in [&old, &new] {
+            let got = groves.map(|db| {
+                let got = db.get(path.as_slice(), loose, None, version).unwrap();
+                got.map_err(|error| error.to_string())
+            });
+            assert_eq!(got[0], got[1], "{said}: the read under {path:?} {what}");
+        }
+    };
+    let both = |what: &str, step: &dyn Fn(&Grove) -> Result<(), String>| {
+        let ended = groves.map(step);
+        assert_eq!(ended[0], ended[1], "{said}: {what}");
+        let handed = unkept.engine().unkept_hand_over().expect("the writer");
+        handed.unwrap_or_else(|error| panic!("{said}: the hand-over after {what}: {error:?}"));
+        alike(&format!("after {what}"));
+        let [ended, _] = ended;
+        ended.unwrap_or_else(|error| panic!("{said}: {what} is refused: {error}"));
+    };
+    let tree = |under: &'static [&'static [u8]], name: &'static [u8]| {
+        move |db: &Grove| {
+            let put = db.insert(under, name, Element::empty_tree(), None, None, version);
+            put.unwrap().map_err(|error| error.to_string())
+        }
+    };
+    let item = |under: &'static [&'static [u8]], name: &'static [u8], value: u8| {
+        move |db: &Grove| {
+            let element = Element::new_item(vec![value; 9]);
+            let put = db.insert(under, name, element, None, None, version);
+            put.unwrap().map_err(|error| error.to_string())
+        }
+    };
+    both("the tree over them", &tree(&[], b"p"));
+    both("the tree that moves", &tree(&[b"p"], b"full"));
+    both("an item in it", &item(&[b"p", b"full"], b"r", 1));
+    both("the tree in it", &tree(&[b"p", b"full"], b"in"));
+    both("a record that no node links", &|db| {
+        written_at_the_seam(db, old.as_slice(), loose, version)
+    });
+    let held = groves.map(|db| records(db, old.as_slice()));
+    assert_eq!(held[0], held[1], "{said}: the records before the move");
+    assert_eq!(held[0].len(), 1, "{said}: the record is there");
+    both("the move", &|db| {
+        let op = QualifiedGroveDbOp::move_op(vec![parent.to_vec()], full.to_vec(), moved.to_vec());
+        let applied = db.apply_batch(vec![op], None, None, version).unwrap();
+        applied.map_err(|error| error.to_string())
+    });
+    both("the tree under the old key again", &tree(&[b"p"], b"full"));
+    both("the tree in it again", &tree(&[b"p", b"full"], b"in"));
+    // Nothing of the old record under the old path, nor under the new.
+    for path in [&old, &new] {
+        let held = groves.map(|db| records(db, path.as_slice()));
+        assert_eq!(held[0], held[1], "{said}: the records under {path:?}");
+        assert!(
+            held[1].is_empty(),
+            "{said}: a record under {path:?}: {held:?}"
+        );
+        let got = unkept.get(path.as_slice(), loose, None, version).unwrap();
+        assert!(
+            got.is_err(),
+            "{said}: the old record is read under {path:?}"
+        );
+    }
+    let mut query = Query::new();
+    query.insert_all();
+    let asked = PathQuery::new(
+        old.iter().map(|name| name.to_vec()).collect(),
+        SizedQuery::new(query, None, None),
+    );
+    let items = groves.map(|db| {
+        let items = db.query_item_value(&asked, true, true, true, None, version);
+        items.unwrap().map_err(|error| error.to_string())
+    });
+    assert_eq!(
+        items[0], items[1],
+        "{said}: the query of the tree that was made again"
+    );
+    let proofs = groves.map(|db| {
+        let proof = db.prove_query(&asked, None, version).unwrap();
+        proof.map_err(|error| error.to_string())
+    });
+    assert_eq!(
+        proofs[0], proofs[1],
+        "{said}: the proof of the tree that was made again"
+    );
+    // An item under the key of the old record is what is read there.
+    both(
+        "an item under the key of the record",
+        &item(&[b"p", b"full", b"in"], b"loose", 7),
+    );
+    let got = unkept.get(old.as_slice(), loose, None, version).unwrap();
+    assert_eq!(got.ok(), Some(Element::new_item(vec![7; 9])), "{said}");
+    let held = groves.map(|db| records(db, old.as_slice()));
+    assert_eq!(held[0], held[1], "{said}: the records at the end");
+    assert_eq!(held[1].len(), 1, "{said}: one record, the item");
+    let _ = beside;
+    let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
+    assert_eq!(refused, [0, 0, 0], "{said}: refused");
+}
+
+#[test]
+fn a_tree_made_again_where_a_move_let_one_go_reads_nothing_of_its_record_as_on_the_engine() {
+    for number in [GROVE_VERSIONS.len() - 1, GROVE_VERSIONS.len()] {
+        for at in SIZES {
+            made_again_where_a_move_let_a_tree_go(number, at);
+        }
+    }
+}
+
 /// One transaction under a tree, on a grove version that takes a keyed
 /// child under a tree that keeps flat records: such a tree; by a batch
 /// a tree as its keyed child, with an item below it; the delete of the

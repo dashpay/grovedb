@@ -471,7 +471,8 @@ impl LigninEngine {
     ///
     /// Refused beside those: the transactions whose group would have
     /// stated one node twice, by an entry of the transaction and by a
-    /// record that the commit brought. No caller is known to reach it.
+    /// record that the commit brought, and the hand-overs that met a
+    /// link which names no node. No caller is known to reach either.
     ///
     /// Not in the frozen form: the records that the commits stated
     /// which name a Merk under an element that is no tree. Pages that
@@ -494,11 +495,13 @@ impl LigninEngine {
         let holds = session.holds();
         let under_no_tree = session.named_under_no_tree();
         let twice = session.refused_stated_twice();
+        let by_key = session.refused_links_by_key();
         Some(format!(
             "{pages} pages; refused: {over_hand_overs} transactions over two hand-overs, \
              {unstated_hosts} hand-overs for a host that no commit states, {with_no_host} \
              transactions for a Merk that no element hosts, {twice} transactions for a node \
-             that their group would state twice; {under_no_tree} records that name a \
+             that their group would state twice, {by_key} hand-overs for a link that names no \
+             node; {under_no_tree} records that name a \
              Merk under an element that is no tree (pages made of one are not in the frozen \
              form); made whole: {hosts} \
              Merks of the pages named in their hosts, {merks} Merks and {rows} rows written \

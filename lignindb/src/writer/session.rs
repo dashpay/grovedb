@@ -19,7 +19,7 @@ use lignin_format::CommitVersion;
 use lignin_tree::{
     layer::{
         Below, Counter, Entry, Generation, Given, Group, Handle, Hosts, Identity, Key, Layers,
-        MerkStated, Ordered, Part, Root, Source, Stated, Value,
+        Link, MerkStated, Ordered, Part, Root, Source, Stated, Value,
     },
     maker::group::Group as _,
 };
@@ -540,6 +540,9 @@ pub struct Session {
     /// The commits that were refused because their group would have
     /// stated one node twice ([`Self::refused_stated_twice`]).
     pub(super) refused_stated_twice: AtomicU64,
+    /// The hand-overs that were refused for a link that names no node
+    /// ([`Self::refused_links_by_key`]).
+    refused_links_by_key: AtomicU64,
     /// The prefixes of the Merks whose root a commit since the last
     /// hand-over stated where the record of the host names none: the
     /// hand-over has the host name each.
@@ -764,6 +767,7 @@ impl Session {
             refused_with_no_host: AtomicU64::new(0),
             named_under_no_tree: AtomicU64::new(0),
             refused_stated_twice: AtomicU64::new(0),
+            refused_links_by_key: AtomicU64::new(0),
             owed_hosts: Mutex::default(),
             touched: Mutex::default(),
             epochs: Mutex::default(),
@@ -1928,19 +1932,19 @@ impl Session {
                 ahead.extend(links.filter_map(|link| link.child));
             }
         }
-        // The nodes that it does not reach, each by its identity where
-        // that is known, and by its key.
-        let mut loose: Vec<(Option<Identity>, Key)> = Vec::new();
+        // The nodes that it does not reach, each by its identity, with
+        // its key.
+        let mut loose: Vec<(Identity, Key)> = Vec::new();
         for identity in named {
             if !reached.contains(identity)
                 && let Some(record) = record_of(*identity)
             {
-                loose.push((Some(*identity), record.key.clone()));
+                loose.push((*identity, record.key.clone()));
             }
         }
         if let Some((pages, identity, key)) = &below {
             if !reached.contains(identity) && group.get(*identity).is_none() {
-                loose.push((Some(*identity), Key::new(key)));
+                loose.push((*identity, Key::new(key)));
             }
             // What an entry of the group linked in the pages and links
             // no more.
@@ -1961,7 +1965,7 @@ impl Session {
                         && !reached.contains(&child)
                         && group.get(child).is_none()
                     {
-                        loose.push((Some(child), link.key.clone()));
+                        loose.push((child, link.key.clone()));
                     }
                 }
             }
@@ -1972,9 +1976,10 @@ impl Session {
         let unit = Unit::data(prefix);
         let mut seen = BTreeSet::new();
         while let Some((identity, key)) = loose.pop() {
-            // The node: its entry in the group, else its record in the
-            // pages, which is found by its key.
-            let entry = identity.and_then(|identity| group.get(identity));
+            // The node: its entry in the group, asked by its identity,
+            // else its record in the pages, which is found by its key
+            // and held to that identity.
+            let entry = group.get(identity);
             // Whether the layer has a record of the node that says
             // what the node hosts.
             let says = matches!(
@@ -1982,24 +1987,24 @@ impl Session {
                 Some(Entry::Record(record) | Entry::Hashes(record))
                     if matches!(record.hosts, Hosts::These(_))
             );
-            let (identity, record, at) = match (identity, entry) {
-                (_, Some(Entry::Removed(_))) => continue,
-                (Some(identity), Some(Entry::Record(record) | Entry::Hashes(record))) => {
+            let (record, at) = match entry {
+                Some(Entry::Removed(_)) => continue,
+                Some(Entry::Record(record) | Entry::Hashes(record)) => {
                     let at = Below::moved(&**under, identity).or(record.cell);
-                    (identity, lignin_tree::layer::Record::clone(record), at)
+                    (lignin_tree::layer::Record::clone(record), at)
                 }
-                (identity, _) => {
+                None => {
                     let Some((pages, ..)) = &below else {
                         continue;
                     };
                     let Some((found, record)) = Base::find(&**under, *pages, &key)? else {
                         continue;
                     };
-                    if identity.is_some_and(|identity| identity != found) {
+                    if found != identity {
                         continue;
                     }
                     let at = record.cell;
-                    (found, record, at)
+                    (record, at)
                 }
             };
             if reached.contains(&identity) || !seen.insert(identity) {
@@ -2061,7 +2066,9 @@ impl Session {
                     }
                 }
                 if !hangs_on {
-                    loose.extend(hangs.map(|link| (link.child, link.key.clone())));
+                    for link in hangs {
+                        loose.push((self.followed(link, prefix)?, link.key.clone()));
+                    }
                 }
                 continue;
             }
@@ -2102,7 +2109,9 @@ impl Session {
                 None => stated.unsay(identity),
             }
             Counts::add(&self.made_whole[3]);
-            loose.extend(hangs.map(|link| (link.child, link.key.clone())));
+            for link in hangs {
+                loose.push((self.followed(link, prefix)?, link.key.clone()));
+            }
         }
         Ok(())
     }
@@ -2577,6 +2586,38 @@ impl Session {
     /// stated once in a group; no caller is known to reach this.
     pub fn refused_stated_twice(&self) -> u64 {
         self.refused_stated_twice.load(Ordering::Relaxed)
+    }
+
+    /// How many hand-overs were refused because a record that the
+    /// hand-over followed, in a Merk that may hold a record which no
+    /// node links, links a key and names no node. No commit lays such
+    /// a link; no caller is known to reach this.
+    pub fn refused_links_by_key(&self) -> u64 {
+        self.refused_links_by_key.load(Ordering::Relaxed)
+    }
+
+    /// The node that the link `link` of a record names, for the
+    /// hand-over that follows the link in the Merk under `prefix`.
+    ///
+    /// A link names its child by its identity in every record that a
+    /// commit lays. One that names the child by the key alone is laid
+    /// only where no node was under the key and a commit had met the
+    /// transaction, and such a transaction commits nothing
+    /// ([`Txn::commit`]). So the hand-over knows every node that it
+    /// follows by its identity, and asks the layer for it before the
+    /// pages. It looks no key up in the pages for a link that names no
+    /// node: the page's record of the node under that key could be
+    /// older than the layer's. Such a link is refused by name and
+    /// counted.
+    fn followed(&self, link: &Link, prefix: Subtree) -> Result<Identity, String> {
+        link.child.ok_or_else(|| {
+            (self.refused_links_by_key).fetch_add(1, Ordering::Relaxed);
+            format!(
+                "a record of the Merk under {prefix:?} links the key {:02x?} and names no node: no \
+                 commit lays such a link, and the hand-over follows none by its key alone",
+                link.key.as_slice()
+            )
+        })
     }
 
     /// How many places for a Merk the element of a node has whose

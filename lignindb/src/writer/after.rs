@@ -158,6 +158,12 @@ pub(super) fn changes(
         let (generation, host) = (merk.generation, host_before(&merk));
         of(&mut all, generation);
         if let Some(change) = all.get_mut(&generation) {
+            // A Merk stands under one prefix.
+            debug_assert!(
+                (change.before.as_ref()).is_none_or(|known| known.subtree == subtree),
+                "the Merk of the {generation:?} stood under two prefixes for the view before the \
+                 commit"
+            );
             change.before = Some(Stands {
                 subtree,
                 merk,
