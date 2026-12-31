@@ -10,6 +10,11 @@
 //! A frame is evicted only when the pool alone holds it. What holds a
 //! frame beside the pool is a [`Pin`] of a reader, or the top of the
 //! spine of a view, which the store keeps for as long as the view lives.
+//!
+//! A frame comes in by a read, and at the hand-over of a write-back,
+//! which brings in what it wrote with no read (`write`, W16). It leaves
+//! when the hand evicts it, and when its place is free or is written
+//! again (`Pool::forget`).
 
 use std::{
     collections::HashMap,
@@ -264,8 +269,13 @@ impl Pool {
         Ok(Some(Arc::clone(&entry.frame)))
     }
 
-    /// Whether the pool has a frame for `place`.
-    #[cfg(test)]
+    /// How many frames the pool was made for.
+    pub(crate) fn room(&self) -> usize {
+        self.room * self.shards.len()
+    }
+
+    /// Whether the pool has a frame for `place`. The frame does not count
+    /// as asked for.
     pub(crate) fn holds(&self, place: Place) -> bool {
         let key = key(place);
         read(self.shard(key)).frames.contains_key(&key)

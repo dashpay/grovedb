@@ -264,6 +264,9 @@ pub(crate) struct Ledger {
     /// The count at the makings of the two newest checkpoints of this
     /// session: at the newest, and at the one before it.
     makings: [Option<u64>; 2],
+    /// The places that left the table and became free since the store
+    /// last took them ([`Self::take_freed`]).
+    freed: Vec<Place>,
 }
 
 fn misplaced(result: Result<(), super::space::Misplaced>) -> Result<(), Error> {
@@ -333,6 +336,7 @@ impl Ledger {
             taken: 0,
             last_back: 0,
             makings: [None; 2],
+            freed: Vec::new(),
         })
     }
 
@@ -814,13 +818,27 @@ impl Ledger {
             .map(|(order, _)| *order);
         match blocker {
             Some(order) => self.blocked.entry(order).or_default().push(retired),
-            None => misplaced(self.space.change(
-                retired.place,
-                PlaceState::Held,
-                PlaceState::Free,
-            ))?,
+            None => {
+                misplaced(
+                    self.space
+                        .change(retired.place, PlaceState::Held, PlaceState::Free),
+                )?;
+                self.freed.push(retired.place);
+            }
         }
         Ok(())
+    }
+
+    /// The places that left the table and became free since this was
+    /// last asked, and are free still. No state of the table names one
+    /// of them any more, so no reader asks for the image that lay there:
+    /// the pool forgets it (`write`, W16). A place that a session was
+    /// given since is not among them: what lies there now is another
+    /// image.
+    pub(crate) fn take_freed(&mut self) -> Vec<Place> {
+        let mut freed = std::mem::take(&mut self.freed);
+        freed.retain(|place| self.space.state(*place) == PlaceState::Free);
+        freed
     }
 
     /// Takes in the states of the table that nobody holds any more: each
