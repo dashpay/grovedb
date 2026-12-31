@@ -208,7 +208,7 @@ pub enum Fault {
     /// marks plant it.
     RewindKeepsMarks,
     /// No rule: a commit ends where it has laid its nodes and not yet
-    /// its flat records ([`fail_where_planted`]).
+    /// its flat records (`fail_where_planted`).
     CommitFailsInItsLay,
     /// A node of the pages that is removed by the place its handle told
     /// is stated with no place. The model is over no pages that a

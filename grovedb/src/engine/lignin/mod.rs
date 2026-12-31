@@ -186,7 +186,7 @@ pub const NO_TREE_TYPE: u8 = 0xEE;
 /// store: one in memory, or one on a file.
 #[derive(Debug)]
 enum UnkeptPages {
-    Memory(lignindb::writer::MemPages<grovedb_merk::store::lignin::LigninHashes>),
+    Memory(Box<lignindb::writer::MemPages<grovedb_merk::store::lignin::LigninHashes>>),
     File(std::sync::Arc<lignindb::writer::DiskPages<grovedb_merk::store::lignin::LigninHashes>>),
 }
 
@@ -475,7 +475,7 @@ impl LigninEngine {
                 let pages = pages.with_tree_types(std::sync::Arc::clone(&types));
                 let session = lignindb::writer::Session::after(none);
                 let session = session.over_empty_pages(pages.epoch());
-                (UnkeptPages::Memory(pages), session, None)
+                (UnkeptPages::Memory(Box::new(pages)), session, None)
             }
             true => {
                 let vfs = std::sync::Arc::clone(&options.vfs);

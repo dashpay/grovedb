@@ -205,7 +205,10 @@ mod tests {
         assert_eq!(taken(&[], b"m"), Some(b"c".to_vec()));
         assert_eq!(taken(&[node(b"c", None, linked(None, None))], b"m"), None);
         let under = node(b"p", Some([Some(b"c"), None]), Before::Made);
-        assert_eq!(taken(&[under.clone()], b"m"), Some(b"p".to_vec()));
+        assert_eq!(
+            taken(std::slice::from_ref(&under), b"m"),
+            Some(b"p".to_vec())
+        );
         let over = node(b"m", Some([None, Some(b"p")]), linked(Some(b"c"), None));
         assert_eq!(first(&[over, under], Some(b"m"), Some(b"m")), None);
         assert_eq!(
