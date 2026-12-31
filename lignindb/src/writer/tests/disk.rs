@@ -11,9 +11,10 @@ use std::{
 use lignin_format::{
     ids::CommitVersion,
     v2::{
+        file::{FileHeader, FileKind},
         log::{
-            Change, GroupWriter, LogHosting, LogNamespace, LogRecord, LogUnhosted, LogValue,
-            MerkEntry,
+            scan, write_file_start, Change, GroupWriter, LogHosting, LogNamespace, LogRecord,
+            LogStart, LogUnhosted, LogValue, MerkEntry,
         },
         rows::{Column as RowColumn, Columns, Row},
         spine::{ValueKind, KIND_LEN},
@@ -23,7 +24,7 @@ use lignin_io::{
     sim::{CrashPoint, Fault, FaultRule, OpKind, OpSet, SimConfig},
     SimVfs, StdVfs, Vfs,
 };
-use lignin_tree::layer::{Counter, Entry, Generation, Handle, Identity, Record};
+use lignin_tree::layer::{Counter, Entry, Generation, Handle, Identity, Record, Stated};
 
 use super::{link, put};
 use crate::{
@@ -738,6 +739,62 @@ fn a_root_that_is_stated_with_nothing_written_of_its_host_is_taken_and_the_open_
     };
     assert_eq!(root_key.as_deref(), Some(&b"c"[..]));
     assert_eq!(said.root.map(|root| root.identity), Some(child));
+}
+
+/// A commit removes the root of a Merk, whose one child is the root
+/// from then on, puts that child as it was, and writes the host with
+/// another value. It holds an entry of the new root of which nothing
+/// changed: the group leaves that entry out and names the root by its
+/// identity, in the record of the host. It names the place of the
+/// root's record with it: whoever has the group and the pages alone
+/// finds a node that the group does not state by its place. With the
+/// rule taken out the root is named with no place.
+#[test]
+fn a_root_whose_entry_is_not_stated_is_named_with_the_place_of_its_record() {
+    let through = |fault: Option<Planted>| {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.hand_over();
+        let covered = store.session.view().version();
+        let (root, at_root) = store.in_pages(UNDER, b"c").expect("the child");
+        let mut host = put(b"h", &TWO, ValuePut::Value(b"a tree, again"), None);
+        host.hosted = Hosted::Set(&[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let child = put(b"c", &ONE, ValuePut::Keep, Some(store.read(UNDER, b"c")));
+        let below = std::slice::from_ref(&child);
+        let below = merk(UNDER, below, &[b"m"], RootPut::Set(Some(b"c")));
+        plant(fault);
+        let committed = store.commit(&[above, below], &[]);
+        plant(None);
+        committed.expect("a commit");
+        let named = store.session.group_named().expect("a group");
+        assert_eq!(
+            named.nodes,
+            [1, 0, 1],
+            "the new root is not stated: {named:?}"
+        );
+        // The root that the group names of the Merk.
+        let after = CommitVersion::new(covered).expect("a version");
+        let header = FileHeader::new(FileKind::Log, 1).expect("a header");
+        let mut file = Vec::new();
+        write_file_start(&header, &LogStart { base: 0, after }, &mut file).expect("a start");
+        file.extend_from_slice(&store.session.group());
+        let (_, _, mut groups) = scan(&file).expect("a log");
+        let (_, group) = groups.next().expect("the group");
+        let mut stated = Stated::default();
+        stated.read(&group, ROOT.as_bytes()).expect("a group");
+        let merk = Generation::new(named.hosted[0].0).expect("a generation");
+        let said = stated.said_root(merk).expect("a root is said");
+        let said = said.expect("the Merk has a root");
+        assert_eq!(said.identity, root);
+        (said.hint, at_root.cell)
+    };
+    let (named, lies) = through(None);
+    assert!(lies.is_some());
+    assert_eq!(named, lies);
+    let (named, _) = through(Some(Planted::RootOfPagesUnplaced));
+    assert_eq!(named, None);
 }
 
 /// A Merk that the transaction marked and then drops leaves with

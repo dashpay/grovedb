@@ -252,6 +252,27 @@ pub(super) fn left_out(record: &Record, moved: &dyn Fn(Generation) -> bool) -> b
     record.changed.is_nothing() && !roots_moved(record, moved)
 }
 
+/// The root `root` of a Merk as a group states it: with the place of
+/// its record in the pages, where the commit names none and an entry
+/// of the node has one. The entry of a node of which nothing changed
+/// is not stated, and whoever has the group and the pages alone finds
+/// such a root by its place.
+fn placed(
+    commit: &Commit<'_>,
+    root: Option<(Identity, Option<Place>)>,
+) -> Option<(Identity, Option<Place>)> {
+    let (identity, hint) = root?;
+    if hint.is_some() || planted(Fault::RootOfPagesUnplaced) {
+        return Some((identity, hint));
+    }
+    let entry = (commit.own.get(identity)).or_else(|| commit.before.get(identity));
+    let cell = match entry {
+        Some(Entry::Record(record) | Entry::Hashes(record)) => record.cell,
+        Some(Entry::Removed(_)) | None => None,
+    };
+    Some((identity, cell))
+}
+
 /// The columns that hold records.
 fn columns(of: &[RowColumn]) -> Columns {
     let mut columns = Columns::NONE;
@@ -391,7 +412,9 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             tree_type: merk.tree_type,
             columns: columns(&RowColumn::RECORDS),
             unlinked: merk.unreached,
-            unhosted: Some(LogUnhosted { root: merk.root }),
+            unhosted: Some(LogUnhosted {
+                root: placed(commit, merk.root),
+            }),
         };
         group.namespace(&entry).map_err(refused)?;
     }
@@ -475,6 +498,9 @@ fn node(
                 }
                 Some(known) => {
                     hosted[..known.len()].copy_from_slice(known);
+                    for merk in &mut hosted[..known.len()] {
+                        merk.root = placed(commit, merk.root);
+                    }
                     known
                         .iter()
                         .for_each(|merk| (commit.named)(merk.generation));
@@ -515,7 +541,7 @@ fn node(
                         .and_then(|bytes| bytes.first().copied())
                         .unwrap_or(0),
                     generation: merk.generation,
-                    root: (commit.rooted)(merk),
+                    root: placed(commit, (commit.rooted)(merk)),
                     unlinked: (commit.marked)(merk.generation),
                 };
                 (commit.named)(merk.generation);
