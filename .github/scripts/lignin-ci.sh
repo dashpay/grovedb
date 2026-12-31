@@ -529,6 +529,18 @@ features)
     # LigninDB selected its tests are type-checked for LigninDB alone.
     GROVEDB_TEST_ENGINE=lignin cargo check -p grovedb --no-default-features --features lignin_storage,estimated_costs --lib --tests
 
+    say "No build that ships has a planted feature on"
+    for build in \
+        "grovedb --no-default-features --features lignin_storage" \
+        "grovedb-merk --no-default-features --features lignin_storage" \
+        "lignindb"; do
+        # The words of a build are its arguments.
+        # shellcheck disable=SC2086
+        cargo tree -p $build -e normal,build --prefix none --format '{p} [{f}]' |
+            refuse '\[([^]]*,)?planted(,[^]]*)?\]' \
+                "a crate of $build is built with the feature planted"
+    done
+
     say "GroveDB on RocksDB alone: no LigninDB among its crates"
     build_of normal,build grovedb --no-default-features --features rocksdb_storage |
         refuse '^lignin' "LigninDB is among the crates of GroveDB on RocksDB"
