@@ -36,6 +36,29 @@
 //!   ([`Made::hand_over`]): the newest state of the table has its pages
 //!   with those that commits adopted since, and a place it replaced is
 //!   free once no view that is held names it.
+//! - **W16. What a write-back wrote is in the pool from its hand-over
+//!   on, with no read,** as far as it was there before or is new. The
+//!   pool is asked by place, and a write-back writes every image at a
+//!   new place, so the new image comes in beside the old one and does
+//!   not take its frame. Which images come in is said when the record is
+//!   durable ([`WriteSession::carry_out`]): the image of a page whose
+//!   image before the pool holds then, and the image of a page whose
+//!   number is new, which comes in as a page does that is read for the
+//!   first time. Together they are no more than the pool has room for
+//!   beside the top, those that were there first. A page that had an
+//!   image which the pool does not hold stays out, and so does a filler.
+//!   The pages of the top come in as they always did, each of them, and
+//!   are kept by the view before the others come in. Nothing comes in
+//!   before the hand-over: a write-back that fails, that is left
+//!   unsettled or that is not handed over leaves no frame. The image
+//!   before leaves the pool once its place is free (S9), which the
+//!   hand-over finds out for what no view holds, and the beginning of
+//!   the next write-back for the rest; until then a view of the epoch
+//!   before reads it as before. A frame that comes in so evicts what a
+//!   read of its page would evict. The frames come in while the newest
+//!   state is of the epoch of their write-back, and not behind another
+//!   hand-over, which may have written one of their places again. The
+//!   images of a load come in by reads alone.
 //! - **W10. A base is the table as its last record left it,** without
 //!   the pages that commits adopted since, whose groups bring them
 //!   ([`Store::base`]). Its free map is made from what that table and the
@@ -279,7 +302,7 @@ use super::{
     rules::Rule,
     seam::{Load, Pages, Places, WriteBack},
     store::{Doubt, Follows, NewBase, State, Store, View},
-    table::filler,
+    table::{filler, reserved},
 };
 
 /// How many images a load writes with one call at most.
@@ -1057,10 +1080,39 @@ impl Store {
         // free for it.
         state.ledger.released()?;
         let session = state.ledger.begin()?;
+        let freed = state.ledger.take_freed();
+        self.forget_frames(freed);
         Ok(WriteSession {
             store: self,
             session: Some(session),
         })
+    }
+
+    /// Takes the frames of `freed` out of the pool: places that left the
+    /// table and are free, whose images no reader asks for again (W16).
+    /// Whoever calls holds the lock over what the store knows of itself,
+    /// under which the ledger named them: none of them is given to a
+    /// session before its frame is gone.
+    fn forget_frames(&self, freed: Vec<Place>) {
+        for place in freed {
+            self.core.pool.forget(place);
+        }
+    }
+
+    /// Brings `written` into the pool, the frames of what the write-back
+    /// of `epoch` wrote beside its top (W16), while the newest state is
+    /// of that epoch: each frame then lies where that state has its
+    /// page, and stays there while the lock is held. Behind another
+    /// hand-over a place of them may be free, or hold another image: the
+    /// frames stay out, and a read brings in what is asked for.
+    fn bring_in(&self, epoch: Epoch, written: Vec<Arc<Frame>>) {
+        let state = self.state();
+        if state.view.table().epoch() != epoch {
+            return;
+        }
+        for frame in written {
+            self.core.pool.replace(frame);
+        }
     }
 }
 
@@ -2032,6 +2084,9 @@ impl<'s> WriteSession<'s> {
         // A write that is refused involved no sync: the write-back is not
         // made, and its places are free again when it is dropped.
         store.write_runs(&runs)?;
+        // The second copy of the images is let go of before the frames
+        // of the hand-over are made.
+        drop(runs);
         if rules.holds(Rule::FileNamedFirst) {
             store.name_page_files(&files, true)?;
         }
@@ -2092,7 +2147,34 @@ impl<'s> WriteSession<'s> {
             .filter(|(_, page, _)| kept.binary_search(page).is_ok())
             .map(|(place, page, image)| Frame::of(image, *page, *place))
             .collect();
-        Ok(Made { store, top, frames })
+
+        // Of the other pages that it wrote, those come into the pool at
+        // the hand-over whose image before the pool holds now, and then
+        // those whose number is new: no more than the pool has room for
+        // beside the top, which no frame takes the place of (W16). A
+        // filler is the store's own and no page of the pool.
+        let pool = &store.core.pool;
+        let before = store.state().ledger.latest();
+        let others = (images.iter())
+            .filter(|(_, page, _)| kept.binary_search(page).is_err() && !reserved(*page));
+        let (mut resident, mut new) = (Vec::new(), Vec::new());
+        for (place, page, image) in others {
+            match before.place(*page) {
+                Some(old) if pool.holds(old) => resident.push((place, page, image)),
+                Some(_) => {}
+                None => new.push((place, page, image)),
+            }
+        }
+        let written = (resident.into_iter().chain(new))
+            .take(pool.room().saturating_sub(top.len()))
+            .map(|(place, page, image)| Frame::of(image, *page, *place))
+            .collect();
+        Ok(Made {
+            store,
+            top,
+            frames,
+            written,
+        })
     }
 }
 
@@ -2109,30 +2191,57 @@ impl Drop for WriteSession<'_> {
 pub struct Made<'s> {
     store: &'s Store,
     top: Vec<(PageNumber, u8)>,
+    /// The images of the pages of the top that it wrote.
     frames: Vec<Arc<Frame>>,
+    /// The images of other pages that it wrote, which come into the pool
+    /// at the hand-over (W16).
+    written: Vec<Arc<Frame>>,
 }
 
 impl Made<'_> {
     /// Publishes the write-back (W9), and answers the view of its epoch,
-    /// which keeps the pages of the top that the write-back named.
+    /// which keeps the pages of the top that the write-back named. What
+    /// it wrote beside the top is in the pool from here on as far as it
+    /// was there before or is new, and what the pool had of the places
+    /// that are free now is gone from it (W16).
     ///
     /// Behind it the store looks at the markers of its pins, where it
     /// has any and the turn is free (`mark`, MR4): a pin whose checkpoint
     /// is gone is released. What goes wrong there is not this call's to
     /// answer, and is left to the next look.
-    pub fn hand_over(self) -> Result<View, Error> {
+    pub fn hand_over(mut self) -> Result<View, Error> {
         let store = self.store;
-        for frame in self.frames {
-            store.core.pool.replace(frame);
-        }
-        {
-            let mut state = store.state();
-            let table = state.ledger.hand_over()?;
-            state.view = store.view_of(table);
-        }
+        // The frames of the images before leave first, so that those of
+        // the new images find their room, and the top is kept before
+        // they come in: a frame that the view keeps is not evicted for
+        // one of them.
+        let epoch = self.publish()?;
         let view = store.keep_top(&self.top)?;
+        store.bring_in(epoch, self.written);
         store.look_in_passing();
         Ok(view)
+    }
+
+    /// The first part of the hand-over: the newest state of the store is
+    /// that of this write-back, whose epoch is answered, the pool has the
+    /// images of the top that it wrote, and has no frame of a place that
+    /// is free now.
+    fn publish(&mut self) -> Result<Epoch, Error> {
+        let store = self.store;
+        for frame in std::mem::take(&mut self.frames) {
+            store.core.pool.replace(frame);
+        }
+        let mut state = store.state();
+        let table = state.ledger.hand_over()?;
+        let epoch = table.epoch();
+        state.view = store.view_of(table);
+        // The view of the epoch before was the store's own hold on that
+        // state: what nobody else holds of it is free here, and not only
+        // at the beginning of the next session.
+        state.ledger.released()?;
+        let freed = state.ledger.take_freed();
+        store.forget_frames(freed);
+        Ok(epoch)
     }
 }
 

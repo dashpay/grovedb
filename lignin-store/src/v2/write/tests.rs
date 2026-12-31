@@ -31,6 +31,7 @@ mod inherit;
 mod marks;
 mod pins;
 mod spare;
+mod written;
 
 use flight::{Flight, Meeting};
 use held::{Gate, Holding};
@@ -1274,6 +1275,11 @@ fn a_write_back_that_crosses_a_directory_range_writes_the_filler_below_it() {
     let (made, new) = write_back(&store, MADE_AT, &[], 1, &[], 1).expect("a write-back");
     assert_eq!(new, [RANGE + 3]);
     made.hand_over().expect("a hand-over");
+    // The new page is in the pool from the hand-over on (W16). The
+    // filler is the store's own, and no frame of it is.
+    let lies = |number: u32| (store.view().table().place(page(number))).expect("a place");
+    assert!(store.core.pool.holds(lies(RANGE + 3)));
+    assert!(!store.core.pool.holds(lies(RANGE)));
     let above = pages(&[(RANGE + 3, 1)]);
     assert_eq!(reads(&store, &above), Ok(()));
     assert!(in_table(&store, RANGE), "the filler");
