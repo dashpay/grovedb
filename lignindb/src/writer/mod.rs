@@ -172,6 +172,9 @@ mod txn;
 pub use base::Base;
 pub use disk::{Begun, DiskPages};
 pub use error::{Unlogged, WriterError};
+#[cfg(feature = "planted")]
+#[doc(hidden)]
+pub use fault::{plant, Fault};
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;

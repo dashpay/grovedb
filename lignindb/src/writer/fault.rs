@@ -1,12 +1,15 @@
 //! Faults that a test plants in the writer: each takes one rule out, and
 //! the test of the writer against a map by record key has to fail with
-//! it. Outside a test build nothing is planted and every question here
-//! is answered with a constant.
+//! it. A fault is planted in the tests of this crate, and by a test of
+//! another crate in a build with the feature `planted`, which is a
+//! check and no API: off by default, and on in no build that ships. In
+//! every other build nothing is planted and every question here is
+//! answered with a constant.
 
 /// One rule of the writer, taken out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) enum Fault {
+pub enum Fault {
     /// A batch is applied as its handles read, whatever its stamp says:
     /// a written node is the one its handle named.
     StampIgnored,
@@ -498,13 +501,13 @@ pub(super) enum Fault {
     HostInPartToTheLog,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 thread_local! {
     static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `fault` is planted in this thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 pub(super) fn planted(fault: Fault) -> bool {
     PLANTED.with(|planted| planted.get() == Some(fault))
 }
@@ -512,14 +515,14 @@ pub(super) fn planted(fault: Fault) -> bool {
 /// The fault that is planted on this thread, for a probe that prints.
 #[cfg(debug_assertions)]
 pub(super) fn planted_now() -> Option<Fault> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "planted"))]
     return PLANTED.with(std::cell::Cell::get);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "planted")))]
     None
 }
 
-/// Whether `fault` is planted: never, outside a test build.
-#[cfg(not(test))]
+/// Whether `fault` is planted: never, in a build that plants none.
+#[cfg(not(any(test, feature = "planted")))]
 #[inline(always)]
 pub(super) const fn planted(_fault: Fault) -> bool {
     false
@@ -527,20 +530,21 @@ pub(super) const fn planted(_fault: Fault) -> bool {
 
 /// Ends the call that asks, where `fault` is planted in this thread: how
 /// a test makes a call fail in its middle.
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 pub(super) fn fail_where_planted(fault: Fault) {
     assert!(!planted(fault), "planted: {fault:?}");
 }
 
-/// Ends no call outside a test build.
-#[cfg(not(test))]
+/// Ends no call in a build that plants none.
+#[cfg(not(any(test, feature = "planted")))]
 #[inline(always)]
 pub(super) const fn fail_where_planted(_fault: Fault) {}
 
 /// Plants `fault` in this thread, or with `None` takes out what is
-/// planted.
-#[cfg(test)]
-pub(super) fn plant(fault: Option<Fault>) {
+/// planted. One fault is planted at a time, and a thread plants for
+/// itself alone: the writer asks on the thread that calls it.
+#[cfg(any(test, feature = "planted"))]
+pub fn plant(fault: Option<Fault>) {
     PLANTED.with(|planted| planted.set(fault));
 }
 
