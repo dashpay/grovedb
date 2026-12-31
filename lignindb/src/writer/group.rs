@@ -65,11 +65,13 @@
 //! The hand-over has the layer and the views beside the groups, and
 //! makes up for each; whoever has the groups alone does not:
 //!
-//! - **A hint for a root alone.** The root of a Merk is stated with the
-//!   place of its record in the pages, where the commit has it from
-//!   them. A link states none, and neither does a removal: the
-//!   hand-over takes the place of a removed node from its entry in the
-//!   layer.
+//! - **A place is the one that the entry of the layer has.** A record,
+//!   a change and a removal are stated with the place of the node's
+//!   record in the pages, where the node has one, a link with the place
+//!   that its child was last seen at, and the root of a Merk with the
+//!   place of its record, where the commit has it from the pages. A
+//!   place is of the pages that the commit was made over: the pages
+//!   that an open finds under the groups which no write-back covers.
 //! - **No adopted entry.** The hand-over gives the maker nodes of the
 //!   pages that no commit wrote, as their pages have them: those on the
 //!   way to a host that no commit stated, and to a node that a commit
@@ -303,7 +305,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             named = Some(*generation);
         }
         match entry {
-            Entry::Removed(gone) => group.removed(*identity, None, &gone.0).map_err(refused)?,
+            Entry::Removed(gone) => group.removed(*identity, gone.1, &gone.0).map_err(refused)?,
             Entry::Record(record) | Entry::Hashes(record) => {
                 node(&mut group, *identity, record, commit)?;
             }
@@ -426,7 +428,7 @@ fn node(
         return Ok(());
     }
     if !whole {
-        let mut change = Change::of(identity, None);
+        let mut change = Change::of(identity, record.cell);
         let (left, right) = (record.left.as_ref(), record.right.as_ref());
         let named = |field: Changed| changed.has(field);
         let of = |link, field: Changed| of_side(link, named(field));
@@ -515,7 +517,7 @@ fn node(
     };
     let stated = LogRecord {
         identity,
-        hint: None,
+        hint: record.cell,
         key: &record.key,
         left: stated_link(&record.left)?,
         right: stated_link(&record.right)?,
@@ -739,7 +741,7 @@ fn stated_link(link: &Option<Link>) -> Result<Option<LogLink<'_>>, WriterError> 
     let child = child.ok_or_else(|| not_stated("a link to a key that has no node"))?;
     Ok(Some(LogLink {
         child,
-        hint: None,
+        hint: link.hint,
         key: &link.key,
         hash: &link.side.hash,
         heights: heights(link),
