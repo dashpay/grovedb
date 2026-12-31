@@ -946,6 +946,21 @@ impl State {
         }
     }
 
+    /// Lets go of what the transaction keeps of what the pages hold
+    /// under `subtree`, and of what stands there by it: its next use
+    /// of the prefix asks the session, which holds an answer that
+    /// nothing is entered to a host that was told behind an ask by the
+    /// prefix alone ([`Session::has_a_late_host`]).
+    fn forget_what_the_pages_hold(&mut self, subtree: Subtree) {
+        self.forget_under(subtree);
+        if let Some((_, entered)) = self.known.get_mut().get_mut(&subtree) {
+            *entered = None;
+        }
+        if (self.last.get()).is_some_and(|(last, ..)| last == subtree) {
+            self.last.set(None);
+        }
+    }
+
     /// Runs `read` with the transaction as it is over the view `at`, in
     /// the place of the view of its last operation: what stands under
     /// a prefix and what the commits note are as `at` has them, and the
@@ -5700,6 +5715,9 @@ impl<'s> Txn<'s> {
                     own: None,
                 })
             });
+            if self.session.has_a_late_host(subtree) {
+                state.forget_what_the_pages_hold(subtree);
+            }
         }
         let moving = self.plan_moves(state, batch, &moves, base)?;
         let asked =
@@ -10601,7 +10619,7 @@ impl<'s> Txn<'s> {
     /// tells the host of the Merk above next, since the first ask of a
     /// subtree asks the Merk that its host is in.
     pub fn tell_host(&self, subtree: Subtree, host: impl FnOnce() -> Option<HostName>) -> bool {
-        self.session.tell(subtree, || {
+        let taken = self.session.tell(subtree, || {
             let host = host()?;
             // Where the transaction last found the node of the host by
             // its key: a place of a cell is one of the pages.
@@ -10612,7 +10630,21 @@ impl<'s> Txn<'s> {
                 placed: true,
                 own: None,
             })
-        })
+        });
+        self.asks_again_behind_a_late_host(subtree);
+        taken
+    }
+
+    /// A caller that tells the host of `subtree` uses the subtree
+    /// next. Where the session keeps a host of it that was told behind
+    /// an ask by the prefix alone, the transaction lets go of what it
+    /// keeps of the pages there: that use asks the session, which
+    /// refuses it by name where the host names a Merk
+    /// ([`WriterError::PrefixAlone`]).
+    fn asks_again_behind_a_late_host(&self, subtree: Subtree) {
+        if self.session.has_a_late_host(subtree) {
+            self.lock().forget_what_the_pages_hold(subtree);
+        }
     }
 
     /// Tells the session that the subtree under `subtree` is one that
@@ -10634,7 +10666,7 @@ impl<'s> Txn<'s> {
         own: Option<Subtree>,
         host: impl FnOnce() -> Option<HostName>,
     ) -> bool {
-        self.session.tell(subtree, || {
+        let taken = self.session.tell(subtree, || {
             let host = host()?;
             let at = self.placed(host.subtree, &host.key);
             Some(ToldHost {
@@ -10643,7 +10675,9 @@ impl<'s> Txn<'s> {
                 placed: false,
                 own,
             })
-        })
+        });
+        self.asks_again_behind_a_late_host(subtree);
+        taken
     }
 
     /// In a test: whether what the transaction keeps of what stands

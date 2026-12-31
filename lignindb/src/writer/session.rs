@@ -236,6 +236,11 @@ pub struct Counts {
     /// the reason ([`Unlogged::ALL`](super::Unlogged::ALL)): none of
     /// them is a group, and none was appended.
     pub unlogged: [AtomicU64; super::Unlogged::ALL.len()],
+    /// Asks of a prefix that were refused because the subtree was
+    /// asked for by its prefix alone before, and answered as not
+    /// entered, and the element that a caller told since names a Merk
+    /// there ([`WriterError::PrefixAlone`]).
+    pub prefix_alone: AtomicU64,
     /// Asks of the pages' directory for what they hold of a prefix, by
     /// who asked ([`Asker`]): every first ask of a session that was
     /// given no namespaces, and with them the asks of a prefix that
@@ -645,6 +650,17 @@ struct Known {
     /// the subtree by its path told it before the pages were asked,
     /// with the place of that element's cell where the caller had it.
     host: Option<ToldHost>,
+    /// Whether an answer that the pages hold nothing under the prefix
+    /// is kept from an ask that came with the prefix alone: the
+    /// session finds a Merk of its pages through the element that
+    /// hosts it, no caller had told one, and the pages' directory was
+    /// asked, which names no Merk that an element hosts.
+    alone: bool,
+    /// The element that a caller told as the host of the subtree
+    /// behind such an answer, the first that was told. It is not taken
+    /// for the answer: every later ask of the prefix holds the answer
+    /// of its pages to it ([`Session::held_to_a_host_told_late`]).
+    late: Option<ToldHost>,
 }
 
 /// A subtree whose first ask is under way, with those whose asks it is
@@ -715,6 +731,10 @@ pub struct Session {
     /// directory.
     namespaces: Option<Namespaces>,
     known: Mutex<HashMap<Subtree, Known>>,
+    /// How many prefixes have a host that was told behind an ask by
+    /// the prefix alone ([`Known::late`]): with none, an answer that
+    /// nothing is entered is held to nothing.
+    told_late: AtomicU64,
     seen: Mutex<Seen>,
     published: Mutex<Published>,
     /// The version of the newest view.
@@ -992,6 +1012,7 @@ impl Session {
             log: None,
             namespaces: None,
             known: Mutex::default(),
+            told_late: AtomicU64::new(0),
             seen: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::new(first),
@@ -1552,6 +1573,7 @@ impl Session {
             &counts.standings_asked,
             &counts.ties,
             &counts.ties_read,
+            &counts.prefix_alone,
         ];
         all.extend(&counts.directory_asks);
         all
@@ -4167,6 +4189,8 @@ impl Session {
             given_unasked: unasked,
             pages,
             host,
+            alone: false,
+            late: None,
         };
         known.insert(subtree, first);
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4244,7 +4268,29 @@ impl Session {
     /// of a prefix asks the prefix of the Merk that its host is in, and
     /// an ask that comes back to a prefix which is under way says so
     /// and keeps nothing.
+    ///
+    /// An answer that the pages hold nothing under the prefix is held
+    /// to the host that a caller told behind an ask by the prefix
+    /// alone, where there is one ([`Self::held_to_a_host_told_late`]).
     fn of_pages_inside<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        asks: &dyn Asks<E>,
+        outside: Option<&Asked<'_>>,
+    ) -> Result<Result<Option<Arc<Standing>>, Circle>, E> {
+        let pages = self.of_pages_asked(subtree, asks, outside)?;
+        if matches!(pages, Ok(None))
+            && self.told_late.load(Ordering::Relaxed) != 0
+            && !outside.is_some_and(|outside| outside.holds(subtree))
+        {
+            self.held_to_a_host_told_late(subtree, asks, outside)?;
+        }
+        Ok(pages)
+    }
+
+    /// What [`Self::of_pages_inside`] answers with: the answer that is
+    /// kept for the epoch of the pages, or their first ask.
+    fn of_pages_asked<E: From<WriterError>>(
         &self,
         subtree: Subtree,
         asks: &dyn Asks<E>,
@@ -4277,6 +4323,10 @@ impl Session {
                 (asks.entry(subtree)?, true)
             }
         };
+        // A session that finds a Merk through the element that hosts
+        // it asked the directory: the prefix came alone, unless a host
+        // was told that did not answer.
+        let alone = listed && entry.is_none() && self.tells_hosts();
         let entry = match entry {
             Some(entry) => {
                 let hosting = match &entry.host {
@@ -4308,6 +4358,7 @@ impl Session {
         let pages = match known.pages.binary_search_by_key(&epoch, |(of, _)| *of) {
             Ok(at) => known.pages[at].1.clone(),
             Err(at) => {
+                known.alone |= alone && known.host.is_none();
                 known.pages.insert(at, (epoch, entry.clone()));
                 // The answers of the epochs that a view is read over
                 // are kept, and this one, which a reader has just
@@ -4446,6 +4497,57 @@ impl Session {
         Ok(Some(entry))
     }
 
+    /// Holds the answer that the pages of `asks` have nothing under
+    /// `subtree` to the element that a caller told as its host behind
+    /// an ask by the prefix alone ([`Known::late`]). Where the record
+    /// of that element names a Merk there, in the Merk that those
+    /// pages have of the element's own prefix, the answer is wrong for
+    /// certain: the ask is refused by name
+    /// ([`WriterError::PrefixAlone`]) and counted
+    /// ([`Counts::prefix_alone`]). The answer stays as it is kept, so
+    /// every ask of the prefix over those pages is refused so.
+    ///
+    /// An element that names no Merk there leaves the answer, and so
+    /// does one that does not say the place of the subtree, and one
+    /// whose own Merk the pages do not have: nothing is certain then.
+    fn held_to_a_host_told_late<E: From<WriterError>>(
+        &self,
+        subtree: Subtree,
+        asks: &dyn Asks<E>,
+        outside: Option<&Asked<'_>>,
+    ) -> Result<(), E> {
+        let late = {
+            let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            known.get(&subtree).and_then(|known| known.late.clone())
+        };
+        let Some(ToldHost {
+            host,
+            at,
+            placed,
+            own,
+        }) = late
+        else {
+            return Ok(());
+        };
+        let asked = Asked { subtree, outside };
+        let Ok(Some(_)) = self.of_pages_inside(host.subtree, asks, Some(&asked))? else {
+            return Ok(());
+        };
+        let hosted = match (placed, own) {
+            (true, _) => asks.hosted(subtree, &host, at)?,
+            (false, Some(own)) => match asks.hosted_beside(subtree, &host, at, own)? {
+                Some((_, hosted)) => hosted,
+                None => return Ok(()),
+            },
+            (false, None) => return Ok(()),
+        };
+        if !matches!(hosted, PagesHosted::Merk { .. }) {
+            return Ok(());
+        }
+        Counts::add(&self.counts.prefix_alone);
+        Err(E::from(WriterError::PrefixAlone(subtree)))
+    }
+
     /// In a build with debug assertions: what was found of the subtree
     /// under `subtree` without the pages' directory is what the
     /// directory holds of it, unless a planted fault is what is looked
@@ -4500,6 +4602,12 @@ impl Session {
     /// Says whether a host was taken: `false` where the session asks
     /// its pages' directory, where it has asked the pages for the
     /// prefix or was told a host before, and where `host` gave none.
+    ///
+    /// A prefix that was asked for alone, and answered as not entered,
+    /// keeps the first host that is told behind that beside the
+    /// answer, and `true` is said: the host is not taken for the
+    /// answer, and every later ask of the prefix holds the answer to
+    /// it ([`Self::held_to_a_host_told_late`]).
     pub(super) fn tell(&self, subtree: Subtree, host: impl FnOnce() -> Option<ToldHost>) -> bool {
         if !self.tells_hosts() || self.numbered(subtree, false).is_err() {
             return false;
@@ -4508,8 +4616,15 @@ impl Session {
             let known = known.get(&subtree);
             known.is_some_and(|known| known.pages.is_empty() && known.host.is_none())
         };
-        if !untold(&self.known.lock().unwrap_or_else(PoisonError::into_inner)) {
-            return false;
+        let behind = |known: &HashMap<Subtree, Known>| {
+            let known = known.get(&subtree);
+            known.is_some_and(|known| known.alone && known.host.is_none() && known.late.is_none())
+        };
+        {
+            let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            if !untold(&known) && !behind(&known) {
+                return false;
+            }
         }
         let Some(host) = host() else {
             return false;
@@ -4529,7 +4644,27 @@ impl Session {
             }
             return true;
         }
+        if behind(&known)
+            && let Some(of) = known.get_mut(&subtree)
+        {
+            of.late = Some(host);
+            self.told_late.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         false
+    }
+
+    /// Whether the session keeps a host of `subtree` that was told
+    /// behind an ask by the prefix alone ([`Known::late`]): a
+    /// transaction that kept the answer of such an ask asks again.
+    pub(super) fn has_a_late_host(&self, subtree: Subtree) -> bool {
+        if self.told_late.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        known
+            .get(&subtree)
+            .is_some_and(|known| known.late.is_some())
     }
 
     /// Takes in that a transaction is open, by what it holds.

@@ -1566,3 +1566,63 @@ fn a_crash_inside_the_recovery_and_one_inside_the_recovery_behind_it_leave_the_s
     // layer, and the power went off at each.
     assert!(inside >= 10 && behind >= inside, "{inside} {behind}");
 }
+
+/// A store that is opened finds a Merk through the element that hosts
+/// it, which a caller with the path tells. A caller that comes with
+/// the prefix alone is answered that nothing is entered there, and
+/// the answer is kept for the pages of that epoch. Where the element
+/// is told behind such an answer, and its record names a Merk there,
+/// the next ask of the prefix is refused by a name of its own and
+/// counted, in every transaction over those pages. A host that names
+/// none leaves the answer as it is.
+#[test]
+fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by_name() {
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+    }
+    let store = OnDisk::again(dir.path());
+    let refused = || store.session.counts().prefix_alone.load(Relaxed);
+    let write_under = |txn: &Txn<'_>, pages: &Arc<dyn Epoch>, subtree: Subtree| {
+        let node = put(b"n", &ONE, ValuePut::Value(b"anew"), None);
+        let below = merk(subtree, std::slice::from_ref(&node), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[below],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.map(|_| ())
+    };
+    let (txn, pages) = store.begin();
+    // The prefix alone: the Merk that the pages hold there is not
+    // found, and the write is refused as one under no subtree.
+    let alone = write_under(&txn, &pages, UNDER).expect_err("a write by the prefix alone");
+    assert!(matches!(alone, WriterError::Batch(_)), "{alone}");
+    assert_eq!(refused(), 0);
+    // The element is told behind that answer: it is kept beside it.
+    assert!(txn.tell_host(UNDER, || Some(host())));
+    let told = write_under(&txn, &pages, UNDER);
+    assert_eq!(told, Err(WriterError::PrefixAlone(UNDER)));
+    assert_eq!(refused(), 1);
+    // Every ask over those pages is answered so, of another
+    // transaction too, and one that tells the element first.
+    let (other, pages) = store.begin();
+    assert!(!other.tell_host(UNDER, || Some(host())));
+    let again = write_under(&other, &pages, UNDER);
+    assert_eq!(again, Err(WriterError::PrefixAlone(UNDER)));
+    assert_eq!(refused(), 2);
+    // A prefix that the pages hold nothing under: the element that is
+    // told behind the answer names no Merk, and the answer stands.
+    let absent = HostName {
+        subtree: ROOT,
+        key: b"j"[..].into(),
+        position: 0,
+    };
+    let first = write_under(&other, &pages, MOVED).expect_err("a write under no subtree");
+    assert!(other.tell_host(MOVED, || Some(absent.clone())));
+    let second = write_under(&other, &pages, MOVED).expect_err("a write under no subtree");
+    assert_eq!(first, second);
+    assert!(matches!(second, WriterError::Batch(_)), "{second}");
+    assert_eq!(refused(), 2);
+}

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::txn::{BatchError, Unit};
+use crate::txn::{BatchError, Subtree, Unit};
 
 /// Why a commit is none that a session takes while its commits go to
 /// a log ([`WriterError::Unlogged`]). A store that is opened has its
@@ -143,6 +143,14 @@ pub enum WriterError {
     /// pages are as the open found them, and the session is to be
     /// dropped: the next open makes them pages.
     Recover(String),
+    /// The subtree was asked for by its prefix alone, over pages that
+    /// find a Merk through the element that hosts it, and was answered
+    /// as not entered. A caller told the element since, and its record
+    /// names a Merk there in the same pages: the answer was wrong. It
+    /// is kept for the pages of that epoch, so every ask of the
+    /// subtree over them is refused so from here on, with nothing read
+    /// or written.
+    PrefixAlone(Subtree),
 }
 
 impl fmt::Display for WriterError {
@@ -173,6 +181,11 @@ impl fmt::Display for WriterError {
             ),
             Self::TreeType(why) => write!(f, "the pages take no such tree type: {why}"),
             Self::HandOver(why) => write!(f, "the commits were not made into pages: {why}"),
+            Self::PrefixAlone(subtree) => write!(
+                f,
+                "the subtree under {subtree:?} was asked for by its prefix alone and answered as \
+                 not entered, and the element that was told as its host since names a Merk there"
+            ),
             Self::Recover(why) => write!(
                 f,
                 "the commits that the open read from the log were not made into pages, and are in \
