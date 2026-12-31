@@ -1074,10 +1074,15 @@ fn the_reader_proves_an_aggregate_over_a_range_as_a_merk_does() {
 const ORDINARY_STACK: usize = 2 << 20;
 
 /// Whether a walk that took `stack` bytes of the stack of an ordinary
-/// thread left its callers theirs: half of it in a release build, and an
-/// eighth in a debug build, whose frames are several times as large.
+/// thread left its callers theirs: half of it in an optimized build,
+/// and an eighth in one that is not, whose frames are several times as
+/// large. A build with debug assertions is taken for one that is not
+/// optimized, and so is one that says so where it is compiled
+/// (`LIGNIN_TEST_UNOPTIMIZED`): the dev profile with its debug
+/// assertions switched off.
 fn leaves_room(stack: usize) -> bool {
-    match cfg!(debug_assertions) {
+    let unoptimized = cfg!(debug_assertions) || option_env!("LIGNIN_TEST_UNOPTIMIZED").is_some();
+    match unoptimized {
         true => stack < ORDINARY_STACK / 8 * 7,
         false => stack < ORDINARY_STACK / 2,
     }
