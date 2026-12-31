@@ -499,6 +499,11 @@ pub enum Fault {
     /// the log. An open does not tell that group from a whole one: the
     /// dry run of the open has to name it.
     HostInPartToTheLog,
+    /// A commit that states a node which no record of the log leads
+    /// to is not asked whether it does, and its group is appended: how
+    /// a test puts such a group into a log, for the open that has to
+    /// refuse it and the dry run that has to name it.
+    NoWayToTheLog,
 }
 
 #[cfg(any(test, feature = "planted"))]

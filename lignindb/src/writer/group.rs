@@ -174,6 +174,8 @@ pub(super) struct Brought {
     /// names that Merk as.
     pub(super) merk: Generation,
     pub(super) kind: Kind,
+    /// The prefix that this Merk stands under.
+    pub(super) under: Subtree,
     pub(super) identity: Identity,
     /// Its record, as one that is stated whole with its value kept.
     pub(super) record: Arc<Record>,
@@ -247,6 +249,10 @@ pub(super) struct Commit<'a> {
     /// stated, and its record keeps what its cell hosts, so it names
     /// no Merk by which [`Self::moved`] could be asked.
     pub(super) whole: &'a dyn Fn(Identity) -> bool,
+    /// Told each node that the group states with a record, with the
+    /// generation of its Merk: the transaction's own and the brought
+    /// ones, as whoever reads the group has them.
+    pub(super) stays: &'a dyn Fn(Generation, Identity, &Record),
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -366,6 +372,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         match entry {
             Entry::Removed(gone) => group.removed(*identity, gone.1, &gone.0).map_err(refused)?,
             Entry::Record(record) | Entry::Hashes(record) => {
+                (commit.stays)(*generation, *identity, record);
                 node(&mut group, *identity, record, commit)?;
             }
         }
@@ -403,6 +410,7 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             group.merk(merk).map_err(refused)?;
             named = Some(host.merk);
         }
+        (commit.stays)(host.merk, host.identity, &host.record);
         node(&mut group, host.identity, &host.record, commit)?;
     }
     let mut key = Vec::new();

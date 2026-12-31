@@ -32,17 +32,27 @@ pub enum Unlogged {
     /// element hosts is entered and takes flat records: only its entry
     /// with no root is stated of it.
     Unhosted,
+    /// The commit states a node that is not the root of its Merk, and
+    /// no record links it that the log holds since the pages under the
+    /// session were made: none of this commit, and none of a commit
+    /// that no hand-over has made pages of. An open reaches a node
+    /// from the root of its Merk through the records of the log, and
+    /// through none that the pages alone hold. A commit states such a
+    /// node where it brings the host of a Merk whose element it did
+    /// not write: the record of the host, and no record over it.
+    NoWay,
 }
 
 impl Unlogged {
     /// Every reason, in the order of the counts
     /// ([`Counts::unlogged`](super::Counts)).
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Rows,
         Self::Host,
         Self::Unlinked,
         Self::UnderNoTree,
         Self::Unhosted,
+        Self::NoWay,
     ];
 }
 
@@ -58,6 +68,9 @@ impl fmt::Display for Unlogged {
             Self::UnderNoTree => "it names a Merk under an element that is no tree",
             Self::Unhosted => {
                 "it states a node, a root or the drop of a Merk that no element hosts"
+            }
+            Self::NoWay => {
+                "it states a node that no record of the log leads to from the root of its Merk"
             }
         })
     }

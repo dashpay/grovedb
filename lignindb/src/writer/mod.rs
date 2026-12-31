@@ -103,6 +103,20 @@
 //!   hosts** and that is not the base Merk ([`Unlogged::Unhosted`]).
 //!   The entry of such a namespace with no root is taken, and so are
 //!   the flat records under it.
+//! - **A node that no record of the log leads to**
+//!   ([`Unlogged::NoWay`]). The commit states a node that is not the
+//!   root of its Merk, and no record links it that the log holds
+//!   since the pages under the session were made: none of this
+//!   commit, and none of a commit that no hand-over has made pages
+//!   of. A commit that states a node of a hosted Merk and writes
+//!   nothing of the element that hosts it brings the record of the
+//!   host into its group, and no record over the host: so does a
+//!   write that changes no hash above it. The hand-over lays such a
+//!   host with the way to it, which it finds through the views; an
+//!   open has the log and the pages. The session keeps what the
+//!   records of the log link ([`Session::hand_over`] lets it go where
+//!   it makes pages), and a link that a later record took back stays
+//!   with it: no change set of a Merk and no brought host uses one.
 //!
 //! **What an open makes.** A store that is opened with groups in its
 //! log makes them pages by one write-back before its session is read
@@ -119,6 +133,8 @@
 //! subtree; one that moves a Merk; one that states a node, a rooted
 //! entry or the removed entry of a Merk that no element hosts; one
 //! that names a Merk under an element which has no place for one. A
+//! group that states a node which no record of the log leads to from
+//! the root of its Merk is refused where its pages are laid out. A
 //! group that states a host by its change alone, where the root of a
 //! Merk under it moved, is refused where its pages are laid out, in
 //! the shapes that the tests make: the page of the host names the root

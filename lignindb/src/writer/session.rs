@@ -778,6 +778,11 @@ pub struct Session {
     /// Why the session takes no commit, where it takes none
     /// ([`Self::stopped`]).
     stopped: OnceLock<String>,
+    /// The nodes that the records link which the commits stated since
+    /// the pages under the session were made: what an open that lays
+    /// the groups of the log over those pages reaches through them
+    /// ([`Self::linked`]).
+    linked: Mutex<BTreeSet<Identity>>,
     /// Whether the pages hold only what this session handed over to
     /// them ([`Self::over_empty_pages`]): what is entered under a
     /// prefix is then what the views say, and the pages are not asked
@@ -1044,6 +1049,7 @@ impl Session {
             touched: Mutex::default(),
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
+            linked: Mutex::default(),
             made_every_page: false,
             #[cfg(debug_assertions)]
             every_prefix: false,
@@ -1219,6 +1225,17 @@ impl Session {
         self.stopped.get().map(String::as_str)
     }
 
+    /// The nodes that a record of the log links: every child that a
+    /// record names which a commit stated since the pages under the
+    /// session were made. A commit adds the links of its group once
+    /// the group is appended, and a hand-over that made pages lets all
+    /// of them go: the pages are what an open goes on from then, and
+    /// the groups before them are laid over nothing. Both hold the
+    /// lock of a commit.
+    pub(super) fn linked(&self) -> MutexGuard<'_, BTreeSet<Identity>> {
+        self.linked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// [`Self::hand_over`]. With `replayed` the commits are those that
     /// an open read from the log ([`Self::recover`]): the view holds
     /// them as entries of its layer and no Merk of theirs under its
@@ -1311,6 +1328,9 @@ impl Session {
             }
         };
         let (next, covered) = next;
+        // The pages that were made are what an open goes on from, and
+        // it lays the groups of the commits behind them alone.
+        self.linked().clear();
         // What a reader has under the prefixes that the group names,
         // before the pages of the group are read.
         #[cfg(debug_assertions)]
