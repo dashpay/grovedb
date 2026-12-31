@@ -76,7 +76,11 @@
 //! These are as the hand-over needs them, which has the pages beside
 //! the groups and makes up for each. An open of a store on a file hands
 //! the groups of its log over in the same way, before its session is
-//! read (`Session::recover`), and nothing else reads a group:
+//! read (`Session::recover`). Nothing else makes pages of a group: a
+//! build with debug assertions reads each group behind its commit,
+//! where it holds what the commits fold to against the view
+//! (`Session::fold_on`), and a test reads what one names
+//! (`Session::group_named`).
 //!
 //! - **A place is the one that the entry of the layer has.** A record,
 //!   a change and a removal are stated with the place of the node's

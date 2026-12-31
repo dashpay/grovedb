@@ -146,10 +146,13 @@
 //! as a whole by its prefix; and a cursor asks at its first step
 //! whether flat records are kept under its prefix. Where a host
 //! is told behind such an answer and its record names a Merk there,
-//! the answer was wrong: every use of the prefix over those pages is
-//! refused from then on by a name of its own
-//! ([`WriterError::PrefixAlone`]) and counted
-//! ([`Counts::prefix_alone`]). A caller that never tells a host, as
+//! the answer was wrong: from then on the session refuses each ask of
+//! the prefix over those pages by a name of its own
+//! ([`WriterError::PrefixAlone`]) and counts it
+//! ([`Counts::prefix_alone`]). A transaction keeps what it was
+//! answered: one that is told a host of the prefix asks the session
+//! again, and one that is never told goes on with the answer that it
+//! has. A caller that never tells a host, as
 //! one does that serves a part of a subtree by its prefix, reads an
 //! empty subtree where the pages hold one. This holds until the pages
 //! name a hosted Merk by its prefix.

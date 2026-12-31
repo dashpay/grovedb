@@ -1577,9 +1577,12 @@ fn a_crash_inside_the_recovery_and_one_inside_the_recovery_behind_it_leave_the_s
 /// the prefix alone is answered that nothing is entered there, and
 /// the answer is kept for the pages of that epoch. Where the element
 /// is told behind such an answer, and its record names a Merk there,
-/// the next ask of the prefix is refused by a name of its own and
-/// counted, in every transaction over those pages. A host that names
-/// none leaves the answer as it is.
+/// the session refuses the next ask of the prefix by a name of its
+/// own and counts it: in the transaction that told the host, in one
+/// that begins afterwards, on this thread and on another, and in one
+/// that had asked before, once it is told a host. A transaction that
+/// had asked before and is told none goes on with the answer it has.
+/// A host that names none leaves the answer as it is.
 #[test]
 fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by_name() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1605,6 +1608,10 @@ fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by
     let alone = write_under(&txn, &pages, UNDER).expect_err("a write by the prefix alone");
     assert!(matches!(alone, WriterError::Batch(_)), "{alone}");
     assert_eq!(refused(), 0);
+    // A second transaction asks so too, before any host is told.
+    let (early, early_pages) = store.begin();
+    let before = write_under(&early, &early_pages, UNDER).expect_err("a write by the prefix alone");
+    assert_eq!(before, alone);
     // The element is told behind that answer: it is kept beside it.
     assert!(txn.tell_host(UNDER, || Some(host())));
     let told = write_under(&txn, &pages, UNDER);
@@ -1617,6 +1624,25 @@ fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by
     let again = write_under(&other, &pages, UNDER);
     assert_eq!(again, Err(WriterError::PrefixAlone(UNDER)));
     assert_eq!(refused(), 2);
+    // And of a transaction on another thread.
+    let beside = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| {
+            let (beside, pages) = store.begin();
+            write_under(&beside, &pages, UNDER)
+        });
+        asked.join().expect("the thread of the ask")
+    });
+    assert_eq!(beside, Err(WriterError::PrefixAlone(UNDER)));
+    assert_eq!(refused(), 3);
+    // The transaction that had asked before keeps its answer while it
+    // is told no host, and asks the session again once it is told one.
+    let kept = write_under(&early, &early_pages, UNDER).expect_err("the answer it has");
+    assert_eq!(kept, alone);
+    assert_eq!(refused(), 3);
+    assert!(!early.tell_host(UNDER, || Some(host())));
+    let told = write_under(&early, &early_pages, UNDER);
+    assert_eq!(told, Err(WriterError::PrefixAlone(UNDER)));
+    assert_eq!(refused(), 4);
     // A prefix that the pages hold nothing under: the element that is
     // told behind the answer names no Merk, and the answer stands.
     let absent = HostName {
@@ -1629,7 +1655,7 @@ fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by
     let second = write_under(&other, &pages, MOVED).expect_err("a write under no subtree");
     assert_eq!(first, second);
     assert!(matches!(second, WriterError::Batch(_)), "{second}");
-    assert_eq!(refused(), 2);
+    assert_eq!(refused(), 4);
 }
 
 /// Two groups in part are none that an open tells from a whole group:

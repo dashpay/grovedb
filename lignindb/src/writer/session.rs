@@ -731,10 +731,6 @@ pub struct Session {
     /// directory.
     namespaces: Option<Namespaces>,
     known: Mutex<HashMap<Subtree, Known>>,
-    /// How many prefixes have a host that was told behind an ask by
-    /// the prefix alone ([`Known::late`]): with none, an answer that
-    /// nothing is entered is held to nothing.
-    told_late: AtomicU64,
     seen: Mutex<Seen>,
     published: Mutex<Published>,
     /// The version of the newest view.
@@ -1012,7 +1008,6 @@ impl Session {
             log: None,
             namespaces: None,
             known: Mutex::default(),
-            told_late: AtomicU64::new(0),
             seen: Mutex::default(),
             published: Mutex::new(Published {
                 view: Arc::new(first),
@@ -4292,10 +4287,10 @@ impl Session {
         outside: Option<&Asked<'_>>,
     ) -> Result<Result<Option<Arc<Standing>>, Circle>, E> {
         let pages = self.of_pages_asked(subtree, asks, outside)?;
-        if matches!(pages, Ok(None))
-            && self.told_late.load(Ordering::Relaxed) != 0
-            && !outside.is_some_and(|outside| outside.holds(subtree))
-        {
+        // What is known of the prefix is looked at under its lock at
+        // each such answer: a host that another thread told is seen by
+        // every ask that comes behind the telling.
+        if matches!(pages, Ok(None)) && !outside.is_some_and(|outside| outside.holds(subtree)) {
             self.held_to_a_host_told_late(subtree, asks, outside)?;
         }
         Ok(pages)
@@ -4661,7 +4656,6 @@ impl Session {
             && let Some(of) = known.get_mut(&subtree)
         {
             of.late = Some(host);
-            self.told_late.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
@@ -4671,9 +4665,6 @@ impl Session {
     /// behind an ask by the prefix alone ([`Known::late`]): a
     /// transaction that kept the answer of such an ask asks again.
     pub(super) fn has_a_late_host(&self, subtree: Subtree) -> bool {
-        if self.told_late.load(Ordering::Relaxed) == 0 {
-            return false;
-        }
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         known
             .get(&subtree)
