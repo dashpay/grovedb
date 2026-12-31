@@ -229,8 +229,10 @@ impl UnkeptPages {
 const PAGES: &str = "pages";
 
 /// How many bytes of groups the commits of the writer that keeps nothing
-/// leave outstanding before a hand-over, where nothing else was set.
-const HAND_OVER_AT: usize = 4096;
+/// leave outstanding before a hand-over, where nothing else was set:
+/// 512 KiB. A test sets the size that it is written for
+/// ([`LigninEngine::unkept_hand_over_at`]).
+const HAND_OVER_AT: usize = 512 << 10;
 
 /// The tree types as the elements of a grove say them, for pages that
 /// keep one byte of a tree type.

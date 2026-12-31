@@ -241,6 +241,10 @@ fn loaded<E: StreamEngine>(name: &str, loaded: &[Op], version: &'static GroveVer
 /// The database of `engine`, an engine on the writer that keeps
 /// nothing, with `loaded` applied through that writer and made pages of
 /// its store: what follows reads `loaded` from the pages.
+/// At how many bytes of groups the writer of these tests hands its
+/// commits over, where a test sets no other size.
+const HAND_OVER_AT: usize = 4096;
+
 fn made_pages(
     engine: Result<LigninEngine, grovedb_storage::Error>,
     loaded: &[Op],
@@ -248,6 +252,7 @@ fn made_pages(
 ) -> Result<GroveDb<LigninEngine>, grovedb::Error> {
     let unsound = |error: grovedb_storage::Error| grovedb::Error::CorruptedData(error.to_string());
     let db = GroveDb::from_engine(engine.map_err(unsound)?);
+    db.engine().unkept_hand_over_at(HAND_OVER_AT);
     load(&db, loaded, version);
     let handed = db.engine().unkept_hand_over();
     handed
@@ -2030,7 +2035,7 @@ fn a_namespace_that_the_writer_is_not_given_is_caught_by_the_directory_asked_bes
 
 /// The engine on the writer that keeps nothing, over the pages that it
 /// made of `loaded`: from there on it hands its commits over at `at`
-/// bytes of groups, or with `None` at the size that the engine has,
+/// bytes of groups, or with `None` at the size of these tests,
 /// and a hand-over is tried behind every commit between.
 fn over_pages_handing_over(
     loaded: &[Op],
@@ -2076,7 +2081,7 @@ fn over_pages_handing_over(
 /// costs, its root hashes and the stored records after every
 /// operation, on the grove versions that have such items, on a writer
 /// that hands over behind every commit, at 300 bytes of groups, at the
-/// size that the engine has and never. At the last two the reference
+/// size of these tests and never. At the last two the reference
 /// and the leaving of the tree are of one group.
 #[test]
 fn a_tree_that_leaves_above_an_item_whose_reference_came_behind_a_hand_over_is_as_on_rocksdb() {

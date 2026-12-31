@@ -2767,6 +2767,9 @@ fn a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view() {
     let fresh = tempfile::tempdir().expect("a directory");
     let engine = LigninEngine::open_keeping_nothing(fresh.path(), &lignindb::Options::default());
     let unkept: OnLignin = GroveDb::from_engine(engine.expect("the database opens"));
+    // The size of the groups at which this test's writer hands its
+    // commits over by itself: none of its commits reaches it.
+    unkept.engine().unkept_hand_over_at(4096);
     let to = ReferencePathType::AbsolutePathReference(vec![b"tree".to_vec(), b"key".to_vec()]);
     put(&unkept, &[], b"tree", Element::empty_tree());
     put(&unkept, &[b"tree".to_vec()], b"key", text("of the store"));

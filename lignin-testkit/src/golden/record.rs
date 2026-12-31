@@ -258,6 +258,9 @@ pub fn record(
                     &error,
                 )
             })?;
+            // A trace is short: its commits are handed over at the
+            // size that the tests of the writer take.
+            opened.unkept_hand_over_at(crate::diff::engines::HANDS_OVER_AT);
             traced(&GroveDb::from_engine(opened), spec, engine, detailing)
         }
     }

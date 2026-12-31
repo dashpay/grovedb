@@ -50,12 +50,16 @@ fn item(byte: u8) -> Element {
     Element::new_item(vec![byte; 6])
 }
 
+/// At how many bytes of groups the writer of these tests hands its
+/// commits over.
+const HAND_OVER_AT: usize = 4096;
+
 /// A grove on the writer that keeps nothing, over what `dir` holds.
 fn writer(dir: &Path) -> Arc<Lignin> {
     let engine = LigninEngine::open_keeping_nothing(dir, &Options::default());
-    Arc::new(GroveDb::from_engine(
-        engine.expect("a database on the writer"),
-    ))
+    let engine = engine.expect("a database on the writer");
+    engine.unkept_hand_over_at(HAND_OVER_AT);
+    Arc::new(GroveDb::from_engine(engine))
 }
 
 /// Closes a grove on the writer. Its files hold nothing of what was
