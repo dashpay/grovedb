@@ -248,6 +248,12 @@ impl lignindb::writer::TreeTypes for ByElement {
         };
         hosted.map(tree_type_bytes)
     }
+
+    fn place(&self, value: &[u8], own: &[u8; 32], of: &[u8; 32]) -> Option<u8> {
+        let hosted = enter::hosted_by(value, *own).ok()?;
+        let at = hosted.iter().position(|prefix| prefix == of)?;
+        u8::try_from(at).ok()
+    }
 }
 
 impl LigninEngine {
@@ -2238,11 +2244,13 @@ fn beside<'b, B: AsRef<[u8]> + 'b>(
 ///
 /// A subtree beside the path's own is a secondary of the tree at the
 /// path, under the tag of one of its axes. Which place it has among the
-/// Merks of the element is the element's to say, so the view is told
-/// that it is not the first: a batch that deletes a tree opens the
-/// three by their prefixes whatever the tree is, and under a tree that
-/// is not indexed the cell of the element names nothing after the
-/// first.
+/// Merks of the element is the element's to say, and another once the
+/// element is written again with other axes: the view is told that the
+/// subtree is not the first, with the subtree of the path's own, and
+/// one that reads the element finds the place from it at each ask. A
+/// batch that deletes a tree opens the three by their prefixes
+/// whatever the tree is: under a tree that is not indexed, or not on
+/// that axis, the element hosts no such subtree.
 ///
 /// A view that finds a subtree by its prefix takes nothing and derives
 /// nothing, and the engine calls this only where it keeps nothing: no
@@ -2280,7 +2288,10 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
             })
         });
         if beside.take() {
-            view.tell_host_from(&of, &|| {
+            // The view finds the Merk of the element through the hosts
+            // of the path: those are told as well.
+            let own = build_prefix(hung.clone()).value;
+            view.tell_host_from(&of, &own, &|| {
                 let (parent, key) = hung.derive_parent()?;
                 Some(LigninHosted {
                     subtree: build_prefix(parent).value,
@@ -2288,6 +2299,7 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
                     position: 1,
                 })
             });
+            tell_host(view, &hung, &own);
             return;
         }
         // A view that took nothing is told nothing further, and
@@ -2613,6 +2625,12 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        // Only the views of an engine that keeps nothing take a host:
+        // the subtree is one that the element at the path hosts beside
+        // its own.
+        if self.unkept.is_some() {
+            tell_host(transaction.view(), &path, &prefix);
+        }
         let subtree = beside(path, prefix, batch.is_some());
         let handle = LigninNodeStore::deferred(transaction.view(), subtree, batch);
         counting_what_is_left(keeping_its_root_key(handle)).wrap_with_cost(OperationCost::default())
@@ -3126,6 +3144,22 @@ impl Engine for LigninEngine {
         cursor: SubtreeCursor<'db, Self>,
         prefix: SubtreePrefix,
     ) -> SubtreeCursor<'db, Self> {
+        LigninCursor::retarget(cursor, &prefix)
+    }
+
+    /// As [`Self::retarget_cursor`], with the view that the cursor was
+    /// opened on told the element that hosts the subtree
+    /// ([`tell_host`]): a view that takes no host is asked once and
+    /// told nothing.
+    fn retarget_cursor_under<'db, 'b, B>(
+        cursor: SubtreeCursor<'db, Self>,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+    ) -> SubtreeCursor<'db, Self>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        tell_host(cursor.view(), &path, &prefix);
         LigninCursor::retarget(cursor, &prefix)
     }
 

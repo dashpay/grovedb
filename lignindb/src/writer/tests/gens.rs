@@ -2492,7 +2492,7 @@ fn a_subtree_beside_the_first_of_its_element_asks_the_cell_from_its_position_on(
     let txn = session.begin();
     // C is no subtree of the pages: told as one beside A, it is not
     // looked for in their directory.
-    assert!(txn.tell_host_from(subtree(2), || Some(from(1))));
+    assert!(txn.tell_host_from(subtree(2), None, || Some(from(1))));
     let (_, read) = (txn.read(&under, subtree(2), None, &[0], None, true)).unwrap();
     assert!(matches!(read, Read::None), "{read:?}");
     let after = asks(&session);
@@ -2504,7 +2504,7 @@ fn a_subtree_beside_the_first_of_its_element_asks_the_cell_from_its_position_on(
     // B is one, under a node of its own: told as hanging under the
     // node of A at the first position or a later one, the cell names a
     // root there, and the directory says what B is.
-    assert!(txn.tell_host_from(subtree(1), || Some(from(0))));
+    assert!(txn.tell_host_from(subtree(1), None, || Some(from(0))));
     let (_, read) = (txn.read(&under, subtree(1), None, &[0], None, true)).unwrap();
     assert!(matches!(read, Read::Page(_)), "{read:?}");
     let now = asks(&session);

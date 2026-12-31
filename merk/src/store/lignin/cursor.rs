@@ -12,7 +12,7 @@ use super::{
     left::Left,
     node_inner,
     place::{Marked, Place},
-    MODEL,
+    LigninView, MODEL,
 };
 use crate::{cost_model::Keyspace, store::NodeCursor, Error};
 
@@ -48,6 +48,8 @@ use crate::{cost_model::Keyspace, store::NodeCursor, Error};
 ///   sought again. A walk that ends is at the end of the nodes only if
 ///   `status` says so.
 pub struct LigninCursor<'db> {
+    /// What the cursor was opened on.
+    access: &'db (dyn Access + 'db),
     walk: Option<RefCell<Box<dyn Walk + 'db>>>,
     /// The key the cursor stands on, or where beside its Merk it stands.
     place: Place,
@@ -94,12 +96,20 @@ impl<'db> LigninCursor<'db> {
             Err(error) => (None, Some(error.into())),
         };
         Self {
+            access,
             walk,
             place: Place::default(),
             left: Left::of(left_behind, Keyspace::Data, subtree),
             record: OnceCell::new(),
             failure: RefCell::new(failure),
         }
+    }
+
+    /// The view that the cursor was opened on: what a caller tells the
+    /// host of a subtree before it points the cursor there
+    /// ([`LigninView::tell_host`]).
+    pub const fn view(&self) -> LigninView<'db> {
+        LigninView(self.access)
     }
 
     /// Points the cursor at the Merk of the subtree `prefix`, in the

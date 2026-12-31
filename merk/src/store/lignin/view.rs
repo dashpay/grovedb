@@ -91,13 +91,15 @@ impl LigninView<'_> {
     /// As [`Self::tell_host`], for a subtree that the element hosts at
     /// the position that `host` names or at a later one: a subtree
     /// beside the first of its element, from a caller that cannot say
-    /// which place it has.
+    /// which place it has. `own` is the subtree of the element's own
+    /// path: the element says the place, to a view that reads it.
     pub fn tell_host_from(
         &self,
         prefix: &[u8; 32],
+        own: &[u8; 32],
         host: &dyn Fn() -> Option<LigninHosted>,
     ) -> bool {
-        self.0.tell_host_from(prefix, host)
+        self.0.tell_host_from(prefix, own, host)
     }
 
     /// Sets the pending mark of the transaction on the element under

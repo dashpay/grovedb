@@ -523,9 +523,16 @@ pub(super) trait Access: Sync + super::flat::FlatAccess {
 
     /// As [`Self::tell_host`], for a subtree that the element hosts at
     /// the position that `host` names or at a later one, from a caller
-    /// that cannot say which: the element then answers only where it
-    /// hosts nothing from that position on.
-    fn tell_host_from(&self, _subtree: &Prefix, _host: &dyn Fn() -> Option<LigninHosted>) -> bool {
+    /// that cannot say which: `own` is the subtree of the element's own
+    /// path, and an access that reads the element finds the place from
+    /// it, as it holds the element at each ask. Another answers only
+    /// where the element hosts nothing from that position on.
+    fn tell_host_from(
+        &self,
+        _subtree: &Prefix,
+        _own: &Prefix,
+        _host: &dyn Fn() -> Option<LigninHosted>,
+    ) -> bool {
         false
     }
 

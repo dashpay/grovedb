@@ -13,7 +13,7 @@ use lignin_tree::{
     maker::mem::MemStore,
 };
 
-use super::{Hosts, Over};
+use super::{Hosts, Over, TreeTypes};
 use crate::{
     txn::{Column, HostName, Subtree, Unit},
     writer::{
@@ -500,6 +500,93 @@ fn what_these_pages_do_not_answer_is_refused_by_name() {
     assert!(StorePages::page(over.pages(), nowhere.page()).is_err());
 }
 
+/// Reads an element of the test's forest as one that hosts the
+/// subtrees whose prefixes follow that of its own, three in all.
+struct ByPrefix;
+
+impl TreeTypes for ByPrefix {
+    fn has_parameter(&self, _kind: u8) -> bool {
+        false
+    }
+
+    fn of_element(&self, _value: &[u8], _position: u8) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn place(&self, value: &[u8], own: &[u8; 32], of: &[u8; 32]) -> Option<u8> {
+        assert_eq!(value, b"an element that hosts");
+        of[0].checked_sub(own[0]).filter(|place| *place < 3)
+    }
+}
+
+#[test]
+fn a_subtree_beside_the_first_of_its_element_has_the_place_that_the_element_says() {
+    let (written, _) = written(9);
+    // The element under `host-c` hosts the Merks 4, 5 and 6. A caller
+    // names it as the host of one beside the first, and no place.
+    let own = prefix(4);
+    let from = |position: u8| HostName {
+        position,
+        ..host_of(&written, 4).unwrap()
+    };
+    // Pages that read no element say nothing of it.
+    let plain = epoch(&written, &Arc::new(Hosts::default()));
+    let unread = Base::hosted_beside(&plain, prefix(5), &from(1), None, own);
+    assert_eq!(unread.unwrap(), None);
+    let reading = |hosts: &Arc<Hosts>| {
+        let types: Arc<dyn TreeTypes> = Arc::new(ByPrefix);
+        epoch(&written, hosts).with_tree_types(Some(types))
+    };
+    let hosts = Arc::new(Hosts::default());
+    let over = Arc::new(reading(&hosts));
+    for (merk, place) in [(5, 1), (6, 2)] {
+        let said = Base::hosted_beside(&*over, prefix(merk), &from(1), None, own);
+        let (at, hosted) = said.unwrap().expect("pages that read the element");
+        assert_eq!(at, Some(place));
+        let named = host_of(&written, merk).unwrap();
+        assert_eq!(named.position, place);
+        assert_eq!(Base::hosted(&plain, prefix(merk), &named, None).unwrap(), hosted);
+        assert!(matches!(hosted, PagesHosted::Merk { .. }), "{hosted:?}");
+        // The epoch is asked by the prefix alone from here on.
+        let entry = Base::entry(&*over, prefix(merk)).unwrap().expect("an entry");
+        assert_eq!(entry.host, Some(named));
+    }
+    // A subtree that the element does not host, and a host that is no
+    // node of the pages: nothing is under the prefix.
+    let nothing = Some((None, PagesHosted::Nothing));
+    let other = Subtree::new([40; 32]);
+    let unhosted = Base::hosted_beside(&*over, other, &from(1), None, own);
+    assert_eq!(unhosted.unwrap(), nothing);
+    let gone = HostName {
+        key: b"no such node".to_vec().into(),
+        ..from(1)
+    };
+    let fresh = reading(&Arc::new(Hosts::default()));
+    let absent = Base::hosted_beside(&fresh, prefix(5), &gone, None, own);
+    assert_eq!(absent.unwrap(), nothing);
+    // A session that was told the same finds the Merk at the place
+    // that the element gives it, and not at the one it was told from.
+    let fresh = Arc::new(reading(&Arc::new(Hosts::default())));
+    let session = Session::after(written.forest.counter()).over_pages(fresh.clone());
+    let told = ToldHost {
+        host: from(1),
+        at: None,
+        placed: false,
+        own: Some(own),
+    };
+    assert!(session.tell(prefix(6), || Some(told.clone())));
+    let standing = session.of_pages::<WriterError>(prefix(6), &OfBase(&*fresh, Asker::Read));
+    let standing = standing.unwrap().expect("the Merk of the pages");
+    assert_eq!(standing.host, host_of(&written, 6));
+    let PagesHosted::Merk {
+        merk: Some(said), ..
+    } = Base::hosted(&plain, prefix(6), &from(2), None).unwrap()
+    else {
+        panic!("the Merk 6 of the pages");
+    };
+    assert_eq!(standing.generation, said.generation);
+}
+
 #[test]
 fn a_session_takes_the_pages_name_of_a_merk_and_refuses_a_prefix_that_was_named_too_early() {
     let (written, _) = written(8);
@@ -518,6 +605,7 @@ fn a_session_takes_the_pages_name_of_a_merk_and_refuses_a_prefix_that_was_named_
         host: host.clone(),
         at: None,
         placed: true,
+        own: None,
     };
     assert!(first.tell(prefix(2), || Some(told.clone())));
     let named = first.generation(prefix(2)).unwrap();
@@ -542,6 +630,7 @@ fn a_session_takes_the_pages_name_of_a_merk_and_refuses_a_prefix_that_was_named_
         host: host_of(&written, 3).unwrap(),
         at: None,
         placed: true,
+        own: None,
     };
     assert!(second.tell(prefix(3), || Some(told.clone())));
     let refused = second.of_pages::<WriterError>(prefix(3), &OfBase(&*over, Asker::Read));

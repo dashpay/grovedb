@@ -99,6 +99,25 @@ pub trait Base: Sync {
         Ok(true)
     }
 
+    /// What the record of `host` says of the subtree under `subtree`,
+    /// which the element of the host has beside the subtree `own` of
+    /// its own path, at a place that the element says: pages that read
+    /// the element answer with that place, where the element hosts such
+    /// a subtree, and with what the record names there. The place is of
+    /// the record as these pages hold it: an element that is written
+    /// again can host its subtrees in another order. `None` from pages
+    /// that read no element, which is what the trait provides: the
+    /// caller then asks [`Self::hosts_any`].
+    fn hosted_beside(
+        &self,
+        _subtree: Subtree,
+        _host: &HostName,
+        _at: Option<Handle>,
+        _own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, String> {
+        Ok(None)
+    }
+
     /// Takes the word that `host` hosts the subtree under `subtree`:
     /// the session says it of a Merk that a hand-over wrote into these
     /// pages. Pages that find a subtree by its prefix need none, which

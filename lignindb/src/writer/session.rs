@@ -344,6 +344,18 @@ pub(super) trait Asks<E> {
     /// Whether the cell of the node under the key of `host` names the
     /// root of a Merk at the position of `host` or at a later one.
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, E>;
+
+    /// What the record of `host` says of the subtree under `subtree`,
+    /// which its element has beside the subtree `own` of its own path,
+    /// with the place that the element gives it: `None` from pages
+    /// that read no element.
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, E>;
 }
 
 /// What a hand-over names, kept for the look that holds it to what a
@@ -445,6 +457,16 @@ impl Pages for Through<'_> {
         Pages::hosts_any(self.0, host, at)
     }
 
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, WriterError> {
+        Pages::hosted_beside(self.0, subtree, host, at, own)
+    }
+
     fn beside(
         &self,
         subtree: Subtree,
@@ -509,6 +531,16 @@ impl<P: Pages + ?Sized> Asks<P::Error> for OfPages<'_, P> {
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, P::Error> {
         self.0.hosts_any(host, at)
     }
+
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, P::Error> {
+        self.0.hosted_beside(subtree, host, at, own)
+    }
 }
 
 /// The pages as a write reads them, asked for `1`.
@@ -538,6 +570,16 @@ impl Asks<WriterError> for OfBase<'_> {
 
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, WriterError> {
         (self.0.hosts_any(host, at)).map_err(WriterError::Base)
+    }
+
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, WriterError> {
+        (self.0.hosted_beside(subtree, host, at, own)).map_err(WriterError::Base)
     }
 }
 
@@ -638,6 +680,11 @@ pub(super) struct ToldHost {
     /// first that the subtree can have, and the cell of the element
     /// answers only where it names no root from there on.
     pub(super) placed: bool,
+    /// The subtree of the element's own path, where the caller said it
+    /// of a subtree whose position is not said: pages that read the
+    /// element find the position from it at each ask, as the pages of
+    /// that ask hold the element.
+    pub(super) own: Option<Subtree>,
 }
 
 /// The subtrees that a session has given a generation, in the order of
@@ -4268,9 +4315,15 @@ impl Session {
             let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
             known.get(&subtree).and_then(|known| known.host.clone())
         };
-        let Some(ToldHost { host, at, placed }) = told else {
+        let Some(told) = told else {
             return Ok(None);
         };
+        let ToldHost {
+            mut host,
+            at,
+            placed,
+            own,
+        } = told;
         // The Merk that the host is in, as the pages have it: with none
         // there, nothing hangs under a node of it. A host that is told
         // with no position answers where its cell names no root.
@@ -4284,10 +4337,25 @@ impl Session {
                 PagesHosted::Nothing
             }
             (Some(_), true) => asks.hosted(subtree, &host, at)?,
-            (Some(_), false) => match asks.hosts_any(&host, at)? {
-                true => PagesHosted::Unsaid,
-                false => PagesHosted::Nothing,
-            },
+            (Some(_), false) => {
+                // Pages that read the element say which place it gives
+                // the subtree, by their own record of it: the place is
+                // not kept from one epoch to the next.
+                let beside = match own {
+                    Some(own) => asks.hosted_beside(subtree, &host, at, own)?,
+                    None => None,
+                };
+                match beside {
+                    Some((place, hosted)) => {
+                        host.position = place.unwrap_or(host.position);
+                        hosted
+                    }
+                    None => match asks.hosts_any(&host, at)? {
+                        true => PagesHosted::Unsaid,
+                        false => PagesHosted::Nothing,
+                    },
+                }
+            }
         };
         let entry = match hosted {
             PagesHosted::Unsaid => {

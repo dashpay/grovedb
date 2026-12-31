@@ -659,6 +659,18 @@ impl WriterPages for Under {
         Ok(WriterPages::hosts_any(&*self.0, host, at)?)
     }
 
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, Error> {
+        Ok(WriterPages::hosted_beside(
+            &*self.0, subtree, host, at, own,
+        )?)
+    }
+
     fn beside(
         &self,
         subtree: Subtree,
@@ -1074,8 +1086,14 @@ impl Access for LigninUnkept<'_> {
         })
     }
 
-    fn tell_host_from(&self, subtree: &Prefix, host: &dyn Fn() -> Option<LigninHosted>) -> bool {
-        self.txn.tell_host_from(Subtree::new(*subtree), || {
+    fn tell_host_from(
+        &self,
+        subtree: &Prefix,
+        own: &Prefix,
+        host: &dyn Fn() -> Option<LigninHosted>,
+    ) -> bool {
+        let own = Some(Subtree::new(*own));
+        self.txn.tell_host_from(Subtree::new(*subtree), own, || {
             host().map(|host| HostName {
                 subtree: Subtree::new(host.subtree),
                 key: host.key.into(),

@@ -3266,6 +3266,16 @@ impl Asks<WriterError> for Walked<'_> {
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, WriterError> {
         (self.base.hosts_any(host, at)).map_err(WriterError::Base)
     }
+
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, WriterError> {
+        (self.base.hosted_beside(subtree, host, at, own)).map_err(WriterError::Base)
+    }
 }
 
 /// Whether a commit from outside the transaction can have been applied
@@ -5687,6 +5697,7 @@ impl<'s> Txn<'s> {
                     },
                     at: at.copied().filter(|at| !at.has_no_cell()),
                     placed: position.is_some(),
+                    own: None,
                 })
             });
         }
@@ -10448,6 +10459,7 @@ impl<'s> Txn<'s> {
                 host,
                 at: at.filter(|at| !at.has_no_cell()),
                 placed: true,
+                own: None,
             })
         })
     }
@@ -10459,9 +10471,16 @@ impl<'s> Txn<'s> {
     /// ([`Self::tell_host`] where it can). The cell of the element then
     /// answers only where it names no root from that position on: with
     /// one there, the pages' directory is asked.
+    ///
+    /// With `own`, the subtree of the element's own path, pages that
+    /// read the element find the place of the subtree from it at each
+    /// ask, as they hold the element then
+    /// ([`Base::hosted_beside`](super::Base::hosted_beside)), and no
+    /// directory is asked.
     pub fn tell_host_from(
         &self,
         subtree: Subtree,
+        own: Option<Subtree>,
         host: impl FnOnce() -> Option<HostName>,
     ) -> bool {
         self.session.tell(subtree, || {
@@ -10471,6 +10490,7 @@ impl<'s> Txn<'s> {
                 host,
                 at: at.filter(|at| !at.has_no_cell()),
                 placed: false,
+                own,
             })
         })
     }

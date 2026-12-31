@@ -120,6 +120,12 @@ pub trait TreeTypes: Send + Sync {
     /// `None` where the bytes are no element or the element hosts no
     /// Merk there.
     fn of_element(&self, value: &[u8], position: u8) -> Option<Vec<u8>>;
+
+    /// The position that the subtree under `of` has among those that
+    /// the element with the bytes `value` hosts, where `own` is the
+    /// subtree of the element's own path: `None` where the bytes are no
+    /// element, and where the element hosts no such subtree.
+    fn place(&self, value: &[u8], own: &[u8; 32], of: &[u8; 32]) -> Option<u8>;
 }
 
 /// A Merk as one epoch of the pages has it under a prefix.
@@ -408,30 +414,41 @@ impl<P: StorePages, M: Made> Over<P, M> {
         Ok(found.filter(|node| node.identity == at.identity))
     }
 
-    /// What the record of `host` says of the subtree at its position:
-    /// the host is found through `hint` where that holds, and by its
-    /// key otherwise.
-    fn at(&self, host: &HostName, hint: Option<Handle>) -> Result<At, String> {
+    /// The node under the key of `host`: it is found through `hint`
+    /// where that holds, and by its key otherwise.
+    fn host_node(&self, host: &HostName, hint: Option<Handle>) -> Result<Option<Node>, String> {
         let by_hint = match hint {
             Some(hint) => self.held(host.subtree, &host.key, hint, false)?,
             None => None,
         };
-        let node = match by_hint {
-            Some(node) => Some(node),
+        match by_hint {
+            Some(node) => Ok(Some(node)),
             None => match self.merk(host.subtree)?.and_then(|merk| merk.root) {
-                Some(root) => self.lower().find(root, &host.key, false).map_err(said)?,
-                None => None,
+                Some(root) => self.lower().find(root, &host.key, false).map_err(said),
+                None => Ok(None),
             },
-        };
+        }
+    }
+
+    /// What the record of `host` says of the subtree at its position
+    /// ([`Self::host_node`], [`Self::at_place`]).
+    fn at(&self, host: &HostName, hint: Option<Handle>) -> Result<At, String> {
+        let node = self.host_node(host, hint)?;
+        self.at_place(node.as_ref(), host.position)
+    }
+
+    /// What the record `node` of a host says of the subtree at
+    /// `position` among those that its element hosts.
+    fn at_place(&self, node: Option<&Node>, position: u8) -> Result<At, String> {
         let Some(node) = node else {
             return Ok(At::Nothing);
         };
         Ok(match &node.hosted {
             Hosted::Nothing => At::Nothing,
             Hosted::Under => At::Under,
-            Hosted::Merks(merks) => match merks.get(usize::from(host.position)) {
+            Hosted::Merks(merks) => match merks.get(usize::from(position)) {
                 Some(merk) => {
-                    let parameter = self.parameter_of(&node, host.position, merk.tree_type)?;
+                    let parameter = self.parameter_of(node, position, merk.tree_type)?;
                     At::Merk(Found {
                         parameter,
                         ..Found::hosted(merk)
@@ -439,6 +456,28 @@ impl<P: StorePages, M: Made> Over<P, M> {
                 }
                 None => At::Nothing,
             },
+        })
+    }
+
+    /// Keeps what this epoch has under `subtree`, where the record of
+    /// its host says `names` of it, and answers with it.
+    fn answered(&self, subtree: Subtree, names: At) -> Result<PagesHosted, String> {
+        let below = match names {
+            At::Nothing | At::Under => self.among_namespaces(subtree, true)?,
+            At::Merk(below) => Some(below),
+        };
+        {
+            let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+            found.insert(subtree, below);
+        }
+        let Some(below) = below else {
+            return Ok(PagesHosted::Nothing);
+        };
+        let (merk, root_key) = self.named(below)?;
+        Ok(PagesHosted::Merk {
+            root_key,
+            tree_type: self.tree_type(&below),
+            merk: Some(merk),
         })
     }
 
@@ -618,23 +657,44 @@ impl<P: StorePages + Sync, M: Made + Sync> Base for Over<P, M> {
         at: Option<Handle>,
     ) -> Result<PagesHosted, String> {
         self.hosts.tell(subtree, Some(host.clone()));
-        let below = match self.at(host, at)? {
-            At::Nothing | At::Under => self.among_namespaces(subtree, true)?,
-            At::Merk(below) => Some(below),
+        let names = self.at(host, at)?;
+        self.answered(subtree, names)
+    }
+
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, String> {
+        let Some(types) = self.types.as_ref() else {
+            return Ok(None);
         };
-        {
-            let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-            found.insert(subtree, below);
-        }
-        let Some(below) = below else {
-            return Ok(PagesHosted::Nothing);
+        let node = self.host_node(host, at)?;
+        // The element is read where its cell names a Merk at all: the
+        // place of the subtree is the element's to say, and is that of
+        // this epoch's record of it.
+        let place = match &node {
+            Some(node) if matches!(node.hosted, Hosted::Merks(_)) => {
+                let whole = self.lower().at(node.place, node.identity, true);
+                let value = whole.map_err(said)?.and_then(|node| node.value);
+                value.and_then(|value| types.place(&value, own.as_bytes(), subtree.as_bytes()))
+            }
+            _ => None,
         };
-        let (merk, root_key) = self.named(below)?;
-        Ok(PagesHosted::Merk {
-            root_key,
-            tree_type: self.tree_type(&below),
-            merk: Some(merk),
-        })
+        let names = match place {
+            Some(position) => {
+                let placed = HostName {
+                    position,
+                    ..host.clone()
+                };
+                self.hosts.tell(subtree, Some(placed));
+                self.at_place(node.as_ref(), position)?
+            }
+            None => At::Nothing,
+        };
+        Ok(Some((place, self.answered(subtree, names)?)))
     }
 
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, String> {
@@ -775,6 +835,16 @@ impl<P: StorePages + Sync, M: Made + Sync> Pages for Over<P, M> {
 
     fn hosts_any(&self, host: &HostName, at: Option<Handle>) -> Result<bool, WriterError> {
         Base::hosts_any(self, host, at).map_err(refused)
+    }
+
+    fn hosted_beside(
+        &self,
+        subtree: Subtree,
+        host: &HostName,
+        at: Option<Handle>,
+        own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, WriterError> {
+        Base::hosted_beside(self, subtree, host, at, own).map_err(refused)
     }
 
     fn beside(

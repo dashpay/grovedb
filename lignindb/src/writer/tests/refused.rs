@@ -747,7 +747,7 @@ fn a_move_finds_what_the_pages_have_below_its_merk() {
             match known {
                 Known::Untold => {}
                 Known::Told => assert!(txn.tell_host(D, hosting)),
-                Known::ToldFrom => assert!(txn.tell_host_from(D, hosting)),
+                Known::ToldFrom => assert!(txn.tell_host_from(D, None, hosting)),
             }
             let below = match named {
                 true => &carried[..],
