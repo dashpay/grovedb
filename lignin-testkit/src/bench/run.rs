@@ -1962,6 +1962,90 @@ pub(super) fn over_a_copy<E: Engine, T>(
     })
 }
 
+/// Whether a sitting has each engine load its state in its own process,
+/// over a directory that held nothing, in place of a copy of a kept
+/// database: `LIGNIN_BENCH_FROM_NOTHING=1`. An engine that is opened
+/// over no store has no other sitting.
+pub(super) fn from_nothing() -> bool {
+    std::env::var_os("LIGNIN_BENCH_FROM_NOTHING").is_some_and(|value| value == "1")
+}
+
+/// Calls `work` as [`over_a_copy`] does, or, in a sitting from nothing
+/// ([`from_nothing`]), with the engine opened over the new directory
+/// `<engine>-loaded` where the copy would be, the set-up block and the
+/// load of `settings` applied in this process as a whole run applies
+/// them, and the stream behind them. The directory is locked meanwhile
+/// as a copy is, and removed at the end unless `settings.keep` is set.
+/// What the load took is said on the standard error.
+pub(super) fn over_a_state<E: Engine, T>(
+    settings: &Settings,
+    grove_version: &GroveVersion,
+    work: impl FnOnce(E, &mut Stream) -> Result<T, BenchError>,
+) -> Result<T, BenchError> {
+    if !from_nothing() {
+        return over_a_copy::<E, T>(settings, work);
+    }
+    settings.check()?;
+    let copies = settings.copies.as_ref().unwrap_or(&settings.scratch);
+    std::fs::create_dir_all(copies)
+        .map_err(|error| BenchError::io("creating the directory of the load", error))?;
+    let dir = copies.join(format!("{}-loaded", E::NAME));
+    // Held until this call's load is measured and removed.
+    let _lock = lock_copy(copies, E::NAME)?;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|error| BenchError::io("removing an earlier load", error))?;
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| BenchError::io("creating the directory of the load", error))?;
+    let result = load_into::<E>(settings, &dir, grove_version)
+        .and_then(|(engine, mut stream)| work(engine, &mut stream));
+    if !settings.keep {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+/// Opens `E` over `dir`, which holds nothing, applies the set-up block
+/// and the load of `settings`, and waits for the background work.
+fn load_into<E: Engine>(
+    settings: &Settings,
+    dir: &Path,
+    grove_version: &GroveVersion,
+) -> Result<(E, Stream), BenchError> {
+    let mut stream = settings.workload().stream(settings.seed);
+    let mut engine = E::open_with(dir, &settings.engine)?;
+    engine.settle()?;
+    let setup = next_block(&mut stream);
+    let mut transaction = engine.begin_block();
+    for op in setup.iter().filter(|op| !matches!(op, Op::Commit)) {
+        transaction.apply(op, grove_version)?;
+    }
+    transaction.commit()?;
+    engine.settle()?;
+    let load = write_phase(
+        &mut engine,
+        &mut stream,
+        "load",
+        settings.documents,
+        settings,
+        grove_version,
+    )?;
+    let instructions = |meter: Metered| meter.perf.map(|counts| counts.instructions);
+    eprintln!(
+        "lignin-bench: {} loaded from nothing: {} transitions in {} blocks, apply {:.3} s, \
+         commit {:.3} s, instructions of the applies {:?}, of the commits {:?}",
+        E::NAME,
+        load.totals.transitions,
+        load.totals.blocks,
+        load.totals.apply_seconds,
+        load.totals.commit_seconds,
+        instructions(load.apply_meter),
+        instructions(load.commit_meter),
+    );
+    Ok((engine, stream))
+}
+
 /// Opens the database in `dir`, waits for its background work, and passes
 /// the set-up block and the load, which it holds, over in the stream.
 fn open_behind_the_load<E: Engine>(

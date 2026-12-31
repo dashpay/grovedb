@@ -384,10 +384,15 @@ pub fn worker<E: Engine + Sync>(
     mut answers: impl std::io::Write,
 ) -> Result<(), BenchError> {
     let io = |error| BenchError::io("answering the driver", error);
-    run::over_a_copy::<E, _>(settings, |mut engine, stream| {
+    run::over_a_state::<E, _>(settings, grove_version, |mut engine, stream| {
         let dir = engine.dir().to_path_buf();
         let mut method = None;
-        let mut reads = Reads::settled(settings, age::steps_of::<E>(settings)?)?;
+        // A state that this process loaded has had no step.
+        let aged = match run::from_nothing() {
+            true => 0,
+            false => age::steps_of::<E>(settings)?,
+        };
+        let mut reads = Reads::settled(settings, aged)?;
         run::warm_up(&engine, &mut reads, settings, grove_version)?;
         engine.wait_for_background()?;
         writeln!(answers, "ready")
