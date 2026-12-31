@@ -7,7 +7,10 @@
 
 use std::{collections::BTreeSet, path::Path, sync::atomic::Ordering::Relaxed};
 
-use grovedb::{engine::lignin::LigninEngine, Element, GroveDb, RocksDbEngine};
+use grovedb::{
+    engine::lignin::LigninEngine, reference_path::ReferencePathType, Element, GroveDb,
+    RocksDbEngine,
+};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_testkit::{
     diff::state::{first_difference, stored, Record},
@@ -183,7 +186,7 @@ struct Held {
     records: Vec<Record>,
     root: [u8; 32],
     /// The commits that it refused, by the reason ([`Unlogged::ALL`]).
-    refused: [u64; 5],
+    refused: [u64; 6],
     /// How many commits its opens made into pages.
     recovered: u64,
 }
@@ -276,7 +279,7 @@ fn twin(named: &str, ops: &[Op], version: &GroveVersion, at: usize, between: Bet
     let scratch = tempfile::tempdir().expect("a directory");
     let mut dir = scratch.path().join("0");
     std::fs::create_dir(&dir).expect("a directory");
-    let (mut refused, mut recovered) = ([0; 5], 0);
+    let (mut refused, mut recovered) = ([0; 6], 0);
     let mut count = |db: &Grove| {
         let counts = db.engine().unkept_counts().expect("the writer");
         for (sum, count) in refused.iter_mut().zip(&counts.unlogged) {
@@ -340,10 +343,10 @@ fn same(named: &str, never: &Held, other: &Held) {
 /// its group would not say all of it in the form that the pages keep
 /// (`lignindb::writer::Unlogged`): the list is empty on the day the
 /// commits state it.
-const REFUSED: &[(&str, [u64; 5])] = &[
-    ("index-rekey", [6, 0, 0, 0, 0]),
-    ("moves", [7, 0, 0, 0, 0]),
-    ("conditional-writes", [0, 0, 1, 0, 0]),
+const REFUSED: &[(&str, [u64; 6])] = &[
+    ("index-rekey", [6, 0, 0, 0, 0, 0]),
+    ("moves", [7, 0, 0, 0, 0, 0]),
+    ("conditional-writes", [0, 0, 1, 0, 0, 0]),
 ];
 
 /// Each workload of the kit's suite over a page store on a file: a
@@ -351,7 +354,7 @@ const REFUSED: &[(&str, [u64; 5])] = &[
 /// off with them, hold after their open what a twin holds that was
 /// never closed: every record and the root hash. A workload of which
 /// no commit is refused holds on RocksDB what the twins hold.
-fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static str, [u64; 5])> {
+fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static str, [u64; 6])> {
     let mut refused = Vec::new();
     let mut recovered = [0; 3];
     let number = GROVE_VERSIONS
@@ -390,7 +393,7 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
             same(&named, &never, &other);
             recovered[kind] += other.recovered;
         }
-        if never.refused == [0; 5] {
+        if never.refused == [0; 6] {
             let scratch = tempfile::tempdir().expect("a directory");
             let rocks = GroveDb::<RocksDbEngine>::open_with_engine(scratch.path());
             let rocks = rocks.expect("a database on RocksDB");
@@ -448,4 +451,261 @@ fn the_twins_hold_the_same_on_every_earlier_grove_version() {
     for version in &GROVE_VERSIONS[..GROVE_VERSIONS.len() - 1] {
         on_a_large_stack(|| the_twins_of(version, MOST_EARLIER));
     }
+}
+
+/// How deep the trees of a chain lie, one inside the other.
+const DEPTH: usize = 5;
+
+/// A number as a tree stores it: a sum item where the tree takes sums,
+/// and an item otherwise.
+fn number(sums: bool, number: i64) -> Element {
+    match sums {
+        true => Element::new_sum_item(number),
+        false => Element::new_item(number.to_be_bytes().to_vec()),
+    }
+}
+
+/// What a history asks of a call that writes.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    /// The call is taken.
+    Taken,
+    /// GroveDB refuses the call itself, before a commit.
+    Refused,
+    /// The call changes no hash. It is taken, or the store refuses its
+    /// commit as one that states a node which no record of the log
+    /// leads to ([`Unlogged::NoWay`]).
+    NoHash,
+}
+
+/// The calls of a history over a store on a file, each held to what
+/// the history asks of it and to the store that is cut off behind it.
+struct Chains<'a> {
+    db: &'a Grove,
+    dir: &'a Path,
+    scratch: &'a Path,
+    version: &'static GroveVersion,
+    /// How many calls wrote, how many of them were taken, how many
+    /// GroveDB refused itself, and how many the store refused as
+    /// [`Unlogged::NoWay`].
+    wrote: usize,
+    taken: usize,
+    refused_above: usize,
+    no_way: usize,
+}
+
+impl Chains<'_> {
+    /// Holds a call that writes to what the history asks of it: it is
+    /// taken; or GroveDB refuses it itself, with an error that is none
+    /// of the store's; or, where it changes no hash, the store may
+    /// refuse its commit by that reason and by no other. Whatever it
+    /// was, the store that is cut off behind it opens and holds every
+    /// record that this one holds.
+    fn wrote(&mut self, named: String, asked: Asked, error: Option<String>) {
+        let reason = |error: &String| {
+            let mut reasons = Unlogged::ALL.iter().copied();
+            reasons.find(|why| error.contains(&why.to_string()))
+        };
+        match (asked, &error) {
+            (Asked::Taken | Asked::NoHash, None) => self.taken += 1,
+            (Asked::NoHash, Some(error)) if reason(error) == Some(Unlogged::NoWay) => {
+                self.no_way += 1;
+            }
+            (Asked::Refused, Some(error))
+                if reason(error).is_none() && !error.contains("lignindb") =>
+            {
+                self.refused_above += 1;
+            }
+            _ => panic!(
+                "call {} {named} is asked to be {asked:?} and answers {error:?}",
+                self.wrote
+            ),
+        }
+        self.cut_off(&named);
+    }
+
+    /// The store that is cut off here opens and holds every record
+    /// that this one holds.
+    fn cut_off(&mut self, named: &str) {
+        let copy = self.scratch.join(self.wrote.to_string());
+        copy_of(self.dir, &copy);
+        let cut_off = open_at(named, &copy, SMALL);
+        let (records, root) = held(self.db, self.version);
+        let (theirs, their_root) = held(&cut_off, self.version);
+        if let Some((was, is)) = first_difference(&records, &theirs) {
+            let text = |record: Option<&Record>| record.map_or("nothing".to_owned(), Record::text);
+            panic!(
+                "call {} {named}: the store that is cut off behind it holds otherwise:\n  open: \
+                 {}\n  cut off: {}",
+                self.wrote,
+                text(was),
+                text(is)
+            );
+        }
+        assert_eq!(
+            root, their_root,
+            "call {} {named}: the root hash",
+            self.wrote
+        );
+        drop(cut_off);
+        std::fs::remove_dir_all(&copy).expect("the copy is removed");
+        self.wrote += 1;
+    }
+
+    fn named(call: &str, path: &[Vec<u8>], key: &[u8]) -> String {
+        let mut name = String::from(call);
+        for segment in path.iter().map(Vec::as_slice).chain([key]) {
+            name.push('/');
+            name.push_str(&String::from_utf8_lossy(segment));
+        }
+        name
+    }
+
+    /// An insert that is taken.
+    fn insert(&mut self, path: &[Vec<u8>], key: &[u8], element: Element) {
+        self.insert_asked(Asked::Taken, path, key, element);
+    }
+
+    fn insert_asked(&mut self, asked: Asked, path: &[Vec<u8>], key: &[u8], element: Element) {
+        let at: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        let inserted = self
+            .db
+            .insert(at.as_slice(), key, element, None, None, self.version);
+        let error = inserted.unwrap().err().map(|error| error.to_string());
+        self.wrote(Self::named("insert", path, key), asked, error);
+    }
+
+    /// A delete that is taken.
+    fn delete(&mut self, path: &[Vec<u8>], key: &[u8]) {
+        self.delete_asked(Asked::Taken, path, key);
+    }
+
+    fn delete_asked(&mut self, asked: Asked, path: &[Vec<u8>], key: &[u8]) {
+        let at: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        let deleted = self.db.delete(at.as_slice(), key, None, None, self.version);
+        let error = deleted.unwrap().err().map(|error| error.to_string());
+        self.wrote(Self::named("delete", path, key), asked, error);
+    }
+
+    /// The calls of GroveDB's own history of a chain of five trees
+    /// under `top`, each made by `make`: the deepest is written into,
+    /// an item is written twice with the same value, what a tree
+    /// refuses is asked of it, each Merk above is written into beside
+    /// the tree that it holds, and the deepest tree is emptied and
+    /// written into again.
+    fn chain(&mut self, top: &[u8], make: fn() -> Element, sums: bool) {
+        let below = (2..=DEPTH).map(|level| format!("level {level}").into_bytes());
+        let path: Vec<Vec<u8>> = std::iter::once(top.to_vec()).chain(below).collect();
+        for level in 0..DEPTH {
+            self.insert(&path[..level], &path[level], make());
+        }
+        let beside = [top, b" beside"].concat();
+        self.insert(&path, b"item", Element::new_item(vec![0; 9]));
+        self.insert(&path, b"long", Element::new_item(vec![7; 300]));
+        self.insert(&path, b"plus", number(sums, 41));
+        self.insert(&path, b"minus", number(sums, -17));
+        let both = match sums {
+            true => Element::new_item_with_sum_item(b"both".to_vec(), 5),
+            false => Element::new_item(b"both".to_vec()),
+        };
+        self.insert(&path, b"both", both);
+        let mut target = path.clone();
+        target.push(b"item".to_vec());
+        let reference = ReferencePathType::AbsolutePathReference(target);
+        self.insert(&path, b"reference", Element::new_reference(reference));
+        self.insert(&path, b"unwritten", make());
+        self.insert(&path, b"item", Element::new_item(vec![1; 40]));
+        let same = Element::new_item(vec![1; 40]);
+        self.insert_asked(Asked::NoHash, &path, b"item", same);
+        self.delete(&path, b"plus");
+        if !sums {
+            let no_sum = Element::new_sum_item(1);
+            self.insert_asked(Asked::Refused, &path, b"no sum", no_sum);
+        }
+        self.delete_asked(Asked::Refused, &path, b"nothing");
+        let mut nowhere = path.clone();
+        nowhere.push(b"nothing".to_vec());
+        let item = Element::new_item(vec![2; 5]);
+        self.insert_asked(Asked::Refused, &nowhere, b"item", item);
+        for level in (0..DEPTH).rev() {
+            let above = level > 0 && sums;
+            self.insert(&path[..level], &beside, number(above, level as i64 + 1));
+        }
+        for level in [3, 1] {
+            self.delete(&path[..level], &beside);
+        }
+        let keys: [&[u8]; 6] = [
+            b"reference",
+            b"both",
+            b"item",
+            b"long",
+            b"minus",
+            b"unwritten",
+        ];
+        for key in keys {
+            self.delete(&path, key);
+        }
+        self.insert(&path, b"again", number(sums, 3));
+    }
+}
+
+/// A write that changes no hash above it leaves a commit that states
+/// a node of a hosted Merk and nothing of the elements over it: the
+/// commit brings each host, and no record on the way to it. An open
+/// has the log and the pages, and comes to a node through the records
+/// of the log alone. The calls of GroveDB's history of nested inserts,
+/// which writes an item twice with one value five trees deep, over
+/// chains of trees, of sum trees and of trees with a wide sum, with a
+/// hand-over at [`SMALL`] bytes: behind every call that writes, the
+/// store that is cut off there opens and holds every record that the
+/// open one holds. Each call is held to what the history asks of it.
+/// It is taken; or GroveDB refuses it itself: the delete of a key that
+/// is not there, the insert under a path that is not there, the sum
+/// item in a tree that takes no sums; or, the second write of the item
+/// alone, the store may refuse its commit by the reason above, and
+/// does so once at least. No dry run is asked: this holds in a build
+/// without debug assertions, where nothing else tells.
+#[test]
+fn a_store_that_is_cut_off_behind_any_write_of_nested_chains_opens_with_every_record() {
+    let version = GroveVersion::latest();
+    let scratch = tempfile::tempdir().expect("a directory");
+    let dir = scratch.path().join("store");
+    std::fs::create_dir(&dir).expect("a directory");
+    let db = open_at("chains", &dir, SMALL);
+    let mut chains = Chains {
+        db: &db,
+        dir: &dir,
+        scratch: scratch.path(),
+        version,
+        wrote: 0,
+        taken: 0,
+        refused_above: 0,
+        no_way: 0,
+    };
+    let kinds: [(fn() -> Element, bool); 3] = [
+        (Element::empty_tree, false),
+        (Element::empty_sum_tree, true),
+        (Element::empty_big_sum_tree, true),
+    ];
+    for (first, (make, sums)) in kinds.into_iter().enumerate() {
+        let top = format!("chain {first:02} 00").into_bytes();
+        chains.chain(&top, make, sums);
+    }
+    let (wrote, taken) = (chains.wrote, chains.taken);
+    let (above, no_way) = (chains.refused_above, chains.no_way);
+    println!(
+        "{wrote} calls wrote: {taken} were taken, GroveDB refused {above} itself, and the store \
+         refused {no_way} that change no hash"
+    );
+    assert!(
+        no_way > 0,
+        "no commit brought a host with no record over it"
+    );
+    // Closed and opened again, it holds what it held.
+    let (records, root) = held(&db, version);
+    drop(db);
+    let db = open_at("chains", &dir, SMALL);
+    let (again, root_again) = held(&db, version);
+    assert!(first_difference(&records, &again).is_none());
+    assert_eq!(root, root_again);
 }
