@@ -1974,8 +1974,9 @@ fn a_batch_that_no_merk_stages_is_named_by_the_dry_run_and_refused_by_each_open(
 /// commit that were appended behind it would be one that no open comes
 /// to. Each commit is refused by a name of its own, with nothing
 /// appended, kept or published, and the transaction is empty
-/// afterwards. A try of the hand-over that is refused for the same
-/// group stops nothing.
+/// afterwards. A transaction that a commit outside met before the
+/// hand-over is told the same, and no conflict. A try of the hand-over
+/// that is refused for the same group stops nothing.
 #[test]
 fn a_session_whose_hand_over_failed_for_its_group_takes_no_further_commit() {
     const NAMED: &str = "is removed and named";
@@ -2009,6 +2010,18 @@ fn a_session_whose_hand_over_failed_for_its_group_takes_no_further_commit() {
         };
         assert!(why.contains(NAMED), "{why}");
         assert_eq!(session.stopped(), None);
+        // A transaction that writes the host, which the commit behind
+        // the try writes too.
+        let (met, under) = store.begin();
+        met.tell_host(UNDER, || Some(host()));
+        let top = OnDisk::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: std::slice::from_ref(&above),
+            ..Batch::default()
+        };
+        let applied = met.apply(&batch, &Staged::at(met.stamp()), &*under);
+        applied.expect("a batch of the transaction that is met");
         again(&TWO).expect("a commit behind the try");
         // The hand-over fails for the group.
         let failed = store.pages.hand_over(session);
@@ -2024,6 +2037,9 @@ fn a_session_whose_hand_over_failed_for_its_group_takes_no_further_commit() {
             let refused = again(&ONE).expect_err("the commit is refused");
             assert_eq!(refused, WriterError::Stopped(why.clone()));
         }
+        assert_eq!(met.commit(), Err(WriterError::Stopped(why.clone())));
+        // It is empty afterwards.
+        assert_eq!(met.commit(), Ok(Committed::Empty));
         let after = (session.view().version(), session.outstanding_bytes());
         assert_eq!(after, before, "nothing is kept or published");
         // A transaction that wrote nothing commits nothing, as ever.

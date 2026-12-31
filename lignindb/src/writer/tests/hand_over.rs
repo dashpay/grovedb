@@ -5887,7 +5887,9 @@ fn a_merk_moved_from_a_host_that_its_batch_puts_is_looked_for_where_the_transact
 /// gone, the maker refuses the group by name, and the hand-over fails.
 /// No change set of a Merk is so. A session whose commits go to the
 /// log of a store refuses the commit that makes a node under the key,
-/// as one that leaves a record which no node links.
+/// as one that leaves a record which no node links, and takes no
+/// commit behind such a hand-over; this one has no log, and takes the
+/// next.
 #[test]
 fn a_removal_that_leaves_the_record_over_its_node_unstated_makes_its_hand_over_fail_by_name() {
     for made_again in [false, true] {
@@ -5913,5 +5915,13 @@ fn a_removal_that_leaves_the_record_over_its_node_unstated_makes_its_hand_over_f
             panic!("made again: {made_again}: {failed}");
         };
         assert!(why.contains("is removed and named"), "{why}");
+        assert_eq!(store.session.stopped(), None);
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let before = store.session.view().version();
+        store
+            .commit(&[above], &[])
+            .expect("the next commit is taken");
+        assert_eq!(store.session.view().version(), before + 1);
     }
 }

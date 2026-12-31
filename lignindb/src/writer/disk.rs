@@ -376,8 +376,9 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// A write-back that the store was not ready to carry out took
     /// nothing, and is made anew. One that fails before the store hands
     /// it over leaves the pages and the session as they were. Where it
-    /// fails for the group, and not for an answer of the store, the
-    /// session takes no commit from then on ([`Session::stopped`]).
+    /// fails for the group, and not for an answer of the store, a
+    /// session whose commits go to a log takes no commit from then on
+    /// ([`Session::stopped`]).
     pub fn hand_over(&self, session: &Session) -> Result<bool, WriterError> {
         session.hand_over(&mut |given: &Given<'_>| self.write_back(given))
     }

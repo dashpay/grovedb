@@ -8794,6 +8794,25 @@ impl<'s> Txn<'s> {
         }
         self.begin_over(&mut state, true);
         let count = state.count + 1;
+        // A transaction that wrote nothing commits nothing, whatever
+        // its batches found: a drop if entered that took nothing, and
+        // what was said a subtree is not under, are no writes.
+        let nothing = state.own.is_empty()
+            && state.flat.is_empty()
+            && state.keys.is_empty()
+            && state.subtrees.is_empty()
+            && state.subtrees.roots.is_empty()
+            && state.took.is_empty();
+        // Behind a hand-over that failed for its group the log holds a
+        // group that no open makes pages of, and what is appended
+        // behind it is one that no open comes to. A transaction that
+        // wrote something is told so before a conflict is looked for:
+        // no commit of it is taken, with whatever else it comes again.
+        if !nothing && let Some(why) = self.session.stopped() {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Stopped(why.to_owned()));
+        }
         if state.met > 0 {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
@@ -8822,27 +8841,10 @@ impl<'s> Txn<'s> {
             let why = "the transaction holds nodes that it read before the last two hand-overs";
             return Err(WriterError::Group(why.to_owned()));
         }
-        // A transaction that wrote nothing commits nothing, whatever
-        // its batches found: a drop if entered that took nothing, and
-        // what was said a subtree is not under, are no writes.
-        let nothing = state.own.is_empty()
-            && state.flat.is_empty()
-            && state.keys.is_empty()
-            && state.subtrees.is_empty()
-            && state.subtrees.roots.is_empty()
-            && state.took.is_empty();
         if nothing {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
             return Ok(Committed::Empty);
-        }
-        // Behind a hand-over that failed for its group the log holds a
-        // group that no open makes pages of, and what is appended
-        // behind it is one that no open comes to.
-        if let Some(why) = self.session.stopped() {
-            let before = Arc::clone(&state.view);
-            *state = State::fresh(before, count);
-            return Err(WriterError::Stopped(why.to_owned()));
         }
         if !state.found.is_empty() {
             self.lay_found(&mut state);

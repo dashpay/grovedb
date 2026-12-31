@@ -140,18 +140,26 @@
 //! commit are such as a Merk stages is asked by the maker of the
 //! pages, at the hand-over and at an open, and at the commit only by
 //! the dry run of a build with debug assertions. A batch that removes
-//! a node and leaves the record that links it unstated, or that puts a
-//! second node as the host of a Merk, is taken by the commit. No pages
-//! are made of its group: the hand-over fails by the name that the
-//! maker gives, over pages in memory as over a file, and each open of
-//! the store fails by the same name and leaves the store as it is. No
-//! change set of a Merk is so: the record over a node that goes lets
-//! go of it, and its hashes change.
+//! a node and leaves a link to it, in a record that the commit does
+//! not state or in one that it stated before the removal, or that puts
+//! a second node as the host of a Merk, is taken by the commit where
+//! none of the reasons above refuses it: one that makes a node again
+//! under the key of the removed node, with the record over it not
+//! stated, is refused as leaving a record that no node links. No pages
+//! are made of the group of one that is taken: the hand-over fails by
+//! the name that the maker gives, over pages in memory as over a file,
+//! and each open of the store fails by the same name and leaves the
+//! store as it is. No change set of a Merk is so: the record over a
+//! node that goes lets go of it, and its hashes change.
 //!
-//! **Behind a hand-over that failed for its group the session takes no
-//! commit** ([`WriterError::Stopped`], [`Session::stopped`]): each
-//! commit is refused by that name with nothing appended, kept or
-//! published, since an open would not come to it. A hand-over that the
+//! **Behind a hand-over that failed for its group a session whose
+//! commits go to a log takes no commit** ([`WriterError::Stopped`],
+//! [`Session::stopped`]): a transaction that wrote something is
+//! refused its commit by that name, before a conflict is looked for,
+//! with nothing appended, kept or published, since an open would not
+//! come to it. One that wrote nothing commits nothing, as before, and
+//! one that cannot be committed as it stands (a scope of it open, a
+//! mark left, or poisoned) answers that first. A hand-over that the
 //! store did not carry out, and one that was only tried, stop nothing.
 //!
 //! **A subtree that is asked for by its prefix alone.** The pages of a

@@ -138,9 +138,10 @@ pub enum WriterError {
     /// The session takes no commit: a hand-over of its commits failed
     /// for their group, for the reason that is named, and the group is
     /// in the log of the store
-    /// ([`Session::stopped`](super::Session::stopped)). Nothing is
-    /// appended, kept or published, and the transaction is empty
-    /// afterwards.
+    /// ([`Session::stopped`](super::Session::stopped)). A transaction
+    /// that wrote something is answered so before a conflict is looked
+    /// for. Nothing is appended, kept or published, and the
+    /// transaction is empty afterwards.
     Stopped(String),
     /// The commits that the open of a store read from its log were not
     /// made into pages ([`Session::recover`](super::Session)): a group
