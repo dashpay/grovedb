@@ -1,0 +1,359 @@
+//! The commits that an open read from the log, as the entries of a
+//! layer over the pages that the open found.
+//!
+//! A group states a node by its whole record, by what a commit changed
+//! of it, or as gone, each with the place of the node's record in the
+//! pages where it has one (`group`). Here each becomes what a commit
+//! lays into the layer: a whole record as it is stated; a change over
+//! the newest entry of the node that an older group left, and over the
+//! record of its page where none did, which is read by the place that
+//! the change names; a removal with the key and the place it names. A
+//! value that a record keeps is the one of the older entry, or the
+//! cell's.
+//!
+//! What a record hosts is as the group states it: each Merk by its
+//! generation, with the tree type where the group names one. The
+//! prefix that a Merk stands under is in no group, and the root of a
+//! Merk is read from the groups by whoever reads them for the maker
+//! (`lignin_tree::layer::Stated::read`). So the entries are for the
+//! hand-over, which goes by identity and generation, and for no reader
+//! that finds a Merk by its prefix: a session hands them over before it
+//! is read ([`Session::recover`](super::Session::recover)).
+
+use std::sync::Arc;
+
+use lignin_format::{
+    ids::CommitVersion,
+    v2::{
+        file::{FileHeader, FileKind},
+        log::{
+            scan, write_file_start, Change, Entry as Logged, LogHosting, LogLink, LogRecord,
+            LogStart, LogValue,
+        },
+    },
+};
+use lignin_tree::layer::{
+    Brought, Changed, Counter, Entry, Generation, Handle, HostedMerk, Hosts, Identity, Key, Link,
+    Part, Record, Side, Small, Spare, Value,
+};
+
+use super::Base;
+
+/// What the groups of an open say, as a part of the layer.
+#[derive(Debug)]
+pub(super) struct Replayed {
+    pub(super) part: Part,
+    /// The version of the last group.
+    pub(super) last: u64,
+    /// The identity counter of the last group.
+    pub(super) counter: Counter,
+    /// How many groups there were.
+    pub(super) groups: u64,
+    /// How many records of the pages were read for a change.
+    pub(super) read: u64,
+}
+
+fn link(stated: &LogLink<'_>) -> Link {
+    Link {
+        child: Some(stated.child),
+        hint: stated.hint,
+        key: Key::new(stated.key),
+        side: Side {
+            hash: *stated.hash,
+            heights: (stated.heights.left, stated.heights.right),
+            aggregate: Small::new(stated.aggregate),
+        },
+    }
+}
+
+/// The record that `stated` is, with the value `value`.
+fn whole<B: Base + ?Sized>(
+    pages: &B,
+    stated: &LogRecord<'_>,
+    value: Value,
+) -> Result<Record, String> {
+    let identity = stated.identity;
+    let value_hash = stated.value_hash.copied();
+    let value_hash = value_hash
+        .ok_or_else(|| format!("the record of the node {identity} states no hash of its value"))?;
+    let kv_hash = pages.kv_hash(stated.key, &value_hash);
+    let kv_hash = kv_hash.ok_or("the pages make no hash of a key with the hash of its value")?;
+    let hosts = match stated.hosting {
+        LogHosting::Nothing => Vec::new(),
+        LogHosting::Under => {
+            return Err(format!(
+                "the record of the node {identity} says that something hangs under an element \
+                 that is no tree"
+            ));
+        }
+        // A tree type of zero is the one that the pages have of the
+        // Merk, where they have it.
+        LogHosting::Merks(merks) => (merks.iter())
+            .map(|merk| HostedMerk {
+                subtree: [0; 32],
+                generation: merk.generation,
+                tree_type: (merk.tree_type != 0).then(|| Small::new(&[merk.tree_type])),
+            })
+            .collect(),
+    };
+    let changed = match value {
+        Value::Bytes(_) => Changed::VALUE,
+        Value::Cell => Changed::WHOLE,
+    };
+    Ok(Record {
+        key: Key::new(stated.key),
+        feature: Small::new(stated.feature),
+        value_hash,
+        kv_hash,
+        left: stated.left.as_ref().map(link),
+        right: stated.right.as_ref().map(link),
+        value,
+        value_len: stated.value.len(),
+        cell: stated.hint,
+        brought: Brought::default(),
+        hosts: Hosts::these(hosts),
+        changed,
+        // The record of the page is not read for a whole record: what
+        // Merk's record of the node is long may be another.
+        other_length: stated.hint.is_some(),
+        spare: Spare::default(),
+    })
+}
+
+/// `record` with what `change` states of its node, and what that is of
+/// the fields of a record.
+fn changed<B: Base + ?Sized>(
+    pages: &B,
+    mut record: Record,
+    change: &Change<'_>,
+) -> Result<(Record, Changed), String> {
+    let identity = change.identity;
+    let mut fields = Changed::NOTHING;
+    let no_child = || format!("a change of the node {identity} names a child that it has not");
+    let sides = [
+        (
+            &mut record.left,
+            change.left_hash,
+            change.left_heights,
+            change.left_aggregate,
+        ),
+        (
+            &mut record.right,
+            change.right_hash,
+            change.right_heights,
+            change.right_aggregate,
+        ),
+    ];
+    let named = [
+        (
+            Changed::LEFT_HASH,
+            Changed::LEFT_HEIGHTS,
+            Changed::LEFT_AGGREGATE,
+        ),
+        (
+            Changed::RIGHT_HASH,
+            Changed::RIGHT_HEIGHTS,
+            Changed::RIGHT_AGGREGATE,
+        ),
+    ];
+    for ((side, hash, heights, aggregate), (of_hash, of_heights, of_aggregate)) in
+        sides.into_iter().zip(named)
+    {
+        if hash.is_none() && heights.is_none() && aggregate.is_none() {
+            continue;
+        }
+        let side = &mut side.as_mut().ok_or_else(no_child)?.side;
+        if let Some(hash) = hash {
+            side.hash = *hash;
+            fields = fields.with(of_hash);
+        }
+        if let Some(heights) = heights {
+            side.heights = (heights.left, heights.right);
+            fields = fields.with(of_heights);
+        }
+        if let Some(aggregate) = aggregate {
+            side.aggregate = Small::new(aggregate);
+            fields = fields.with(of_aggregate);
+        }
+    }
+    if let Some(hash) = change.value_hash {
+        record.value_hash = *hash;
+        let kv_hash = pages.kv_hash(&record.key, hash);
+        record.kv_hash =
+            kv_hash.ok_or("the pages make no hash of a key with the hash of its value")?;
+        fields = fields.with(Changed::VALUE_HASH);
+    }
+    if let Some(feature) = change.feature {
+        record.feature = Small::new(feature);
+        fields = fields.with(Changed::FEATURE);
+    }
+    record.changed = record.changed.with(fields);
+    record.other_length |= fields.bears_on_length();
+    Ok((record, fields))
+}
+
+/// The groups `groups` of the commits above the commit `covered`, one
+/// behind the other, as a part of the layer over `pages`.
+pub(super) fn replay<B: Base + ?Sized>(
+    pages: &B,
+    covered: u64,
+    groups: &[u8],
+) -> Result<Replayed, String> {
+    let fault = |error: lignin_format::v2::Error| format!("the groups of the log: {error}");
+    let after =
+        CommitVersion::new(covered).ok_or("the pages cover no commit that has a version")?;
+    let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+    let mut file = Vec::with_capacity(groups.len() + 64);
+    write_file_start(&header, &LogStart { base: 0, after }, &mut file).map_err(fault)?;
+    file.extend_from_slice(groups);
+    let (_, _, mut scanned) = scan(&file).map_err(fault)?;
+    let mut replayed = Replayed {
+        part: Part::default(),
+        last: covered,
+        counter: Counter::NONE,
+        groups: 0,
+        read: 0,
+    };
+    for (_, group) in scanned.by_ref() {
+        replayed.last = group.version().get();
+        replayed.counter = group.counter();
+        replayed.groups += 1;
+        let mut merk: Option<Generation> = None;
+        // The record whose value is still to come, with the Merk it is
+        // of, and how many bytes of a row's value are still to come.
+        let mut coming: Option<(Generation, Identity, Record, Vec<u8>)> = None;
+        let mut of_a_row: u32 = 0;
+        let lay = |part: &mut Part, merk: Generation, identity: Identity, record: Record| {
+            part.note(merk, &record.key, Some(identity));
+            part.put(identity, Entry::Record(Arc::new(record)));
+        };
+        for entry in group.entries() {
+            let no_merk = || "an entry of a node comes before the Merk it is of".to_owned();
+            if !matches!(entry, Logged::ValueBytes(_)) && (coming.is_some() || of_a_row > 0) {
+                return Err("a value of the log ends before its length".to_owned());
+            }
+            match entry {
+                Logged::Counter(_) | Logged::Adopted(_) => {}
+                Logged::Merk(named) => merk = Some(named.generation()),
+                Logged::Record(stated) => {
+                    let merk = merk.ok_or_else(no_merk)?;
+                    let identity = stated.identity;
+                    let (value, rest) = match stated.value {
+                        LogValue::Stated { len, here } if here.len() == len as usize => {
+                            (Value::Bytes(Arc::from(here)), None)
+                        }
+                        LogValue::Stated { here, .. } => {
+                            (Value::Bytes(Arc::from(&[][..])), Some(here.to_vec()))
+                        }
+                        // The value of the older entry, where an older
+                        // group states one, and the cell's otherwise.
+                        LogValue::Kept { .. } => match replayed.part.get(identity) {
+                            Some(Entry::Record(older) | Entry::Hashes(older)) => {
+                                (older.value.clone(), None)
+                            }
+                            Some(Entry::Removed(_)) => {
+                                return Err(format!(
+                                    "the record of the node {identity} keeps the value of a node \
+                                     that an older group removed"
+                                ));
+                            }
+                            None => (Value::Cell, None),
+                        },
+                    };
+                    if matches!(value, Value::Cell) && stated.hint.is_none() {
+                        return Err(format!(
+                            "the record of the node {identity} keeps a value, and names no place \
+                             of a record that has one"
+                        ));
+                    }
+                    let record = whole(pages, &stated, value)?;
+                    match rest {
+                        Some(so_far) => coming = Some((merk, identity, record, so_far)),
+                        None => lay(&mut replayed.part, merk, identity, record),
+                    }
+                }
+                Logged::Change(change) => {
+                    merk.ok_or_else(no_merk)?;
+                    let identity = change.identity;
+                    let (older, hashes) = match replayed.part.get(identity) {
+                        Some(Entry::Record(older)) => (Record::clone(older), false),
+                        Some(Entry::Hashes(older)) => (Record::clone(older), true),
+                        Some(Entry::Removed(_)) => {
+                            return Err(format!(
+                                "a change of the node {identity}, which an older group removed"
+                            ));
+                        }
+                        None => {
+                            let place = change.hint.ok_or_else(|| {
+                                format!(
+                                    "a change of the node {identity}, which no older group \
+                                     states, names no place"
+                                )
+                            })?;
+                            let at = Handle {
+                                identity,
+                                place: Some(place),
+                            };
+                            replayed.read += 1;
+                            let read = pages.at(at)?.ok_or_else(|| {
+                                format!(
+                                    "the pages hold no node {identity} at the place that its \
+                                     change names"
+                                )
+                            })?;
+                            (read, true)
+                        }
+                    };
+                    let (record, fields) = changed(pages, older, &change)?;
+                    let entry = match hashes && fields.is_hashes_alone() {
+                        true => Entry::Hashes(Arc::new(record)),
+                        false => Entry::Record(Arc::new(record)),
+                    };
+                    replayed.part.put(identity, entry);
+                }
+                Logged::Removed {
+                    identity,
+                    hint,
+                    key,
+                } => {
+                    let merk = merk.ok_or_else(no_merk)?;
+                    replayed.part.note(merk, key, None);
+                    let gone = Entry::Removed(Arc::new((Key::new(key), hint)));
+                    replayed.part.put(identity, gone);
+                }
+                Logged::ValueBytes(bytes) => match coming.take() {
+                    Some((merk, identity, mut record, mut so_far)) => {
+                        so_far.extend_from_slice(bytes);
+                        match so_far.len().cmp(&(record.value_len as usize)) {
+                            std::cmp::Ordering::Less => {
+                                coming = Some((merk, identity, record, so_far));
+                            }
+                            std::cmp::Ordering::Equal => {
+                                record.value = Value::Bytes(Arc::from(so_far));
+                                lay(&mut replayed.part, merk, identity, record);
+                            }
+                            std::cmp::Ordering::Greater => {
+                                return Err("a value of the log goes on behind its length".into());
+                            }
+                        }
+                    }
+                    None => {
+                        let here = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                        of_a_row = of_a_row
+                            .checked_sub(here)
+                            .ok_or("bytes of a value that no entry of the log began")?;
+                    }
+                },
+                Logged::FlatPut { value, .. } => of_a_row = value.missing(),
+                Logged::FlatRemove(_) | Logged::Namespace(_) | Logged::Dropped(_) => {}
+            }
+        }
+        if coming.is_some() || of_a_row > 0 {
+            return Err("a value of the log ends before its length".to_owned());
+        }
+    }
+    if let Some(failure) = scanned.failure() {
+        return Err(format!("the groups of the log end badly: {failure:?}"));
+    }
+    Ok(replayed)
+}

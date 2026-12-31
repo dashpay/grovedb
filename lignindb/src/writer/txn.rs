@@ -10141,6 +10141,16 @@ impl<'s> Txn<'s> {
                     return Err(error);
                 }
             };
+            // A session whose commits go to a log appends the group
+            // before anything of the commit is kept or published: a
+            // group that the log does not take leaves no commit.
+            if let Some(log) = &self.session.log
+                && let Err(why) = log(out)
+            {
+                out.clear();
+                *state = State::fresh(Arc::clone(&before), count);
+                return Err(WriterError::Log(why));
+            }
             // The session keeps the group for the hand-over, with the
             // hosts that the hand-over owes and the Merks it goes over:
             // a commit that could not be stated leaves none of them.

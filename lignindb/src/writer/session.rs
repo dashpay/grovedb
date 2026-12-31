@@ -650,6 +650,10 @@ struct Seen {
 /// the newest view, and the lock that one commit holds at a time.
 pub struct Session {
     pub(super) source: Source,
+    /// Where the group of each commit is appended before anything of
+    /// the commit is kept or published, for a session whose commits go
+    /// to a log ([`Self::logging_to`]).
+    pub(super) log: Option<LogSink>,
     /// The subtrees of the pages that no host's record answers for,
     /// where the session was given them: what the pages hold of a
     /// prefix is then found through its host, and not in their
@@ -765,6 +769,22 @@ impl std::fmt::Debug for Session {
 /// What makes pages of a group of commits that is given to it, and
 /// answers the epoch of those pages ([`Session::hand_over`]).
 pub type Make<'a> = dyn FnMut(&Given<'_>) -> Result<Arc<dyn Epoch>, String> + 'a;
+
+/// Where a session appends the group of a commit
+/// ([`Session::logging_to`]): it answers why the group was not taken,
+/// where it was not.
+pub type LogSink = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
+
+/// What a recovery made of the commits that an open read from the log
+/// ([`Session::recover`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// How many commits there were: each a group of the log.
+    pub commits: u64,
+    /// How many records of the pages were read for a change that a
+    /// group states of a node.
+    pub read: u64,
+}
 
 /// The rows that the commits of a group stated, by the generation and
 /// the column they are of: each with the prefix it was stated under and
@@ -914,6 +934,7 @@ impl Session {
         };
         Self {
             source: Source::after(given),
+            log: None,
             namespaces: None,
             known: Mutex::default(),
             seen: Mutex::default(),
@@ -951,6 +972,38 @@ impl Session {
             open: Mutex::default(),
             counts: Counts::default(),
         }
+    }
+
+    /// The session, with the group of each commit given to `log` before
+    /// anything of the commit is kept or published. A commit whose
+    /// group `log` does not take has not happened
+    /// ([`WriterError::Log`]): its transaction is empty afterwards, as
+    /// after a commit that could not be stated.
+    #[must_use]
+    pub fn logging_to(mut self, log: LogSink) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Whether the commits of the session go to a log
+    /// ([`Self::logging_to`]).
+    pub const fn logs(&self) -> bool {
+        self.log.is_some()
+    }
+
+    /// The session, with its first view at the commit `version`: its
+    /// first commit is the one after. It has to be called before the
+    /// session is read or written.
+    #[must_use]
+    pub fn beginning_at(self, version: u64) -> Self {
+        {
+            let mut published = self.published();
+            let mut view = View::clone(&published.view);
+            view.version = version;
+            published.view = Arc::new(view);
+        }
+        self.latest.store(version, Ordering::Release);
+        self
     }
 
     /// The session over pages that name a Merk by a generation of
@@ -1160,6 +1213,66 @@ impl Session {
         #[cfg(debug_assertions)]
         self.changed_no_stored_record(stood, &named);
         Ok(true)
+    }
+
+    /// Makes the commits that an open read from the log into pages:
+    /// `groups` are the groups of the commits above the commit
+    /// `covered`, which is the last that the pages under the session
+    /// hold, one behind the other as the log had them. They are made
+    /// entries of the layer (`replay`) and handed over at once
+    /// ([`Self::hand_over`], with `make`), so the session is read and
+    /// written over pages that hold every commit of the store.
+    ///
+    /// The session has to be over those pages, with its first view at
+    /// `covered` ([`Self::beginning_at`]) and its identities behind
+    /// the counter that the pages cover ([`Self::after`]), and it must
+    /// not have been read or written: a view that is read between the
+    /// replay and the hand-over finds no Merk by its prefix. The
+    /// identities go on behind the counter of the last group.
+    ///
+    /// Where this fails the session is to be dropped: its layer holds
+    /// the commits, and nothing reads it rightly.
+    pub fn recover(
+        &self,
+        covered: u64,
+        groups: &[u8],
+        make: &mut Make<'_>,
+    ) -> Result<Recovered, WriterError> {
+        if groups.is_empty() {
+            return Ok(Recovered::default());
+        }
+        let refused = |why: String| WriterError::HandOver(why);
+        let recovered = {
+            let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+            let view = self.view();
+            let Some(under) = view.under.0.clone() else {
+                return Err(refused("the session is over no pages".to_owned()));
+            };
+            if view.version != covered || !view.nodes.groups().is_empty() {
+                return Err(refused(format!(
+                    "the session is at the commit {} with commits of its own, and the pages                      cover the commit {covered}",
+                    view.version
+                )));
+            }
+            let replayed = super::replay::replay(&*under, covered, groups).map_err(refused)?;
+            let mut next = View::clone(&view);
+            next.nodes.lay(replayed.part);
+            next.version = replayed.last;
+            self.published().view = Arc::new(next);
+            self.latest.store(replayed.last, Ordering::Release);
+            self.source.behind(replayed.counter);
+            let mut outstanding = self
+                .outstanding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            outstanding.take(covered + 1, groups);
+            Recovered {
+                commits: replayed.groups,
+                read: replayed.read,
+            }
+        };
+        self.hand_over(make)?;
+        Ok(recovered)
     }
 
     /// Every count of the session, in the order of its fields.
@@ -1463,7 +1576,7 @@ impl Session {
         // now.
         let folded = Self::folded(under, base, &group, &commits)?;
         #[cfg(debug_assertions)]
-        Self::fold_held_to_the_view(view, &folded);
+        Self::fold_held_to_the_view(view, &folded, self.made_every_page);
         // The fold that took the commits one by one says what this one
         // says of the whole group.
         #[cfg(debug_assertions)]
@@ -3342,9 +3455,14 @@ impl Session {
     /// under nothing for the fold stands in no view: a commit takes
     /// out, or lets go as one that no element hosts, what the node of
     /// its host names no more ([`Txn::commit`]).
+    ///
+    /// The views of a session that did not make every page say nothing
+    /// of a Merk that no commit of the session met: `every` is whether
+    /// they say of every Merk what stands, and with it unset a Merk
+    /// that the fold has standing and no view names is not asked of.
     #[cfg(debug_assertions)]
-    fn fold_held_to_the_view(view: &View, folded: &Folded<Generation, Identity>) {
-        Self::held_to_the_view(view, &folded.stood, &folded.hosts);
+    fn fold_held_to_the_view(view: &View, folded: &Folded<Generation, Identity>, every: bool) {
+        Self::held_to_the_view(view, &folded.stood, &folded.hosts, every);
     }
 
     /// [`Self::fold_held_to_the_view`], of what a fold says became of
@@ -3354,6 +3472,7 @@ impl Session {
         view: &View,
         stood: &BTreeMap<Generation, Stood<Generation>>,
         hosts: &BTreeMap<Generation, (Generation, Identity)>,
+        every: bool,
     ) {
         if super::fault::planted_now().is_some() {
             return;
@@ -3366,8 +3485,9 @@ impl Session {
         }
         for (merk, stood) in stood {
             let in_view = standing.get(merk).copied().unwrap_or(false);
+            let unnamed = !every && !standing.contains_key(merk);
             let known = match stood {
-                Stood::Stands => in_view || !hosts.contains_key(merk),
+                Stood::Stands => in_view || unnamed || !hosts.contains_key(merk),
                 Stood::Nothing | Stood::Under(_) => !in_view,
             };
             debug_assert!(
@@ -3446,7 +3566,9 @@ impl Session {
         let below = Below::under(&**under, base.as_bytes()).ok().flatten();
         let base_merk = base_merk.or(below.map(|named| named.generation));
         match folding.stood(base_merk, &pages) {
-            Ok(stood) => Self::held_to_the_view(view, &stood, folding.hosts()),
+            Ok(stood) => {
+                Self::held_to_the_view(view, &stood, folding.hosts(), self.made_every_page);
+            }
             Err(_) => *void = true,
         }
     }

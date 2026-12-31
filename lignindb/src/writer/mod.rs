@@ -65,6 +65,7 @@
 
 mod after;
 mod base;
+mod disk;
 mod error;
 mod fault;
 mod fold;
@@ -74,6 +75,7 @@ mod mem;
 mod namespaces;
 mod over;
 mod read;
+mod replay;
 mod session;
 mod set;
 mod stands;
@@ -82,6 +84,7 @@ mod tests;
 mod txn;
 
 pub use base::Base;
+pub use disk::{Begun, DiskPages};
 pub use error::WriterError;
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
@@ -89,6 +92,6 @@ pub use mem::MemPages;
 pub use namespaces::Namespaces;
 pub use over::{Epoch, Hosts, Over, TreeTypes};
 pub use read::{Flat, Pages, Read};
-pub use session::{Asker, Counts, Holds, Session, Under, View};
+pub use session::{Asker, Counts, Holds, LogSink, Recovered, Session, Under, View};
 pub use stands::{Entered, Name, PagesEntry, PagesHosted, PagesMerk};
 pub use txn::{Applied, Committed, Kept, RootSaid, Scope, Staged, Txn};

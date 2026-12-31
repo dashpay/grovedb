@@ -1,6 +1,6 @@
 //! What the writer reads of the pages under its layer.
 
-use lignin_tree::layer::{Handle, Identity, Record};
+use lignin_tree::layer::{Handle, Hash, Identity, Record};
 
 use super::stands::{PagesEntry, PagesHosted};
 use crate::txn::{HostName, Subtree, Unit};
@@ -31,6 +31,22 @@ pub trait Base: Sync {
     /// The value of the node under `key` in the Merk of `subtree`, whose
     /// cell is at `at`.
     fn value(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Vec<u8>, String>;
+
+    /// The node `at.identity`, where its record lies at the place that
+    /// `at` names: what the groups of a log name a node by, which say
+    /// neither its Merk nor its key. Pages that find no node by its
+    /// place alone answer that they do not, which is what the trait
+    /// provides.
+    fn at(&self, _at: Handle) -> Result<Option<Record>, String> {
+        Err("these pages find no node by its place alone".to_owned())
+    }
+
+    /// The hash of `key` with the hash `value_hash` of its value, which
+    /// no page and no group of the log keeps: `None` for pages that make
+    /// none, which is what the trait provides.
+    fn kv_hash(&self, _key: &[u8], _value_hash: &Hash) -> Option<Hash> {
+        None
+    }
 
     /// The flat record under `key` in `unit`.
     fn record(&self, unit: Unit, key: &[u8]) -> Result<Option<Vec<u8>>, String>;

@@ -527,6 +527,18 @@ impl<P: StorePages + Sync, M: Made + Sync> Base for Over<P, M> {
         Ok(held.map(|node| Self::record_of(&node)))
     }
 
+    fn at(&self, at: Handle) -> Result<Option<Record>, String> {
+        let Some(place) = at.place else {
+            return Ok(None);
+        };
+        let node = self.lower().at(place, at.identity, false).map_err(said)?;
+        Ok(node.map(|node| Self::record_of(&node)))
+    }
+
+    fn kv_hash(&self, key: &[u8], value_hash: &Hash) -> Option<Hash> {
+        Some(self.made.kv_hash(key, value_hash))
+    }
+
     fn value(&self, subtree: Subtree, key: &[u8], at: Handle) -> Result<Vec<u8>, String> {
         match self
             .held(subtree, key, at, true)?

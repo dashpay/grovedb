@@ -3,6 +3,7 @@
 mod after;
 mod carried;
 mod cursors;
+mod disk;
 mod fold_model;
 mod gens;
 mod group;
