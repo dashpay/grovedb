@@ -143,6 +143,8 @@ Why: the unit tests of `grovedb` with every feature and every engine are one exe
 
 They passed the limit in their turn on the pull request that added the tests of the estimates of a batch (GROVE-11, #1097): `relocation R_X86_64_32 out of range: 4309443726 is not in [0, 4294967295]`, about 14 MB past it, in the shard that came to the link first. The shards (`Test Ubuntu (n/3)`) build with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` since. Coverage is read from the instrumentation that `cargo llvm-cov` adds, and not from the debug info.
 
+The job `LigninDB on Linux aarch64` links with `lld`. On aarch64 a call reaches 128 MiB, and the debug test executable of `grovedb` with both engines has 255 MiB of code. The runner's default linker, GNU `ld`, ended there with `relocation truncated to fit: R_AARCH64_CALL26`, named for zstd's objects, with every test before it passed. `lld` links it. Whoever builds that executable on Linux aarch64 by hand sets the same: `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"`.
+
 ## Nightly
 
 `.github/workflows/lignindb-nightly.yml`, at 02:17 UTC, and by hand from the Actions tab. GitHub runs a scheduled workflow from the default branch only, so these start once the workflow is on `develop`. A pull request that changes the workflow or `lignin-ci.sh` runs every job briefly instead, to show that its commands work.

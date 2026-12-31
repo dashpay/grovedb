@@ -381,8 +381,9 @@ jobs:
     # the tests took 154, 185 and 175 minutes in one job; they run in two
     # parts beside each other since (`lignin-ci.sh test --part`), each with a
     # cache of its own, and the job on Linux checks that the two parts
-    # together run every test once.
-    timeout-minutes: 240
+    # together run every test once. The job on Linux runs them in one job,
+    # and took 187 minutes up to the build of its last tests.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -419,6 +420,19 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y clang libclang-dev
           fi
+      # The debug test executable of `grovedb` has 255 MiB of code, and a
+      # call reaches 128 MiB on aarch64. The runner's default linker then
+      # fails with "relocation truncated to fit: R_AARCH64_CALL26"; lld makes
+      # the steps between. Set before the cache step, whose key takes in the
+      # flags.
+      - name: Link with lld on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v ld.lld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
