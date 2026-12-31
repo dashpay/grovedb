@@ -32,6 +32,9 @@
 #   lignin-ci.sh docs                rustdoc with warnings denied, for the
 #                                    crates whose documentation builds clean
 #   lignin-ci.sh loom                the loom models
+#   lignin-ci.sh release-libs        the library tests of lignindb and
+#                                    lignin-tree as a release build has them:
+#                                    optimized, with no debug assertions
 #   lignin-ci.sh miri [--full]       Miri over the file layer, the ring of its
 #                                    direct I/O path, the buffer pool and the
 #                                    software path of the checksum; --full
@@ -608,6 +611,20 @@ docs)
     say "RUSTDOCFLAGS=-D warnings cargo doc ${packages[*]} --all-features --no-deps"
     RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" \
         cargo doc "${packages[@]}" --all-features --no-deps
+    ;;
+
+release-libs)
+    [ $# -eq 1 ] || fail "usage: lignin-ci.sh release-libs"
+    # Every other job builds its tests with debug assertions, and the writer
+    # of lignindb holds much of what it does to assertions of such a build.
+    # A rule that only an assertion keeps would pass them all and fail where
+    # the code ships. Here the library tests of the writer and of the layer
+    # under it run as a release build has them: optimized, and with no debug
+    # assertion, whatever a profile of the workspace says.
+    raise_open_files
+    say "cargo test --release -p lignindb -p lignin-tree --lib, with no debug assertions"
+    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
+        cargo test --release -p lignindb -p lignin-tree --lib
     ;;
 
 loom)

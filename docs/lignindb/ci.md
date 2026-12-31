@@ -15,6 +15,7 @@ GroveDB's CI runs on pull requests into `develop`, `master` and the `vX.Y-dev` b
 | LigninDB on Linux aarch64 | `ubuntu-24.04-arm` | the LigninDB crates' tests, then the tests of Merk's node store and of GroveDB's engine on LigninDB, then the check that the two parts below are all of them ("The two parts on macOS") | `.github/scripts/lignin-ci.sh test`, then `lignin-ci.sh test-parts` |
 | LigninDB on macOS aarch64, part 1 of 2 and part 2 of 2 | `macos-15` | the same tests, in two jobs beside each other | `lignin-ci.sh test --part 1/2`, `lignin-ci.sh test --part 2/2` |
 | LigninDB loom models | Linux x86_64 | the loom models of the buffer pool (`lignin-store` `cache::tests::races`), the write scopes and the snapshots (`lignindb` `scope::tests::model`, `snapshot::tests::loom`), and the pool and the page ids under the real versions, with a page that is freed while write-back holds it (`lignindb` `models`), at the bounds the models set | `lignin-ci.sh loom` |
+| | | the library tests of `lignindb` and `lignin-tree` as a release build has them: optimized, with no debug assertions | `lignin-ci.sh release-libs` |
 | LigninDB Miri and fuzz targets | `ubuntu-latest` | Miri over `lignin-io` under Stacked Borrows, the ring of its direct I/O path and the buffer pool under both borrow models, and the checksum's software path; a build of the fuzz targets of `lignin-format` | `lignin-ci.sh miri`, `lignin-ci.sh fuzz-targets` |
 | Cost model replay | Linux x86_64 | the golden corpus replayed on the cost model ([`cost-model.md`](cost-model.md)) | `lignin-ci.sh cost-model` |
 | Golden corpus on LigninDB | Linux x86_64 | the golden corpus of the standard scale replayed on LigninDB and compared with its files ("The corpus gate") | `lignin-ci.sh corpus --engine lignindb` |
@@ -105,6 +106,10 @@ For a pull request from the repository, then, LigninDB on Linux aarch64 is the o
 ### Documentation
 
 `lignin-ci.sh docs` builds the documentation of six LigninDB crates with `-D warnings`, which fails on a broken intra-doc link. `lignin-testkit` is not in it: its documentation had two ambiguous links (in `diff`) when the step was added. Nor are the older crates: `grovedb-merk` had 33 errors in older code. A crate is added to the step when its documentation builds clean.
+
+### The writer's libraries as a release build has them
+
+Every other job builds its tests with debug assertions, and the writer of `lignindb` (`lignindb::writer`) and the layer under it (`lignin_tree::layer`) hold much of what they do to assertions of such a build. A rule that only an assertion keeps would pass every one of those jobs and fail where the code ships. So the job of the loom models, which builds for release already, runs the library tests of the two crates once more as a release build has them: optimized, and with no debug assertion whatever a profile of the workspace says (`lignin-ci.sh release-libs`). A test of those libraries that can hold only with debug assertions says so by the build (`cfg!(debug_assertions)`), and takes its other half there.
 
 ### Loom and Miri
 
