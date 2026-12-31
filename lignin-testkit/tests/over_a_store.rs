@@ -145,6 +145,46 @@ fn a_store_that_is_closed_with_every_commit_in_its_log_holds_them_after_its_open
     assert!(db.engine().unkept_pages().expect("pages").0 > 0);
 }
 
+/// The open of the store is tried behind every commit: behind one
+/// that stays in the log, and behind one that a hand-over follows at
+/// once, before that hand-over takes its group. A store that is cut
+/// off between the append of a group and the hand-over opens from the
+/// log with that group in it. A build with debug assertions tries by
+/// itself, and one without them where it is asked to.
+#[test]
+fn an_open_is_tried_behind_every_commit_also_where_a_hand_over_follows_at_once() {
+    // A hand-over that is never due, and one that is due behind every
+    // commit.
+    for at in [usize::MAX, 1] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = open(dir.path());
+        let engine = db.engine();
+        engine.unkept_hand_over_at(at);
+        let tried = || engine.unkept_dry_runs().expect("the writer");
+        let commits = || {
+            let counts = engine.unkept_counts().expect("the writer");
+            counts.groups.load(Relaxed)
+        };
+        if !cfg!(debug_assertions) {
+            put(&db, NOWHERE, b"untried", item(0));
+            assert_eq!(tried(), 0, "a build that tries nothing by itself");
+            engine.unkept_try_every_commit();
+        }
+        let before = (tried(), commits());
+        put(&db, NOWHERE, b"tree", Element::empty_tree());
+        for n in 0..8 {
+            put(&db, TREE, &[n], item(n));
+        }
+        let (tries, written) = (tried() - before.0, commits() - before.1);
+        assert_eq!(written, 9, "one commit for each insert");
+        assert_eq!(tries, written, "a hand-over at {at} bytes");
+        // Where every commit was handed over, none is left to make.
+        let left = engine.unkept_hand_over().expect("the writer");
+        assert_eq!(left.expect("a hand-over"), at == usize::MAX);
+        assert_eq!(engine.unkept_spared_under_a_drop(), Some([0, 0]));
+    }
+}
+
 #[test]
 fn a_directory_that_holds_something_else_is_refused() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -189,6 +229,10 @@ struct Held {
     refused: [u64; 6],
     /// How many commits its opens made into pages.
     recovered: u64,
+    /// How often the dry run of an open left out what lies under a
+    /// drop: the dry runs, and the differences. A build without debug
+    /// assertions asks for no dry run.
+    spared: [u64; 2],
 }
 
 /// The engine over the page store in `dir`, which hands its commits
@@ -279,11 +323,15 @@ fn twin(named: &str, ops: &[Op], version: &GroveVersion, at: usize, between: Bet
     let scratch = tempfile::tempdir().expect("a directory");
     let mut dir = scratch.path().join("0");
     std::fs::create_dir(&dir).expect("a directory");
-    let (mut refused, mut recovered) = ([0; 6], 0);
+    let (mut refused, mut recovered, mut spared) = ([0; 6], 0, [0; 2]);
     let mut count = |db: &Grove| {
         let counts = db.engine().unkept_counts().expect("the writer");
         for (sum, count) in refused.iter_mut().zip(&counts.unlogged) {
             *sum += count.load(Relaxed);
+        }
+        let left_out = db.engine().unkept_spared_under_a_drop();
+        for (sum, count) in spared.iter_mut().zip(left_out.expect("the writer")) {
+            *sum += count;
         }
         recovered += db
             .engine()
@@ -318,6 +366,7 @@ fn twin(named: &str, ops: &[Op], version: &GroveVersion, at: usize, between: Bet
         root,
         refused,
         recovered,
+        spared,
     }
 }
 
@@ -357,6 +406,12 @@ const REFUSED: &[(&str, [u64; 6])] = &[
 fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static str, [u64; 6])> {
     let mut refused = Vec::new();
     let mut recovered = [0; 3];
+    let mut spared = [0; 2];
+    let mut left_out = |twin: &Held| {
+        for (sum, count) in spared.iter_mut().zip(twin.spared) {
+            *sum += count;
+        }
+    };
     let number = GROVE_VERSIONS
         .iter()
         .position(|known| std::ptr::eq(known, version))
@@ -375,6 +430,7 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
         let never = twin(&named, &ops, version, SMALL, Between::Open);
         eprintln!("TWIN {named}: refused {:?}", never.refused);
         assert_eq!(never.recovered, 0);
+        left_out(&never);
         let others = [
             (Between::Closed, usize::MAX),
             (Between::Closed, SMALL),
@@ -392,6 +448,7 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
             );
             same(&named, &never, &other);
             recovered[kind] += other.recovered;
+            left_out(&other);
         }
         if never.refused == [0; 6] {
             let scratch = tempfile::tempdir().expect("a directory");
@@ -425,6 +482,11 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
     assert!(
         recovered.iter().all(|commits| *commits > 0),
         "{recovered:?}"
+    );
+    println!(
+        "grove version {number}: the dry run of the open left out what lies under a drop in {} \
+         dry runs, {} differences",
+        spared[0], spared[1]
     );
     refused
 }
