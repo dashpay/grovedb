@@ -216,6 +216,37 @@ impl UnkeptPages {
         }
     }
 
+    /// Over a store on a file, whether an open would take the commits
+    /// of `session` from its log ([`Self::would_hand_over`]). Nothing
+    /// is asked of a store in memory, which no open reads.
+    fn would_open(
+        &self,
+        session: &lignindb::writer::Session,
+    ) -> Result<(), lignindb::writer::WriterError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::File(pages) => pages.would_recover(session),
+        }
+    }
+
+    /// How often the dry run of an open left out what lies under a
+    /// drop, over a store on a file: none over one in memory.
+    fn spared_under_a_drop(&self) -> [u64; 2] {
+        match self {
+            Self::Memory(_) => [0; 2],
+            Self::File(pages) => pages.spared_under_a_drop(),
+        }
+    }
+
+    /// How many dry runs of an open were asked for, over a store on a
+    /// file: none over one in memory.
+    fn dry_runs(&self) -> u64 {
+        match self {
+            Self::Memory(_) => 0,
+            Self::File(pages) => pages.dry_runs(),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Memory(pages) => pages.len(),
@@ -697,21 +728,51 @@ impl LigninEngine {
     /// well: the groups that the commits left in the log are laid over
     /// the pages as an open lays them, and what that open would refuse
     /// is the answer of the commit that left the log so.
+    ///
+    /// The open is tried behind a commit that is handed over too,
+    /// before the hand-over takes the groups: its group is in the log
+    /// until the pages are made, and a store that is cut off between
+    /// the two opens from that log. The hand-over is made whatever the
+    /// try answers, and the commit answers what the hand-over refused,
+    /// else what the try did.
     fn hand_over_where_due(&self) -> Result<(), Error> {
         let (Some((session, ..)), Some(pages)) = (&self.unkept, &self.pages) else {
             return Ok(());
         };
+        let tries = cfg!(debug_assertions) || self.tries_every_commit.load(Ordering::Relaxed);
+        let refused = |error: lignindb::writer::WriterError| failed(error.to_string());
         if session.outstanding_bytes() < self.hand_over_at.load(Ordering::Relaxed) {
-            let tries = cfg!(debug_assertions) || self.tries_every_commit.load(Ordering::Relaxed);
             return match tries {
-                true => (pages.would_hand_over(session)).map_err(|error| failed(error.to_string())),
+                true => pages.would_hand_over(session).map_err(refused),
                 false => Ok(()),
             };
         }
-        let handed = pages.hand_over(session);
-        handed
-            .map(|_| ())
-            .map_err(|error| failed(error.to_string()))
+        let tried = match tries {
+            true => pages.would_open(session).map_err(refused),
+            false => Ok(()),
+        };
+        pages.hand_over(session).map_err(refused)?;
+        tried
+    }
+
+    /// How often the dry run of an open left out what lies under a
+    /// drop: the dry runs that passed with a difference left out, and
+    /// the differences that they left out
+    /// (`lignindb::writer::DiskPages::spared_under_a_drop`). `None` for
+    /// an engine that does not write through the writer that keeps
+    /// nothing. No API of this crate ([`Self::open_over_a_store`]).
+    #[doc(hidden)]
+    pub fn unkept_spared_under_a_drop(&self) -> Option<[u64; 2]> {
+        (self.pages.as_ref()).map(UnkeptPages::spared_under_a_drop)
+    }
+
+    /// How many times the open of the store on a file was tried behind
+    /// a commit ([`Self::hand_over_where_due`]). `None` for an engine
+    /// that does not write through the writer that keeps nothing. No
+    /// API of this crate ([`Self::open_over_a_store`]).
+    #[doc(hidden)]
+    pub fn unkept_dry_runs(&self) -> Option<u64> {
+        (self.pages.as_ref()).map(UnkeptPages::dry_runs)
     }
 
     /// What the hand-overs of the writer that keeps nothing made whole
