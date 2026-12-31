@@ -1255,8 +1255,11 @@ impl Session {
     /// replay and the hand-over finds no Merk by its prefix. The
     /// identities go on behind the counter of the last group.
     ///
-    /// Where this fails the session is to be dropped: its layer holds
-    /// the commits, and nothing reads it rightly.
+    /// Where this fails ([`WriterError::Recover`]) the session is to be
+    /// dropped: its layer may hold the commits, and nothing reads it
+    /// rightly. Nothing is lost by it: the groups are in the log, the
+    /// pages are as the open found them, and the next open makes the
+    /// same recovery.
     pub fn recover(
         &self,
         covered: u64,
@@ -1266,7 +1269,7 @@ impl Session {
         if groups.is_empty() {
             return Ok(Recovered::default());
         }
-        let refused = |why: String| WriterError::HandOver(why);
+        let refused = |why: String| WriterError::Recover(why);
         #[cfg(debug_assertions)]
         let mut laid: Vec<(Identity, Entry)> = Vec::new();
         let recovered = {
@@ -1307,7 +1310,11 @@ impl Session {
             }
         };
         let mut standing = Vec::new();
-        self.handed_over(make, Some(&mut standing))?;
+        let handed = self.handed_over(make, Some(&mut standing));
+        handed.map_err(|error| match error {
+            WriterError::HandOver(why) => refused(why),
+            other => other,
+        })?;
         #[cfg(debug_assertions)]
         self.recovered_as_stated(&laid, &standing)?;
         Ok(recovered)

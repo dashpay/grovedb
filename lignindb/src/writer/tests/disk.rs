@@ -12,7 +12,10 @@ use lignin_format::{
         spine::{ValueKind, KIND_LEN},
     },
 };
-use lignin_io::{StdVfs, Vfs};
+use lignin_io::{
+    sim::{CrashPoint, Fault, FaultRule, OpKind, OpSet, SimConfig},
+    SimVfs, StdVfs, Vfs,
+};
 use lignin_tree::layer::{Counter, Entry, Generation, Handle, Identity, Record};
 
 use super::{link, put};
@@ -90,6 +93,9 @@ struct OnDisk {
     session: Session,
     /// What the open made of the commits that no write-back covered.
     recovered: Recovered,
+    /// The identity counter of the store's last commit, as the store
+    /// that was made or opened gave it.
+    counter: Counter,
 }
 
 impl OnDisk {
@@ -101,7 +107,11 @@ impl OnDisk {
 
     /// A store that is made in `dir`, with the base Merk entered.
     fn made(dir: &Path) -> Self {
-        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs);
+        Self::made_on(Arc::new(StdVfs), dir)
+    }
+
+    /// [`Self::made`], through the file layer `vfs`.
+    fn made_on(vfs: Arc<dyn Vfs>, dir: &Path) -> Self {
         let (pages, begun) = DiskPages::make(vfs, dir, Plain).expect("a store is made");
         assert!(begun.outstanding.is_empty() && begun.version == 0);
         let pages = Arc::new(pages);
@@ -110,6 +120,7 @@ impl OnDisk {
             session: Self::logging(&pages, session),
             pages,
             recovered: Recovered::default(),
+            counter: begun.counter,
         };
         let enter = [SubtreeWrite::EnterIfAbsent {
             subtree: ROOT,
@@ -123,17 +134,24 @@ impl OnDisk {
     /// The store in `dir`, opened again: the commits that no write-back
     /// covers are made into pages before the session is read.
     fn again(dir: &Path) -> Self {
-        Self::opened(dir).expect("the store is opened again")
+        Self::opened_on(Arc::new(StdVfs), dir, || ()).expect("the store is opened again")
     }
 
-    fn opened(dir: &Path) -> Result<Self, WriterError> {
-        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs);
+    /// [`Self::again`], through the file layer `vfs`, with `before` run
+    /// between the store's own open and the recovery of the commits
+    /// that it read from its log.
+    fn opened_on(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        before: impl FnOnce(),
+    ) -> Result<Self, WriterError> {
         let (pages, begun) = DiskPages::open(vfs, dir, Plain).expect("a store is opened");
         let pages = Arc::new(pages);
         let session = Session::after(begun.covers).beginning_at(begun.covered);
         let session = session.over_pages(pages.epoch());
         let session = session.with_namespaces(Namespaces::these(std::iter::empty()));
         let session = Self::logging(&pages, session);
+        before();
         let recovered = pages.recover(&session, &begun)?;
         assert_eq!(session.view().version(), begun.version);
         assert_eq!(session.outstanding_bytes(), 0);
@@ -141,6 +159,7 @@ impl OnDisk {
             pages,
             session,
             recovered,
+            counter: begun.counter,
         })
     }
 
@@ -490,4 +509,204 @@ fn the_check_behind_a_recovery_holds_each_node_to_its_page_by_its_identity() {
         &[never]
     ));
     assert!(!check(vec![(never, Entry::Record(Arc::new(lost)))], &[]));
+}
+
+impl OnDisk {
+    /// Three commits behind a hand-over of [`Self::with_a_hosted_merk`]:
+    /// the child goes, a node is made, and that node goes again.
+    fn three_commits(&self) {
+        let keep = self.read(UNDER, b"m");
+        let host = Self::host_again(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let top = put(b"m", &TWO, ValuePut::Keep, Some(keep));
+        let below = merk(UNDER, std::slice::from_ref(&top), &[b"c"], RootPut::Keep);
+        self.commit(&[above, below], &[]).expect("a commit");
+        let host = Self::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let mut top = put(b"m", &ONE, ValuePut::Keep, Some(keep));
+        top.left = link(b"d", &ONE);
+        let made = put(b"d", &ONE, ValuePut::Value(b"made"), None);
+        let below = [top, made];
+        let below = merk(UNDER, &below, &[], RootPut::Keep);
+        self.commit(&[above, below], &[]).expect("a commit");
+        let host = Self::host_again(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let mut top = put(b"m", &TWO, ValuePut::Keep, Some(keep));
+        top.left = link(b"e", &TWO);
+        let made = put(b"e", &TWO, ValuePut::Value(b"made behind"), None);
+        let below = [top, made];
+        let below = merk(UNDER, &below, &[b"d"], RootPut::Keep);
+        self.commit(&[above, below], &[]).expect("a commit");
+    }
+
+    /// What the pages hold of every node that these tests write: its
+    /// identity and what its record states, with no place.
+    fn state(&self) -> Vec<String> {
+        let nodes = [
+            (ROOT, &b"h"[..]),
+            (UNDER, b"m"),
+            (UNDER, b"c"),
+            (UNDER, b"d"),
+            (UNDER, b"e"),
+        ];
+        let said = |(identity, record): (Identity, Record)| {
+            let link = |link: &Option<lignin_tree::layer::Link>| {
+                (link.as_ref()).map(|link| (link.child, link.key.clone(), link.side.clone()))
+            };
+            format!(
+                "{identity:?} {:?} {:?} {:?} {:?} {} {:?} {:?}",
+                record.key,
+                record.feature,
+                record.value_hash,
+                record.kv_hash,
+                record.value_len,
+                link(&record.left),
+                link(&record.right)
+            )
+        };
+        nodes
+            .map(|(subtree, key)| self.in_pages(subtree, key).map_or("none".into(), said))
+            .to_vec()
+    }
+}
+
+/// The directory of a store on a simulated file layer.
+const STORE: &str = "/store";
+
+/// A simulated file layer that holds a store in [`STORE`], closed with
+/// three commits in its log that no write-back covers. The log is
+/// durable.
+fn with_commits_in_the_log() -> Arc<SimVfs> {
+    let sim = Arc::new(SimVfs::new(SimConfig::new(7)));
+    sim.create_dir(Path::new(STORE)).expect("a directory");
+    let store = OnDisk::made_on(sim.clone(), Path::new(STORE));
+    store.with_a_hosted_merk();
+    store.hand_over();
+    store.three_commits();
+    store.pages.sync().expect("a sync of the log");
+    sim
+}
+
+/// What a store that never failed holds behind its open, and the
+/// identity counter that its open gave.
+fn never_failed() -> (Vec<String>, Counter) {
+    let sim = with_commits_in_the_log();
+    let store = OnDisk::opened_on(sim, Path::new(STORE), || ()).expect("an open");
+    assert_eq!(store.recovered.commits, 3);
+    assert!(store.in_pages(UNDER, b"e").is_some() && store.in_pages(UNDER, b"d").is_none());
+    (store.state(), store.counter)
+}
+
+#[test]
+fn an_open_that_cannot_finish_fails_by_name_and_the_next_open_loses_nothing() {
+    let (expected, counter) = never_failed();
+    let faults = [
+        (
+            FaultRule::new(Fault::Enospc).on(OpSet::WRITES).forever(),
+            "no room on the device",
+        ),
+        (
+            FaultRule::new(Fault::Eio).on(OpSet::WRITES).forever(),
+            "a write that fails",
+        ),
+        (
+            FaultRule::new(Fault::Eio).on(OpSet::SYNCS).forever(),
+            "a sync that fails",
+        ),
+        (
+            FaultRule::new(Fault::Eio).on(OpKind::Read).forever(),
+            "a page that cannot be read",
+        ),
+    ];
+    for (rule, what) in faults {
+        let sim = with_commits_in_the_log();
+        let before = sim.stats().faults;
+        let failing = Arc::clone(&sim);
+        let failed = OnDisk::opened_on(sim.clone(), Path::new(STORE), move || {
+            failing.add_rule(rule);
+        });
+        let why = match failed {
+            Err(WriterError::Recover(why)) => why,
+            Err(other) => panic!("{what}: the open failed by another name: {other}"),
+            Ok(_) => panic!("{what}: the open finished"),
+        };
+        assert!(sim.stats().faults > before, "{what}: no call was failed");
+        // With the cause gone, the next open makes the same recovery.
+        sim.clear_rules();
+        let store = OnDisk::opened_on(sim.clone(), Path::new(STORE), || ());
+        let store = store.unwrap_or_else(|error| panic!("{what}, then {why}: {error}"));
+        assert_eq!(store.recovered.commits, 3, "{what}: {why}");
+        assert_eq!(store.state(), expected, "{what}: {why}");
+        assert_eq!(store.counter, counter, "{what}");
+    }
+}
+
+#[test]
+fn a_crash_inside_the_recovery_and_one_inside_the_recovery_behind_it_leave_the_same_state() {
+    let (expected, counter) = never_failed();
+    let base = with_commits_in_the_log();
+    // Whether the power went off inside the open: in its write-back,
+    // which fails the open, or in the cut of the log behind it, which
+    // does not.
+    let crash_in = |sim: &Arc<SimVfs>, ops: u64| {
+        let point = Arc::clone(sim);
+        let opened = OnDisk::opened_on(sim.clone(), Path::new(STORE), move || {
+            point.crash_at(CrashPoint::AfterOp(point.stats().ops + ops));
+        });
+        match opened {
+            Ok(store) => {
+                // The power can go off behind the last call of the cut.
+                let off = sim.is_powered_off();
+                assert!(off || store.pages.uncut().is_none());
+                off
+            }
+            Err(WriterError::Recover(_)) => true,
+            Err(other) => panic!("the open failed by another name: {other}"),
+        }
+    };
+    let (mut inside, mut behind) = (0, 0);
+    for ops in 1.. {
+        // The power goes off `ops` calls of the file layer into the
+        // recovery, on what a crash of the closed store left.
+        let first = Arc::new(base.crash(0));
+        if !crash_in(&first, ops) {
+            // The open ended before that many calls.
+            break;
+        }
+        inside += 1;
+        for draw in 0..2 {
+            // What that crash left is opened, and the power goes off
+            // inside that recovery too, earlier or at the same call.
+            let second = Arc::new(first.crash(draw));
+            for again in [1, ops.div_ceil(2), ops] {
+                let second = Arc::new(second.crash(draw));
+                behind += u64::from(crash_in(&second, again));
+                let last = Arc::new(second.crash(draw));
+                let store = OnDisk::opened_on(last, Path::new(STORE), || ());
+                let store = store.unwrap_or_else(|error| {
+                    panic!("the open behind the crashes at {ops} and {again}, draw {draw}: {error}")
+                });
+                assert_eq!(store.state(), expected, "{ops} {again} {draw}");
+                assert_eq!(store.counter, counter, "{ops} {again} {draw}");
+                // A commit behind it is given an identity that no node
+                // has had.
+                let held = store.read(UNDER, b"m");
+                let host = OnDisk::host_again(&ONE, &[UNDER]);
+                let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+                let mut top = put(b"m", &ONE, ValuePut::Keep, Some(held));
+                top.left = link(b"e", &TWO);
+                top.right = link(b"x", &ONE);
+                let made = put(b"x", &ONE, ValuePut::Value(b"behind"), None);
+                let below = [top, made];
+                let below = merk(UNDER, &below, &[], RootPut::Keep);
+                store.commit(&[above, below], &[]).expect("a commit");
+                store.hand_over();
+                let (made, _) = store.in_pages(UNDER, b"x").expect("the node");
+                assert!(counter.last().is_some_and(|last| last < made));
+            }
+        }
+    }
+    // The write-back and the cut are some tens of calls of the file
+    // layer, and the power went off at each.
+    assert!(inside >= 10 && behind >= inside, "{inside} {behind}");
 }

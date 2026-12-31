@@ -69,6 +69,14 @@ pub enum WriterError {
     /// they stay in the layer as they were, and the pages under it are
     /// the same.
     HandOver(String),
+    /// The commits that the open of a store read from its log were not
+    /// made into pages ([`Session::recover`](super::Session)): a group
+    /// that does not read, a place that a group names and that holds
+    /// another node's record or cannot be read, or a write-back that
+    /// the store did not take. The groups are in the log still, the
+    /// pages are as the open found them, and the session is to be
+    /// dropped: the next open makes them pages.
+    Recover(String),
 }
 
 impl fmt::Display for WriterError {
@@ -95,6 +103,11 @@ impl fmt::Display for WriterError {
             Self::Log(why) => write!(f, "the log did not take the group of the commit: {why}"),
             Self::TreeType(why) => write!(f, "the pages take no such tree type: {why}"),
             Self::HandOver(why) => write!(f, "the commits were not made into pages: {why}"),
+            Self::Recover(why) => write!(
+                f,
+                "the commits that the open read from the log were not made into pages, and are in \
+                 the log still: {why}"
+            ),
         }
     }
 }
