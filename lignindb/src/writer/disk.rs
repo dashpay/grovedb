@@ -255,6 +255,28 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
         }
     }
 
+    /// Whether an open of this store would make the commits of
+    /// `session` since its last hand-over into pages, were the store
+    /// closed or cut off now with their groups in its log
+    /// ([`Session::would_recover`]): the groups are laid over the pages
+    /// as an open lays them, sealed and laid out, and nothing is
+    /// written. Asked after every commit, this names the commit that
+    /// left a log which no open takes.
+    pub fn would_recover(&self, session: &Session) -> Result<(), WriterError> {
+        const TRIED: &str = "the groups were laid out over the pages, and nothing was written";
+        let tried = session.would_recover(self.epoch(), &mut |given: &Given<'_>| {
+            let view = self.store.view();
+            let flat_root = view.table().head().flat_root;
+            lay_out(&view, flat_root, given).map_err(|error| error.to_string())?;
+            Err(TRIED.to_owned())
+        });
+        match tried {
+            Ok(_) => Ok(()),
+            Err(WriterError::Recover(why)) if why == TRIED => Ok(()),
+            Err(refused) => Err(refused),
+        }
+    }
+
     /// Makes the commits that the open of this store read from its log
     /// into pages, before `session` is read or written
     /// ([`Session::recover`]): `begun` is what the open gave. The log

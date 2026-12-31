@@ -1391,6 +1391,45 @@ impl Session {
         Ok(recovered)
     }
 
+    /// Whether a store that is opened now would make the commits of
+    /// this session since its last hand-over into pages: a session as
+    /// an open makes it, over `pages` and told what this one was told,
+    /// takes the groups that this session holds for its hand-over as an
+    /// open takes them from the log ([`Self::recover`]), and `make` is
+    /// given the group that it would make pages of. `pages` are the
+    /// pages under this session as an open finds them, with nothing
+    /// that this session asked of them.
+    ///
+    /// The other session is let go whatever is answered, and this one
+    /// is as it was: nothing of it is read but its groups.
+    pub fn would_recover(
+        &self,
+        pages: Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<Recovered, WriterError> {
+        let (first, groups) = {
+            let outstanding = self
+                .outstanding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (outstanding.first, outstanding.bytes.clone())
+        };
+        if groups.is_empty() {
+            return Ok(Recovered::default());
+        }
+        let covered = first - 1;
+        let opened = Self::after(self.view().covered).beginning_at(covered);
+        let opened = opened.over_pages(pages);
+        let mut opened = opened.with_namespaces(Namespaces::these(std::iter::empty()));
+        opened.base = self.base;
+        opened.flat_kinds = self.flat_kinds;
+        opened.places = self.places;
+        opened.merk_trees = self.merk_trees;
+        opened.no_tree_type = self.no_tree_type;
+        opened.types.clone_from(&self.types);
+        opened.recover(covered, &groups, make)
+    }
+
     /// In a debug build, behind the hand-over of a recovery: holds what
     /// the replay laid to the pages that were made of it, by the
     /// identity of each node and by no prefix. This stands where the

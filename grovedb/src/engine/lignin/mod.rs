@@ -201,13 +201,19 @@ impl UnkeptPages {
         }
     }
 
+    /// Whether a hand-over would take the commits of `session`, and,
+    /// over a store on a file, whether an open would take them from
+    /// its log: nothing is written.
     fn would_hand_over(
         &self,
         session: &lignindb::writer::Session,
     ) -> Result<(), lignindb::writer::WriterError> {
         match self {
             Self::Memory(pages) => pages.would_hand_over(session),
-            Self::File(pages) => pages.would_hand_over(session),
+            Self::File(pages) => {
+                pages.would_hand_over(session)?;
+                pages.would_recover(session)
+            }
         }
     }
 
@@ -686,7 +692,10 @@ impl LigninEngine {
     /// [`Self::unkept_try_every_commit`] asked for it, a commit that is
     /// not handed over is tried: the hand-over is carried out in a copy
     /// of the pages and let go, and what it would refuse is the answer
-    /// of that commit.
+    /// of that commit. Over a store on a file the open is tried as
+    /// well: the groups that the commits left in the log are laid over
+    /// the pages as an open lays them, and what that open would refuse
+    /// is the answer of the commit that left the log so.
     fn hand_over_where_due(&self) -> Result<(), Error> {
         let (Some((session, ..)), Some(pages)) = (&self.unkept, &self.pages) else {
             return Ok(());
