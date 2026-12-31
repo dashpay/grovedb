@@ -474,6 +474,11 @@ pub(super) enum Fault {
     /// the prefix of the record alone: a Merk that a move brought
     /// under another prefix since is stated with no root.
     RootByThePrefixOfTheRecord,
+    /// A host of which the transaction holds an entry that keeps what
+    /// its cell hosts is stated by what changed of it alone, also
+    /// where the transaction stated the root of a Merk that the cell
+    /// hosts: the group names the Merk in no record.
+    HostOfItsCellInPart,
     /// A session whose commits go to a log takes every commit, and
     /// appends the group of one that it would refuse
     /// (`WriterError::Unlogged`): how a test puts such a group into a

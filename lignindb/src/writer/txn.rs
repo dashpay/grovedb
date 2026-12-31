@@ -9135,6 +9135,13 @@ impl<'s> Txn<'s> {
         // transaction wrote, and the one that stands from this commit
         // on.
         let mut stated_of: Vec<[Generation; 2]> = Vec::new();
+        // The hosts of those Merks of which the transaction holds an
+        // entry that keeps what its cell hosts: such a record names no
+        // Merk, so nothing says that the root of one moved, and the
+        // group would state it by what changed of it alone. Over pages
+        // that are made of the commits the cell says what the node
+        // hosts, and the group states the record whole.
+        let mut whole_hosts: Vec<Identity> = Vec::new();
         if !planted(Fault::HostNotBrought) {
             // A Merk that the transaction is the first to mark as one
             // that may hold a record which its tree does not reach is
@@ -9205,6 +9212,13 @@ impl<'s> Txn<'s> {
                 match state.own.get(identity) {
                     Some(Entry::Record(record) | Entry::Hashes(record)) => {
                         hosts_left_out |= !names(record) && !passed && !unplaced(record);
+                        if matches!(record.hosts, Hosts::Cell)
+                            && record.cell.is_some()
+                            && state.view.under.pages().is_some()
+                            && !planted(Fault::HostOfItsCellInPart)
+                        {
+                            whole_hosts.push(identity);
+                        }
                         continue;
                     }
                     Some(Entry::Removed(_)) => {
@@ -10149,6 +10163,7 @@ impl<'s> Txn<'s> {
                 },
                 named: &|merk| named_by_a_host.borrow_mut().push(merk),
                 alone: &|| named_alone.set(true),
+                whole: &|node| whole_hosts.contains(&node),
                 twice: &|| Counts::add(&self.session.refused_stated_twice),
                 cell: &cell,
             };

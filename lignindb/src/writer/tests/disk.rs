@@ -741,6 +741,68 @@ fn a_root_that_is_stated_with_nothing_written_of_its_host_is_taken_and_the_open_
     assert_eq!(said.root.map(|root| root.identity), Some(child));
 }
 
+/// A transaction that writes the host of a Merk with what it hosts
+/// kept, and states another root of that Merk with a later batch,
+/// holds an entry of the host that names no Merk: its record keeps
+/// what its cell hosts. The group states that record whole all the
+/// same, with the root, where the pages are made of the commits. With
+/// the rule taken out the host is stated by its change alone, no
+/// record names the Merk, and the commit is refused: nothing goes to
+/// the log in part.
+#[test]
+fn a_host_that_keeps_what_its_cell_hosts_is_stated_whole_where_a_root_under_it_moves() {
+    let through = |fault: Option<Planted>| {
+        let dir = tempfile::tempdir().expect("a directory");
+        let committed = {
+            let store = OnDisk::made(dir.path());
+            store.with_a_hosted_merk();
+            store.hand_over();
+            let (txn, pages) = store.begin();
+            txn.tell_host(UNDER, || Some(host()));
+            let kept = put(b"h", &TWO, ValuePut::Keep, Some(store.read(ROOT, b"h")));
+            let above = merk(ROOT, std::slice::from_ref(&kept), &[], RootPut::Keep);
+            let child = put(b"c", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"c")));
+            let below = std::slice::from_ref(&child);
+            let below = merk(UNDER, below, &[b"m"], RootPut::Set(Some(b"c")));
+            for part in [above, below] {
+                let batch = Batch {
+                    merks: std::slice::from_ref(&part),
+                    ..Batch::default()
+                };
+                txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)
+                    .expect("a batch");
+            }
+            plant(fault);
+            let committed = txn.commit();
+            plant(None);
+            committed.map(|_| store.session.group_named().expect("a group"))
+        };
+        (dir, committed)
+    };
+    let (dir, named) = through(None);
+    let named = named.expect("a commit");
+    assert_eq!(named.hosted.len(), 1, "the host names the Merk: {named:?}");
+    assert!(named.hosted[0].1, "with its root: {named:?}");
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 1);
+    assert!(store.in_pages(UNDER, b"m").is_none());
+    let (_, kept) = store.in_pages(ROOT, b"h").expect("the host");
+    assert_eq!(kept.value_hash, TWO);
+    let (child, _) = store.in_pages(UNDER, b"c").expect("the child");
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let hosted = Base::hosted(&**pages, UNDER, &host(), None).expect("a read");
+    let PagesHosted::Merk {
+        merk: Some(said), ..
+    } = hosted
+    else {
+        panic!("the Merk under the host: {hosted:?}");
+    };
+    assert_eq!(said.root.map(|root| root.identity), Some(child));
+    let (_, refused) = through(Some(Planted::HostOfItsCellInPart));
+    assert_eq!(refused, Err(WriterError::Unlogged(Unlogged::Host)));
+}
+
 /// A commit removes the root of a Merk, whose one child is the root
 /// from then on, puts that child as it was, and writes the host with
 /// another value. It holds an entry of the new root of which nothing

@@ -221,6 +221,11 @@ pub(super) struct Commit<'a> {
     /// Told where the group states a node of a Merk that no element
     /// hosts and that is not the base Merk.
     pub(super) alone: &'a dyn Fn(),
+    /// Whether the record of the node is stated whole whatever changed
+    /// of it: the node hosts a Merk whose root or mark the transaction
+    /// stated, and its record keeps what its cell hosts, so it names
+    /// no Merk by which [`Self::moved`] could be asked.
+    pub(super) whole: &'a dyn Fn(Identity) -> bool,
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -304,7 +309,9 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             continue;
         };
         let nothing = match entry {
-            Entry::Record(record) | Entry::Hashes(record) => left_out(record, commit.moved),
+            Entry::Record(record) | Entry::Hashes(record) => {
+                left_out(record, commit.moved) && !(commit.whole)(*identity)
+            }
             // A node that the transaction made and removed again was
             // never a node of the store.
             Entry::Removed(_) => match commit.before.get(*identity) {
@@ -459,7 +466,7 @@ fn node(
     commit: &Commit<'_>,
 ) -> Result<(), WriterError> {
     let changed = record.changed;
-    let whole = changed.is_whole() || roots_moved(record, commit.moved);
+    let whole = changed.is_whole() || roots_moved(record, commit.moved) || (commit.whole)(identity);
     if changed.is_nothing() && !whole {
         return Ok(());
     }
