@@ -48,6 +48,19 @@
 //! can name it is refused where the groups are sealed over the pages,
 //! and one that names a Merk of which nothing says a host where they
 //! are folded ([`Session::hand_over`](super::Session::hand_over)).
+//!
+//! Two groups in part are none that the replay tells from a whole
+//! group. One states a host by its change alone where the root of a
+//! Merk under it moved: the page of the host names the root before,
+//! and the open fails where its pages are laid out, since the group
+//! removed that root or since it reaches the stated nodes no more.
+//! The other is of a commit that left a record which no node links,
+//! and does not state that record: **an open takes it for a whole
+//! group**, and the record is in no Merk and in no flat row
+//! afterwards. The commit appends neither. A build with debug
+//! assertions tries each commit that is not handed over as an open
+//! would take it, and holds the open to what the hand-over makes
+//! ([`DiskPages::would_recover`](super::DiskPages::would_recover)).
 
 use std::{collections::HashMap, sync::Arc};
 

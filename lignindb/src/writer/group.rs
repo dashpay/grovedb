@@ -1,14 +1,17 @@
 //! The group of a commit: what the commit changed, as the entries of the
 //! log of the new store state it (`docs/lignindb/v2-log.md`).
 //!
-//! **A group is kept until its commit is made into pages.** This writer
-//! keeps nothing in a file: a group is encoded so that a commit does the
-//! work of one, and the bytes of the newest lie in the session until the
-//! next commit. Over pages that are made of the commits, the session
-//! also keeps the groups of the commits since the last hand-over, in
-//! their order, and the hand-over reads them (`Session::hand_over`).
-//! Over other pages nothing reads a group but a test and whoever counts
-//! it.
+//! **A group is kept until its commit is made into pages.** Over pages
+//! in memory the writer keeps nothing in a file: a group is encoded so
+//! that a commit does the work of one, and the bytes of the newest lie
+//! in the session until the next commit. Over pages that are made of
+//! the commits, the session also keeps the groups of the commits since
+//! the last hand-over, in their order, and the hand-over reads them
+//! (`Session::hand_over`). A session whose commits go to the log of a
+//! store on a file appends each group there before the commit is kept
+//! or published (`Session::logging_to`), and an open of that store
+//! reads them from the log (`replay`). Over other pages nothing reads a
+//! group but a test and whoever counts it.
 //!
 //! A group states:
 //!
@@ -44,12 +47,21 @@
 //! the entries and the flat records of what it moves under their new
 //! prefixes, and a clear the flat records that stay under the new
 //! generation. Neither is stated here, and the session says of such a
-//! group that it leaves rows out (`Session::group_leaves_rows_out`).
+//! group that it leaves rows out (`Session::group_leaves_rows_out`). A
+//! session whose commits go to a log refuses the commit
+//! (`Unlogged::Rows`).
 //!
 //! **So is a commit that states the root of a hosted Merk whose host
 //! names no Merk in the layer:** a host that the pages alone hold, or
 //! one whose record keeps the hosts of its cell. What a cell hosts is
 //! read from its page with its value, and no record here states it.
+//! Over pages that are made of the commits the group states such a
+//! host whole all the same: the commit brings a host that the pages
+//! alone hold as its page has it, and a record that keeps the hosts of
+//! its cell is stated with what the cell hosts (`Commit::whole`).
+//! Where a group names such a Merk in no whole record after that, a
+//! session whose commits go to a log refuses the commit
+//! (`Unlogged::Host`).
 //!
 //! The nodes of a Merk come in the order in which the transaction first
 //! wrote them, and a Merk is named again wherever the nodes of another
@@ -61,17 +73,22 @@
 //! made and removed again, which was never a node of the store, nor one
 //! that it wrote as it was.
 //!
-//! These are not as a store that is opened from its log needs them.
-//! The hand-over has the layer and the views beside the groups, and
-//! makes up for each; whoever has the groups alone does not:
+//! These are as the hand-over needs them, which has the pages beside
+//! the groups and makes up for each. An open of a store on a file hands
+//! the groups of its log over in the same way, before its session is
+//! read (`Session::recover`), and nothing else reads a group:
 //!
 //! - **A place is the one that the entry of the layer has.** A record,
 //!   a change and a removal are stated with the place of the node's
 //!   record in the pages, where the node has one, a link with the place
 //!   that its child was last seen at, and the root of a Merk with the
-//!   place of its record, where the commit has it from the pages. A
-//!   place is of the pages that the commit was made over: the pages
-//!   that an open finds under the groups which no write-back covers.
+//!   place of its record, where the commit has it from the pages or an
+//!   entry of the root has one (`placed`). A place is of the pages
+//!   that the commit was made over: the pages that an open finds under
+//!   the groups which no write-back covers. It is a hint all the same:
+//!   an open lays a change, a kept value and a removal only where the
+//!   record at the place is the node's, and fails by name where it is
+//!   not.
 //! - **No adopted entry.** The hand-over gives the maker nodes of the
 //!   pages that no commit wrote, as their pages have them: those on the
 //!   way to a host that no commit stated, and to a node that a commit
