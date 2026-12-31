@@ -214,6 +214,13 @@ pub(super) struct Commit<'a> {
     /// Counts a record that names a Merk under an element that is no
     /// tree (`Session::named_under_no_tree`).
     pub(super) under_no_tree: &'a dyn Fn(),
+    /// Told each Merk that a whole record of the group names as one
+    /// that its node hosts, by the Merk's generation: the record states
+    /// the root and the mark of the Merk.
+    pub(super) named: &'a dyn Fn(Generation),
+    /// Told where the group states a node of a Merk that no element
+    /// hosts and that is not the base Merk.
+    pub(super) alone: &'a dyn Fn(),
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -299,7 +306,10 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             let merk = match &commit.merks[found].1 {
                 Kind::Hosted => MerkEntry::Hosted(*generation),
                 Kind::Base => MerkEntry::Base(*generation),
-                Kind::Unhosted(prefix) => MerkEntry::Unhosted(*generation, prefix.as_bytes()),
+                Kind::Unhosted(prefix) => {
+                    (commit.alone)();
+                    MerkEntry::Unhosted(*generation, prefix.as_bytes())
+                }
             };
             group.merk(merk).map_err(refused)?;
             named = Some(*generation);
@@ -336,7 +346,10 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             let merk = match &host.kind {
                 Kind::Hosted => MerkEntry::Hosted(host.merk),
                 Kind::Base => MerkEntry::Base(host.merk),
-                Kind::Unhosted(prefix) => MerkEntry::Unhosted(host.merk, prefix.as_bytes()),
+                Kind::Unhosted(prefix) => {
+                    (commit.alone)();
+                    MerkEntry::Unhosted(host.merk, prefix.as_bytes())
+                }
             };
             group.merk(merk).map_err(refused)?;
             named = Some(host.merk);
@@ -462,6 +475,9 @@ fn node(
                 }
                 Some(known) => {
                     hosted[..known.len()].copy_from_slice(known);
+                    known
+                        .iter()
+                        .for_each(|merk| (commit.named)(merk.generation));
                     let merks = LogMerks::new(&hosted[..known.len()]);
                     LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)
                 }
@@ -502,6 +518,7 @@ fn node(
                     root: (commit.rooted)(merk),
                     unlinked: (commit.marked)(merk.generation),
                 };
+                (commit.named)(merk.generation);
             }
             let merks = LogMerks::new(&hosted[..merks.len()]);
             LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)

@@ -1,6 +1,6 @@
 //! What the writer reads of the pages under its layer.
 
-use lignin_tree::layer::{Handle, Hash, Identity, Record};
+use lignin_tree::layer::{Generation, Handle, Hash, Identity, Record};
 
 use super::stands::{PagesEntry, PagesHosted};
 use crate::txn::{HostName, Subtree, Unit};
@@ -39,6 +39,15 @@ pub trait Base: Sync {
     /// provides.
     fn at(&self, _at: Handle) -> Result<Option<Record>, String> {
         Err("these pages find no node by its place alone".to_owned())
+    }
+
+    /// The Merks that the node `at.identity` hosts, by their
+    /// generations, where its record lies at the place that `at`
+    /// names: `None` where the record there is of another node, where
+    /// there is none, and from pages that find no node by its place
+    /// alone, which is what the trait provides.
+    fn hosts_at(&self, _at: Handle) -> Result<Option<Vec<Generation>>, String> {
+        Ok(None)
     }
 
     /// The hash of `key` with the hash `value_hash` of its value, which

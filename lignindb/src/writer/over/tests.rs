@@ -545,10 +545,15 @@ fn a_subtree_beside_the_first_of_its_element_has_the_place_that_the_element_says
         assert_eq!(at, Some(place));
         let named = host_of(&written, merk).unwrap();
         assert_eq!(named.position, place);
-        assert_eq!(Base::hosted(&plain, prefix(merk), &named, None).unwrap(), hosted);
+        assert_eq!(
+            Base::hosted(&plain, prefix(merk), &named, None).unwrap(),
+            hosted
+        );
         assert!(matches!(hosted, PagesHosted::Merk { .. }), "{hosted:?}");
         // The epoch is asked by the prefix alone from here on.
-        let entry = Base::entry(&*over, prefix(merk)).unwrap().expect("an entry");
+        let entry = Base::entry(&*over, prefix(merk))
+            .unwrap()
+            .expect("an entry");
         assert_eq!(entry.host, Some(named));
     }
     // A subtree that the element does not host, and a host that is no

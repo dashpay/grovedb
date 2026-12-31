@@ -70,6 +70,7 @@ mod error;
 mod fault;
 mod fold;
 mod group;
+mod loose;
 mod lower;
 mod mem;
 mod namespaces;
@@ -85,7 +86,7 @@ mod txn;
 
 pub use base::Base;
 pub use disk::{Begun, DiskPages};
-pub use error::WriterError;
+pub use error::{Unlogged, WriterError};
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;

@@ -4,6 +4,65 @@ use std::fmt;
 
 use crate::txn::{BatchError, Unit};
 
+/// Why a commit is none that a session takes while its commits go to
+/// a log ([`WriterError::Unlogged`]). A store that is opened has its
+/// log and its pages and nothing of the session that wrote them, so a
+/// log takes a commit only where its group says all of it, in the form
+/// that the pages of a store keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unlogged {
+    /// The commit moves or clears a subtree: its group does not state
+    /// the rows of that.
+    Rows,
+    /// The commit states the root or the mark of a Merk that an
+    /// element hosts, and no record of its group names the Merk: the
+    /// log has the root of such a Merk in the whole record of its host
+    /// and nowhere else.
+    Host,
+    /// The commit leaves a record in a Merk that no node links: it
+    /// makes a node that nothing links, takes a link away and leaves
+    /// the child, or states a root that does not link the root before.
+    /// Such a record is kept as a flat row, which is made where the
+    /// commits become pages, from what the session holds.
+    Unlinked,
+    /// The commit names a Merk under an element that is no tree.
+    UnderNoTree,
+    /// The commit states a node, a root or the drop of a Merk that no
+    /// element hosts and that is not the base Merk. A namespace that no
+    /// element hosts is entered and takes flat records: only its entry
+    /// with no root is stated of it.
+    Unhosted,
+}
+
+impl Unlogged {
+    /// Every reason, in the order of the counts
+    /// ([`Counts::unlogged`](super::Counts)).
+    pub const ALL: [Self; 5] = [
+        Self::Rows,
+        Self::Host,
+        Self::Unlinked,
+        Self::UnderNoTree,
+        Self::Unhosted,
+    ];
+}
+
+impl fmt::Display for Unlogged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rows => "it moves or clears a subtree, and its group states no row of that",
+            Self::Host => {
+                "it states the root or the mark of a Merk that an element hosts, and no record \
+                 of its group names the Merk"
+            }
+            Self::Unlinked => "it leaves a record in a Merk that no node links",
+            Self::UnderNoTree => "it names a Merk under an element that is no tree",
+            Self::Unhosted => {
+                "it states a node, a root or the drop of a Merk that no element hosts"
+            }
+        })
+    }
+}
+
 /// A read or a write that the writer did not perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriterError {
@@ -62,6 +121,13 @@ pub enum WriterError {
     /// the commit has not happened, the transaction is empty
     /// afterwards, and nothing was kept or published.
     Log(String),
+    /// The commit is none that a session takes while its commits go to
+    /// a log ([`Session::logging_to`](super::Session)). It was refused
+    /// before anything was appended to the log, kept or published: the
+    /// transaction is empty afterwards and takes the next writes, and
+    /// the store is as it was. A session whose commits go to no log
+    /// takes the same commit.
+    Unlogged(Unlogged),
     /// A subtree is entered with a tree type that the pages under the
     /// layer cannot name: they keep one byte of it.
     TreeType(String),
@@ -101,6 +167,10 @@ impl fmt::Display for WriterError {
             Self::ReadOnly => f.write_str("the transaction reads one version and takes no write"),
             Self::Group(why) => write!(f, "the commit is no group of the log: {why}"),
             Self::Log(why) => write!(f, "the log did not take the group of the commit: {why}"),
+            Self::Unlogged(why) => write!(
+                f,
+                "the commit is none that a store on a file takes yet: {why}"
+            ),
             Self::TreeType(why) => write!(f, "the pages take no such tree type: {why}"),
             Self::HandOver(why) => write!(f, "the commits were not made into pages: {why}"),
             Self::Recover(why) => write!(

@@ -3,12 +3,19 @@
 //! opened with commits which no write-back covers makes them pages
 //! before its session is read.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{atomic::Ordering::Relaxed, Arc},
+};
 
 use lignin_format::{
     ids::CommitVersion,
     v2::{
-        log::{Change, GroupWriter, LogHosting, LogRecord, LogValue, MerkEntry},
+        log::{
+            Change, GroupWriter, LogHosting, LogNamespace, LogRecord, LogUnhosted, LogValue,
+            MerkEntry,
+        },
+        rows::{Column as RowColumn, Columns, Row},
         spine::{ValueKind, KIND_LEN},
     },
 };
@@ -25,8 +32,11 @@ use crate::{
         ValuePut,
     },
     writer::{
-        over::Epoch, replay::replay, Base, DiskPages, Made, Namespaces, Recovered, Session, Staged,
-        Txn, WriterError,
+        fault::{plant, Fault as Planted},
+        over::Epoch,
+        replay::{replay, Beside},
+        Base, DiskPages, Made, Namespaces, PagesHosted, Recovered, Session, Staged, Txn, Unlogged,
+        WriterError,
     },
 };
 
@@ -61,6 +71,35 @@ const HOST: HostPut<'static> = HostPut {
 };
 const ONE: [u8; 32] = [1; 32];
 const TWO: [u8; 32] = [2; 32];
+/// Where a move brings the Merk of `UNDER`.
+const MOVED: Subtree = Subtree::new([6; 32]);
+/// A subtree that stands under no element, or under one that is no
+/// tree.
+const ALONE: Subtree = Subtree::new([7; 32]);
+/// A subtree that the node `f` of the base Merk hosts, under a tree
+/// that keeps flat records.
+const FLATS: Subtree = Subtree::new([8; 32]);
+/// The tree type of a tree that keeps flat records, as the sessions of
+/// the tests are told it.
+const FLAT: &[u8] = &[7];
+
+fn flat_host() -> HostName {
+    HostName {
+        subtree: ROOT,
+        key: b"f"[..].into(),
+        position: 0,
+    }
+}
+
+fn keeps_flat(tree_type: &[u8]) -> bool {
+    tree_type == FLAT
+}
+
+/// How many Merks the element with the bytes `value` hosts: none for
+/// the one that is written as no tree, and one for every other.
+fn places(value: &[u8]) -> usize {
+    usize::from(value != b"no tree")
+}
 
 fn host() -> HostName {
     HostName {
@@ -102,6 +141,7 @@ impl OnDisk {
     fn logging(pages: &Arc<DiskPages<Plain>>, session: Session) -> Session {
         let log = Arc::clone(pages);
         let log = move |group: &[u8]| log.append(group).map_err(|error| error.to_string());
+        let session = session.with_flat_kinds(keeps_flat).with_places(places);
         session.with_base(ROOT).logging_to(Arc::new(log))
     }
 
@@ -379,6 +419,577 @@ fn a_store_that_is_opened_again_takes_commits_and_gives_no_identity_twice() {
 
 /// The group of one commit behind the commit `covered`, with the
 /// entries that `state` writes of nodes of one Merk.
+/// A commit that a session takes over pages in memory, and takes not
+/// while its commits go to a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotTaken {
+    /// The Merk of `UNDER` is cleared and a node of it written.
+    Clear,
+    /// The Merk of `UNDER` is moved to `MOVED`, under a node `j`.
+    Move,
+    /// The root of the Merk of `UNDER` is stated, and the node of its
+    /// host is removed with the Merk left where it is.
+    HostGone,
+    /// The root of the Merk of `UNDER` is stated and its host is not
+    /// written, with the rule taken out by which the commit brings the
+    /// host as its page has it: the group names the Merk in no record.
+    RootAlone,
+    /// The Merk under the tree that keeps flat records gets another
+    /// root, which does not link the root before, and that node is not
+    /// removed.
+    Unlinked,
+    /// A subtree is entered under a node that is no tree.
+    UnderNoTree,
+    /// A subtree is entered under no element, and a node of it is
+    /// written.
+    Alone,
+}
+
+impl OnDisk {
+    /// The node `f` of the base Merk, a tree that keeps flat records,
+    /// with the Merk of `FLATS` under it and the node `x` as its root:
+    /// one commit, which is taken. A node that is made as the root of
+    /// its Merk leaves no record that nothing links.
+    fn with_a_flat_tree(&self) {
+        let enter = [SubtreeWrite::Enter {
+            subtree: FLATS,
+            tree_type: FLAT,
+            host: Some(HostPut {
+                subtree: ROOT,
+                key: b"f",
+                position: 0,
+            }),
+        }];
+        let mut top = Self::host_again(&ONE, &[UNDER]);
+        top.left = link(b"f", &ONE);
+        let mut flat = put(b"f", &ONE, ValuePut::Value(b"a tree"), None);
+        flat.hosted = Hosted::Set(&[FLATS]);
+        let above = [top, flat];
+        let above = merk(ROOT, &above, &[], RootPut::Keep);
+        let first = put(b"x", &ONE, ValuePut::Value(b"first"), None);
+        let below = std::slice::from_ref(&first);
+        let below = merk(FLATS, below, &[], RootPut::Set(Some(b"x")));
+        self.commit(&[above, below], &enter).expect("a commit");
+        let counted = self.session.counts().unlogged.each_ref();
+        assert_eq!(counted.map(|count| count.load(Relaxed)), [0; 5]);
+    }
+
+    /// The root `m` of the Merk of `UNDER` goes and its child `c` is
+    /// the root, with nothing written of the host.
+    fn root_alone(&self, txn: &Txn<'_>, pages: &Arc<dyn Epoch>) -> Result<(), WriterError> {
+        txn.tell_host(UNDER, || Some(host()));
+        let child = put(b"c", &TWO, ValuePut::Keep, Some(self.read(UNDER, b"c")));
+        let below = std::slice::from_ref(&child);
+        let below = merk(UNDER, below, &[b"m"], RootPut::Set(Some(b"c")));
+        let batch = Batch {
+            merks: &[below],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.map(|_| ())
+    }
+
+    /// Applies the batch of `which` through `txn`, over a store that
+    /// holds the hosted Merk in its pages.
+    fn apply_what_is_not_taken(
+        &self,
+        txn: &Txn<'_>,
+        pages: &Arc<dyn Epoch>,
+        which: NotTaken,
+    ) -> Result<(), WriterError> {
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(FLATS, || Some(flat_host()));
+        let apply = |merks: &[MerkWrite<'_>], subtrees: &[SubtreeWrite<'_>]| {
+            let batch = Batch {
+                merks,
+                subtrees,
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+            applied.map(|_| ())
+        };
+        match which {
+            NotTaken::Clear => {
+                let node = put(b"n", &ONE, ValuePut::Value(b"anew"), None);
+                let below = std::slice::from_ref(&node);
+                let below = merk(UNDER, below, &[], RootPut::Set(Some(b"n")));
+                apply(&[below], &[SubtreeWrite::Clear { subtree: UNDER }])
+            }
+            NotTaken::Move => {
+                let moved = [SubtreeWrite::Move {
+                    from: UNDER,
+                    to: MOVED,
+                    host: HostPut {
+                        subtree: ROOT,
+                        key: b"j",
+                        position: 0,
+                    },
+                    read: Some(self.read(ROOT, b"h").carried()),
+                    below: &[],
+                }];
+                let mut to = put(b"j", &ONE, ValuePut::Value(b"a tree"), None);
+                to.hosted = Hosted::Set(&[MOVED]);
+                to.left = link(b"f", &ONE);
+                let above = std::slice::from_ref(&to);
+                let above = merk(ROOT, above, &[b"h"], RootPut::Set(Some(b"j")));
+                apply(&[above], &moved)
+            }
+            NotTaken::HostGone => {
+                let above = merk(ROOT, &[], &[b"h"], RootPut::Set(Some(b"f")));
+                let child = put(b"c", &TWO, ValuePut::Keep, Some(self.read(UNDER, b"c")));
+                let below = std::slice::from_ref(&child);
+                let below = merk(UNDER, below, &[b"m"], RootPut::Set(Some(b"c")));
+                apply(&[above, below], &[])
+            }
+            NotTaken::RootAlone => self.root_alone(txn, pages),
+            NotTaken::Unlinked => {
+                let mut flat = put(b"f", &TWO, ValuePut::Value(b"a tree"), None);
+                flat.hosted = Hosted::Set(&[FLATS]);
+                let above = merk(ROOT, std::slice::from_ref(&flat), &[], RootPut::Keep);
+                let second = put(b"b", &TWO, ValuePut::Value(b"second"), None);
+                let below = std::slice::from_ref(&second);
+                let below = merk(FLATS, below, &[], RootPut::Set(Some(b"b")));
+                apply(&[above, below], &[])
+            }
+            NotTaken::UnderNoTree => {
+                let enter = [SubtreeWrite::Enter {
+                    subtree: ALONE,
+                    tree_type: &[0],
+                    host: Some(HostPut {
+                        subtree: ROOT,
+                        key: b"n",
+                        position: 0,
+                    }),
+                }];
+                let mut under = put(b"n", &ONE, ValuePut::Value(b"no tree"), None);
+                under.hosted = Hosted::Set(&[ALONE]);
+                under.left = link(b"h", &ONE);
+                let above = std::slice::from_ref(&under);
+                let above = merk(ROOT, above, &[], RootPut::Set(Some(b"n")));
+                apply(&[above], &enter)
+            }
+            NotTaken::Alone => {
+                let enter = [SubtreeWrite::Enter {
+                    subtree: ALONE,
+                    tree_type: &[0],
+                    host: None,
+                }];
+                let node = put(b"x", &ONE, ValuePut::Value(b"alone"), None);
+                let below = std::slice::from_ref(&node);
+                let below = merk(ALONE, below, &[], RootPut::Set(Some(b"x")));
+                apply(&[below], &enter)
+            }
+        }
+    }
+}
+
+/// A session whose commits go to a log refuses a commit whose group
+/// does not say all of it in the form that the pages of a store keep,
+/// by the name of the reason and counted under it. Nothing of the
+/// commit is appended, kept or published; the transaction is empty and
+/// takes the next writes, and the store that is opened afterwards
+/// holds the commits that were taken and no other.
+#[test]
+fn a_commit_that_a_log_does_not_take_is_refused_with_nothing_appended_and_the_store_is_used_on() {
+    let cases = [
+        (NotTaken::Clear, Unlogged::Rows),
+        (NotTaken::Move, Unlogged::Rows),
+        (NotTaken::HostGone, Unlogged::Unhosted),
+        (NotTaken::RootAlone, Unlogged::Host),
+        (NotTaken::Unlinked, Unlogged::Unlinked),
+        (NotTaken::UnderNoTree, Unlogged::UnderNoTree),
+        (NotTaken::Alone, Unlogged::Unhosted),
+    ];
+    for (which, why) in cases {
+        let dir = tempfile::tempdir().expect("a directory");
+        {
+            let store = OnDisk::made(dir.path());
+            store.with_a_hosted_merk();
+            store.with_a_flat_tree();
+            store.hand_over();
+            let session = &store.session;
+            let before = (session.view().version(), session.outstanding_bytes());
+            let (txn, pages) = store.begin();
+            let applied = store.apply_what_is_not_taken(&txn, &pages, which);
+            applied.unwrap_or_else(|error| panic!("{which:?}: the batch is applied: {error}"));
+            if which == NotTaken::RootAlone {
+                plant(Some(Planted::NoTie));
+            }
+            let refused = txn.commit();
+            plant(None);
+            let refused = refused.expect_err("the commit is refused");
+            assert_eq!(refused, WriterError::Unlogged(why), "{which:?}");
+            let after = (session.view().version(), session.outstanding_bytes());
+            assert_eq!(after, before, "{which:?}: nothing is kept or published");
+            let counted = session.counts().unlogged.each_ref();
+            let counted = counted.map(|count| count.load(Relaxed));
+            let expected = Unlogged::ALL.map(|known| u64::from(known == why));
+            assert_eq!(counted, expected, "{which:?}");
+            // The transaction is as one that wrote nothing.
+            txn.rollback().expect("a rollback");
+            let mut host = OnDisk::host_again(&TWO, &[UNDER]);
+            host.left = link(b"f", &ONE);
+            let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+            let batch = Batch {
+                merks: &[above],
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.expect("a batch behind the refusal");
+            txn.commit().expect("a commit behind the refusal");
+        }
+        // The log holds the one commit that was taken.
+        let store = OnDisk::again(dir.path());
+        assert_eq!(store.recovered.commits, 1, "{which:?}");
+        let (_, host) = store.in_pages(ROOT, b"h").expect("the host");
+        assert_eq!(host.value_hash, TWO, "{which:?}");
+        for key in [&b"m"[..], b"c"] {
+            assert!(store.in_pages(UNDER, key).is_some(), "{which:?}: {key:?}");
+        }
+        for key in [&b"j"[..], b"n"] {
+            assert!(store.in_pages(ROOT, key).is_none(), "{which:?}: {key:?}");
+        }
+    }
+}
+
+/// Should a group that a log does not take stand in one all the same,
+/// the open that meets it refuses it by name and makes no page of it:
+/// here the rule of the commit is taken out, so that the group is
+/// appended. The store is as it was, and the next open says the same.
+#[test]
+fn a_group_that_a_log_does_not_take_is_refused_by_the_open_that_meets_it() {
+    let cases = [
+        (NotTaken::Clear, "it clears a subtree"),
+        (NotTaken::Move, "states no row of that move"),
+        (NotTaken::HostGone, "of a Merk that no element hosts"),
+        (NotTaken::UnderNoTree, "under an element that is no tree"),
+        (NotTaken::Alone, "of a Merk that no element hosts"),
+    ];
+    let mut wrong = Vec::new();
+    for (which, named) in cases {
+        let dir = tempfile::tempdir().expect("a directory");
+        {
+            let store = OnDisk::made(dir.path());
+            store.with_a_hosted_merk();
+            store.with_a_flat_tree();
+            store.hand_over();
+            let (txn, pages) = store.begin();
+            let applied = store.apply_what_is_not_taken(&txn, &pages, which);
+            applied.unwrap_or_else(|error| panic!("{which:?}: the batch is applied: {error}"));
+            plant(Some(Planted::UnloggedToTheLog));
+            let committed = txn.commit();
+            plant(None);
+            committed.unwrap_or_else(|error| panic!("{which:?}: with the rule out: {error}"));
+        }
+        for open in 0..2 {
+            let refused = match OnDisk::opened_on(Arc::new(StdVfs), dir.path(), || ()) {
+                Ok(_) => {
+                    wrong.push(format!("{which:?}: the open {open} took the group"));
+                    break;
+                }
+                Err(refused) => refused,
+            };
+            let WriterError::Recover(why) = &refused else {
+                panic!("{which:?}: the open {open} fails otherwise: {refused}");
+            };
+            if !why.contains(named) {
+                wrong.push(format!("{which:?}, the open {open}: {why}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A commit that states the root of a hosted Merk and writes nothing
+/// of its host is taken: over pages that are made of the commits, the
+/// commit brings the host as its page has it, and the group states it
+/// whole with the root. The store that is opened with that group in
+/// its log has the Merk with its new root.
+#[test]
+fn a_root_that_is_stated_with_nothing_written_of_its_host_is_taken_and_the_open_has_it() {
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.hand_over();
+        let (txn, pages) = store.begin();
+        store.root_alone(&txn, &pages).expect("a batch");
+        txn.commit().expect("a commit");
+        let named = store.session.group_named().expect("a group");
+        assert_eq!(named.hosted.len(), 1, "the host names the Merk: {named:?}");
+        assert!(named.hosted[0].1, "with its root: {named:?}");
+        let counted = store.session.counts().unlogged.each_ref();
+        assert_eq!(counted.map(|count| count.load(Relaxed)), [0; 5]);
+    }
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 1);
+    assert!(store.in_pages(UNDER, b"m").is_none());
+    let (child, _) = store.in_pages(UNDER, b"c").expect("the child");
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let hosted = Base::hosted(&**pages, UNDER, &host(), None).expect("a read");
+    let PagesHosted::Merk {
+        root_key,
+        merk: Some(said),
+        ..
+    } = hosted
+    else {
+        panic!("the Merk under the host: {hosted:?}");
+    };
+    assert_eq!(root_key.as_deref(), Some(&b"c"[..]));
+    assert_eq!(said.root.map(|root| root.identity), Some(child));
+}
+
+/// A Merk that the transaction marked and then drops leaves with
+/// everything under its root: the commit is taken, whatever a batch
+/// before the drop left there with no node over it.
+#[test]
+fn a_merk_that_is_dropped_with_a_record_that_no_node_links_is_taken() {
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_flat_tree();
+        store.hand_over();
+        let (txn, pages) = store.begin();
+        store
+            .apply_what_is_not_taken(&txn, &pages, NotTaken::Unlinked)
+            .expect("a batch that leaves a record with no node over it");
+        let drop = [SubtreeWrite::Drop { subtree: FLATS }];
+        let top = OnDisk::host_again(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[b"f"], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above],
+            subtrees: &drop,
+            ..Batch::default()
+        };
+        txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)
+            .expect("the drop");
+        txn.commit().expect("a commit");
+        let counted = store.session.counts().unlogged.each_ref();
+        assert_eq!(counted.map(|count| count.load(Relaxed)), [0; 5]);
+    }
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 1);
+    assert!(store.in_pages(ROOT, b"f").is_none());
+    assert!(store.in_pages(UNDER, b"m").is_some());
+}
+
+/// The groups that a replay refuses by what they state, each built by
+/// hand: no commit of this writer appends one.
+#[test]
+fn a_replay_refuses_by_name_each_group_that_a_store_on_a_file_does_not_take() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let covered = store.session.view().version();
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let (top, at_top) = store.in_pages(UNDER, b"m").expect("the root");
+    let (host_node, at_host) = store.in_pages(ROOT, b"h").expect("the host");
+    let merk = Generation::new(77).expect("a generation");
+    let entry = |prefix: &'static [u8; 32], columns: Columns, unlinked: bool| LogNamespace {
+        prefix,
+        generation: merk,
+        tree_type: 0,
+        columns,
+        unlinked,
+        unhosted: Some(LogUnhosted { root: None }),
+    };
+    let made = Identity::new(900).expect("an identity");
+    let other = Identity::new(901).expect("an identity");
+    let every = RowColumn::RECORDS
+        .iter()
+        .fold(Columns::NONE, |columns, column| {
+            columns.with(*column).expect("a column of records")
+        });
+    let data = Columns::NONE
+        .with(RowColumn::Data)
+        .expect("the data column");
+    // A Merk that is named with the mark of one that may hold a record
+    // which no node links is taken: the mark says what may be, and a
+    // commit that leaves such a record is none that a log takes.
+    let hosting = |unlinked: bool| {
+        [lignin_format::v2::log::LogMerk {
+            tree_type: 0,
+            generation: merk,
+            root: None,
+            unlinked,
+        }]
+    };
+    fn record<'a>(
+        identity: Identity,
+        key: &'a [u8],
+        merks: lignin_format::v2::log::LogMerks<'a>,
+    ) -> LogRecord<'a> {
+        LogRecord {
+            identity,
+            hint: None,
+            key,
+            left: None,
+            right: None,
+            feature: &[0],
+            value_hash: Some(&TWO),
+            hosting: LogHosting::Merks(merks),
+            value: LogValue::whole(b"a tree"),
+        }
+    }
+    let alone = ALONE.as_bytes();
+    let refused: Vec<(Vec<u8>, &str)> = vec![
+        (
+            group(covered, |group| {
+                let named = MerkEntry::Unhosted(merk, alone);
+                group.merk(named).expect("the Merk");
+            }),
+            "of a Merk that no element hosts",
+        ),
+        (
+            group(covered, |group| {
+                let mut entered = entry(alone, every, false);
+                entered.unhosted = Some(LogUnhosted {
+                    root: Some((made, None)),
+                });
+                group.namespace(&entered).expect("an entry");
+            }),
+            "of a Merk that no element hosts",
+        ),
+        (
+            group(covered, |group| {
+                let row = Row::Namespace {
+                    prefix: alone,
+                    generation: merk,
+                };
+                let key = row.key().expect("a key");
+                group.flat_remove(&key).expect("a removal of a row");
+            }),
+            "of a Merk that no element hosts",
+        ),
+        (
+            group(covered, |group| {
+                let cleared = entry(UNDER.as_bytes(), data, false);
+                group.dropped(&cleared).expect("a drop record");
+            }),
+            "it clears a subtree",
+        ),
+        // The Merk that the host `h` hosts in the pages comes under a
+        // node that is made, and `h` is stated with none.
+        (
+            group(covered, |group| {
+                let view = store.session.view();
+                let pages = view.under().pages().expect("a view over pages");
+                let hosts = Base::hosts_at(
+                    &**pages,
+                    Handle {
+                        identity: host_node,
+                        place: at_host.cell,
+                    },
+                );
+                let hosts = hosts.expect("a read").expect("the record of the host");
+                let moved = [lignin_format::v2::log::LogMerk {
+                    tree_type: 0,
+                    generation: hosts[0],
+                    root: Some((top, at_top.cell)),
+                    unlinked: false,
+                }];
+                let moved = lignin_format::v2::log::LogMerks::new(&moved).expect("one Merk");
+                group.record(&record(other, b"j", moved)).expect("a record");
+                let emptied = LogRecord {
+                    identity: host_node,
+                    hint: at_host.cell,
+                    key: b"h",
+                    left: None,
+                    right: None,
+                    feature: &[0],
+                    value_hash: Some(&TWO),
+                    hosting: LogHosting::Nothing,
+                    value: LogValue::whole(b"no tree"),
+                };
+                group.record(&emptied).expect("a record");
+            }),
+            "states no row of that move",
+        ),
+    ];
+    let beside = Beside {
+        base: Some(ROOT),
+        places: &|_| None,
+    };
+    for (bytes, why) in &refused {
+        let refused = replay(&**pages, covered, bytes, &beside);
+        let refused = refused.expect_err("a group that is not taken");
+        assert!(refused.contains(why), "{why}: {refused}");
+        assert!(
+            refused.contains("is none that a store on a file takes"),
+            "{refused}"
+        );
+    }
+    // The same Merk under the same node, stated again, is no move, and
+    // neither is a Merk that a node which is made hosts. The entry of a
+    // namespace that no element hosts, with no root, is taken.
+    let taken = [
+        group(covered, |group| {
+            let entered = entry(alone, every, false);
+            group.namespace(&entered).expect("an entry");
+        }),
+        group(covered, |group| {
+            let merks = hosting(true);
+            let merks = lignin_format::v2::log::LogMerks::new(&merks).expect("one Merk");
+            group.record(&record(made, b"k", merks)).expect("a record");
+        }),
+        group(covered, |group| {
+            let merks = hosting(false);
+            let merks = lignin_format::v2::log::LogMerks::new(&merks).expect("one Merk");
+            group.record(&record(made, b"k", merks)).expect("a record");
+        }),
+        group(covered, |group| {
+            let view = store.session.view();
+            let pages = view.under().pages().expect("a view over pages");
+            let at = Handle {
+                identity: host_node,
+                place: at_host.cell,
+            };
+            let hosts = Base::hosts_at(&**pages, at).expect("a read");
+            let hosts = hosts.expect("the record of the host");
+            let same = [lignin_format::v2::log::LogMerk {
+                tree_type: 0,
+                generation: hosts[0],
+                root: Some((top, at_top.cell)),
+                unlinked: false,
+            }];
+            let same = lignin_format::v2::log::LogMerks::new(&same).expect("one Merk");
+            let mut again = record(host_node, b"h", same);
+            again.hint = at_host.cell;
+            group.record(&again).expect("a record");
+        }),
+    ];
+    for bytes in &taken {
+        replay(&**pages, covered, bytes, &beside).expect("a group that is taken");
+    }
+    // A record that names a Merk under an element which is no tree, to
+    // a replay that is told the places of an element.
+    let told = Beside {
+        base: Some(ROOT),
+        places: &|value| match value {
+            lignin_tree::layer::Value::Bytes(bytes) => Some(places(bytes)),
+            lignin_tree::layer::Value::Cell => None,
+        },
+    };
+    let under_no_tree = group(covered, |group| {
+        let merks = hosting(false);
+        let merks = lignin_format::v2::log::LogMerks::new(&merks).expect("one Merk");
+        let mut named = record(made, b"k", merks);
+        named.value = LogValue::whole(b"no tree");
+        group.record(&named).expect("a record");
+    });
+    let refused = replay(&**pages, covered, &under_no_tree, &told);
+    let refused = refused.expect_err("under no tree");
+    assert!(
+        refused.contains("under an element that is no tree"),
+        "{refused}"
+    );
+    replay(&**pages, covered, &under_no_tree, &beside).expect("told nothing of the places");
+}
+
 fn group(covered: u64, state: impl FnOnce(&mut GroupWriter<'_>)) -> Vec<u8> {
     let mut out = Vec::new();
     let version = CommitVersion::new(covered + 1).expect("a version");
@@ -410,7 +1021,11 @@ fn a_place_that_a_group_names_is_laid_over_only_where_its_record_is_the_nodes() 
         change.value_hash = Some(&TWO);
         group.change(&change).expect("a change");
     });
-    let laid = replay(&**pages, covered, &own).expect("the change is laid");
+    let beside = Beside {
+        base: Some(ROOT),
+        places: &|_| None,
+    };
+    let laid = replay(&**pages, covered, &own, &beside).expect("the change is laid");
     assert_eq!((laid.groups, laid.read), (1, 1));
     let Some(Entry::Hashes(record)) = laid.part.get(top) else {
         panic!("the root is among the hashes");
@@ -449,7 +1064,8 @@ fn a_place_that_a_group_names_is_laid_over_only_where_its_record_is_the_nodes() 
         (removed, "at the place that its removal names"),
     ];
     for (bytes, why) in refused {
-        let refused = replay(&**pages, covered, &bytes).expect_err("another node lies there");
+        let refused = replay(&**pages, covered, &bytes, &beside);
+        let refused = refused.expect_err("another node lies there");
         assert!(refused.contains(why), "{refused}");
     }
 }

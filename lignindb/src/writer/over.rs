@@ -574,6 +574,17 @@ impl<P: StorePages + Sync, M: Made + Sync> Base for Over<P, M> {
         Ok(node.map(|node| Self::record_of(&node)))
     }
 
+    fn hosts_at(&self, at: Handle) -> Result<Option<Vec<Generation>>, String> {
+        let Some(place) = at.place else {
+            return Ok(None);
+        };
+        let hosted = self.lower().hosted_at(place, at.identity).map_err(said)?;
+        Ok(hosted.map(|hosted| match hosted {
+            Hosted::Merks(merks) => merks.iter().map(|merk| merk.generation).collect(),
+            Hosted::Nothing | Hosted::Under => Vec::new(),
+        }))
+    }
+
     fn kv_hash(&self, key: &[u8], value_hash: &Hash) -> Option<Hash> {
         Some(self.made.kv_hash(key, value_hash))
     }

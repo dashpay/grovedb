@@ -19,8 +19,37 @@
 //! hand-over, which goes by identity and generation, and for no reader
 //! that finds a Merk by its prefix: a session hands them over before it
 //! is read ([`Session::recover`](super::Session::recover)).
+//!
+//! # A group that is not taken
+//!
+//! Whoever opens a store has its log and its pages, and nothing of the
+//! session that wrote them. So a session whose commits go to a log
+//! refuses a commit whose group does not say all of it in the form
+//! that the pages of a store keep
+//! ([`Unlogged`](super::Unlogged)), and no such group comes into a
+//! log. Should one be met all the same, the replay refuses it by name,
+//! and nothing is laid:
+//!
+//! - a group that states a node of a Merk which no element hosts and
+//!   which is not the base Merk, the entry of one with a root, or the
+//!   removal of such an entry. The entry of a namespace that no
+//!   element hosts, with no root, is taken, with the flat records
+//!   under it;
+//! - a group with the drop record of a clear, which names the data
+//!   column alone: the flat records that stay are not stated;
+//! - a group whose record names a Merk under an element that is no
+//!   tree;
+//! - a group that brings a Merk from under one node under another
+//!   which has another key or lies in another Merk: a move, whose rows
+//!   are not stated. What a node hosted before is what an older group
+//!   of the log states of it, and what its cell hosts otherwise.
+//!
+//! A group that states the root of a Merk where no record of its host
+//! can name it is refused where the groups are sealed over the pages,
+//! and one that names a Merk of which nothing says a host where they
+//! are folded ([`Session::hand_over`](super::Session::hand_over)).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use lignin_format::{
     ids::CommitVersion,
@@ -28,8 +57,9 @@ use lignin_format::{
         file::{FileHeader, FileKind},
         log::{
             scan, write_file_start, Change, Entry as Logged, LogHosting, LogLink, LogRecord,
-            LogStart, LogValue,
+            LogStart, LogValue, MerkEntry,
         },
+        rows::{Column as RowColumn, Columns, Row},
     },
 };
 use lignin_tree::layer::{
@@ -38,6 +68,94 @@ use lignin_tree::layer::{
 };
 
 use super::Base;
+use crate::txn::Subtree;
+
+/// What a replay is told of the store beside its pages.
+pub(super) struct Beside<'a> {
+    /// The prefix of the base Merk, where the session has one: the one
+    /// Merk that no element hosts and that a group may name.
+    pub(super) base: Option<Subtree>,
+    /// How many places for a Merk the element of a node has whose
+    /// record states this value, or `None` where nothing says it
+    /// (`Session::places_of`).
+    pub(super) places: &'a dyn Fn(&Value) -> Option<usize>,
+}
+
+/// What an entry of a group says that its node hosts: a whole record,
+/// or a removal, which hosts nothing.
+struct Hosting {
+    node: Identity,
+    place: Option<lignin_tree::layer::Place>,
+    merk: Generation,
+    key: Vec<u8>,
+    now: Vec<Generation>,
+}
+
+/// The group of the commit `version` is none that the replay takes.
+fn not_taken(version: u64, why: &str) -> String {
+    format!("the group of the commit {version} is none that a store on a file takes: {why}")
+}
+
+/// Refuses a move among `hosting`, the entries of one group: a Merk
+/// that a whole record names and that its node did not host, where
+/// another node of the group hosted it and names it no more, under
+/// another key or in another Merk. `hosted_by` is what the older
+/// groups state, and is brought up to this group.
+fn no_move<B: Base + ?Sized>(
+    pages: &B,
+    version: u64,
+    hosting: Vec<Hosting>,
+    hosted_by: &mut HashMap<Identity, Vec<Generation>>,
+    read: &mut u64,
+) -> Result<(), String> {
+    let mut asked: HashMap<Identity, Vec<Generation>> = HashMap::new();
+    let mut before = |entry: &Hosting, read: &mut u64| -> Result<Vec<Generation>, String> {
+        if let Some(known) = hosted_by
+            .get(&entry.node)
+            .or_else(|| asked.get(&entry.node))
+        {
+            return Ok(known.clone());
+        }
+        let cell = match entry.place {
+            Some(place) => {
+                *read += 1;
+                pages.hosts_at(Handle {
+                    identity: entry.node,
+                    place: Some(place),
+                })?
+            }
+            None => None,
+        };
+        let cell = cell.unwrap_or_default();
+        asked.insert(entry.node, cell.clone());
+        Ok(cell)
+    };
+    for taker in hosting.iter().filter(|entry| !entry.now.is_empty()) {
+        let had = before(taker, read)?;
+        for merk in taker.now.iter().filter(|merk| !had.contains(merk)) {
+            for other in &hosting {
+                let same_place = other.merk == taker.merk && other.key == taker.key;
+                if other.node == taker.node || same_place || other.now.contains(merk) {
+                    continue;
+                }
+                if before(other, read)?.contains(merk) {
+                    return Err(not_taken(
+                        version,
+                        &format!(
+                            "it brings the Merk {merk:?} from under the node {} under the node \
+                             {}, and states no row of that move",
+                            other.node, taker.node
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for entry in hosting {
+        hosted_by.insert(entry.node, entry.now);
+    }
+    Ok(())
+}
 
 /// What the groups of an open say, as a part of the layer.
 #[derive(Debug)]
@@ -51,8 +169,9 @@ pub(super) struct Replayed {
     pub(super) groups: u64,
     /// How many records of the pages were read: one for each change of
     /// a node that no older group states, one for each record that
-    /// keeps the value of its cell, and one for each removal that
-    /// names a place.
+    /// keeps the value of its cell, one for each removal that names a
+    /// place, and one for each node that was asked what it hosted
+    /// before its group.
     pub(super) read: u64,
 }
 
@@ -218,6 +337,7 @@ pub(super) fn replay<B: Base + ?Sized>(
     pages: &B,
     covered: u64,
     groups: &[u8],
+    beside: &Beside<'_>,
 ) -> Result<Replayed, String> {
     let fault = |error: lignin_format::v2::Error| format!("the groups of the log: {error}");
     let after =
@@ -234,10 +354,26 @@ pub(super) fn replay<B: Base + ?Sized>(
         groups: 0,
         read: 0,
     };
+    // What each node hosts by the newest group that states it whole or
+    // removes it.
+    let mut hosted_by: HashMap<Identity, Vec<Generation>> = HashMap::new();
+    let data_alone = Columns::NONE.with(RowColumn::Data);
     for (_, group) in scanned.by_ref() {
         replayed.last = group.version().get();
         replayed.counter = group.counter();
         replayed.groups += 1;
+        let version = replayed.last;
+        let not_taken = |why: &str| not_taken(version, why);
+        let unhosted = "it states a node, a root or the drop of a Merk that no element hosts";
+        let under_no_tree = |record: &Record| {
+            let hosts = match &record.hosts {
+                Hosts::These(merks) => !merks.is_empty(),
+                Hosts::Cell => false,
+            };
+            hosts && (beside.places)(&record.value) == Some(0)
+        };
+        let no_tree = "a record of it names a Merk under an element that is no tree";
+        let mut hosting: Vec<Hosting> = Vec::new();
         let mut merk: Option<Generation> = None;
         // The record whose value is still to come, with the Merk it is
         // of, and how many bytes of a row's value are still to come.
@@ -254,10 +390,28 @@ pub(super) fn replay<B: Base + ?Sized>(
             }
             match entry {
                 Logged::Counter(_) | Logged::Adopted(_) => {}
+                Logged::Merk(MerkEntry::Unhosted(..)) => return Err(not_taken(unhosted)),
                 Logged::Merk(named) => merk = Some(named.generation()),
                 Logged::Record(stated) => {
                     let merk = merk.ok_or_else(no_merk)?;
                     let identity = stated.identity;
+                    if let LogHosting::Merks(merks) = stated.hosting {
+                        hosting.push(Hosting {
+                            node: identity,
+                            place: stated.hint,
+                            merk,
+                            key: stated.key.to_vec(),
+                            now: merks.iter().map(|merk| merk.generation).collect(),
+                        });
+                    } else {
+                        hosting.push(Hosting {
+                            node: identity,
+                            place: stated.hint,
+                            merk,
+                            key: stated.key.to_vec(),
+                            now: Vec::new(),
+                        });
+                    }
                     let (value, rest) = match stated.value {
                         LogValue::Stated { len, here } if here.len() == len as usize => {
                             (Value::Bytes(Arc::from(here)), None)
@@ -300,6 +454,7 @@ pub(super) fn replay<B: Base + ?Sized>(
                     let record = whole(pages, &stated, value)?;
                     match rest {
                         Some(so_far) => coming = Some((merk, identity, record, so_far)),
+                        None if under_no_tree(&record) => return Err(not_taken(no_tree)),
                         None => lay(&mut replayed.part, merk, identity, record),
                     }
                 }
@@ -344,6 +499,13 @@ pub(super) fn replay<B: Base + ?Sized>(
                     key,
                 } => {
                     let merk = merk.ok_or_else(no_merk)?;
+                    hosting.push(Hosting {
+                        node: identity,
+                        place: hint,
+                        merk,
+                        key: key.to_vec(),
+                        now: Vec::new(),
+                    });
                     // The record that goes is the one at the place that
                     // is named, where that record is the node's.
                     if let Some(place) = hint {
@@ -367,6 +529,9 @@ pub(super) fn replay<B: Base + ?Sized>(
                             }
                             std::cmp::Ordering::Equal => {
                                 record.value = Value::Bytes(Arc::from(so_far));
+                                if under_no_tree(&record) {
+                                    return Err(not_taken(no_tree));
+                                }
                                 lay(&mut replayed.part, merk, identity, record);
                             }
                             std::cmp::Ordering::Greater => {
@@ -382,12 +547,35 @@ pub(super) fn replay<B: Base + ?Sized>(
                     }
                 },
                 Logged::FlatPut { value, .. } => of_a_row = value.missing(),
-                Logged::FlatRemove(_) | Logged::Namespace(_) | Logged::Dropped(_) => {}
+                Logged::FlatRemove(key) => {
+                    if matches!(Row::of(key), Ok(Row::Namespace { .. })) {
+                        return Err(not_taken(unhosted));
+                    }
+                }
+                Logged::Namespace(entry) => {
+                    let based = beside
+                        .base
+                        .is_some_and(|base| base.as_bytes() == entry.prefix);
+                    let rooted = entry
+                        .unhosted
+                        .is_some_and(|unhosted| unhosted.root.is_some());
+                    if !based && rooted {
+                        return Err(not_taken(unhosted));
+                    }
+                }
+                Logged::Dropped(record) => {
+                    if Some(record.columns) == data_alone {
+                        return Err(not_taken(
+                            "it clears a subtree, and states no flat record that stays",
+                        ));
+                    }
+                }
             }
         }
         if coming.is_some() || of_a_row > 0 {
             return Err("a value of the log ends before its length".to_owned());
         }
+        no_move(pages, version, hosting, &mut hosted_by, &mut replayed.read)?;
     }
     if let Some(failure) = scanned.failure() {
         return Err(format!("the groups of the log end badly: {failure:?}"));

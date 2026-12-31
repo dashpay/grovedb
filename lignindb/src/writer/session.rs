@@ -232,6 +232,10 @@ pub struct Counts {
     pub groups_without_hosts: AtomicU64,
     /// The bytes of those groups.
     pub group_bytes: AtomicU64,
+    /// Commits that a session whose commits go to a log refused, by
+    /// the reason ([`Unlogged::ALL`](super::Unlogged::ALL)): none of
+    /// them is a group, and none was appended.
+    pub unlogged: [AtomicU64; super::Unlogged::ALL.len()],
     /// Asks of the pages' directory for what they hold of a prefix, by
     /// who asked ([`Asker`]): every first ask of a session that was
     /// given no namespaces, and with them the asks of a prefix that
@@ -1042,6 +1046,20 @@ impl Session {
         self.log.is_some()
     }
 
+    /// The refusal of a commit that the log of the session does not
+    /// take, for a caller that knows the reason before it writes
+    /// anything of that commit: counted as the commit counts it
+    /// ([`Counts::unlogged`]). `None` from a session whose commits go
+    /// to no log, which takes the commit.
+    pub fn unlogged(&self, why: super::Unlogged) -> Option<WriterError> {
+        if !self.logs() {
+            return None;
+        }
+        let at = super::Unlogged::ALL.iter().position(|known| *known == why);
+        Counts::add(&self.counts.unlogged[at.unwrap_or(0)]);
+        Some(WriterError::Unlogged(why))
+    }
+
     /// The session, with its first view at the commit `version`: its
     /// first commit is the one after. It has to be called before the
     /// session is read or written.
@@ -1332,7 +1350,13 @@ impl Session {
                     view.version
                 )));
             }
-            let replayed = super::replay::replay(&*under, covered, groups).map_err(refused)?;
+            let places = |value: &lignin_tree::layer::Value| self.places_of(value);
+            let beside = super::replay::Beside {
+                base: self.base,
+                places: &places,
+            };
+            let replayed = super::replay::replay(&*under, covered, groups, &beside);
+            let replayed = replayed.map_err(refused)?;
             #[cfg(debug_assertions)]
             laid.extend(
                 replayed

@@ -474,6 +474,11 @@ pub(super) enum Fault {
     /// the prefix of the record alone: a Merk that a move brought
     /// under another prefix since is stated with no root.
     RootByThePrefixOfTheRecord,
+    /// A session whose commits go to a log takes every commit, and
+    /// appends the group of one that it would refuse
+    /// (`WriterError::Unlogged`): how a test puts such a group into a
+    /// log, for the open that has to refuse it.
+    UnloggedToTheLog,
 }
 
 #[cfg(test)]
