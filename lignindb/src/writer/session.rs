@@ -1371,6 +1371,19 @@ impl Session {
                     view.version
                 )));
             }
+            // What the session keeps of a prefix is of the pages that
+            // answered: nothing is asked of the pages that the log's
+            // commits are not in yet.
+            let asked = {
+                let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+                known.len()
+            };
+            if asked != 0 {
+                return Err(refused(format!(
+                    "the session was asked for {asked} subtrees before the commits of the log were \
+                     made into pages"
+                )));
+            }
             let places = |value: &lignin_tree::layer::Value| self.places_of(value);
             let beside = super::replay::Beside {
                 base: self.base,

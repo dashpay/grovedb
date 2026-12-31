@@ -1714,3 +1714,51 @@ fn the_dry_run_of_the_open_names_the_groups_in_part_that_an_open_does_not_tell()
     let why = in_part(false);
     assert!(why.contains("is reached from no root"), "{why}");
 }
+
+/// Nothing is read of a store before the commits of its log are its
+/// pages: a session that was asked for a subtree before its recovery
+/// is refused the recovery by name, and the store is as it was. The
+/// open that makes the recovery first has the commits.
+#[test]
+fn a_session_that_was_read_before_its_recovery_is_refused_the_recovery() {
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+    }
+    {
+        let (pages, begun) = DiskPages::open(Arc::new(StdVfs), dir.path(), Plain).expect("a store");
+        assert!(!begun.outstanding.is_empty());
+        let pages = Arc::new(pages);
+        let session = Session::after(begun.covers).beginning_at(begun.covered);
+        let session = session.over_pages(pages.epoch());
+        let session = session.with_namespaces(Namespaces::these(std::iter::empty()));
+        let session = OnDisk::logging(&pages, session);
+        // A read before the recovery: the pages have nothing under the
+        // prefix yet.
+        let txn = session.begin();
+        let view = txn.pin();
+        let under = view.under().pages().expect("a view over pages");
+        let node = put(b"n", &ONE, ValuePut::Value(b"anew"), None);
+        let below = merk(UNDER, std::slice::from_ref(&node), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[below],
+            ..Batch::default()
+        };
+        let early = txn.apply(&batch, &Staged::at(txn.stamp()), &**under);
+        assert!(matches!(early, Err(WriterError::Batch(_))), "{early:?}");
+        let refused = pages
+            .recover(&session, &begun)
+            .expect_err("a recovery behind a read");
+        let WriterError::Recover(why) = &refused else {
+            panic!("the recovery fails otherwise: {refused}");
+        };
+        assert!(
+            why.contains("before the commits of the log were made into pages"),
+            "{why}"
+        );
+    }
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 2);
+    assert!(store.in_pages(UNDER, b"m").is_some());
+}
