@@ -210,10 +210,9 @@ impl UnkeptPages {
     ) -> Result<(), lignindb::writer::WriterError> {
         match self {
             Self::Memory(pages) => pages.would_hand_over(session),
-            Self::File(pages) => {
-                pages.would_hand_over(session)?;
-                pages.would_recover(session)
-            }
+            // The dry run of the open tries the hand-over first, and
+            // holds the open to it.
+            Self::File(pages) => pages.would_recover(session),
         }
     }
 

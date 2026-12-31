@@ -544,9 +544,14 @@ impl OnDisk {
             }
             NotTaken::RootAlone => self.root_alone(txn, pages),
             NotTaken::Unlinked => {
+                // The change set of the Merk above states the path to
+                // the host, as one does whose hashes changed.
+                let mut top = Self::host_again(&TWO, &[UNDER]);
+                top.left = link(b"f", &TWO);
                 let mut flat = put(b"f", &TWO, ValuePut::Value(b"a tree"), None);
                 flat.hosted = Hosted::Set(&[FLATS]);
-                let above = merk(ROOT, std::slice::from_ref(&flat), &[], RootPut::Keep);
+                let above = [top, flat];
+                let above = merk(ROOT, &above, &[], RootPut::Keep);
                 let second = put(b"b", &TWO, ValuePut::Value(b"second"), None);
                 let below = std::slice::from_ref(&second);
                 let below = merk(FLATS, below, &[], RootPut::Set(Some(b"b")));
@@ -1625,4 +1630,87 @@ fn a_host_that_is_told_behind_an_ask_by_the_prefix_alone_refuses_the_next_ask_by
     assert_eq!(first, second);
     assert!(matches!(second, WriterError::Batch(_)), "{second}");
     assert_eq!(refused(), 2);
+}
+
+/// Two groups in part are none that an open tells from a whole group:
+/// one whose commit left a record that no node links, and one that
+/// states a host by its change alone where the root of a Merk under
+/// it moved. The commit refuses both, and appends neither. With that
+/// rule taken out the group is in the log, and the dry run of the
+/// open names it: what an open would make of the log is held to what
+/// the hand-over makes of the same commits. A commit that is taken
+/// leaves a log of which the two make the same.
+#[test]
+fn the_dry_run_of_the_open_names_the_groups_in_part_that_an_open_does_not_tell() {
+    let named = |store: &OnDisk| match store.pages.would_recover(&store.session) {
+        Ok(()) => None,
+        Err(WriterError::Recover(why)) => Some(why),
+        Err(other) => panic!("the dry run of the open fails otherwise: {other}"),
+    };
+    // Commits that are taken: the two make the same of them.
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    assert_eq!(named(&store), None);
+    store.hand_over();
+    assert_eq!(named(&store), None);
+    store.three_commits();
+    assert_eq!(named(&store), None);
+    // A record that no node links.
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.with_a_flat_tree();
+    assert_eq!(named(&store), None);
+    store.hand_over();
+    let (txn, pages) = store.begin();
+    let applied = store.apply_what_is_not_taken(&txn, &pages, NotTaken::Unlinked);
+    applied.expect("the batch is applied");
+    plant(Some(Planted::UnlinkedToTheLog));
+    let committed = txn.commit();
+    plant(None);
+    committed.expect("a commit with the rule out");
+    let why = named(&store).expect("the dry run names the record that no node links");
+    assert!(why.contains("the flat rows are others"), "{why}");
+    // A root that moved under a host which is stated by its change
+    // alone: the child is the root, and the root before is removed, or
+    // hangs under the child. The page of the host names the root
+    // before, and the open lays out from there.
+    let in_part = |removed: bool| {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.hand_over();
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let kept = put(b"h", &TWO, ValuePut::Keep, Some(store.read(ROOT, b"h")));
+        let above = merk(ROOT, std::slice::from_ref(&kept), &[], RootPut::Keep);
+        let mut child = put(b"c", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"c")));
+        let before = put(b"m", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"m")));
+        let (stated, gone): (&[NodePut<'_>], &[&[u8]]) = match removed {
+            true => (std::slice::from_ref(&child), &[b"m"]),
+            false => {
+                child.right = link(b"m", &TWO);
+                (&[before, child], &[])
+            }
+        };
+        let below = merk(UNDER, stated, gone, RootPut::Set(Some(b"c")));
+        for part in [above, below] {
+            let batch = Batch {
+                merks: std::slice::from_ref(&part),
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.expect("a batch");
+        }
+        plant(Some(Planted::HostInPartToTheLog));
+        let committed = txn.commit();
+        plant(None);
+        committed.expect("a commit with the rule out");
+        named(&store).expect("the dry run names the root that the log does not")
+    };
+    let why = in_part(true);
+    assert!(why.contains("is removed and named"), "{why}");
+    let why = in_part(false);
+    assert!(why.contains("is reached from no root"), "{why}");
 }

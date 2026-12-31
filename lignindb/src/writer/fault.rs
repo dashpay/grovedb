@@ -484,6 +484,18 @@ pub(super) enum Fault {
     /// (`WriterError::Unlogged`): how a test puts such a group into a
     /// log, for the open that has to refuse it.
     UnloggedToTheLog,
+    /// A commit that leaves a record which no node links is not asked
+    /// whether it does, and its group is appended. An open does not
+    /// tell that group from a whole one: the dry run of the open has
+    /// to name it.
+    UnlinkedToTheLog,
+    /// A host of which the transaction holds an entry that keeps what
+    /// its cell hosts is stated by what changed of it alone
+    /// ([`Self::HostOfItsCellInPart`]), and the commit is not refused
+    /// for it: the root of the Merk under that host is in no record of
+    /// the log. An open does not tell that group from a whole one: the
+    /// dry run of the open has to name it.
+    HostInPartToTheLog,
 }
 
 #[cfg(test)]

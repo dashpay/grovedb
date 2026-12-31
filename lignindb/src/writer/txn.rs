@@ -9234,6 +9234,7 @@ impl<'s> Txn<'s> {
                             && record.cell.is_some()
                             && state.view.under.pages().is_some()
                             && !planted(Fault::HostOfItsCellInPart)
+                            && !planted(Fault::HostInPartToTheLog)
                         {
                             whole_hosts.push(identity);
                         }
@@ -10269,7 +10270,7 @@ impl<'s> Txn<'s> {
                 let mut unlinked = false;
                 for generation in &unreached {
                     match leaves(*generation) {
-                        Ok(leaves) => unlinked |= leaves,
+                        Ok(leaves) => unlinked |= leaves && !planted(Fault::UnlinkedToTheLog),
                         Err(why) => {
                             out.clear();
                             *state = State::fresh(Arc::clone(&before), count);
@@ -10289,7 +10290,7 @@ impl<'s> Txn<'s> {
                     .any(|took| took.moved || !took.cleared.is_empty())
                 {
                     Some(Unlogged::Rows)
-                } else if hosts_left_out && {
+                } else if hosts_left_out && !planted(Fault::HostInPartToTheLog) && {
                     // The commit found no record to state a host in.
                     // Over pages that are made of the commits it makes
                     // one of the host's page all the same, so the group
