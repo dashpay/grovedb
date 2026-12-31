@@ -356,6 +356,10 @@ pub(super) trait Asks<E> {
 struct HandedOver {
     prefixes: BTreeSet<Subtree>,
     dropped: Vec<(Generation, Subtree)>,
+    /// The nodes that the group states of Merks which stand behind its
+    /// commits, as the fold of the commits says: each has its record in
+    /// the pages that are made of the group.
+    standing: Vec<Identity>,
 }
 
 impl HandedOver {
@@ -1089,17 +1093,22 @@ impl Session {
     /// The session has to be over pages ([`Self::over_pages`]) and to
     /// know the prefix of the base Merk ([`Self::with_base`]).
     pub fn hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, false)
+        self.handed_over(make, None)
     }
 
     /// [`Self::hand_over`]. With `replayed` the commits are those that
     /// an open read from the log ([`Self::recover`]): the view holds
     /// them as entries of its layer and no Merk of theirs under its
     /// prefix, so the check of a debug build that reads the same
-    /// before and after is left out.
-    fn handed_over(&self, make: &mut Make<'_>, replayed: bool) -> Result<bool, WriterError> {
-        #[cfg(not(debug_assertions))]
-        let _ = replayed;
+    /// before and after is left out. In its place the caller is given,
+    /// in a debug build, the nodes that the group states of Merks
+    /// which stand behind it, and holds each to its page
+    /// ([`Self::recovered_as_stated`]).
+    fn handed_over(
+        &self,
+        make: &mut Make<'_>,
+        replayed: Option<&mut Vec<Identity>>,
+    ) -> Result<bool, WriterError> {
         let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = |why: String| WriterError::HandOver(why);
         let view = self.view();
@@ -1163,7 +1172,7 @@ impl Session {
         // What a reader has under the prefixes that the group names,
         // before the pages of the group are read.
         #[cfg(debug_assertions)]
-        let stood = (!replayed).then(|| self.shown_before(&view, &named));
+        let stood = (replayed.is_none()).then(|| self.shown_before(&view, &named));
         // The commits are pages now: the next group is folded anew.
         #[cfg(debug_assertions)]
         {
@@ -1225,6 +1234,9 @@ impl Session {
         if let Some(stood) = stood {
             self.changed_no_stored_record(stood, &named);
         }
+        if let Some(standing) = replayed {
+            *standing = std::mem::take(&mut named.standing);
+        }
         Ok(true)
     }
 
@@ -1255,6 +1267,8 @@ impl Session {
             return Ok(Recovered::default());
         }
         let refused = |why: String| WriterError::HandOver(why);
+        #[cfg(debug_assertions)]
+        let mut laid: Vec<(Identity, Entry)> = Vec::new();
         let recovered = {
             let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
             let view = self.view();
@@ -1263,11 +1277,19 @@ impl Session {
             };
             if view.version != covered || !view.nodes.groups().is_empty() {
                 return Err(refused(format!(
-                    "the session is at the commit {} with commits of its own, and the pages                      cover the commit {covered}",
+                    "the session is at the commit {} with commits of its own, and the pages cover the \
+                     commit {covered}",
                     view.version
                 )));
             }
             let replayed = super::replay::replay(&*under, covered, groups).map_err(refused)?;
+            #[cfg(debug_assertions)]
+            laid.extend(
+                replayed
+                    .part
+                    .entries()
+                    .map(|(node, entry)| (node, entry.clone())),
+            );
             let mut next = View::clone(&view);
             next.nodes.lay(replayed.part);
             next.version = replayed.last;
@@ -1284,8 +1306,89 @@ impl Session {
                 read: replayed.read,
             }
         };
-        self.handed_over(make, true)?;
+        let mut standing = Vec::new();
+        self.handed_over(make, Some(&mut standing))?;
+        #[cfg(debug_assertions)]
+        self.recovered_as_stated(&laid, &standing)?;
         Ok(recovered)
+    }
+
+    /// In a debug build, behind the hand-over of a recovery: holds what
+    /// the replay laid to the pages that were made of it, by the
+    /// identity of each node and by no prefix. This stands where the
+    /// check that reads the same before and behind a hand-over cannot
+    /// ([`Self::handed_over`]).
+    ///
+    /// - A node that the log removed has no record: not at the place
+    ///   that its removal names, and not at one that the hand-over
+    ///   gave.
+    /// - A node whose Merk stands behind the commits (`standing`, by
+    ///   the fold of the commits) has its record, at the place that
+    ///   the hand-over gave it or else at the one it had, and that
+    ///   record has the key, the feature, the hashes, the length of the
+    ///   value and the two links that the replay laid.
+    ///
+    /// Of a node whose Merk the commits dropped, or one below such a
+    /// Merk, nothing is asked: the pages may hold what it was before,
+    /// until its drop record is drained.
+    #[cfg(debug_assertions)]
+    pub(super) fn recovered_as_stated(
+        &self,
+        laid: &[(Identity, Entry)],
+        standing: &[Identity],
+    ) -> Result<(), WriterError> {
+        let view = self.view();
+        let Some(pages) = view.under.pages() else {
+            return Ok(());
+        };
+        let standing: BTreeSet<Identity> = standing.iter().copied().collect();
+        let side = |link: &Option<Link>| {
+            (link.as_ref()).map(|link| (link.child, link.key.clone(), link.side.clone()))
+        };
+        for (identity, entry) in laid {
+            let identity = *identity;
+            let was = match entry {
+                Entry::Record(record) | Entry::Hashes(record) => record.cell,
+                Entry::Removed(gone) => gone.1,
+            };
+            let mut held = None;
+            for place in [Below::moved(&**pages, identity), was] {
+                let Some(place) = place.filter(|_| held.is_none()) else {
+                    continue;
+                };
+                let at = Handle {
+                    identity,
+                    place: Some(place),
+                };
+                held = Base::at(&**pages, at).map_err(WriterError::Base)?;
+            }
+            match (entry, held) {
+                (Entry::Removed(_), held) => debug_assert!(
+                    held.is_none(),
+                    "the log removes the node {identity:?}, and the pages of the recovery hold it"
+                ),
+                (Entry::Record(_) | Entry::Hashes(_), None) => debug_assert!(
+                    !standing.contains(&identity),
+                    "the log states the node {identity:?} of a Merk that stands, and the pages of \
+                     the recovery hold no record of it"
+                ),
+                (Entry::Record(stated) | Entry::Hashes(stated), Some(held)) => {
+                    let same = stated.key == held.key
+                        && stated.feature == held.feature
+                        && stated.value_hash == held.value_hash
+                        && stated.kv_hash == held.kv_hash
+                        && stated.value_len == held.value_len
+                        && side(&stated.left) == side(&held.left)
+                        && side(&stated.right) == side(&held.right);
+                    debug_assert!(
+                        same || !standing.contains(&identity),
+                        "the pages of the recovery hold another record of the node {identity:?} \
+                         than the log states: {held:?}, and stated {stated:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every count of the session, in the order of its fields.
@@ -2427,6 +2530,10 @@ impl Session {
         }
         if cfg!(debug_assertions) {
             looked.take(view, &stated, touched);
+            looked.standing = (folded.nodes.iter())
+                .filter(|(_, (merk, _))| folded.of(*merk) == Some(Stood::Stands))
+                .map(|(node, _)| *node)
+                .collect();
         }
         let given = stated
             .seal(&group, &**under)

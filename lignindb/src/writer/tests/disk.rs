@@ -5,8 +5,15 @@
 
 use std::{path::Path, sync::Arc};
 
+use lignin_format::{
+    ids::CommitVersion,
+    v2::{
+        log::{Change, GroupWriter, LogHosting, LogRecord, LogValue, MerkEntry},
+        spine::{ValueKind, KIND_LEN},
+    },
+};
 use lignin_io::{StdVfs, Vfs};
-use lignin_tree::layer::{Counter, Handle, Identity, Record};
+use lignin_tree::layer::{Counter, Entry, Generation, Handle, Identity, Record};
 
 use super::{link, put};
 use crate::{
@@ -15,8 +22,8 @@ use crate::{
         ValuePut,
     },
     writer::{
-        over::Epoch, Base, DiskPages, Made, Namespaces, Recovered, Session, Staged, Txn,
-        WriterError,
+        over::Epoch, replay::replay, Base, DiskPages, Made, Namespaces, Recovered, Session, Staged,
+        Txn, WriterError,
     },
 };
 
@@ -349,4 +356,138 @@ fn a_store_that_is_opened_again_takes_commits_and_gives_no_identity_twice() {
     assert_eq!(store.recovered, Recovered::default());
     assert!(store.in_pages(UNDER, b"x").is_some());
     assert_ne!(Counter::NONE, store.session.view().covered);
+}
+
+/// The group of one commit behind the commit `covered`, with the
+/// entries that `state` writes of nodes of one Merk.
+fn group(covered: u64, state: impl FnOnce(&mut GroupWriter<'_>)) -> Vec<u8> {
+    let mut out = Vec::new();
+    let version = CommitVersion::new(covered + 1).expect("a version");
+    let mut group = GroupWriter::new(version, Counter::NONE, &mut out);
+    group
+        .merk(MerkEntry::Hosted(Generation::MIN))
+        .expect("the Merk");
+    state(&mut group);
+    group.finish().expect("a group");
+    out
+}
+
+#[test]
+fn a_place_that_a_group_names_is_laid_over_only_where_its_record_is_the_nodes() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let covered = store.session.view().version();
+    let view = store.session.view();
+    let pages = view.under().pages().expect("a view over pages");
+    let (top, at_top) = store.in_pages(UNDER, b"m").expect("the root");
+    let (child, _) = store.in_pages(UNDER, b"c").expect("the child");
+    let place = at_top.cell.expect("a place");
+    // The root's own change, at the root's place, is laid over its
+    // record: one read.
+    let own = group(covered, |group| {
+        let mut change = Change::of(top, Some(place));
+        change.value_hash = Some(&TWO);
+        group.change(&change).expect("a change");
+    });
+    let laid = replay(&**pages, covered, &own).expect("the change is laid");
+    assert_eq!((laid.groups, laid.read), (1, 1));
+    let Some(Entry::Hashes(record)) = laid.part.get(top) else {
+        panic!("the root is among the hashes");
+    };
+    assert_eq!((record.value_hash, &record.key[..]), (TWO, &b"m"[..]));
+    // The same three of the child, each at the place of the root:
+    // another node's record lies there, and nothing is laid over it.
+    let change = group(covered, |group| {
+        let mut change = Change::of(child, Some(place));
+        change.value_hash = Some(&TWO);
+        group.change(&change).expect("a change");
+    });
+    let kept = group(covered, |group| {
+        let record = LogRecord {
+            identity: child,
+            hint: Some(place),
+            key: b"c",
+            left: None,
+            right: None,
+            feature: &[0],
+            value_hash: Some(&TWO),
+            hosting: LogHosting::Nothing,
+            value: LogValue::Kept {
+                len: 5,
+                kind: ValueKind([0; KIND_LEN]),
+            },
+        };
+        group.record(&record).expect("a record");
+    });
+    let removed = group(covered, |group| {
+        group.removed(child, Some(place), b"c").expect("a removal");
+    });
+    let refused = [
+        (change, "at the place that its change names"),
+        (kept, "names for the value it keeps"),
+        (removed, "at the place that its removal names"),
+    ];
+    for (bytes, why) in refused {
+        let refused = replay(&**pages, covered, &bytes).expect_err("another node lies there");
+        assert!(refused.contains(why), "{refused}");
+    }
+}
+
+/// Whether `check` fails in a build with debug assertions.
+#[cfg(debug_assertions)]
+fn fails(check: impl FnOnce() + std::panic::UnwindSafe) -> bool {
+    std::panic::catch_unwind(check).is_err()
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn the_check_behind_a_recovery_holds_each_node_to_its_page_by_its_identity() {
+    use std::panic::AssertUnwindSafe;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+    }
+    // The recovery made its own check, and passed it.
+    let store = OnDisk::again(dir.path());
+    let (top, record) = store.in_pages(UNDER, b"m").expect("the root");
+    let stands = [top];
+    let stated = |record: Record| vec![(top, Entry::Record(Arc::new(record)))];
+    let check = |laid: Vec<(Identity, Entry)>, stands: &[Identity]| {
+        let session = AssertUnwindSafe(&store.session);
+        let stands = stands.to_vec();
+        fails(move || {
+            (session.recovered_as_stated(&laid, &stands)).expect("a read of the pages");
+        })
+    };
+    // The record that the pages hold is the one that was laid.
+    assert!(!check(stated(record.clone()), &stands));
+    // Another hash, another child and another length of the value are
+    // each another record.
+    let mut other = record.clone();
+    other.value_hash = TWO;
+    assert!(check(stated(other), &stands));
+    let mut other = record.clone();
+    other.left = None;
+    assert!(check(stated(other), &stands));
+    let mut other = record.clone();
+    other.value_len += 1;
+    assert!(check(stated(other.clone()), &stands));
+    // Of a node whose Merk does not stand, nothing is asked.
+    assert!(!check(stated(other), &[]));
+    // A node that the log removes is held nowhere, and one that stands
+    // is held somewhere.
+    let gone = Entry::Removed(Arc::new((record.key.clone(), record.cell)));
+    assert!(check(vec![(top, gone)], &[]));
+    let mut lost = record.clone();
+    lost.cell = None;
+    let never = Identity::new(u64::from(u32::MAX)).expect("an identity");
+    assert!(check(
+        vec![(never, Entry::Record(Arc::new(lost.clone())))],
+        &[never]
+    ));
+    assert!(!check(vec![(never, Entry::Record(Arc::new(lost)))], &[]));
 }

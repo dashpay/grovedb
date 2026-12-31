@@ -49,7 +49,10 @@ pub(super) struct Replayed {
     pub(super) counter: Counter,
     /// How many groups there were.
     pub(super) groups: u64,
-    /// How many records of the pages were read for a change.
+    /// How many records of the pages were read: one for each change of
+    /// a node that no older group states, one for each record that
+    /// keeps the value of its cell, and one for each removal that
+    /// names a place.
     pub(super) read: u64,
 }
 
@@ -192,6 +195,23 @@ fn changed<B: Base + ?Sized>(
     Ok((record, fields))
 }
 
+/// The record of the node `identity` that the pages have at `place`,
+/// or `None` where the record there is of another node or there is
+/// none: a place that a group names is a hint, and nothing is laid
+/// over what lies there unless it is the node's. Each look is counted.
+fn there<B: Base + ?Sized>(
+    pages: &B,
+    identity: Identity,
+    place: lignin_tree::layer::Place,
+    read: &mut u64,
+) -> Result<Option<Record>, String> {
+    *read += 1;
+    pages.at(Handle {
+        identity,
+        place: Some(place),
+    })
+}
+
 /// The groups `groups` of the commits above the commit `covered`, one
 /// behind the other, as a part of the layer over `pages`.
 pub(super) fn replay<B: Base + ?Sized>(
@@ -260,11 +280,22 @@ pub(super) fn replay<B: Base + ?Sized>(
                             None => (Value::Cell, None),
                         },
                     };
-                    if matches!(value, Value::Cell) && stated.hint.is_none() {
-                        return Err(format!(
-                            "the record of the node {identity} keeps a value, and names no place \
-                             of a record that has one"
-                        ));
+                    // A value that is kept is the one of the record
+                    // at the place that is named, where that record is
+                    // the node's.
+                    if matches!(value, Value::Cell) {
+                        let place = stated.hint.ok_or_else(|| {
+                            format!(
+                                "the record of the node {identity} keeps a value, and names no \
+                                 place of a record that has one"
+                            )
+                        })?;
+                        there(pages, identity, place, &mut replayed.read)?.ok_or_else(|| {
+                            format!(
+                                "the pages hold no node {identity} at the place that its record \
+                                 names for the value it keeps"
+                            )
+                        })?;
                     }
                     let record = whole(pages, &stated, value)?;
                     match rest {
@@ -290,12 +321,8 @@ pub(super) fn replay<B: Base + ?Sized>(
                                      states, names no place"
                                 )
                             })?;
-                            let at = Handle {
-                                identity,
-                                place: Some(place),
-                            };
-                            replayed.read += 1;
-                            let read = pages.at(at)?.ok_or_else(|| {
+                            let read = there(pages, identity, place, &mut replayed.read)?;
+                            let read = read.ok_or_else(|| {
                                 format!(
                                     "the pages hold no node {identity} at the place that its \
                                      change names"
@@ -317,6 +344,16 @@ pub(super) fn replay<B: Base + ?Sized>(
                     key,
                 } => {
                     let merk = merk.ok_or_else(no_merk)?;
+                    // The record that goes is the one at the place that
+                    // is named, where that record is the node's.
+                    if let Some(place) = hint {
+                        there(pages, identity, place, &mut replayed.read)?.ok_or_else(|| {
+                            format!(
+                                "the pages hold no node {identity} at the place that its removal \
+                                 names"
+                            )
+                        })?;
+                    }
                     replayed.part.note(merk, key, None);
                     let gone = Entry::Removed(Arc::new((Key::new(key), hint)));
                     replayed.part.put(identity, gone);
