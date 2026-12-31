@@ -148,6 +148,12 @@
 //! change set of a Merk is so: the record over a node that goes lets
 //! go of it, and its hashes change.
 //!
+//! **Behind a hand-over that failed for its group the session takes no
+//! commit** ([`WriterError::Stopped`], [`Session::stopped`]): each
+//! commit is refused by that name with nothing appended, kept or
+//! published, since an open would not come to it. A hand-over that the
+//! store did not carry out, and one that was only tried, stop nothing.
+//!
 //! **A subtree that is asked for by its prefix alone.** The pages of a
 //! store on a file name a hosted Merk by its generation, in the record
 //! of its host, and by no prefix. A session over a store that was
@@ -207,6 +213,6 @@ pub use mem::MemPages;
 pub use namespaces::Namespaces;
 pub use over::{Epoch, Hosts, Over, TreeTypes};
 pub use read::{Flat, Pages, Read};
-pub use session::{Asker, Counts, Holds, LogSink, Recovered, Session, Under, View};
+pub use session::{Asker, Counts, Holds, LogSink, NotMade, Recovered, Session, Under, View};
 pub use stands::{Entered, Name, PagesEntry, PagesHosted, PagesMerk};
 pub use txn::{Applied, Committed, Kept, RootSaid, Scope, Staged, Txn};

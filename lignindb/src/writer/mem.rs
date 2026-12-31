@@ -21,6 +21,7 @@ use super::{
     fault::{planted, Fault},
     lower::Made,
     over::{Epoch, Hosts, Over, TreeTypes},
+    session::NotMade,
     Session, WriterError,
 };
 
@@ -148,13 +149,14 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
                 let layout = lay_out(&*into, into.flat_root(), given);
                 let written = layout.and_then(|layout| layout.write(&mut *into));
                 let made = written.and_then(|written| written.name_top(&*into));
-                let made = made.map_err(|error| error.to_string())?;
+                let made = made.map_err(|error| NotMade::Group(error.to_string()))?;
                 #[cfg(test)]
                 if (self.refused).swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    return Err("the write-back is refused for a test".to_owned());
+                    let why = "the write-back is refused for a test";
+                    return Err(NotMade::Store(why.to_owned()));
                 }
                 let carried = into.carry_out(made.back());
-                carried.map_err(|error| error.to_string())?;
+                carried.map_err(|error| NotMade::Store(error.to_string()))?;
             }
             if !in_place {
                 *store = next;
@@ -176,7 +178,7 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
     /// only the moment that the group was handed over at.
     pub fn would_hand_over(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the hand-over was tried in a copy of the pages and let go";
-        let tried = session.hand_over(&mut |given: &Given<'_>| {
+        let tried = session.would_hand_over(&mut |given: &Given<'_>| {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             let mut copy = MemStore::clone(&store);
             let into: &mut MemStore = match planted(Fault::TrialIntoTheStore) {
@@ -186,10 +188,10 @@ impl<M: Made + Send + Sync + 'static> MemPages<M> {
             let layout = lay_out(&*into, into.flat_root(), given);
             let written = layout.and_then(|layout| layout.write(&mut *into));
             let made = written.and_then(|written| written.name_top(&*into));
-            let made = made.map_err(|error| error.to_string())?;
+            let made = made.map_err(|error| NotMade::Group(error.to_string()))?;
             let carried = into.carry_out(made.back());
-            carried.map_err(|error| error.to_string())?;
-            Err(TRIED.to_owned())
+            carried.map_err(|error| NotMade::Store(error.to_string()))?;
+            Err(NotMade::Store(TRIED.to_owned()))
         });
         match tried {
             Ok(_) => Ok(()),

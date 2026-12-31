@@ -135,6 +135,13 @@ pub enum WriterError {
     /// they stay in the layer as they were, and the pages under it are
     /// the same.
     HandOver(String),
+    /// The session takes no commit: a hand-over of its commits failed
+    /// for their group, for the reason that is named, and the group is
+    /// in the log of the store
+    /// ([`Session::stopped`](super::Session::stopped)). Nothing is
+    /// appended, kept or published, and the transaction is empty
+    /// afterwards.
+    Stopped(String),
     /// The commits that the open of a store read from its log were not
     /// made into pages ([`Session::recover`](super::Session)): a group
     /// that does not read, a place that a group names and that holds
@@ -181,6 +188,11 @@ impl fmt::Display for WriterError {
             ),
             Self::TreeType(why) => write!(f, "the pages take no such tree type: {why}"),
             Self::HandOver(why) => write!(f, "the commits were not made into pages: {why}"),
+            Self::Stopped(why) => write!(
+                f,
+                "the session takes no commit, since no pages are made of the commits in its \
+                 log: {why}"
+            ),
             Self::PrefixAlone(subtree) => write!(
                 f,
                 "the subtree under {subtree:?} was asked for by its prefix alone and answered as \

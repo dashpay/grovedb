@@ -6,7 +6,7 @@ use std::{
     ops::Bound,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
     },
 };
 
@@ -775,6 +775,9 @@ pub struct Session {
     /// with the pages as its views hold them: an epoch whose pages no
     /// view holds is read by nobody again.
     epochs: Mutex<Vec<(u64, Weak<dyn Epoch>)>>,
+    /// Why the session takes no commit, where it takes none
+    /// ([`Self::stopped`]).
+    stopped: OnceLock<String>,
     /// Whether the pages hold only what this session handed over to
     /// them ([`Self::over_empty_pages`]): what is entered under a
     /// prefix is then what the views say, and the pages are not asked
@@ -839,7 +842,22 @@ impl std::fmt::Debug for Session {
 
 /// What makes pages of a group of commits that is given to it, and
 /// answers the epoch of those pages ([`Session::hand_over`]).
-pub type Make<'a> = dyn FnMut(&Given<'_>) -> Result<Arc<dyn Epoch>, String> + 'a;
+pub type Make<'a> = dyn FnMut(&Given<'_>) -> Result<Arc<dyn Epoch>, NotMade> + 'a;
+
+/// Why a maker made no pages of the group that it was given
+/// ([`Session::hand_over`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotMade {
+    /// The group is none that pages are made of, for the reason that
+    /// is named: what was made of it is the same each time.
+    Group(String),
+    /// The store did not carry the write-back out, or no more than a
+    /// try was asked for: nothing is said of the group.
+    Store(String),
+}
+
+/// [`Make`], as the fold of a hand-over calls it: the reason alone.
+type Sealed<'a> = dyn FnMut(&Given<'_>) -> Result<Arc<dyn Epoch>, String> + 'a;
 
 /// Where a session appends the group of a commit
 /// ([`Session::logging_to`]): it answers why the group was not taken,
@@ -1025,6 +1043,7 @@ impl Session {
             owed_hosts: Mutex::default(),
             touched: Mutex::default(),
             epochs: Mutex::default(),
+            stopped: OnceLock::new(),
             made_every_page: false,
             #[cfg(debug_assertions)]
             every_prefix: false,
@@ -1171,10 +1190,33 @@ impl Session {
     /// holds. Where the group cannot be sealed or `make` fails, nothing
     /// is changed, and the commits stay to be handed over.
     ///
+    /// **A session whose commits go to a log takes no commit behind a
+    /// hand-over that failed for its group** ([`Self::stopped`]): one
+    /// whose group could not be sealed, or of which `make` answered
+    /// that it is none that pages are made of ([`NotMade::Group`]).
+    /// That group is in the log, an open makes of it what this
+    /// hand-over made, and a commit that were appended behind it would
+    /// be one that no open comes to. A hand-over that failed for the
+    /// store ([`NotMade::Store`]) leaves the session as it was.
+    ///
     /// The session has to be over pages ([`Self::over_pages`]) and to
     /// know the prefix of the base Merk ([`Self::with_base`]).
     pub fn hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, None)
+        self.handed_over(make, None, false)
+    }
+
+    /// [`Self::hand_over`] as a try: `make` is to write nothing and to
+    /// answer that it made no pages, and the session holds its commits
+    /// as before. A try stops no session, whatever it is refused for.
+    pub fn would_hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
+        self.handed_over(make, None, true)
+    }
+
+    /// Why the session takes no commit, where it takes none
+    /// ([`WriterError::Stopped`]): the reason that a hand-over of its
+    /// commits failed for ([`Self::hand_over`]).
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
     }
 
     /// [`Self::hand_over`]. With `replayed` the commits are those that
@@ -1189,6 +1231,7 @@ impl Session {
         &self,
         make: &mut Make<'_>,
         replayed: Option<&mut Vec<Identity>>,
+        tried: bool,
     ) -> Result<bool, WriterError> {
         let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = |why: String| WriterError::HandOver(why);
@@ -1225,10 +1268,28 @@ impl Session {
         let counted = self.made_whole();
         let mut named = HandedOver::default();
         let told = (&owed[..], &touched, &mut named);
-        let made = self.made_of(&view, &under, base, &outstanding, told, make);
+        // Whether the maker answered that the store is why.
+        let mut of_the_store = false;
+        let made = {
+            let mut make = |given: &Given<'_>| {
+                make(given).map_err(|not| match not {
+                    NotMade::Group(why) => why,
+                    NotMade::Store(why) => {
+                        of_the_store = true;
+                        why
+                    }
+                })
+            };
+            self.made_of(&view, &under, base, &outstanding, told, &mut make)
+        };
         let next = match made {
             Ok(next) => next,
             Err(why) => {
+                // The group is in the log, and no pages are made of
+                // it: the session takes no commit behind it.
+                if !tried && !of_the_store && self.log.is_some() {
+                    let _ = self.stopped.set(why.clone());
+                }
                 // What a refused hand-over made whole was given to
                 // nobody: the next one makes it again.
                 for (count, before) in self.made_whole.iter().zip(counted) {
@@ -1410,7 +1471,7 @@ impl Session {
             }
         };
         let mut standing = Vec::new();
-        let handed = self.handed_over(make, Some(&mut standing));
+        let handed = self.handed_over(make, Some(&mut standing), false);
         handed.map_err(|error| match error {
             WriterError::HandOver(why) => refused(why),
             other => other,
@@ -1791,7 +1852,7 @@ impl Session {
         base: Subtree,
         outstanding: &Outstanding,
         (owed, touched, looked): OfTheGroup<'_>,
-        make: &mut Make<'_>,
+        make: &mut Sealed<'_>,
     ) -> Result<(Arc<dyn Epoch>, Counter), String> {
         let fault = |error: lignin_format::v2::Error| format!("the groups of the commits: {error}");
         let after = outstanding

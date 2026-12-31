@@ -36,8 +36,8 @@ use crate::{
         fault::{plant, Fault as Planted},
         over::Epoch,
         replay::{replay, Beside},
-        Base, DiskPages, Made, Namespaces, PagesHosted, Recovered, Session, Staged, Txn, Unlogged,
-        WriterError,
+        Base, Committed, DiskPages, Made, Namespaces, PagesHosted, Recovered, Session, Staged, Txn,
+        Unlogged, WriterError,
     },
 };
 
@@ -1967,4 +1967,115 @@ fn a_batch_that_no_merk_stages_is_named_by_the_dry_run_and_refused_by_each_open(
             assert!(why.contains(named), "the open {open}: {why}");
         }
     }
+}
+
+/// Behind a hand-over that failed for its group the session takes no
+/// commit: the group is in the log, no open makes pages of it, and a
+/// commit that were appended behind it would be one that no open comes
+/// to. Each commit is refused by a name of its own, with nothing
+/// appended, kept or published, and the transaction is empty
+/// afterwards. A try of the hand-over that is refused for the same
+/// group stops nothing.
+#[test]
+fn a_session_whose_hand_over_failed_for_its_group_takes_no_further_commit() {
+    const NAMED: &str = "is removed and named";
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.hand_over();
+        let session = &store.session;
+        // A node is removed, and the record that links it is not
+        // stated.
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let part = merk(UNDER, &[], &[b"c"], RootPut::Keep);
+        let batch = Batch {
+            merks: std::slice::from_ref(&part),
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::UNTOLD, &*pages);
+        applied.expect("a batch that is applied by key");
+        txn.commit().expect("the commit is taken");
+        let again = |hash: &'static [u8; 32]| {
+            let top = OnDisk::host_again(hash, &[UNDER]);
+            let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+            store.commit(&[above], &[])
+        };
+        // A try names the group and stops nothing.
+        let tried = store.pages.would_hand_over(session);
+        let Err(WriterError::HandOver(why)) = &tried else {
+            panic!("the try of the hand-over: {tried:?}");
+        };
+        assert!(why.contains(NAMED), "{why}");
+        assert_eq!(session.stopped(), None);
+        again(&TWO).expect("a commit behind the try");
+        // The hand-over fails for the group.
+        let failed = store.pages.hand_over(session);
+        let failed = failed.expect_err("no pages are made of the group");
+        let WriterError::HandOver(why) = &failed else {
+            panic!("the hand-over fails otherwise: {failed}");
+        };
+        assert!(why.contains(NAMED), "{why}");
+        assert_eq!(session.stopped(), Some(why.as_str()));
+        // No commit is taken from here on.
+        let before = (session.view().version(), session.outstanding_bytes());
+        for _ in 0..2 {
+            let refused = again(&ONE).expect_err("the commit is refused");
+            assert_eq!(refused, WriterError::Stopped(why.clone()));
+        }
+        let after = (session.view().version(), session.outstanding_bytes());
+        assert_eq!(after, before, "nothing is kept or published");
+        // A transaction that wrote nothing commits nothing, as ever.
+        let (txn, _) = store.begin();
+        assert_eq!(txn.commit(), Ok(Committed::Empty));
+        // The hand-over fails as it did.
+        let failed = store.pages.hand_over(session);
+        assert_eq!(failed, Err(WriterError::HandOver(why.clone())));
+    }
+    let refused = OnDisk::opened_on(Arc::new(StdVfs), dir.path(), || ());
+    let Err(WriterError::Recover(why)) = refused.map(|_| ()) else {
+        panic!("the open took the group");
+    };
+    assert!(why.contains(NAMED), "{why}");
+}
+
+/// A hand-over that the store did not carry out says nothing of the
+/// group, and stops no session: the commits stay to be handed over,
+/// the session takes the next one, and the hand-over behind it makes
+/// pages of all of them.
+#[test]
+fn a_hand_over_that_the_store_did_not_carry_out_stops_no_session() {
+    let sim = Arc::new(SimVfs::new(SimConfig::new(7)));
+    sim.create_dir(Path::new(STORE)).expect("a directory");
+    {
+        let store = OnDisk::made_on(sim.clone(), Path::new(STORE));
+        store.with_a_hosted_merk();
+        store.hand_over();
+        store.three_commits();
+        let session = &store.session;
+        let outstanding = session.outstanding_bytes();
+        let before = sim.stats().faults;
+        sim.add_rule(FaultRule::new(Fault::Enospc).on(OpSet::WRITES).forever());
+        let failed = store.pages.hand_over(session);
+        let failed = failed.expect_err("no room on the device");
+        assert!(matches!(failed, WriterError::HandOver(_)), "{failed}");
+        assert!(sim.stats().faults > before, "no call was failed");
+        assert_eq!(session.stopped(), None);
+        assert_eq!(session.outstanding_bytes(), outstanding);
+        sim.clear_rules();
+        let top = OnDisk::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+        store
+            .commit(&[above], &[])
+            .expect("the next commit is taken");
+        store.hand_over();
+        assert_eq!(session.outstanding_bytes(), 0);
+        assert!(store.in_pages(UNDER, b"e").is_some() && store.in_pages(UNDER, b"d").is_none());
+        let (_, top) = store.in_pages(ROOT, b"h").expect("the host");
+        assert_eq!(top.value_hash, ONE);
+    }
+    let store = OnDisk::opened_on(sim, Path::new(STORE), || ()).expect("an open");
+    assert_eq!(store.recovered.commits, 0);
+    assert!(store.in_pages(UNDER, b"e").is_some() && store.in_pages(UNDER, b"d").is_none());
 }

@@ -35,15 +35,25 @@ use lignin_tree::{
     layer::{Below, Generation, Given, Identity, Place},
     maker::{
         group::{Change, Group, HostingBy, RecordBy, RootKind},
-        lay_out,
+        lay_out, MakeError,
     },
 };
 
 use super::{
     lower::Made,
     over::{Epoch, Hosts, Over, TreeTypes},
+    session::NotMade,
     Recovered, Session, WriterError,
 };
+
+/// What the maker stopped at, as a hand-over is answered: an answer of
+/// the store says nothing of the group, and every other is of it.
+fn not_made(error: &MakeError) -> NotMade {
+    match error {
+        MakeError::Store(_) => NotMade::Store(error.to_string()),
+        _ => NotMade::Group(error.to_string()),
+    }
+}
 
 /// How many times a call of the store is made again while the store
 /// answers that it is not ready and that nothing was taken.
@@ -365,7 +375,9 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     ///
     /// A write-back that the store was not ready to carry out took
     /// nothing, and is made anew. One that fails before the store hands
-    /// it over leaves the pages and the session as they were.
+    /// it over leaves the pages and the session as they were. Where it
+    /// fails for the group, and not for an answer of the store, the
+    /// session takes no commit from then on ([`Session::stopped`]).
     pub fn hand_over(&self, session: &Session) -> Result<bool, WriterError> {
         session.hand_over(&mut |given: &Given<'_>| self.write_back(given))
     }
@@ -379,11 +391,11 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// hand-over takes.
     pub fn would_hand_over(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the group was laid out over the pages, and nothing was written";
-        let tried = session.hand_over(&mut |given: &Given<'_>| {
+        let tried = session.would_hand_over(&mut |given: &Given<'_>| {
             let view = self.store.view();
             let flat_root = view.table().head().flat_root;
-            lay_out(&view, flat_root, given).map_err(|error| error.to_string())?;
-            Err(TRIED.to_owned())
+            lay_out(&view, flat_root, given).map_err(|error| not_made(&error))?;
+            Err(NotMade::Store(TRIED.to_owned()))
         });
         match tried {
             Ok(_) => Ok(()),
@@ -420,9 +432,9 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             Makes::of(given, &kept)
         };
         let mut handed = None;
-        let tried = session.hand_over(&mut |given: &Given<'_>| {
-            handed = Some(lay(given)?);
-            Err(TRIED.to_owned())
+        let tried = session.would_hand_over(&mut |given: &Given<'_>| {
+            handed = Some(lay(given).map_err(NotMade::Group)?);
+            Err(NotMade::Store(TRIED.to_owned()))
         });
         match tried {
             Ok(_) => {}
@@ -431,8 +443,8 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
         }
         let mut opened = None;
         let tried = session.would_recover(self.epoch(), &mut |given: &Given<'_>| {
-            opened = Some(lay(given)?);
-            Err(TRIED.to_owned())
+            opened = Some(lay(given).map_err(NotMade::Group)?);
+            Err(NotMade::Store(TRIED.to_owned()))
         });
         match tried {
             Ok(_) => {}
@@ -466,8 +478,8 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
 
     /// One write-back of the group `given`, and the epoch of the pages
     /// that it made.
-    fn write_back(&self, given: &Given<'_>) -> Result<Arc<dyn Epoch>, String> {
-        let said = |error: StoreError| error.to_string();
+    fn write_back(&self, given: &Given<'_>) -> Result<Arc<dyn Epoch>, NotMade> {
+        let said = |error: StoreError| NotMade::Store(error.to_string());
         let mut tries = 0;
         let view = loop {
             let view = self.store.view();
@@ -476,7 +488,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             let layout = lay_out(&view, flat_root, given);
             let written = layout.and_then(|layout| layout.write(&mut back));
             let made = written.and_then(|written| written.name_top(&view));
-            let made = made.map_err(|error| error.to_string())?;
+            let made = made.map_err(|error| not_made(&error))?;
             match back.carry_out(made.back()) {
                 Err(StoreError::NotReady { .. }) if tries < TRIES => {
                     tries += 1;
@@ -487,7 +499,8 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
         };
         // The pages are the store's from here on, whatever the cut
         // answers.
-        let cut = ready(|| self.store.cut_log()).err().map(said);
+        let cut = ready(|| self.store.cut_log()).err();
+        let cut = cut.map(|error| error.to_string());
         *self.uncut.lock().unwrap_or_else(PoisonError::into_inner) = cut;
         Ok(self.of(view, true))
     }

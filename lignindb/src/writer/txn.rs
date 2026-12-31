@@ -8836,6 +8836,14 @@ impl<'s> Txn<'s> {
             *state = State::fresh(before, count);
             return Ok(Committed::Empty);
         }
+        // Behind a hand-over that failed for its group the log holds a
+        // group that no open makes pages of, and what is appended
+        // behind it is one that no open comes to.
+        if let Some(why) = self.session.stopped() {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Stopped(why.to_owned()));
+        }
         if !state.found.is_empty() {
             self.lay_found(&mut state);
         }
