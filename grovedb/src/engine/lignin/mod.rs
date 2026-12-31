@@ -1992,7 +1992,9 @@ enum Records<'db> {
 /// frees nothing. No record is written.
 #[derive(Debug)]
 pub struct LigninSubtreeMove<'db> {
-    records: Records<'db>,
+    /// The walk of the records, or `None` for a move that is refused:
+    /// nothing is asked of the subtree then.
+    records: Option<Records<'db>>,
     /// The handle the subtree is read by where it is.
     source: LigninNodeStore<'db>,
     from: SubtreePrefix,
@@ -2000,6 +2002,9 @@ pub struct LigninSubtreeMove<'db> {
     batch: &'db LigninBatch,
     /// Whether the batch was told of the move.
     told: bool,
+    /// Why the move is not made: the writer's commits go to a log,
+    /// which takes no commit with a move. The batch was told of none.
+    refused: Option<String>,
 }
 
 impl SubtreeMove for LigninSubtreeMove<'_> {
@@ -2015,7 +2020,18 @@ impl SubtreeMove for LigninSubtreeMove<'_> {
             to,
             batch,
             told,
+            refused,
         } = self;
+        let records = match (refused, records) {
+            (None, Some(records)) => records,
+            (refused, _) => {
+                let why = refused
+                    .as_deref()
+                    .unwrap_or("a move with no walk of its records");
+                let refused = crate::Error::from(error::failed(why));
+                return Err(refused).wrap_with_cost(OperationCost::default());
+            }
+        };
         let staged = || Ok(()).wrap_with_cost(OperationCost::default());
         let land = |key: &[u8], record: &[u8]| {
             batch.charge_landed(to, key, record.len(), bill(key, record));
@@ -3184,6 +3200,29 @@ impl Engine for LigninEngine {
             beside_the_group(due);
         }
         let source = LigninNodeStore::read_only(transaction.view(), LigninSubtree::alone(from));
+        // A writer whose commits go to the log of a store on a file takes
+        // no commit with a move: the move is refused by that name at its
+        // first step, with nothing of it staged, and counted as the
+        // commit would count it.
+        let refused = self
+            .unkept
+            .as_ref()
+            .and_then(|(session, ..)| session.unlogged(lignindb::writer::Unlogged::Rows));
+        if let Some(refused) = refused {
+            // Nothing is asked of the subtree: an ask by its prefix
+            // alone, before a caller names the element that hosts it,
+            // would be the first that the writer hears of the prefix.
+            return LigninSubtreeMove {
+                records: None,
+                source,
+                from,
+                to,
+                batch,
+                told: true,
+                refused: Some(refused.to_string()),
+            }
+            .wrap_with_cost(OperationCost::default());
+        }
         // A subtree that is not entered has no record and no entry to
         // move: its walk finds nothing, and the batch is told of no move.
         // Where it is not entered at the end of the walk either, the batch
@@ -3214,12 +3253,13 @@ impl Engine for LigninEngine {
             }
         };
         LigninSubtreeMove {
-            records,
+            records: Some(records),
             source,
             from,
             to,
             batch,
             told,
+            refused: None,
         }
         .wrap_with_cost(cost)
     }
