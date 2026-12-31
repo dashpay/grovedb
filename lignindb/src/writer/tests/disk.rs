@@ -1305,6 +1305,127 @@ impl OnDisk {
     }
 }
 
+/// Every file under `dir` by its path from there, with its bytes.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        top: &Path,
+        dir: &Path,
+        into: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(top, &path, into);
+            } else {
+                let name = path.strip_prefix(top).expect("under the top").to_path_buf();
+                into.insert(name, std::fs::read(&path).expect("a file"));
+            }
+        }
+    }
+    let mut into = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut into);
+    into
+}
+
+/// A checkpoint of a store that has commits in its log has them in its
+/// own. The open of the checkpoint makes them pages in files of the
+/// checkpoint's own: no byte of a file of the live store changes by
+/// it, the files that the checkpoint was made with are there afterwards
+/// as they were, the live store takes commits and hands them over
+/// beside it, and a second open of the checkpoint, with no commit
+/// between, has nothing to make and writes no page.
+#[test]
+fn a_checkpoint_that_is_opened_with_commits_in_its_log_writes_to_files_of_its_own_alone() {
+    let live_dir = tempfile::tempdir().expect("a directory");
+    let other = tempfile::tempdir().expect("a directory");
+    let checkpoint_dir = other.path().join("checkpoint");
+    let live = OnDisk::made(live_dir.path());
+    live.with_a_hosted_merk();
+    live.hand_over();
+    live.three_commits();
+    let made = live.pages.store().checkpoint(&checkpoint_dir);
+    drop(made.expect("a checkpoint"));
+    let live_files = files(live_dir.path());
+    // The files that the checkpoint has of the live store: one file
+    // under two names.
+    let shared: Vec<std::path::PathBuf> = files(&checkpoint_dir)
+        .into_keys()
+        .filter(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let of = |dir: &Path| std::fs::metadata(dir.join(name)).ok();
+            let (Some(theirs), Some(own)) = (of(live_dir.path()), of(&checkpoint_dir)) else {
+                return false;
+            };
+            (theirs.dev(), theirs.ino()) == (own.dev(), own.ino())
+        })
+        .collect();
+    assert!(
+        shared.iter().any(|name| name.starts_with("pages")),
+        "the checkpoint has pages of the live store: {shared:?}"
+    );
+    // The state that the live store has now, where its commits are
+    // pages: of a twin that hands them over.
+    let (wanted, _) = never_failed();
+    {
+        let checkpoint = OnDisk::again(&checkpoint_dir);
+        assert_eq!(checkpoint.recovered.commits, 3);
+        assert_eq!(checkpoint.state(), wanted);
+        // Nothing of the live store was written: every file of it has
+        // the bytes that it had, those that the checkpoint has too
+        // among them.
+        assert_eq!(files(live_dir.path()), live_files);
+        let own = files(&checkpoint_dir);
+        for name in &shared {
+            assert_eq!(own.get(name), live_files.get(name), "{name:?}");
+        }
+        // The live store goes on: a commit and a hand-over.
+        let host = OnDisk::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let mut top = put(b"m", &ONE, ValuePut::Keep, Some(live.read(UNDER, b"m")));
+        top.left = link(b"e", &TWO);
+        top.right = link(b"x", &ONE);
+        let made = put(b"x", &ONE, ValuePut::Value(b"beside"), None);
+        let below = [top, made];
+        let below = merk(UNDER, &below, &[], RootPut::Keep);
+        live.commit(&[above, below], &[])
+            .expect("a commit of the live store");
+        live.hand_over();
+        assert!(live.in_pages(UNDER, b"x").is_some());
+        // The checkpoint is where it was.
+        assert_eq!(checkpoint.state(), wanted);
+        assert!(checkpoint.in_pages(UNDER, b"x").is_none());
+    }
+    // A file of the live store that it did not write since has the
+    // bytes that it had.
+    let live_now = files(live_dir.path());
+    for (name, bytes) in &live_files {
+        if let Some(now) = live_now.get(name)
+            && now.len() == bytes.len()
+        {
+            assert_eq!(now, bytes, "{name:?} of the live store");
+        }
+    }
+    // A second open with no commit between: nothing to make, and no
+    // page is written.
+    let before = files(&checkpoint_dir);
+    {
+        let again = OnDisk::again(&checkpoint_dir);
+        assert_eq!(again.recovered, Recovered::default());
+        assert_eq!(again.state(), wanted);
+    }
+    let pages = |files: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+        let mut pages = files;
+        pages.retain(|name, _| name.starts_with("pages"));
+        pages
+    };
+    let (before, behind) = (pages(before), pages(files(&checkpoint_dir)));
+    assert!(
+        before.len() > shared.len(),
+        "the checkpoint has a file of pages of its own"
+    );
+    assert!(before == behind, "the second open wrote a page");
+}
+
 /// The directory of a store on a simulated file layer.
 const STORE: &str = "/store";
 
