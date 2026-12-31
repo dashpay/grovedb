@@ -54,6 +54,8 @@
 //! Merk under it moved: the page of the host names the root before,
 //! and the open fails where its pages are laid out, since the group
 //! removed that root or since it reaches the stated nodes no more.
+//! That holds in the shapes that the tests make, and is a reading of
+//! the lay-out and no proof.
 //! The other is of a commit that left a record which no node links,
 //! and does not state that record: **an open takes it for a whole
 //! group**, and the record is in no Merk and in no flat row

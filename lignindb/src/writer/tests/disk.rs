@@ -1762,3 +1762,49 @@ fn a_session_that_was_read_before_its_recovery_is_refused_the_recovery() {
     assert_eq!(store.recovered.commits, 2);
     assert!(store.in_pages(UNDER, b"m").is_some());
 }
+
+/// A commit that states a node of a Merk and not the node above it is
+/// one that the hand-over takes and an open does not: the lay-out of
+/// an open reaches an entry through the records that the group
+/// states, and through none that the pages alone hold. No change set
+/// of a Merk is so, since a hash that changes goes up the path. The
+/// dry run of the open names the commit that left the log so, and the
+/// open of the store refuses the group by the same name, each time.
+#[test]
+fn a_group_that_states_a_node_and_not_its_parent_is_refused_by_the_open_by_name() {
+    const NAMED: &str = "is reached from no root";
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_flat_tree();
+        store.hand_over();
+        // The node `f` hangs under the root `h` of the base Merk, and
+        // the batch states `f` alone.
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(FLATS, || Some(flat_host()));
+        let mut flat = put(b"f", &TWO, ValuePut::Value(b"a tree"), None);
+        flat.hosted = Hosted::Set(&[FLATS]);
+        let above = merk(ROOT, std::slice::from_ref(&flat), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("the batch is applied");
+        txn.commit().expect("the commit is taken");
+        let tried = store.pages.would_recover(&store.session);
+        let Err(WriterError::Recover(why)) = &tried else {
+            panic!("the dry run of the open: {tried:?}");
+        };
+        assert!(why.contains(NAMED), "{why}");
+    }
+    for open in 0..2 {
+        let refused = OnDisk::opened_on(Arc::new(StdVfs), dir.path(), || ());
+        let Err(WriterError::Recover(why)) = refused.map(|_| ()) else {
+            panic!("the open {open} took the group");
+        };
+        assert!(why.contains(NAMED), "the open {open}: {why}");
+    }
+}

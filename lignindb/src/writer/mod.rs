@@ -116,9 +116,12 @@
 //! entry or the removed entry of a Merk that no element hosts; one
 //! that names a Merk under an element which has no place for one. A
 //! group that states a host by its change alone, where the root of a
-//! Merk under it moved, is refused where its pages are laid out: the
-//! page of the host names the root before, which the group removed or
-//! which reaches the stated nodes no more. **One group in part passes
+//! Merk under it moved, is refused where its pages are laid out, in
+//! the shapes that the tests make: the page of the host names the root
+//! before, which the group removed or which reaches the stated nodes
+//! no more. That no shape of a tree passes is a reading of the lay-out
+//! and no proof; a planted fault holds those shapes to it. **One group
+//! in part passes
 //! an open, in every build: a group whose commit left a record that
 //! no node links, and which does not state that record.** The open
 //! takes it for a whole group, and the record is in no Merk and in no
@@ -136,9 +139,12 @@
 //! and no path is answered that nothing is entered there, also where
 //! the pages hold a Merk**, and the answer is kept for the pages of
 //! that epoch: a host that is told afterwards is not taken for it. The
-//! ask cannot be refused, since nothing entered is the answer that a
-//! caller needs of a prefix under which it enters a subtree, and that
-//! a batch needs of a prefix which it states as a whole. Where a host
+//! ask cannot be refused, since nothing entered is an answer that its
+//! callers need: GroveDB's engine asks what is entered under a prefix
+//! where it plans a batch, where it applies one and where it enters
+//! the subtrees that a write group owes; a change set states a subtree
+//! as a whole by its prefix; and a cursor asks at its first step
+//! whether flat records are kept under its prefix. Where a host
 //! is told behind such an answer and its record names a Merk there,
 //! the answer was wrong: every use of the prefix over those pages is
 //! refused from then on by a name of its own
