@@ -90,9 +90,13 @@
 //!   stated record nor the root, or states a root where the root
 //!   before is neither linked nor removed. It is asked of what the
 //!   commit states, by keys, of a Merk that the transaction marked and
-//!   does not drop. The answer is sound because no commit before left
-//!   such a record in a store on a file: this rule refused each. A
-//!   writer that takes such a commit has to ask otherwise.
+//!   does not drop. A record that the commit does not state links no
+//!   node that the commit makes: a link names a node by its identity,
+//!   so a node that is made under the key of one that is removed is
+//!   left where the record over it is not stated again. The answer is
+//!   sound because no commit before left such a record in a store on
+//!   a file: this rule refused each. A writer that takes such a commit
+//!   has to ask otherwise.
 //! - **A Merk under an element that is no tree**
 //!   ([`Unlogged::UnderNoTree`]).
 //! - **A node, a root, a mark or the drop of a Merk that no element
@@ -130,6 +134,19 @@
 //! an open would take it ([`DiskPages::would_recover`]): the open is
 //! held to what the hand-over makes of the same commits, and the
 //! commit that left the log otherwise answers with the difference.
+//!
+//! **What a commit is not held to.** The reasons above are what a
+//! store that is opened could not tell. Whether the change sets of a
+//! commit are such as a Merk stages is asked by the maker of the
+//! pages, at the hand-over and at an open, and at the commit only by
+//! the dry run of a build with debug assertions. A batch that removes
+//! a node and leaves the record that links it unstated, or that puts a
+//! second node as the host of a Merk, is taken by the commit. No pages
+//! are made of its group: the hand-over fails by the name that the
+//! maker gives, over pages in memory as over a file, and each open of
+//! the store fails by the same name and leaves the store as it is. No
+//! change set of a Merk is so: the record over a node that goes lets
+//! go of it, and its hashes change.
 //!
 //! **A subtree that is asked for by its prefix alone.** The pages of a
 //! store on a file name a hosted Merk by its generation, in the record

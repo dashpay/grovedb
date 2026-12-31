@@ -30,6 +30,21 @@
 //! is cut off is a node that was made, or one whose link was taken, or
 //! the root before. A record is known by its key: a Merk has one record
 //! under a key.
+//!
+//! A link names its child by the identity of the node, and a node that
+//! is made has an identity that no record named before. So a record
+//! that the commit does not state links no node that the commit makes,
+//! under whatever key: where a node is removed and another is made
+//! under its key, the record over it links the node that is gone until
+//! it is stated again, and the node that is made is left. A change set
+//! of a Merk states that record, with the hash of the new child.
+//!
+//! What is asked is this alone, of change sets as a Merk stages them:
+//! each a tree, in which the record over a node that goes lets go of
+//! it. Whether a commit is that is not asked here. A link that it
+//! states to a node which it removes, or a removal under a record that
+//! it does not state, is none that pages are made of: the maker of the
+//! pages refuses the group by name, at the hand-over and at an open.
 
 use std::collections::HashSet;
 
@@ -246,6 +261,14 @@ mod tests {
             node(b"c", Some(none), Before::Made),
         ];
         assert_eq!(first(&again, Some(b"m"), Some(b"m")), None);
+        // The same with the record over the key not stated: that
+        // record links the node that is gone, and the node that is
+        // made hangs under nothing.
+        let apart = [
+            node(b"c", None, linked(None, None)),
+            node(b"c", Some(none), Before::Made),
+        ];
+        assert_eq!(first(&apart, Some(b"m"), Some(b"m")), Some(&b"c"[..]));
         // A record that was not found where the commit names it.
         let lost = [node(b"m", Some(none), Before::Unknown)];
         assert_eq!(first(&lost, Some(b"m"), Some(b"m")), Some(&b"m"[..]));
