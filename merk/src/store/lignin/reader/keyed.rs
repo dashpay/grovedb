@@ -27,7 +27,7 @@ use super::{
         hash::refuse_stale,
         left::Left,
         place::{Line, Marked},
-        record_len, refused, LigninView,
+        record_len, refused, LigninHosted, LigninView,
     },
     pages::FLAT_RECORDS,
     seam::{Answer, HashOf, Lower, Names, Record, Row, Rule, Span, Stop, Visit},
@@ -177,6 +177,33 @@ impl<'v> Keyed<'v> {
         self
     }
 
+    /// Tells the view the element that hosts the Merk at `path`, whose
+    /// prefix is `prefix`, and those of the Merks above it for as long
+    /// as the view takes what it is told (`LigninView::tell_host`): a
+    /// view that finds a Merk through the record of its host is asked
+    /// for it by its prefix next, and has to have heard of the host by
+    /// then. A view that takes nothing is asked nothing more, and no
+    /// prefix above is worked out for it.
+    fn tell<S: AsRef<[u8]>>(&self, path: &[S], prefix: Prefix) {
+        let (mut path, mut of) = (path, prefix);
+        while let Some((key, parent)) = path.split_last() {
+            let above = std::cell::Cell::new(None);
+            let taken = self.access.tell_host(&of, &|| {
+                let host = build_prefix(parent.into()).value;
+                above.set(Some(host));
+                Some(LigninHosted {
+                    subtree: host,
+                    key: key.as_ref().to_vec(),
+                    position: 0,
+                })
+            });
+            let Some(host) = above.take().filter(|_| taken) else {
+                return;
+            };
+            (path, of) = (parent, host);
+        }
+    }
+
     /// A walk of the keys of the subtree `prefix`.
     pub(in crate::store::lignin) fn keys_of(&self, prefix: Prefix) -> Result<KeyedKeys<'v>, Stop> {
         let access: &'v (dyn Access + 'v) = self.access;
@@ -244,9 +271,9 @@ impl<'v> Lower for Keyed<'v> {
     }
 
     fn at<S: AsRef<[u8]>>(&mut self, path: &[S]) -> Result<Option<KeyedMerk>, Stop> {
-        Ok(Some(KeyedMerk {
-            prefix: build_prefix(path.into()).value,
-        }))
+        let prefix = build_prefix(path.into()).value;
+        self.tell(path, prefix);
+        Ok(Some(KeyedMerk { prefix }))
     }
 
     fn hosted<S: AsRef<[u8]>>(
@@ -258,9 +285,9 @@ impl<'v> Lower for Keyed<'v> {
         if position != 0 {
             return Err(Stop::Passed(SECONDARY));
         }
-        Ok(KeyedMerk {
-            prefix: build_prefix(path.into()).value,
-        })
+        let prefix = build_prefix(path.into()).value;
+        self.tell(path, prefix);
+        Ok(KeyedMerk { prefix })
     }
 
     fn root(&mut self, merk: &KeyedMerk) -> Result<Option<KeyedLink>, Stop> {

@@ -233,6 +233,28 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
         session.hand_over(&mut |given: &Given<'_>| self.write_back(given))
     }
 
+    /// Whether the commits of `session` since its last hand-over can be
+    /// laid out as pages of this store: the group is sealed over the
+    /// newest view and laid out, nothing is written, and the session is
+    /// answered as by a hand-over that was refused, so it holds its
+    /// commits as before ([`Session::hand_over`]). Asked after every
+    /// commit, this names the commit that left a group which no
+    /// hand-over takes.
+    pub fn would_hand_over(&self, session: &Session) -> Result<(), WriterError> {
+        const TRIED: &str = "the group was laid out over the pages, and nothing was written";
+        let tried = session.hand_over(&mut |given: &Given<'_>| {
+            let view = self.store.view();
+            let flat_root = view.table().head().flat_root;
+            lay_out(&view, flat_root, given).map_err(|error| error.to_string())?;
+            Err(TRIED.to_owned())
+        });
+        match tried {
+            Ok(_) => Ok(()),
+            Err(WriterError::HandOver(why)) if why == TRIED => Ok(()),
+            Err(refused) => Err(refused),
+        }
+    }
+
     /// Makes the commits that the open of this store read from its log
     /// into pages, before `session` is read or written
     /// ([`Session::recover`]): `begun` is what the open gave. The log

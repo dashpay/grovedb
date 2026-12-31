@@ -1089,6 +1089,17 @@ impl Session {
     /// The session has to be over pages ([`Self::over_pages`]) and to
     /// know the prefix of the base Merk ([`Self::with_base`]).
     pub fn hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
+        self.handed_over(make, false)
+    }
+
+    /// [`Self::hand_over`]. With `replayed` the commits are those that
+    /// an open read from the log ([`Self::recover`]): the view holds
+    /// them as entries of its layer and no Merk of theirs under its
+    /// prefix, so the check of a debug build that reads the same
+    /// before and after is left out.
+    fn handed_over(&self, make: &mut Make<'_>, replayed: bool) -> Result<bool, WriterError> {
+        #[cfg(not(debug_assertions))]
+        let _ = replayed;
         let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = |why: String| WriterError::HandOver(why);
         let view = self.view();
@@ -1152,7 +1163,7 @@ impl Session {
         // What a reader has under the prefixes that the group names,
         // before the pages of the group are read.
         #[cfg(debug_assertions)]
-        let stood = self.shown_before(&view, &named);
+        let stood = (!replayed).then(|| self.shown_before(&view, &named));
         // The commits are pages now: the next group is folded anew.
         #[cfg(debug_assertions)]
         {
@@ -1211,7 +1222,9 @@ impl Session {
         };
         drop((before, view));
         #[cfg(debug_assertions)]
-        self.changed_no_stored_record(stood, &named);
+        if let Some(stood) = stood {
+            self.changed_no_stored_record(stood, &named);
+        }
         Ok(true)
     }
 
@@ -1271,7 +1284,7 @@ impl Session {
                 read: replayed.read,
             }
         };
-        self.hand_over(make)?;
+        self.handed_over(make, true)?;
         Ok(recovered)
     }
 
