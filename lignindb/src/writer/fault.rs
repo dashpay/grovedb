@@ -504,6 +504,15 @@ pub enum Fault {
     /// a test puts such a group into a log, for the open that has to
     /// refuse it and the dry run that has to name it.
     NoWayToTheLog,
+    /// The dry run of an open leaves out what the drop records take
+    /// for the hand-over, as if every node that its walk comes to stood:
+    /// a node that lies under a drop for the open alone has to be held
+    /// as any other.
+    UnderADropForTheOpenAlone,
+    /// The dry run of an open leaves the drop records out of what the
+    /// open would make, and what they take with them: a drop record
+    /// that one of the two alone states has to be named.
+    DropLeftOutOfTheOpen,
 }
 
 #[cfg(any(test, feature = "planted"))]

@@ -145,11 +145,25 @@
 //! an open, in every build: a group whose commit left a record that
 //! no node links, and which does not state that record.** The open
 //! takes it for a whole group, and the record is in no Merk and in no
-//! flat row afterwards. The commit appends no such group. In a build
-//! with debug assertions a commit that is not handed over is tried as
-//! an open would take it ([`DiskPages::would_recover`]): the open is
-//! held to what the hand-over makes of the same commits, and the
-//! commit that left the log otherwise answers with the difference.
+//! flat row afterwards. The commit appends no such group. A caller
+//! may have each commit tried as an open would take it
+//! ([`DiskPages::would_recover`]), as the engine does in a build with
+//! debug assertions: the open is held to what the hand-over makes of
+//! the same commits, and the commit that left the log otherwise
+//! answers with the difference.
+//!
+//! **Under a drop the two are not held to each other.** What a commit
+//! stated of a Merk that lies below one which a later commit of the
+//! same log drops is written by an open, which lays every record of
+//! the log. A hand-over lets go of it where the walk from the dropped
+//! root does not come to it through the entries of its group, and
+//! leaves the pages there as they were; so it withholds the drop
+//! record of a tree that was deleted below, which an open keeps. No
+//! reader comes below a drop, and the drop takes either. The dry run
+//! leaves out a node that a drop record takes for both, each by its
+//! own walk, and a drop record that one of them alone states where
+//! the other comes to its Merk from a drop record of its own; it
+//! counts what it left out ([`DiskPages::spared_under_a_drop`]).
 //!
 //! **What a commit is not held to.** The reasons above are what a
 //! store that is opened could not tell. Whether the change sets of a

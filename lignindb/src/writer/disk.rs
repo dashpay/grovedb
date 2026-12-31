@@ -24,22 +24,27 @@
 //! by [`DiskPages::uncut`], and the next hand-over cuts.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, PoisonError,
+    },
 };
 
 use lignin_io::Vfs;
 use lignin_store::v2::{CommitVersion, Counter, Error as StoreError, First, Options, Store, View};
 use lignin_tree::{
-    layer::{Below, Generation, Given, Identity, Place},
+    layer::{Below, Generation, Given, Handle, Identity, Place},
     maker::{
-        group::{Change, Group, HostingBy, RecordBy, RootKind},
+        group::{Change, EntryBy, Group, HostingBy, RecordBy, RootKind},
         lay_out, MakeError,
     },
 };
 
 use super::{
+    base::Base,
+    fault::{planted, Fault},
     lower::Made,
     over::{Epoch, Hosts, Over, TreeTypes},
     session::NotMade,
@@ -67,6 +72,25 @@ type HostedBy = Vec<(Generation, Option<Identity>)>;
 /// place: nothing for a node that has no record there.
 type Kept<'a> = dyn Fn(Identity, Option<Place>) -> Result<HostedBy, String> + 'a;
 
+/// A node as a link, a hosted root or a root names it: with the place
+/// of its record in the pages, where it has one.
+type Named = (Identity, Option<Place>);
+
+/// What the pages hold under a node: the children that its record
+/// links, and the Merks that the node hosts with their roots.
+#[derive(Debug, Default)]
+struct Under {
+    children: Vec<Named>,
+    merks: Vec<(Generation, Option<Named>)>,
+}
+
+/// [`Under`] of a node whose record lies at the place: nothing for a
+/// node that has no record there.
+type AskedUnder<'a> = dyn Fn(Identity, Option<Place>) -> Result<Under, String> + 'a;
+
+/// The code of a drop record among the roots of [`Makes`].
+const DROPPED: u8 = 2;
+
 /// What a group that is given to the maker makes of the flat rows and
 /// of the roots of the Merks: what the dry run of an open holds that
 /// open to, against the hand-over of the same commits
@@ -86,10 +110,18 @@ struct Makes {
     hosts: BTreeMap<Identity, HostedBy>,
     /// Where the record of each of those nodes lies in the pages.
     at: BTreeMap<Identity, Option<Place>>,
+    /// The nodes that a drop record of the group takes
+    /// ([`Self::take`]).
+    taken: BTreeSet<Identity>,
+    /// The Merks that a drop record of the group takes: each that one
+    /// drops, and each that a node of [`Self::taken`] hosts.
+    taken_merks: BTreeSet<Generation>,
+    /// The nodes that the group states as gone, each with its Merk.
+    removed: BTreeMap<Identity, Generation>,
 }
 
 impl Makes {
-    fn of(given: &Given<'_>, kept: &Kept<'_>) -> Result<Self, String> {
+    fn of(given: &Given<'_>, kept: &Kept<'_>, under: &AskedUnder<'_>) -> Result<Self, String> {
         let mut makes = Self::default();
         for row in Group::rows(given) {
             let value = row.value.map(<[u8]>::to_vec);
@@ -99,7 +131,7 @@ impl Makes {
             let kind = match root.kind {
                 RootKind::Base => 0,
                 RootKind::Unhosted => 1,
-                RootKind::Dropped => 2,
+                RootKind::Dropped => DROPPED,
             };
             let named = root.root.map(|root| root.identity);
             makes.roots.push((root.generation, kind, named));
@@ -107,7 +139,10 @@ impl Makes {
         makes.roots.sort_unstable();
         for entry in Group::entries(given) {
             let hosted = match entry.change {
-                Change::Removed => Vec::new(),
+                Change::Removed => {
+                    makes.removed.insert(entry.identity, entry.generation);
+                    Vec::new()
+                }
                 Change::Record(RecordBy {
                     hosting: HostingBy::Merks(merks),
                     ..
@@ -130,7 +165,95 @@ impl Makes {
             makes.hosts.insert(entry.identity, hosted);
             makes.at.insert(entry.identity, entry.at);
         }
+        makes.take(given, under)?;
         Ok(makes)
+    }
+
+    /// Says what the drop records of the group take. The walk from the
+    /// root of each goes through the entries of the group, by their
+    /// links and by the roots of the Merks that they host, and from a
+    /// node on that the group does not state as the pages have it. An
+    /// entry that says its node is gone ends the walk there.
+    fn take(&mut self, given: &Given<'_>, under: &AskedUnder<'_>) -> Result<(), String> {
+        let mut ahead: Vec<Named> = Vec::new();
+        for root in Group::roots(given) {
+            if root.kind == RootKind::Dropped {
+                self.taken_merks.insert(root.generation);
+                ahead.extend(root.root.map(|root| (root.identity, root.at)));
+            }
+        }
+        while let Some((node, at)) = ahead.pop() {
+            if !self.taken.insert(node) {
+                continue;
+            }
+            let (place, record) = match Group::entry(given, node) {
+                Some(EntryBy {
+                    change: Change::Removed,
+                    ..
+                }) => continue,
+                Some(EntryBy {
+                    at,
+                    change: Change::Record(record),
+                    ..
+                }) => (at, Some(record)),
+                Some(EntryBy {
+                    at,
+                    change: Change::Hashes { .. },
+                    ..
+                }) => (at, None),
+                None => (at, None),
+            };
+            let below = match record {
+                Some(record) => {
+                    let links = [record.left, record.right].into_iter().flatten();
+                    let children = links.map(|link| (link.child.identity, link.child.at));
+                    let merks = match record.hosting {
+                        HostingBy::Merks(merks) => {
+                            let root = |merk: &lignin_tree::maker::group::MerkBy| {
+                                let root = merk.root.map(|root| (root.identity, root.at));
+                                (merk.generation, root)
+                            };
+                            merks.iter().map(root).collect()
+                        }
+                        HostingBy::Kept => under(node, place)?.merks,
+                        HostingBy::Nothing | HostingBy::Under => Vec::new(),
+                    };
+                    Under {
+                        children: children.collect(),
+                        merks,
+                    }
+                }
+                None => under(node, place)?,
+            };
+            ahead.extend(below.children);
+            for (generation, root) in below.merks {
+                self.taken_merks.insert(generation);
+                ahead.extend(root);
+            }
+        }
+        Ok(())
+    }
+
+    /// What the pages hold under `node`, where its record lies at
+    /// `at`: nothing for a node that has no record there.
+    fn under(below: &dyn Epoch, node: Identity, at: Option<Place>) -> Result<Under, String> {
+        let Some(place) = at else {
+            return Ok(Under::default());
+        };
+        let Some(record) = Base::at(below, Handle::at(node, place))? else {
+            return Ok(Under::default());
+        };
+        let links = [&record.left, &record.right].into_iter().flatten();
+        let children = links.filter_map(|link| Some((link.child?, link.hint)));
+        let hosted = Below::hosted(below, node, place)?;
+        let root = |merk: &lignin_tree::layer::HostedBelow| {
+            let root = merk.root.map(|root| (root.identity, root.at));
+            (merk.generation, root)
+        };
+        Ok(Under {
+            children: children.collect(),
+            merks: hosted.iter().map(root).collect(),
+        })
     }
 
     /// What the record of `node` hosts in the pages, where it lies at
@@ -148,10 +271,30 @@ impl Makes {
 
     /// In what an open that makes `opened` of the log makes other
     /// pages than the hand-over that makes `self` of the same commits,
+    /// and how many differences were left out as lying under a drop.
+    ///
+    /// **What lies under a drop is not held to the hand-over.** A node
+    /// that a drop record of the group takes for both of them, each by
+    /// its own walk ([`Self::take`]), is compared in nothing: the
+    /// hand-over lets go of what the commits stated of a Merk below a
+    /// dropped one where its walk does not come to it, and leaves the
+    /// pages there as they were, and an open writes what the log
+    /// states of it. No reader comes below a drop, and the drop takes
+    /// either. A node that only one of them has under a drop is held as
+    /// any other.
+    ///
+    /// So of a tree that a commit deleted below a tree which a later
+    /// commit deletes: the hand-over lets the removal of its element
+    /// leave and withholds its drop record, and an open keeps both. A
+    /// node that one of them states as gone lies under a drop for that
+    /// one where a drop takes its Merk. A drop record that only one of
+    /// them states is left out where the other comes to its Merk from
+    /// a drop record of its own, and named everywhere else.
     /// or `None` where the two make the same of the rows and the
     /// roots. A node that one of the two does not state is as its page
     /// has it.
-    fn differs(&self, opened: &Self, kept: &Kept<'_>) -> Result<Option<String>, String> {
+    fn differs(&self, opened: &Self, kept: &Kept<'_>) -> Result<(Option<String>, u64), String> {
+        let mut spared = 0;
         if self.rows != opened.rows {
             let alone = |one: &Self, other: &Self| {
                 let missed = |(key, value): &(&Vec<u8>, &Option<Vec<u8>>)| {
@@ -159,33 +302,65 @@ impl Makes {
                 };
                 one.rows.iter().find(missed).map(|(key, _)| key.clone())
             };
-            return Ok(Some(format!(
+            let why = format!(
                 "the flat rows are others: the hand-over alone states {:?}, and the open alone \
                  {:?}",
                 alone(self, opened),
                 alone(opened, self)
-            )));
+            );
+            return Ok((Some(why), spared));
         }
         if self.roots != opened.roots {
-            return Ok(Some(format!(
-                "the roots that a row names are {:?} by the hand-over and {:?} by the open",
-                self.roots, opened.roots
-            )));
+            // A drop record that one of them alone states, of a Merk
+            // that the other comes to from a drop record of its own.
+            let withheld = |one: &Self, other: &Self| {
+                let alone = one.roots.iter().filter(|root| !other.roots.contains(root));
+                let (mut left_out, mut named) = (0, false);
+                for (generation, kind, _) in alone {
+                    let stated = other.roots.iter().any(|(known, ..)| known == generation);
+                    match *kind == DROPPED && !stated && other.taken_merks.contains(generation) {
+                        true => left_out += 1,
+                        false => named = true,
+                    }
+                }
+                (left_out, named)
+            };
+            let (by_hand_over, by_open) = (withheld(self, opened), withheld(opened, self));
+            if by_hand_over.1 || by_open.1 {
+                let why = format!(
+                    "the roots that a row names are {:?} by the hand-over and {:?} by the open",
+                    self.roots, opened.roots
+                );
+                return Ok((Some(why), spared));
+            }
+            spared += by_hand_over.0 + by_open.0;
         }
-        for node in self.hosts.keys().chain(opened.hosts.keys()) {
+        let nodes: BTreeSet<Identity> =
+            (self.hosts.keys().chain(opened.hosts.keys()).copied()).collect();
+        for node in &nodes {
             let of = |one: &Self, other: &Self| match one.hosts.get(node) {
                 Some(hosted) => Ok(hosted.clone()),
                 None => kept(*node, other.at.get(node).copied().flatten()),
             };
             let (by_hand_over, by_open) = (of(self, opened)?, of(opened, self)?);
-            if by_hand_over != by_open {
-                return Ok(Some(format!(
-                    "the node {node} hosts {by_hand_over:?} by the hand-over and {by_open:?} by \
-                     the open"
-                )));
+            if by_hand_over == by_open {
+                continue;
             }
+            let under_a_drop = |one: &Self| {
+                let gone = one.removed.get(node);
+                one.taken.contains(node) || gone.is_some_and(|merk| one.taken_merks.contains(merk))
+            };
+            if under_a_drop(self) && under_a_drop(opened) {
+                spared += 1;
+                continue;
+            }
+            let why = format!(
+                "the node {node} hosts {by_hand_over:?} by the hand-over and {by_open:?} by the \
+                 open"
+            );
+            return Ok((Some(why), spared));
         }
-        Ok(None)
+        Ok((None, spared))
     }
 }
 
@@ -201,6 +376,12 @@ pub struct DiskPages<M> {
     /// Why the log was not cut behind the last hand-over, where it was
     /// not.
     uncut: Mutex<Option<String>>,
+    /// How often the dry run of an open left out what lies under a
+    /// drop ([`Self::spared_under_a_drop`]).
+    spared: [AtomicU64; 2],
+    /// How many dry runs of an open were asked for
+    /// ([`Self::dry_runs`]).
+    dry_runs: AtomicU64,
 }
 
 impl<M> std::fmt::Debug for DiskPages<M> {
@@ -283,6 +464,8 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             no_tree_type: None,
             types: None,
             uncut: Mutex::default(),
+            spared: [AtomicU64::new(0), AtomicU64::new(0)],
+            dry_runs: AtomicU64::new(0),
         }
     }
 
@@ -422,15 +605,22 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// moves a root under a host which its group states by a change
     /// alone, leave a group that an open takes for a whole one: it is
     /// here that they are named.
+    ///
+    /// What a drop record of the group takes for both is held to
+    /// nothing: under a drop the pages are as they were behind a
+    /// hand-over, and as the commits left them behind an open
+    /// ([`Self::spared_under_a_drop`]).
     pub fn would_recover(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the groups were laid out over the pages, and nothing was written";
+        self.dry_runs.fetch_add(1, Ordering::Relaxed);
         let below = self.epoch();
         let kept = |node: Identity, at: Option<Place>| Makes::kept(&*below, node, at);
+        let under = |node: Identity, at: Option<Place>| Makes::under(&*below, node, at);
         let lay = |given: &Given<'_>| -> Result<Makes, String> {
             let view = self.store.view();
             let flat_root = view.table().head().flat_root;
             lay_out(&view, flat_root, given).map_err(|error| error.to_string())?;
-            Makes::of(given, &kept)
+            Makes::of(given, &kept, &under)
         };
         let mut handed = None;
         let tried = session.would_hand_over(&mut |given: &Given<'_>| {
@@ -452,20 +642,58 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             Err(WriterError::Recover(why)) if why == TRIED => {}
             Err(refused) => return Err(refused),
         }
-        let differs = match (&handed, &opened) {
+        if let Some(handed) = &mut handed
+            && planted(Fault::UnderADropForTheOpenAlone)
+        {
+            handed.taken.clear();
+            handed.taken_merks.clear();
+        }
+        if let Some(opened) = &mut opened
+            && planted(Fault::DropLeftOutOfTheOpen)
+        {
+            opened.roots.retain(|(_, kind, _)| *kind != DROPPED);
+            opened.taken.clear();
+            opened.taken_merks.clear();
+        }
+        let (differs, spared) = match (&handed, &opened) {
             (Some(handed), Some(opened)) => handed
                 .differs(opened, &kept)
                 .map_err(WriterError::Recover)?,
-            (None, None) => None,
-            (Some(_), None) => Some("the hand-over makes pages, and the open none".to_owned()),
-            (None, Some(_)) => Some("the open makes pages, and the hand-over none".to_owned()),
+            (None, None) => (None, 0),
+            (Some(_), None) => {
+                let why = "the hand-over makes pages, and the open none";
+                (Some(why.to_owned()), 0)
+            }
+            (None, Some(_)) => {
+                let why = "the open makes pages, and the hand-over none";
+                (Some(why.to_owned()), 0)
+            }
         };
         match differs {
             Some(why) => Err(WriterError::Recover(format!(
                 "an open would not make of the log what the hand-over makes: {why}"
             ))),
-            None => Ok(()),
+            None => {
+                if spared > 0 {
+                    self.spared[0].fetch_add(1, Ordering::Relaxed);
+                    self.spared[1].fetch_add(spared, Ordering::Relaxed);
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// How often [`Self::would_recover`] left out what lies under a
+    /// drop: the dry runs that passed with a difference left out, and
+    /// the differences that they left out, each a node that hosts
+    /// otherwise or a drop record that one of the two alone states.
+    pub fn spared_under_a_drop(&self) -> [u64; 2] {
+        [&self.spared[0], &self.spared[1]].map(|count| count.load(Ordering::Relaxed))
+    }
+
+    /// How many times [`Self::would_recover`] was asked.
+    pub fn dry_runs(&self) -> u64 {
+        self.dry_runs.load(Ordering::Relaxed)
     }
 
     /// Makes the commits that the open of this store read from its log
@@ -548,7 +776,11 @@ mod makes {
             makes.at.insert(node(7), Some(at));
             makes
         };
-        let differs = |opened: &Makes| handed().differs(opened, &kept).expect("no read fails");
+        let differs = |opened: &Makes| {
+            let (differs, spared) = handed().differs(opened, &kept).expect("no read fails");
+            assert_eq!(spared, 0, "nothing lies under a drop");
+            differs
+        };
         assert_eq!(differs(&handed()), None);
         // The open does not state the host: its page says the same.
         let mut unstated = handed();
@@ -572,7 +804,99 @@ mod makes {
         moved
             .hosts
             .insert(node(7), vec![(generation(3), Some(node(9)))]);
-        let differs = moved.differs(&unstated, &kept).expect("no read fails");
+        let (differs, _) = moved.differs(&unstated, &kept).expect("no read fails");
         assert!(differs.is_some_and(|why| why.contains("hosts")));
+    }
+
+    /// What a drop record takes for the hand-over and for the open is
+    /// compared in nothing, and counted where it differs. A node that
+    /// only one of them has under a drop is held as any other.
+    #[test]
+    fn a_node_is_left_out_only_where_a_drop_takes_it_for_both() {
+        let at = Place::new(PageNumber::new(9).expect("a page"), Slot::MIN);
+        // The hand-over does not state the host, whose page names the
+        // root 8; the open states it with the root 9.
+        let handed = |taken: bool| {
+            let mut makes = Makes::default();
+            makes
+                .roots
+                .push((generation(1), super::DROPPED, Some(node(2))));
+            makes.taken.extend(taken.then(|| node(7)));
+            makes
+        };
+        let opened = |taken: bool| {
+            let mut makes = handed(taken);
+            makes
+                .hosts
+                .insert(node(7), vec![(generation(3), Some(node(9)))]);
+            makes.at.insert(node(7), Some(at));
+            makes
+        };
+        let differs = |handed: &Makes, opened: &Makes| {
+            let (differs, spared) = handed.differs(opened, &kept).expect("no read fails");
+            (differs.is_some_and(|why| why.contains("hosts")), spared)
+        };
+        assert_eq!(differs(&handed(true), &opened(true)), (false, 1));
+        assert_eq!(differs(&handed(false), &opened(true)), (true, 0));
+        assert_eq!(differs(&handed(true), &opened(false)), (true, 0));
+        assert_eq!(differs(&handed(false), &opened(false)), (true, 0));
+        // The open states the host as gone: it lies under a drop for
+        // the open where a drop takes its Merk, and nowhere else.
+        let gone = |merk: u64, taken: bool| {
+            let mut makes = handed(false);
+            makes.hosts.insert(node(7), Vec::new());
+            makes.at.insert(node(7), Some(at));
+            makes.removed.insert(node(7), generation(merk));
+            makes.taken_merks.extend(taken.then(|| generation(5)));
+            makes
+        };
+        assert_eq!(differs(&handed(true), &gone(5, true)), (false, 1));
+        assert_eq!(differs(&handed(true), &gone(5, false)), (true, 0));
+        assert_eq!(differs(&handed(true), &gone(6, true)), (true, 0));
+        assert_eq!(differs(&handed(false), &gone(5, true)), (true, 0));
+    }
+
+    /// A drop record that only one of them states is left out where
+    /// the other comes to its Merk from a drop record of its own, and
+    /// named where it does not, where it states another root of the
+    /// Merk, and where the record is no drop.
+    #[test]
+    fn a_drop_record_of_one_alone_is_left_out_only_under_a_drop_of_the_other() {
+        let outer = (generation(1), super::DROPPED, Some(node(2)));
+        let inner = (generation(4), super::DROPPED, Some(node(5)));
+        // The hand-over withholds the inner drop record: its walk from
+        // the outer one comes to that Merk or does not.
+        let handed = |comes: bool| {
+            let mut makes = Makes::default();
+            makes.roots.push(outer);
+            makes.taken_merks.insert(generation(1));
+            makes.taken_merks.extend(comes.then(|| generation(4)));
+            makes
+        };
+        let mut opened = Makes::default();
+        opened.roots.extend([outer, inner]);
+        opened.taken_merks.extend([generation(1), generation(4)]);
+        let differs = |handed: &Makes, opened: &Makes| {
+            let (differs, spared) = handed.differs(opened, &kept).expect("no read fails");
+            (differs.is_some_and(|why| why.contains("the roots")), spared)
+        };
+        assert_eq!(differs(&handed(true), &opened), (false, 1));
+        assert_eq!(differs(&opened, &handed(true)), (false, 1));
+        assert_eq!(differs(&handed(false), &opened), (true, 0));
+        // A drop record that the other has none of at all, and no drop
+        // to come to its Merk from.
+        assert_eq!(differs(&handed(true), &Makes::default()), (true, 0));
+        // Another root of the same dropped Merk.
+        let mut other = handed(true);
+        other
+            .roots
+            .push((generation(4), super::DROPPED, Some(node(6))));
+        assert_eq!(differs(&other, &opened), (true, 0));
+        // A root that is no drop.
+        let mut live = handed(true);
+        live.roots.push((generation(4), 1, Some(node(5))));
+        let mut unhosted = handed(true);
+        unhosted.taken_merks.insert(generation(4));
+        assert_eq!(differs(&live, &unhosted), (true, 0));
     }
 }

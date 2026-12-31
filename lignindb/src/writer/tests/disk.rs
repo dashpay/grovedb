@@ -16,15 +16,20 @@ use lignin_format::{
             scan, write_file_start, Change, GroupWriter, LogHosting, LogNamespace, LogRecord,
             LogStart, LogUnhosted, LogValue, MerkEntry,
         },
-        rows::{Column as RowColumn, Columns, Row},
+        rows::{Column as RowColumn, Columns, Dropped, NamespaceEntry, Row},
         spine::{ValueKind, KIND_LEN},
+        NodePlace, PageKind, SpinePage,
     },
 };
 use lignin_io::{
     sim::{CrashPoint, Fault, FaultRule, OpKind, OpSet, SimConfig},
     SimVfs, StdVfs, Vfs,
 };
-use lignin_tree::layer::{Counter, Entry, Generation, Handle, Identity, Record, Stated};
+use lignin_store::v2::Pages as _;
+use lignin_tree::{
+    layer::{Counter, Entry, Generation, Handle, Identity, Record, Stated},
+    maker::check::Walk,
+};
 
 use super::{link, put};
 use crate::{
@@ -2378,4 +2383,419 @@ fn a_link_that_a_later_record_of_the_log_took_back_is_found_by_the_dry_run() {
         other => panic!("the dry run: {other:?}"),
     };
     assert!(why.contains("is reached from no root"), "{why}");
+}
+
+/// A subtree that the root `x` of the Merk of `LOWER` hosts.
+const MID: Subtree = Subtree::new([10; 32]);
+/// A subtree that the root `y` of the Merk of `MID` hosts.
+const DEEP: Subtree = Subtree::new([11; 32]);
+
+fn mid_host() -> HostName {
+    HostName {
+        subtree: LOWER,
+        key: b"x"[..].into(),
+        position: 0,
+    }
+}
+
+fn deep_host() -> HostName {
+    HostName {
+        subtree: MID,
+        key: b"y"[..].into(),
+        position: 0,
+    }
+}
+
+/// A subtree that the node `w` of the Merk of `MID` hosts: a node
+/// that hangs under the root `y` of that Merk.
+const SIDE: Subtree = Subtree::new([12; 32]);
+
+fn side_host() -> HostName {
+    HostName {
+        subtree: MID,
+        key: b"w"[..].into(),
+        position: 0,
+    }
+}
+
+impl OnDisk {
+    /// One batch, committed by a transaction of its own that is told
+    /// the host of every subtree of these tests.
+    fn commit_deep(
+        &self,
+        merks: &[MerkWrite<'_>],
+        subtrees: &[SubtreeWrite<'_>],
+    ) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(LOWER, || Some(lower_host()));
+        txn.tell_host(MID, || Some(mid_host()));
+        txn.tell_host(DEEP, || Some(deep_host()));
+        txn.tell_host(SIDE, || Some(side_host()));
+        let batch = Batch {
+            merks,
+            subtrees,
+            ..Batch::default()
+        };
+        txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)?;
+        txn.commit().map(|_| ())
+    }
+
+    /// The change set of the base Merk that goes with a write below
+    /// `g`: `g` with the hash `hash`, and the root `h` over it.
+    fn way_down<'a>(hash: &'a [u8; 32], nodes: &'a mut Vec<NodePut<'a>>) -> MerkWrite<'a> {
+        let mut lower = put(b"g", hash, ValuePut::Value(b"a tree"), None);
+        lower.hosted = Hosted::Set(&[LOWER]);
+        nodes.extend([lower, Self::top_over_g(hash)]);
+        merk(ROOT, nodes, &[], RootPut::Keep)
+    }
+
+    /// Under the root `x` of the Merk of `LOWER` the Merk of `MID` with
+    /// the root `y` and its left child `w`; under `y` the Merk of
+    /// `DEEP` with the root `p`, and under `w` the Merk of `SIDE` with
+    /// the root `v`: one commit behind
+    /// [`Self::with_a_merk_under_a_node_below_the_root`].
+    fn with_two_merks_below_the_lower_one(&self) {
+        let enter = [
+            SubtreeWrite::Enter {
+                subtree: MID,
+                tree_type: &[0],
+                host: Some(HostPut {
+                    subtree: LOWER,
+                    key: b"x",
+                    position: 0,
+                }),
+            },
+            SubtreeWrite::Enter {
+                subtree: DEEP,
+                tree_type: &[0],
+                host: Some(HostPut {
+                    subtree: MID,
+                    key: b"y",
+                    position: 0,
+                }),
+            },
+            SubtreeWrite::Enter {
+                subtree: SIDE,
+                tree_type: &[0],
+                host: Some(HostPut {
+                    subtree: MID,
+                    key: b"w",
+                    position: 0,
+                }),
+            },
+        ];
+        let mut above = Vec::new();
+        let above = Self::way_down(&ONE, &mut above);
+        let mut low = put(b"x", &TWO, ValuePut::Value(b"a tree"), None);
+        low.hosted = Hosted::Set(&[MID]);
+        let lower = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+        let mut middle = put(b"y", &ONE, ValuePut::Value(b"a tree"), None);
+        middle.hosted = Hosted::Set(&[DEEP]);
+        middle.left = link(b"w", &ONE);
+        let mut beside = put(b"w", &ONE, ValuePut::Value(b"a tree"), None);
+        beside.hosted = Hosted::Set(&[SIDE]);
+        let mid = [middle, beside];
+        let mid = merk(MID, &mid, &[], RootPut::Set(Some(b"y")));
+        let deepest = put(b"p", &ONE, ValuePut::Value(b"deep"), None);
+        let deep = merk(
+            DEEP,
+            std::slice::from_ref(&deepest),
+            &[],
+            RootPut::Set(Some(b"p")),
+        );
+        let aside = put(b"v", &ONE, ValuePut::Value(b"aside"), None);
+        let side = merk(
+            SIDE,
+            std::slice::from_ref(&aside),
+            &[],
+            RootPut::Set(Some(b"v")),
+        );
+        self.commit_deep(&[above, lower, mid, deep, side], &enter)
+            .expect("a commit");
+    }
+
+    /// A node `q` is made the root of the Merk of `DEEP`, over `p`, and
+    /// the elements over it are written by their values, each hosting
+    /// what its page says: `y`, `x`, `g` and `h`.
+    fn root_of_the_deepest_moves(&self) -> Result<(), WriterError> {
+        let mut above = Vec::new();
+        let above = Self::way_down(&TWO, &mut above);
+        let low = put(b"x", &ONE, ValuePut::Value(b"a tree, written"), None);
+        let lower = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+        let mut middle = put(b"y", &TWO, ValuePut::Value(b"a tree, written"), None);
+        middle.left = link(b"w", &ONE);
+        let mid = merk(MID, std::slice::from_ref(&middle), &[], RootPut::Keep);
+        let mut top = put(b"q", &ONE, ValuePut::Value(b"deeper"), None);
+        top.left = link(b"p", &ONE);
+        let deep = merk(
+            DEEP,
+            std::slice::from_ref(&top),
+            &[],
+            RootPut::Set(Some(b"q")),
+        );
+        self.commit_deep(&[above, lower, mid, deep], &[])
+    }
+
+    /// The tree `g` is deleted: its node goes from the base Merk and
+    /// the Merk of `LOWER` is dropped, with what lies below it.
+    fn tree_above_is_deleted(&self) -> Result<(), WriterError> {
+        let drop = [SubtreeWrite::Drop { subtree: LOWER }];
+        let top = Self::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[b"g"], RootPut::Keep);
+        self.commit_deep(&[above], &drop)
+    }
+}
+
+/// What a walk of the pages of a store finds: how many nodes from
+/// the root of the base Merk, and how many from the root of each drop
+/// record, in the order of the records.
+#[derive(Debug, PartialEq, Eq)]
+struct Walked {
+    live: u64,
+    dropped: Vec<u64>,
+}
+
+impl OnDisk {
+    /// The tree `w` is deleted: its node goes from under the root `y`
+    /// of the Merk of `MID`, which keeps its root, and the Merk of
+    /// `SIDE` is dropped. The elements over it are written by their
+    /// values, each hosting what its page says.
+    fn tree_below_is_deleted(&self) -> Result<(), WriterError> {
+        let drop = [SubtreeWrite::Drop { subtree: SIDE }];
+        let mut above = Vec::new();
+        let above = Self::way_down(&TWO, &mut above);
+        let low = put(b"x", &ONE, ValuePut::Value(b"a tree, written"), None);
+        let lower = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+        let middle = put(b"y", &TWO, ValuePut::Value(b"a tree, written"), None);
+        let mid = merk(MID, std::slice::from_ref(&middle), &[b"w"], RootPut::Keep);
+        self.commit_deep(&[above, lower, mid], &drop)
+    }
+
+    /// The store of these tests behind its hand-over, and `history`
+    /// behind that: the commits are in the log, and no pages are made
+    /// of them.
+    fn with_commits_over_two_merks(dir: &Path, history: impl Fn(&Self)) -> Self {
+        let store = Self::made(dir);
+        store.with_a_hosted_merk();
+        store.with_a_merk_under_a_node_below_the_root();
+        store.with_two_merks_below_the_lower_one();
+        store.hand_over();
+        history(&store);
+        store
+    }
+
+    /// What a reader has of the trees that stand: the nodes `h` and
+    /// `g` of the base Merk and the nodes of the Merk of `UNDER`.
+    fn standing(&self) -> Vec<String> {
+        let mut said = self.state();
+        let lower = self.in_pages(ROOT, b"g");
+        said.push(format!("{:?}", lower.map(|(identity, _)| identity)));
+        said
+    }
+
+    /// Walks the pages of the store from the root of the base Merk and
+    /// from the root of every drop record, and holds them to what
+    /// whoever takes a drop relies on: every link leads to a record,
+    /// no node and no Merk is reached twice, and neither a page nor a
+    /// record of a page is one that no walk comes to.
+    fn walked(&self) -> Walked {
+        let view = self.pages.store().view();
+        let flat_root = view.table().head().flat_root.expect("a flat tree");
+        let mut walk = Walk::new(&view);
+        // Each root with whether a drop record names it.
+        let mut roots: Vec<(bool, NodePlace, bool)> = Vec::new();
+        let rows = walk.flat(flat_root, &mut |key, value| match Row::of(key) {
+            Ok(Row::Namespace { .. }) => {
+                let entry = NamespaceEntry::read(value).expect("the entry of a namespace");
+                let merk = entry.unhosted.and_then(|merk| Some((merk.root?, merk)));
+                roots.extend(merk.map(|(root, merk)| (false, root, merk.own_value_pages)));
+            }
+            Ok(Row::Drop { .. }) => {
+                let merk = Dropped::read(value).expect("a drop record").merk;
+                roots.extend(merk.root.map(|root| (true, root, merk.own_value_pages)));
+            }
+            _ => {}
+        });
+        rows.expect("the flat tree is walked");
+        let mut passed = std::collections::HashSet::new();
+        let mut walked = Walked {
+            live: 0,
+            dropped: Vec::new(),
+        };
+        for (dropped, root, own) in roots {
+            let mut nodes = 0;
+            let merks = walk.merk(root, own, &mut |seen| {
+                nodes += 1;
+                passed.insert(seen.place);
+            });
+            merks.expect("every link leads to a record, and no node is reached twice");
+            match dropped {
+                true => walked.dropped.push(nodes),
+                false => walked.live += nodes,
+            }
+        }
+        assert_eq!(walk.unnamed_values(), 0, "values that no record names");
+        let lost = walk.lost(view.numbers());
+        assert_eq!(lost, Vec::new(), "pages that no walk comes to");
+        for (page, kind) in walk.reached() {
+            if *kind != PageKind::Spine {
+                continue;
+            }
+            let image = view.page(*page).expect("a page");
+            let spine = SpinePage::from_opened(&image).expect("a spine page");
+            for record in spine.nodes() {
+                let (slot, node) = record.expect("a record");
+                assert!(
+                    passed.contains(&NodePlace::new(*page, slot)),
+                    "the record of the node {} lies in the pages, and neither the trees that \
+                     stand nor a drop record comes to it",
+                    node.identity
+                );
+            }
+        }
+        walked
+    }
+}
+
+/// The two stores of one history behind a hand-over: one that makes
+/// pages of its commits by a hand-over, and one that is cut off with
+/// them in its log and opened. The dry run of the open holds behind
+/// the history, with `spared` left out as lying under a drop. Both
+/// read the same of the trees that stand, and the pages of both are
+/// walked ([`OnDisk::walked`]): what each has from the base Merk and
+/// from each drop record.
+fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walked, Walked) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::with_commits_over_two_merks(dir.path(), &history);
+    let tried = store.pages.would_recover(&store.session);
+    tried.expect("the open would make of the log what the hand-over makes");
+    assert_eq!(store.pages.spared_under_a_drop(), spared);
+    assert_eq!(store.refused(), [0; 6]);
+    store.hand_over();
+    let (read, handed) = (store.standing(), store.walked());
+    let dir = tempfile::tempdir().expect("a directory");
+    drop(OnDisk::with_commits_over_two_merks(dir.path(), &history));
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 2);
+    assert_eq!(store.standing(), read);
+    (handed, store.walked())
+}
+
+/// A commit writes into two Merks that lie one below the other under
+/// a tree, and states the element that hosts the lower one with its
+/// new root; the commit behind it deletes the tree. The hand-over
+/// walks from the dropped root through the entries of its group, and
+/// ends at the element that hosts the upper Merk, whose record keeps
+/// what its page hosts: what the first commit stated of the two Merks
+/// leaves the group, and their pages stay as they were. An open lays
+/// the records of the log, which state that element whole with its
+/// Merk, so its walk goes on and it writes what the first commit
+/// stated. Both lie under the drop, where no reader comes: the dry run
+/// leaves the difference out and counts it, both stores read the same,
+/// and the pages of each are whole under the drop, as they were for
+/// the one and as the commit left them for the other.
+#[test]
+fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_drop_for_both() {
+    let history = |store: &OnDisk| {
+        store.root_of_the_deepest_moves().expect("a commit");
+        let tried = store.pages.would_recover(&store.session);
+        tried.expect("the two make the same of the first commit");
+        assert_eq!(store.pages.spared_under_a_drop(), [0, 0]);
+        store
+            .tree_above_is_deleted()
+            .expect("the delete of the tree");
+    };
+    let (handed, opened) = handed_over_and_opened(history, [1, 1]);
+    // The base Merk has `h`, and under it the Merk with `m` and `c`.
+    // Under the drop: `x`, `y`, `w`, `v` and `p` as the pages had
+    // them, and with them the root `q` that the commit made.
+    let stands = 3;
+    assert_eq!(
+        handed,
+        Walked {
+            live: stands,
+            dropped: vec![5]
+        }
+    );
+    assert_eq!(
+        opened,
+        Walked {
+            live: stands,
+            dropped: vec![6]
+        }
+    );
+}
+
+/// A commit deletes a tree inside the Merk below, with a drop record
+/// of its own, and the commit behind it deletes the tree above both.
+/// The hand-over lets the removal of the inner tree's element leave
+/// with the Merk it lies in, and withholds the inner drop record: the
+/// pages name the inner Merk under that element still, and the outer
+/// drop takes it there. An open comes to the removal through the
+/// element that the log states whole, and keeps the inner drop record.
+/// The dry run leaves both out and counts them: the drop record, since
+/// the hand-over comes to its Merk from the outer drop, and the
+/// element, which the outer drop takes as its page has it for the one
+/// and which is gone from a Merk that the drop takes for the other.
+/// The pages of each store hold every node under one drop record, and
+/// none twice.
+#[test]
+fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once_for_both() {
+    let history = |store: &OnDisk| {
+        store.tree_below_is_deleted().expect("a commit");
+        let tried = store.pages.would_recover(&store.session);
+        tried.expect("the two make the same of the first commit");
+        assert_eq!(store.pages.spared_under_a_drop(), [0, 0]);
+        store
+            .tree_above_is_deleted()
+            .expect("the delete of the tree");
+    };
+    let (handed, opened) = handed_over_and_opened(history, [1, 2]);
+    let stands = 3;
+    // By the hand-over the outer drop takes `x`, `y`, `w`, `v` and `p`
+    // as the pages had them. By the open it takes `x`, `y` and `p`,
+    // and the inner one takes `v`: `w` is gone.
+    assert_eq!(
+        handed,
+        Walked {
+            live: stands,
+            dropped: vec![5]
+        }
+    );
+    let mut dropped = opened.dropped.clone();
+    dropped.sort_unstable();
+    assert_eq!((opened.live, dropped), (stands, vec![1, 3]));
+}
+
+/// The dry run leaves a node out only where a drop record takes it
+/// for the hand-over and for the open. With the hand-over's walk left
+/// out, the element whose Merk has another root in the log lies under
+/// a drop for the open alone, and is named as before. And a drop
+/// record that the open is made to leave out is named: the drop
+/// records stay compared.
+#[test]
+fn a_node_under_a_drop_for_one_alone_and_a_drop_record_of_one_alone_are_named() {
+    let named = |fault: Planted| {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::with_commits_over_two_merks(dir.path(), |store| {
+            store.root_of_the_deepest_moves().expect("a commit");
+            store
+                .tree_above_is_deleted()
+                .expect("the delete of the tree");
+        });
+        plant(Some(fault));
+        let tried = store.pages.would_recover(&store.session);
+        plant(None);
+        assert_eq!(store.pages.spared_under_a_drop(), [0, 0]);
+        match tried {
+            Err(WriterError::Recover(why)) => why,
+            other => panic!("the dry run of the open answers {other:?}"),
+        }
+    };
+    let why = named(Planted::UnderADropForTheOpenAlone);
+    assert!(why.contains("by the hand-over and"), "{why}");
+    assert!(why.contains("hosts"), "{why}");
+    let why = named(Planted::DropLeftOutOfTheOpen);
+    assert!(why.contains("the roots that a row names"), "{why}");
 }
