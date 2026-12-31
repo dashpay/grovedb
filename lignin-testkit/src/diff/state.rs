@@ -1050,10 +1050,13 @@ pub(super) fn list<'db, E: Engine>(
     records: &mut Vec<Record>,
 ) -> Result<(), String> {
     let path = SubtreePath::from(place.path.as_slice());
+    // A secondary is opened by its prefix under the path of its tree,
+    // which is known here: an engine that finds a Merk through the
+    // element that hosts it is told that element so.
     let handle = match place.secondary {
         None => engine.subtree(path, None, transaction).unwrap(),
         Some(_) => engine
-            .subtree_by_prefix(prefix(place), None, transaction)
+            .subtree_by_prefix_under(path, prefix(place), None, transaction)
             .unwrap(),
     };
     subtree(&handle, place, left_behind, records)
