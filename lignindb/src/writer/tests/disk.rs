@@ -2000,13 +2000,98 @@ fn a_node_that_is_made_under_the_key_of_one_that_is_removed_is_linked_by_no_reco
     assert_eq!(linked, Some(made), "the record over the key links it");
 }
 
-/// What a commit is not held to: whether its change sets are such as
-/// a Merk stages. A batch that removes a node and leaves the record
-/// that links it unstated, and one that puts a second node as the
-/// host of a Merk, are taken by the commit, and no pages are made of
-/// either. The dry run of the open names the commit by what the
-/// hand-over is refused for, and each open of the store fails by that
-/// name and leaves the log as it is.
+impl OnDisk {
+    /// A batch that no Merk stages, applied through `txn`: one that
+    /// removes the node `c` of the Merk of `UNDER` and leaves the
+    /// record of `m`, which links it, unstated; or one that makes the
+    /// node `j` under `h` and puts it as the host of the Merk that `h`
+    /// hosts by its page.
+    fn unstaged(&self, txn: &Txn<'_>, pages: &Arc<dyn Epoch>, removal: bool) {
+        txn.tell_host(UNDER, || Some(host()));
+        let mut taker = put(b"j", &TWO, ValuePut::Value(b"a tree"), None);
+        taker.hosted = Hosted::Set(&[UNDER]);
+        let mut top = put(b"h", &TWO, ValuePut::Keep, Some(self.read(ROOT, b"h")));
+        top.right = link(b"j", &TWO);
+        let two = [top, taker];
+        let (part, staged) = match removal {
+            true => (merk(UNDER, &[], &[b"c"], RootPut::Keep), Staged::UNTOLD),
+            false => (
+                merk(ROOT, &two, &[], RootPut::Keep),
+                Staged::at(txn.stamp()),
+            ),
+        };
+        let batch = Batch {
+            merks: std::slice::from_ref(&part),
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &staged, &**pages);
+        applied.expect("the batch is applied");
+    }
+}
+
+/// A change set that a Merk stages states the record that named a
+/// node which it removes, and hangs a Merk under one node. No pages
+/// are made of a group that is otherwise. A commit whose batch removes
+/// a node and leaves the record that links it unstated, and one that
+/// puts a second node as the host of a Merk, are refused by name
+/// before their group is appended: nothing is kept or published, each
+/// is counted, and the store is used on and opens with what it took.
+#[test]
+fn a_commit_of_a_batch_that_no_merk_stages_is_refused_before_its_group_is_appended() {
+    let cases = [
+        (true, "leaves a record that names it"),
+        (false, "which another node hosts"),
+    ];
+    for (removal, named) in cases {
+        let dir = tempfile::tempdir().expect("a directory");
+        {
+            let store = OnDisk::made(dir.path());
+            store.with_a_hosted_merk();
+            store.hand_over();
+            let session = &store.session;
+            let before = (session.view().version(), session.outstanding_bytes());
+            let (txn, pages) = store.begin();
+            store.unstaged(&txn, &pages, removal);
+            let refused = txn.commit();
+            let Err(WriterError::Group(why)) = &refused else {
+                panic!("{named}: the commit answers {refused:?}");
+            };
+            assert!(why.contains(named), "{why}");
+            let after = (session.view().version(), session.outstanding_bytes());
+            assert_eq!(after, before, "{named}: nothing is kept or published");
+            let counts = session.counts();
+            let counted = [&counts.removed_and_named, &counts.second_hosts];
+            let counted = counted.map(|count| count.load(Relaxed));
+            assert_eq!(counted, [u64::from(removal), u64::from(!removal)]);
+            assert_eq!(store.refused(), [0; 6]);
+            // The store is used on: the root of the Merk with another
+            // hash, and its host.
+            let top = put(b"m", &TWO, ValuePut::Value(b"top"), None);
+            let mut top = top;
+            top.left = link(b"c", &ONE);
+            let host = OnDisk::host_again(&TWO, &[UNDER]);
+            let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+            let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+            store
+                .commit(&[above, below], &[])
+                .unwrap_or_else(|error| panic!("{named}: the next commit: {error}"));
+            let tried = store.pages.would_recover(session);
+            tried.unwrap_or_else(|error| panic!("{named}: the dry run of the open: {error}"));
+        }
+        let store = OnDisk::again(dir.path());
+        assert_eq!(store.recovered.commits, 1, "{named}");
+        let (_, top) = store.in_pages(UNDER, b"m").expect("the root of the Merk");
+        assert_eq!(top.value_hash, TWO, "{named}");
+        assert!(store.in_pages(UNDER, b"c").is_some(), "{named}");
+        assert!(store.in_pages(ROOT, b"j").is_none(), "{named}");
+    }
+}
+
+/// The group of such a batch, in a log: with the refusal of the commit
+/// taken out, the commit is taken and no pages are made of its group.
+/// The dry run of the open names the commit by what the hand-over is
+/// refused for, and each open of the store fails by that name and
+/// leaves the log as it is.
 #[test]
 fn a_batch_that_no_merk_stages_is_named_by_the_dry_run_and_refused_by_each_open() {
     let cases = [
@@ -2020,29 +2105,14 @@ fn a_batch_that_no_merk_stages_is_named_by_the_dry_run_and_refused_by_each_open(
             store.with_a_hosted_merk();
             store.hand_over();
             let (txn, pages) = store.begin();
-            txn.tell_host(UNDER, || Some(host()));
-            // The node `j` is made under `h` and put as the host of
-            // the Merk that `h` hosts by its page.
-            let mut taker = put(b"j", &TWO, ValuePut::Value(b"a tree"), None);
-            taker.hosted = Hosted::Set(&[UNDER]);
-            let mut top = put(b"h", &TWO, ValuePut::Keep, Some(store.read(ROOT, b"h")));
-            top.right = link(b"j", &TWO);
-            let two = [top, taker];
-            let (part, staged) = match removal {
-                true => (merk(UNDER, &[], &[b"c"], RootPut::Keep), Staged::UNTOLD),
-                false => (
-                    merk(ROOT, &two, &[], RootPut::Keep),
-                    Staged::at(txn.stamp()),
-                ),
-            };
-            let batch = Batch {
-                merks: std::slice::from_ref(&part),
-                ..Batch::default()
-            };
-            let applied = txn.apply(&batch, &staged, &*pages);
-            applied.unwrap_or_else(|error| panic!("{named}: the batch is applied: {error}"));
-            txn.commit()
-                .unwrap_or_else(|error| panic!("{named}: the commit is taken: {error}"));
+            store.unstaged(&txn, &pages, removal);
+            plant(Some(Planted::UnstagedToTheLog));
+            let committed = txn.commit();
+            plant(None);
+            committed.unwrap_or_else(|error| panic!("{named}: the commit is taken: {error}"));
+            let counts = store.session.counts();
+            let counted = [&counts.removed_and_named, &counts.second_hosts];
+            assert_eq!(counted.map(|count| count.load(Relaxed)), [0, 0]);
             let tried = store.pages.would_recover(&store.session);
             let Err(WriterError::HandOver(why)) = &tried else {
                 panic!("{named}: the dry run of the open: {tried:?}");
@@ -2077,17 +2147,13 @@ fn a_session_whose_hand_over_failed_for_its_group_takes_no_further_commit() {
         store.hand_over();
         let session = &store.session;
         // A node is removed, and the record that links it is not
-        // stated.
+        // stated: its group is put into the log.
         let (txn, pages) = store.begin();
-        txn.tell_host(UNDER, || Some(host()));
-        let part = merk(UNDER, &[], &[b"c"], RootPut::Keep);
-        let batch = Batch {
-            merks: std::slice::from_ref(&part),
-            ..Batch::default()
-        };
-        let applied = txn.apply(&batch, &Staged::UNTOLD, &*pages);
-        applied.expect("a batch that is applied by key");
-        txn.commit().expect("the commit is taken");
+        store.unstaged(&txn, &pages, true);
+        plant(Some(Planted::UnstagedToTheLog));
+        let committed = txn.commit();
+        plant(None);
+        committed.expect("the commit is taken");
         let again = |hash: &'static [u8; 32]| {
             let top = OnDisk::host_again(hash, &[UNDER]);
             let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);

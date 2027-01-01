@@ -509,6 +509,13 @@ pub enum Fault {
     /// and that no record of the log leads to: it is refused for that
     /// node, as a commit is whose node is under no key of its tree.
     WayNotBroughtToTheLog,
+    /// A commit whose batch is none that a Merk stages, one that
+    /// removes a node which a record names still or that states a
+    /// second node as the host of a Merk, is not asked whether it is
+    /// one, and its group is appended: how a test puts such a group
+    /// into a log, for the hand-over and the open that make no pages
+    /// of it.
+    UnstagedToTheLog,
     /// The dry run of an open leaves out what the drop records take
     /// for the hand-over, as if every node that its walk comes to stood:
     /// a node that lies under a drop for the open alone has to be held

@@ -261,6 +261,13 @@ pub(super) struct Commit<'a> {
     /// generation of its Merk: the transaction's own and the brought
     /// ones, as whoever reads the group has them.
     pub(super) stays: &'a dyn Fn(Generation, Identity, &Record),
+    /// Told each node that the group states as removed, with the
+    /// generation of its Merk and its key.
+    pub(super) gone: &'a dyn Fn(Generation, Identity, &[u8]),
+    /// Told each Merk that a whole record of the group names as one
+    /// that its node hosts, with that record: the record that is told
+    /// last ([`Self::stays`]).
+    pub(super) hosts: &'a dyn Fn(&Record, &HostedMerk),
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -378,7 +385,10 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             named = Some(*generation);
         }
         match entry {
-            Entry::Removed(gone) => group.removed(*identity, gone.1, &gone.0).map_err(refused)?,
+            Entry::Removed(gone) => {
+                (commit.gone)(*generation, *identity, &gone.0);
+                group.removed(*identity, gone.1, &gone.0).map_err(refused)?;
+            }
             Entry::Record(record) | Entry::Hashes(record) => {
                 (commit.stays)(*generation, *identity, record);
                 node(&mut group, *identity, record, commit)?;
@@ -590,6 +600,7 @@ fn node(
                     unlinked: (commit.marked)(merk.generation),
                 };
                 (commit.named)(merk.generation);
+                (commit.hosts)(record, merk);
             }
             let merks = LogMerks::new(&hosted[..merks.len()]);
             LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)

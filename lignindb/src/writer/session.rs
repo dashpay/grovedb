@@ -304,6 +304,12 @@ pub struct Counts {
     pub ways: AtomicU64,
     /// The nodes that those commits brought on a way.
     pub ways_brought: AtomicU64,
+    /// Commits to a log that were refused because they removed a node
+    /// which a record of the tree names still.
+    pub removed_and_named: AtomicU64,
+    /// Commits to a log that were refused because they stated a node
+    /// as the host of a Merk which another node hosts.
+    pub second_hosts: AtomicU64,
 }
 
 /// Who asks what the pages hold of a prefix.

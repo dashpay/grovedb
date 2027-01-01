@@ -192,22 +192,29 @@
 //! the other comes to its Merk from a drop record of its own; it
 //! counts what it left out ([`DiskPages::spared_under_a_drop`]).
 //!
-//! **What a commit is not held to.** The reasons above are what a
-//! store that is opened could not tell. Whether the change sets of a
-//! commit are such as a Merk stages is asked by the maker of the
-//! pages, at the hand-over and at an open, and at the commit only by
-//! the dry run of a build with debug assertions. A batch that removes
-//! a node and leaves a link to it, in a record that the commit does
-//! not state or in one that it stated before the removal, or that puts
-//! a second node as the host of a Merk, is taken by the commit where
-//! none of the reasons above refuses it: one that makes a node again
-//! under the key of the removed node, with the record over it not
-//! stated, is refused as leaving a record that no node links. No pages
-//! are made of the group of one that is taken: the hand-over fails by
-//! the name that the maker gives, over pages in memory as over a file,
-//! and each open of the store fails by the same name and leaves the
-//! store as it is. No change set of a Merk is so: the record over a
-//! node that goes lets go of it, and its hashes change.
+//! **What no Merk stages.** The reasons above are what a store that
+//! is opened could not tell. Whether the change sets of a commit are
+//! such as a Merk stages is asked by the maker of the pages, at the
+//! hand-over and at an open. Two batches that are not are refused by
+//! a commit whose group goes to a log, before the group is appended
+//! and with nothing kept or published ([`WriterError::Group`]): one
+//! that removes a node and leaves a link to it, in a record that the
+//! commit does not state or in one that it states with that link; and
+//! one that puts a second node as the host of a Merk. The first is
+//! asked by a walk from the root of the Merk to the key of each node
+//! that the commit removes, as the commit leaves the tree: a record
+//! on that way which links the node names it still. The second is
+//! asked of each Merk that a whole record of the group names: the
+//! node that the transaction, or else its view, has as the host of
+//! the Merk is the one under the key of that record, in the Merk
+//! that the record is stated in. Each is counted
+//! ([`Counts::removed_and_named`], [`Counts::second_hosts`]). A batch
+//! that makes a node again under the key of the removed node, with
+//! the record over it not stated, is refused as leaving a record that
+//! no node links. A session over pages in memory takes each of them,
+//! and no pages are made of its group: the hand-over fails by the
+//! name that the maker gives. No change set of a Merk is so: the
+//! record over a node that goes lets go of it, and its hashes change.
 //!
 //! **Behind a hand-over that failed for its group a session whose
 //! commits go to a log takes no commit** ([`WriterError::Stopped`],
