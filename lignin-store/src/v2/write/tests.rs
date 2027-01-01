@@ -34,7 +34,7 @@ mod spare;
 mod written;
 
 use flight::{Flight, Meeting};
-use held::{Gate, Holding};
+use held::{Done, Gate, Holding, Opened};
 
 use crate::v2::{
     error::{Error, Refusal},
@@ -1646,6 +1646,10 @@ fn made_holding(seed: u64) -> (Store, Arc<Gate>) {
 /// each, `look` is run on this thread with the count of the syncs that
 /// were held before. Answers what `work` answered and how many syncs
 /// were held.
+///
+/// A look that fails ends the test, and so does a panic in the work: the
+/// sync that is held is let go where the looks end by a panic, and the
+/// looks wait for no sync of a thread that has ended so.
 fn at_each_sync<T: Send>(
     gate: &Gate,
     work: impl FnOnce() -> T + Send,
@@ -1654,10 +1658,13 @@ fn at_each_sync<T: Send>(
     std::thread::scope(|scope| {
         gate.arm();
         let working = scope.spawn(|| {
-            let answer = work();
-            gate.done();
-            answer
+            let _done = Done(gate);
+            work()
         });
+        // Dropped when the looks have ended, however they end: the syncs
+        // of this thread come by from there on, and a sync that a failed
+        // look left held goes on, before the scope waits for its thread.
+        let _open = Opened(gate);
         let mut held = 0;
         while gate.held() {
             look(held);
@@ -1666,10 +1673,48 @@ fn at_each_sync<T: Send>(
             gate.go();
         }
         let answer = working.join().expect("no panic in the work");
-        // The syncs of this thread come by from here on.
-        gate.open();
         (answer, held)
     })
+}
+
+#[test]
+fn a_look_that_fails_at_a_held_sync_lets_the_sync_go_and_ends_its_test() {
+    let (store, gate) = made_holding(27);
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        at_each_sync(&gate, || store.sync_log(), |_| panic!("the look fails"))
+    }));
+    // The panic of the look comes out of the call, which waited for the
+    // thread of the sync: the sync that was held went on.
+    let panic = looked.expect_err("the look failed");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"the look fails"));
+    assert_eq!(
+        store.versions(),
+        (version(MADE_AT + 1), version(MADE_AT + 1))
+    );
+    // The gate is used again as it was: the next sync is held once.
+    store
+        .commit(&group(MADE_AT + 2, &[]), None)
+        .expect("a commit");
+    let (synced, held) = at_each_sync(&gate, || store.sync_log(), |_| ());
+    assert_eq!((synced.expect("a sync"), held), (version(MADE_AT + 2), 1));
+}
+
+#[test]
+fn a_work_that_panics_before_a_sync_ends_the_looks_and_its_test() {
+    let (store, gate) = made_holding(28);
+    let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        at_each_sync(&gate, || panic!("the work fails"), |_: usize| ())
+    }));
+    assert!(worked.is_err());
+    // The gate is used again as it was: the next sync is held once.
+    store
+        .commit(&group(MADE_AT + 1, &[]), None)
+        .expect("a commit");
+    let (synced, held) = at_each_sync(&gate, || store.sync_log(), |_| ());
+    assert_eq!((synced.expect("a sync"), held), (version(MADE_AT + 1), 1));
 }
 
 #[test]

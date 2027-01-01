@@ -1,0 +1,27 @@
+# The crates of the LigninDB engine optimized in the dev profile, for where
+# the suites run whole. `.github/scripts/lignin-ci.sh test` gives cargo this
+# file; a plain `cargo test` does not read it, and builds as it did
+# (docs/lignindb/ci.md, "The engine optimized where the suites run").
+#
+# Where a suite is run whole with a cargo call of one's own, the file is
+# passed the same way, from the root of the checkout:
+#
+#   cargo --config .cargo/lignin-suites.toml test -p lignindb
+#
+# The profile stays dev's in everything else: debug assertions and overflow
+# checks are on in these crates as in every other.
+
+[profile.dev.package.lignin-format]
+opt-level = 2
+
+[profile.dev.package.lignin-io]
+opt-level = 2
+
+[profile.dev.package.lignin-store]
+opt-level = 2
+
+[profile.dev.package.lignin-tree]
+opt-level = 2
+
+[profile.dev.package.lignindb]
+opt-level = 2

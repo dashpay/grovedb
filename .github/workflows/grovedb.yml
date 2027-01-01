@@ -64,7 +64,9 @@ jobs:
           # so the change is exercised before it merges.
           #
           # The golden corpus, the cost model's script and the golden files of
-          # the format are test data: a change to them runs the tests.
+          # the format are test data: a change to them runs the tests. So does
+          # a change to the file by which `lignin-ci.sh test` builds the crates
+          # of the engine optimized (.cargo/lignin-suites.toml).
           filters: |
             any-code:
               - '**/*.rs'
@@ -72,6 +74,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '**/test-engines.txt'
+              - '.cargo/lignin-suites.toml'
               - 'lignin-testkit/corpus/**'
               - 'lignin-testkit/cost-model-storage/**'
               - 'lignin-format/fuzz/**'
@@ -83,6 +86,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '**/test-engines.txt'
+              - '.cargo/lignin-suites.toml'
               - 'lignin-testkit/corpus/**'
               - 'lignin-testkit/cost-model-storage/**'
               - 'lignin-format/fuzz/**'

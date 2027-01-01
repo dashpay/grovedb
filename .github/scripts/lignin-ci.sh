@@ -19,7 +19,9 @@
 #                                    LigninDB engine; with --part 1/2 or 2/2
 #                                    one of two parts of them, which together
 #                                    are all of them: part 2 the integration
-#                                    tests of lignin-testkit, part 1 the rest
+#                                    tests of lignin-testkit, part 1 the rest;
+#                                    the crates of the engine are built
+#                                    optimized (.cargo/lignin-suites.toml)
 #   lignin-ci.sh test-parts          the check that the two parts of `test`
 #                                    list each test `test` lists once, and
 #                                    no other
@@ -120,6 +122,14 @@ shopt -s inherit_errexit 2>/dev/null || true
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo"
 nightly=${LIGNIN_NIGHTLY:-nightly-2026-02-24}
+# Where the suites run whole, the crates of the engine are built optimized:
+# `test` and `test-parts` give cargo the file that says so in each call that
+# builds, runs or lists tests, and a plain `cargo test` does not read it
+# (docs/lignindb/ci.md, "The engine optimized where the suites run"). `cargo
+# metadata`, which they ask for the crates and their targets, builds nothing
+# and is called without it. The path is from the checkout's root, where
+# this script runs.
+suites=(--config .cargo/lignin-suites.toml)
 
 say() { printf '== %s\n' "$*"; }
 # Raises the soft limit of open files to the hard limit, at most 65536.
@@ -347,13 +357,13 @@ cargo_test() {
     local mode=$1 out
     shift
     if [ "$mode" = run ]; then
-        say "cargo test $* (open files: $(ulimit -n))"
-        cargo test "$@"
+        say "cargo ${suites[*]} test $* (open files: $(ulimit -n))"
+        cargo "${suites[@]}" test "$@"
         return
     fi
-    out=$(CARGO_TERM_COLOR=never cargo test "$@" -- --list --format terse 2>&1) || {
+    out=$(CARGO_TERM_COLOR=never cargo "${suites[@]}" test "$@" -- --list --format terse 2>&1) || {
         printf '%s\n' "$out" >&2
-        fail "cargo test $* -- --list failed"
+        fail "cargo ${suites[*]} test $* -- --list failed"
     }
     awk '
         /^ +Running / { n = split($NF, part, "/"); executable = part[n]; sub(/\)$/, "", executable); next }
@@ -377,8 +387,8 @@ untested_examples() {
     for name in $names; do
         examples+=(--example "$name")
     done
-    say "cargo build --profile test ${packages[*]} --all-features ${examples[*]}"
-    cargo build --profile test "${packages[@]}" --all-features "${examples[@]}" || status=$?
+    say "cargo ${suites[*]} build --profile test ${packages[*]} --all-features ${examples[*]}"
+    cargo "${suites[@]}" build --profile test "${packages[@]}" --all-features "${examples[@]}" || status=$?
 }
 
 # The crates' tests of part $2 of `test` (all of them where $2 is empty), run
@@ -417,12 +427,12 @@ beside_tests() {
             cargo_test list "${beside[@]}"
             continue
         fi
-        say "cargo test ${beside[*]}"
-        if ! found=$(cargo test "${beside[@]}" -- --list); then
+        say "cargo ${suites[*]} test ${beside[*]}"
+        if ! found=$(cargo "${suites[@]}" test "${beside[@]}" -- --list); then
             printf 'lignin-ci: the tests of %s with lignin_storage do not build\n' "$package" >&2
             status=1
         elif grep -q ': test$' <<<"$found"; then
-            cargo test "${beside[@]}" || status=$?
+            cargo "${suites[@]}" test "${beside[@]}" || status=$?
         else
             printf 'lignin-ci: no test of %s matches %s\n' "$package" "$filter" >&2
             status=1
