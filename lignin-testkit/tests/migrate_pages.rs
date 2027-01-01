@@ -30,7 +30,7 @@
 //! journal, and a key that is shorter than a prefix.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
     sync::{
@@ -64,7 +64,7 @@ use lignin_format::{
         spine::{
             Heights, HostedMerk, HostedMerks, Hosting, SpineBuilder, SpinePage, Value, ValueKind,
         },
-        EntryValue, FlatLeaf, FlatLeafBuilder, Generation,
+        EntryValue, FlatLeaf, FlatLeafBuilder, Generation, NodePlace, PageKind,
     },
     CommitVersion,
 };
@@ -1237,6 +1237,44 @@ fn differs(out: &str, found: &str) -> bool {
     (out.lines()).any(|line| line.contains("DIFFERS:") && line.contains(found))
 }
 
+/// What a run that found a store of pages in its work directory did
+/// other than it has to, or `None`. It has to name every kind of
+/// difference in `kinds` and no other. With none it ends with the store
+/// at the name of the target, and with one it leaves the store in its
+/// work directory and says that the target is not sound.
+fn not_as_it_has_to(
+    kinds: &[&str],
+    outcome: &Result<Outcome, String>,
+    out: &str,
+    work: &Path,
+    target: &Path,
+) -> Option<String> {
+    assert!(
+        out.contains("holds a store of pages that an earlier run made"),
+        "{out}"
+    );
+    let named: Vec<&str> = (out.lines())
+        .filter(|line| line.contains("DIFFERS:"))
+        .collect();
+    let each_kind = (kinds.iter()).all(|kind| named.iter().any(|line| line.contains(kind)));
+    let no_other = (named.iter()).all(|line| kinds.iter().any(|kind| line.contains(kind)));
+    // The store as its maker left it gets its name, and no other.
+    let (ends, left) = match kinds.is_empty() {
+        true => (Outcome::Done, !work.exists() && target.exists()),
+        false => (Outcome::NotSound, work.exists() && !target.exists()),
+    };
+    if *outcome == Ok(ends) && each_kind && no_other && left {
+        if kinds.is_empty() {
+            drop(verified(target));
+        }
+        return None;
+    }
+    Some(format!(
+        "{outcome:?}, the store is where it has to be: {left}, and the run named\n{}",
+        named.join("\n")
+    ))
+}
+
 /// What a [`Changed`] load changes of the pages on their way into the
 /// store: one thing, or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1575,28 +1613,8 @@ fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
         fed_through(&source, &database, change);
 
         let (outcome, out) = ran(&migration(&source, &target));
-        assert!(
-            out.contains("holds a store of pages that an earlier run made"),
-            "{change:?}:\n{out}"
-        );
-        let named: Vec<&str> = (out.lines())
-            .filter(|line| line.contains("DIFFERS:"))
-            .collect();
-        let each_kind = (kinds.iter()).all(|kind| named.iter().any(|line| line.contains(kind)));
-        let no_other = (named.iter()).all(|line| kinds.iter().any(|kind| line.contains(kind)));
-        // The store as its maker left it gets its name, and no other.
-        let (ends, left) = match kinds.is_empty() {
-            true => (Outcome::Done, !work.exists() && target.exists()),
-            false => (Outcome::NotSound, work.exists() && !target.exists()),
-        };
-        if outcome != Ok(ends) || !each_kind || !no_other || !left {
-            wrong.push(format!(
-                "{change:?}: {outcome:?}, the store is where it has to be: {left}, and the run \
-                 named\n{}",
-                named.join("\n")
-            ));
-        } else if kinds.is_empty() {
-            drop(verified(&target));
+        if let Some(other) = not_as_it_has_to(kinds, &outcome, &out, &work, &target) {
+            wrong.push(format!("{change:?}: {other}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -1641,6 +1659,221 @@ fn what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one() {
     // The seven trees of nodes and the tree of flat records host.
     assert_eq!(of_migrated.1.len() as u64, NODES - 8);
     assert_eq!(of_migrated, of_fed);
+}
+
+/// Makes at `to` a store of the pages of the store at `from`, each under
+/// its number and at its place, with the entry of the namespace `prefix`
+/// as `change` leaves it. `change` is given the place of the root of the
+/// root Merk with the entry. Returns whether the entry is another than
+/// it was.
+fn copied(
+    from: &Path,
+    to: &Path,
+    prefix: [u8; 32],
+    change: fn(&mut NamespaceEntry, Option<NodePlace>),
+) -> bool {
+    let store = verified(from);
+    let view = store.view();
+    let head = view.table().head();
+    let base = base_of(&view, head.flat_root).expect("the entry of the root Merk");
+    // The pages that a load wrote. The others are the store's own, and a
+    // making writes its own.
+    let written = view.numbers().filter(|number| {
+        let kind = PageKind::from_code(view.page(*number).expect("a page")[0]);
+        matches!(
+            kind,
+            Ok(PageKind::Spine
+                | PageKind::Long
+                | PageKind::LongIndex
+                | PageKind::FlatLeaf
+                | PageKind::FlatBranch
+                | PageKind::ValueOwn
+                | PageKind::ValueShared)
+        )
+    });
+    let written: Vec<(PageNumber, Place)> = written
+        .map(|number| (number, view.table().place(number).expect("a place")))
+        .collect();
+    let making = Store::make(Arc::new(StdVfs), to, StoreOptions::default());
+    let mut making = making.expect("a making");
+    // A making gives numbers and places in their order: it is asked for
+    // them until it gave every one that the store has a page under.
+    let last = written.iter().map(|(number, _)| *number).max();
+    let last = last.expect("a page");
+    while making.number().expect("a number") < last {}
+    let mut places: BTreeSet<Place> = written.iter().map(|(_, place)| *place).collect();
+    for _ in 0..2 * written.len() + 64 {
+        if places.is_empty() {
+            break;
+        }
+        places.remove(&making.place().expect("a place"));
+    }
+    assert!(places.is_empty(), "a making gives the places of a store");
+
+    let (mut found, mut other) = (0, false);
+    for (number, place) in written {
+        let image = view.page(number).expect("a page");
+        // The leaf that holds the entry is made again with the entry as
+        // it is changed, and every other page is given as it is.
+        let leaf = FlatLeaf::from_opened(&image).ok().filter(|leaf| {
+            leaf.entries().any(|entry| {
+                let entry = entry.expect("an entry of a leaf that a builder made");
+                let key = [leaf.prefix(), entry.suffix].concat();
+                matches!(Row::of(&key), Ok(Row::Namespace { prefix: of, .. }) if *of == prefix)
+            })
+        });
+        let Some(leaf) = leaf else {
+            making.write(number, place, &image).expect("the page");
+            continue;
+        };
+        let mut builder = FlatLeafBuilder::new(number, leaf.prefix()).expect("a leaf");
+        let mut stated = Vec::new();
+        for entry in leaf.entries() {
+            let entry = entry.expect("an entry of a leaf that a builder made");
+            let key = [leaf.prefix(), entry.suffix].concat();
+            let of_it = matches!(
+                Row::of(&key),
+                Ok(Row::Namespace { prefix: of, .. }) if *of == prefix
+            );
+            let value = match (of_it, entry.value) {
+                (true, EntryValue::Whole(value)) => {
+                    let was = NamespaceEntry::read(value).expect("an entry");
+                    let mut entry = was;
+                    change(&mut entry, base.root);
+                    stated.clear();
+                    entry.write(&mut stated).expect("an entry");
+                    found += 1;
+                    other = entry != was;
+                    EntryValue::Whole(&stated)
+                }
+                (_, value) => value,
+            };
+            let pushed = builder.push_suffix(entry.suffix, &value);
+            pushed.expect("the entry fits in its leaf");
+        }
+        let image = builder.finish(place).expect("the leaf is whole");
+        making.write(number, place, &image).expect("the leaf");
+    }
+    assert_eq!(found, 1, "the store has one entry of the namespace");
+    let first = First {
+        covers: head.covers,
+        counter: head.counter,
+        flat_root: head.flat_root,
+    };
+    drop(making.finish(first).expect("the store is made"));
+    other
+}
+
+/// What an entry among the namespaces says of the records of its Merk
+/// that no node links, and what the entry of a prefix that no element
+/// leads to says, is held of a store that a run finds in its work
+/// directory. The store is the run's own: of a grove in which a Merk
+/// that an element hosts has a record that no node links, made with the
+/// records under the prefixes that no element leads to carried. It is
+/// made again page by page, as it is and with one entry changed:
+///
+/// - the entry of the hosted Merk says that it holds no such record, and
+///   the entry of the tree of flat records that it holds one;
+/// - the entry of a carried prefix with a data record states another
+///   type of tree, says that it holds no such record, names a root, or
+///   says that every value of its Merk lies in value pages of its own;
+/// - the entry of a carried prefix with an aux record alone states the
+///   type of a tree.
+///
+/// The run gives the store that is as it was its name. Of each other it
+/// names that kind of difference and no other, and leaves the store in
+/// its work directory.
+#[test]
+fn a_store_with_another_word_in_the_entry_of_a_hosted_merk_or_of_a_carried_prefix_is_not_named() {
+    type Other = fn(&mut NamespaceEntry, Option<NodePlace>);
+    let (a, flat_tree) = (prefix_of(&[b"a"]), prefix_of(&[b"m"]));
+    let (gone, aux_alone) = (prefix_of(GONE), [0xAB; 32]);
+    let of_a_host = "is not what the element and the rows of the subtree say";
+    let of_a_carried =
+        "which no element leads to, has a root, or does not state the type of its tree";
+    let changes: [(&str, [u8; 32], Other, &[&str]); 8] = [
+        ("the store as it was", a, |_, _| (), &[]),
+        (
+            "a hosted Merk with such a record: none",
+            a,
+            |entry, _| entry.unlinked = false,
+            &[of_a_host],
+        ),
+        (
+            "the tree of flat records: such a record",
+            flat_tree,
+            |entry, _| entry.unlinked = true,
+            &[of_a_host],
+        ),
+        (
+            "a carried prefix: another type",
+            gone,
+            |entry, _| entry.tree_type ^= 1,
+            &[of_a_carried],
+        ),
+        (
+            "a carried prefix: no such record",
+            gone,
+            |entry, _| entry.unlinked = false,
+            &[of_a_carried],
+        ),
+        (
+            "a carried prefix: a root",
+            gone,
+            |entry, root| {
+                entry.unhosted = Some(Unhosted {
+                    root,
+                    own_value_pages: false,
+                });
+            },
+            &[of_a_carried],
+        ),
+        (
+            "a carried prefix: value pages of its own",
+            gone,
+            |entry, _| {
+                entry.unhosted = Some(Unhosted {
+                    root: None,
+                    own_value_pages: true,
+                });
+            },
+            &[of_a_carried],
+        ),
+        (
+            "a carried prefix with an aux record alone: the type of a tree",
+            aux_alone,
+            |entry, _| entry.tree_type = 0,
+            &[of_a_carried],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, prefix, change, kinds) in changes {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (source, target) = (dir.path().join("rocksdb"), dir.path().join("pages"));
+        with_orphans(&source);
+        let node = raw_record(&source, a, &[b'k', 7]);
+        raw(&source, a, 'd', b"left behind", &node);
+        let carried = Migration {
+            unreachable: Unreachable::Carry,
+            ..migration(&source, &target)
+        };
+        // The work directory of a run, with the copy in the place of the
+        // store that the run made.
+        stopped(&carried, "migrate: loaded");
+        let work = work_dir(&target).expect("a work directory");
+        let database = work.join(WORK_DATABASE);
+        let copy = dir.path().join("copy");
+        let other = copied(&database, &copy, prefix, change);
+        assert_eq!(other, !kinds.is_empty(), "{what}");
+        std::fs::remove_dir_all(&database).expect("the store of the run is removed");
+        std::fs::rename(&copy, &database).expect("the copy takes its place");
+
+        let (outcome, out) = ran(&carried);
+        if let Some(other) = not_as_it_has_to(kinds, &outcome, &out, &work, &target) {
+            wrong.push(format!("{what}: {other}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A work directory that holds the database of the other kind of target
