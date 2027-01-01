@@ -634,6 +634,36 @@ impl Outstanding {
     }
 }
 
+/// The Merks that the pages of a session mark as ones that may hold a
+/// record which no node links, as far as the session has read them:
+/// each by its generation, from the first time that the session read
+/// the entry of the Merk in the pages. No view has such a mark behind
+/// an open.
+///
+/// A generation names one Merk, and a mark only goes on: no commit
+/// takes the mark of a Merk away while the Merk stands. Every
+/// statement of the Merk says the mark again, and what a clear leaves
+/// is a Merk of another generation. So what the pages of one epoch
+/// said of a generation holds of it over the pages of every later one,
+/// and the Merks are kept by their generations alone.
+///
+/// Only marked Merks are kept. A Merk that is not here is one that the
+/// session made, whose marks its views hold, or one whose entry it
+/// read and found unmarked: a record names a Merk under a prefix, and
+/// the session has the prefix of a Merk of the pages from the entry of
+/// the Merk alone. A commit that would name a Merk whose prefix the
+/// session does not hold is refused by name.
+///
+/// A Merk leaves when its drop is in the pages that every view is read
+/// over: no view names it then.
+#[derive(Debug, Default)]
+struct MarkedByPages {
+    merks: BTreeSet<Generation>,
+    /// Those of them that a commit dropped, each with the epoch of the
+    /// pages that a hand-over made of its drop, once one did.
+    dropped: Vec<(Generation, Option<u64>)>,
+}
+
 /// What a session knows of a prefix.
 struct Known {
     /// The generation of the Merk that the pages have there: the one
@@ -795,6 +825,10 @@ pub struct Session {
     /// the groups of the log over those pages reaches through them
     /// ([`Self::linked`]).
     linked: Mutex<BTreeSet<Identity>>,
+    /// The Merks that the pages mark as ones that may hold a record
+    /// which no node links, as far as the session has read them
+    /// ([`MarkedByPages`], [`Self::marked_by_pages`]).
+    marked_by_pages: Mutex<MarkedByPages>,
     /// Whether the pages hold only what this session handed over to
     /// them ([`Self::over_empty_pages`]): what is entered under a
     /// prefix is then what the views say, and the pages are not asked
@@ -941,6 +975,9 @@ pub struct Holds {
     /// hand-over goes over the Merks that stand under them, and over
     /// those that the commits owe it besides.
     pub touched: usize,
+    /// The Merks that the pages mark as ones that may hold a record
+    /// which no node links, as far as the session has read them.
+    pub marked_by_pages: usize,
 }
 
 /// How many answers of what the pages hold under one prefix a session
@@ -1062,6 +1099,7 @@ impl Session {
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
             linked: Mutex::default(),
+            marked_by_pages: Mutex::default(),
             made_every_page: false,
             #[cfg(debug_assertions)]
             every_prefix: false,
@@ -1190,6 +1228,21 @@ impl Session {
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
         epochs.retain(|(_, pages)| pages.strong_count() > 0);
         epochs.push((epoch, Arc::downgrade(under)));
+        let oldest = epochs.iter().map(|(read, _)| *read).min();
+        drop(epochs);
+        // A marked Merk that a commit dropped is in no pages from these
+        // on, and leaves what is kept of the marks once every view is
+        // read over pages that were made of its drop.
+        let mut marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        let MarkedByPages { merks, dropped } = &mut *marked;
+        dropped.retain_mut(|(generation, made)| {
+            let made = *made.get_or_insert(epoch);
+            let read_before = oldest.is_some_and(|oldest| oldest < made);
+            if !read_before {
+                merks.remove(generation);
+            }
+            read_before
+        });
     }
 
     /// Makes the commits since the last hand-over into pages, and says
@@ -2511,11 +2564,14 @@ impl Session {
                     ));
                 }
             }
+            // Its mark is one that a commit of the session set, or
+            // the one that the pages it was read from have.
             let marks = &view.subtrees.unreached;
+            let marked = marks.get(&merk.generation.get().to_be_bytes()).is_some();
             let hosted = MerkStated {
                 generation: merk.generation,
                 tree_type: self.kind_of(&merk.tree_type),
-                unlinked: marks.get(&merk.generation.get().to_be_bytes()).is_some(),
+                unlinked: marked || self.marked_by_pages(merk.generation),
             };
             if planted(Fault::MadeMerkUnnamed) {
                 continue;
@@ -3420,10 +3476,12 @@ impl Session {
         let mut to = to.clone();
         loop {
             let subtree = to.subtree;
-            let (merk, pages, above, kind) = match view.subtrees.stands.get(subtree.as_bytes()) {
+            let stands = view.subtrees.stands.get(subtree.as_bytes());
+            let (merk, pages, above, kind, in_pages) = match stands {
                 Some(Some(merk)) => {
                     let kind = self.kind_of(&merk.tree_type);
-                    (merk.generation, merk.pages, merk.host.clone(), kind)
+                    let marked = self.marked_by_pages(merk.generation);
+                    (merk.generation, merk.pages, merk.host.clone(), kind, marked)
                 }
                 Some(None) => return Err(lost(subtree, "nothing stands under the prefix")),
                 None => {
@@ -3434,7 +3492,8 @@ impl Session {
                     };
                     let entry = entry.as_ref().expect("an entry with a Merk");
                     let kind = self.kind_of(&entry.tree_type);
-                    (named.generation, Some(subtree), entry.host.clone(), kind)
+                    let host = entry.host.clone();
+                    (named.generation, Some(subtree), host, kind, named.unlinked)
                 }
             };
             let Some(pages) = pages else {
@@ -3490,7 +3549,7 @@ impl Session {
             let hosted = MerkStated {
                 generation: merk,
                 tree_type: kind,
-                unlinked: marks.get(&merk.get().to_be_bytes()).is_some(),
+                unlinked: in_pages || marks.get(&merk.get().to_be_bytes()).is_some(),
             };
             below = Some((above.position, hosted, root));
             to = above;
@@ -3665,6 +3724,10 @@ impl Session {
             answers: known.values().map(|known| known.pages.len()).sum(),
             touched: (self.touched.lock())
                 .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            marked_by_pages: (self.marked_by_pages.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .merks
                 .len(),
         }
     }
@@ -4418,6 +4481,34 @@ impl Session {
         near.copied()
     }
 
+    /// Whether the pages mark the Merk of the generation `generation`
+    /// as one that may hold a record which no node links, where the
+    /// session has read the entry of the Merk in them. Whatever states
+    /// the mark of a Merk asks this beside the marks of the commits:
+    /// the drop record of the Merk, its entry where no element hosts
+    /// it, and the record of its host, as a commit states it and as a
+    /// hand-over states it from the views.
+    pub(super) fn marked_by_pages(&self, generation: Generation) -> bool {
+        let marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        marked.merks.contains(&generation)
+    }
+
+    /// A commit that dropped the Merks of `dropped` is published. Those
+    /// of them that the pages mark leave what the session keeps of the
+    /// marks ([`MarkedByPages`]) when a hand-over has made pages of
+    /// the drop and no view is read over pages from before it.
+    pub(super) fn dropped_marked(&self, dropped: impl Iterator<Item = Generation>) {
+        let mut marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        if marked.merks.is_empty() {
+            return;
+        }
+        for generation in dropped {
+            if marked.merks.contains(&generation) {
+                marked.dropped.push((generation, None));
+            }
+        }
+    }
+
     /// What the pages hold of the subtree under `subtree`, where that
     /// was asked already of the epoch `epoch` of them: `Some(None)`
     /// where they hold none. An answer of other pages is none for that
@@ -4554,6 +4645,12 @@ impl Session {
             }
             None => None,
         };
+        // What the pages say of the mark of a Merk is said of the Merk
+        // from here on.
+        if let Some(marked) = entry.as_ref().filter(|merk| merk.marked_in_pages) {
+            let mut kept = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+            kept.merks.insert(marked.generation);
+        }
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(known) = known.get_mut(&subtree) else {
             return Ok(Ok(None));

@@ -209,6 +209,16 @@ pub(super) struct Standing {
     /// that was made again, one that a clear left and one that a move
     /// brought are read by key.
     pub(super) first: bool,
+    /// Whether the pages that it was read from mark it as a Merk that
+    /// may hold a record which no node links. The views hold the
+    /// marks that the commits of the session set
+    /// ([`Subtrees::unreached`]), whether or not a hand-over has made
+    /// pages of them; this is what the pages say, which is all that a
+    /// session has of a mark behind an open. The session keeps it by
+    /// the generation of the Merk where it reads the Merk from the
+    /// pages, and whatever states the mark of a Merk asks the session
+    /// for it (`Session::marked_by_pages`).
+    pub(super) marked_in_pages: bool,
 }
 
 impl Standing {
@@ -238,6 +248,7 @@ impl Standing {
             cleared: false,
             host_in_pages: None,
             first: true,
+            marked_in_pages: entry.merk.is_some_and(|merk| merk.unlinked),
         }
     }
 

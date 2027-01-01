@@ -2393,6 +2393,20 @@ impl OnDisk {
     /// The tree type and the mark of each drop record in the group of
     /// the newest commit, as the bytes of the log state them.
     fn dropped_by_the_last_commit(&self) -> Vec<(u8, bool)> {
+        self.said_by_the_last_commit(|entry| match entry {
+            lignin_format::v2::log::Entry::Dropped(record) => {
+                Some((record.tree_type, record.unlinked))
+            }
+            _ => None,
+        })
+    }
+
+    /// What `of` reads of each entry in the group of the last commit,
+    /// from the bytes of the group.
+    fn said_by_the_last_commit<T>(
+        &self,
+        of: impl Fn(&lignin_format::v2::log::Entry<'_>) -> Option<T>,
+    ) -> Vec<T> {
         let version = self.session.view().version();
         let after = CommitVersion::new(version - 1).expect("a version");
         let header = FileHeader::new(FileKind::Log, 1).expect("a header");
@@ -2402,13 +2416,18 @@ impl OnDisk {
         file.extend_from_slice(&self.session.group());
         let (_, _, mut groups) = scan(&file).expect("a log");
         let (_, group) = groups.next().expect("the group of the commit");
-        let dropped = group.entries().filter_map(|entry| match entry {
-            lignin_format::v2::log::Entry::Dropped(record) => {
-                Some((record.tree_type, record.unlinked))
-            }
+        group.entries().filter_map(|entry| of(&entry)).collect()
+    }
+
+    /// The nodes that the group of the last commit states, each with
+    /// whether it states the whole record: a change of its hashes
+    /// otherwise.
+    fn nodes_of_the_last_commit(&self) -> Vec<(Identity, bool)> {
+        self.said_by_the_last_commit(|entry| match entry {
+            lignin_format::v2::log::Entry::Record(record) => Some((record.identity, true)),
+            lignin_format::v2::log::Entry::Change(change) => Some((change.identity, false)),
             _ => None,
-        });
-        dropped.collect()
+        })
     }
 
     /// The tree type of the Merk of `UNDER`, as the pages under the
@@ -3091,17 +3110,20 @@ fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open(
 /// than the Merk was made with. A Merk is entered as a tree of one
 /// type or another, in the pages or in the log alone; it is marked as
 /// one that may hold a record which no node links by a commit of the
-/// same log, or by one that a hand-over made pages of, or not at all;
-/// it is stated anew as a tree of another type by the commit before
-/// its drop, or by a batch before the drop in the commit that drops
-/// it, or not at all. Then its tree is deleted, and the drop record
-/// is read from the bytes of the group.
+/// same log, or by one that a hand-over made pages of, or by one of a
+/// session before, so that the pages alone hold the mark and no view
+/// of the session that drops the Merk does, or not at all; it is
+/// stated anew as a tree of another type by the commit before its
+/// drop, or by a batch before the drop in the commit that drops it,
+/// or not at all. Then its tree is deleted, and the drop record is
+/// read from the bytes of the group.
 fn drop_records_as_made() -> Result<(), String> {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Marked {
         No,
         InTheLog,
         InThePages,
+        InThePagesAlone,
     }
     #[derive(Clone, Copy, Debug)]
     enum Anew {
@@ -3110,7 +3132,7 @@ fn drop_records_as_made() -> Result<(), String> {
         With(&'static [u8]),
     }
     type Case = (&'static [u8], bool, Marked, Anew);
-    let cases: [Case; 11] = [
+    let cases: [Case; 14] = [
         (&[0], true, Marked::No, Anew::No),
         (&[3], true, Marked::No, Anew::No),
         (&[3], false, Marked::No, Anew::No),
@@ -3122,6 +3144,9 @@ fn drop_records_as_made() -> Result<(), String> {
         (&[3], true, Marked::No, Anew::With(&[5])),
         (&[3], false, Marked::No, Anew::With(&[5])),
         (&[3], true, Marked::InThePages, Anew::Before(&[5])),
+        (&[3], true, Marked::InThePagesAlone, Anew::No),
+        (&[3], true, Marked::InThePagesAlone, Anew::Before(&[5])),
+        (&[3], true, Marked::InThePagesAlone, Anew::With(&[5])),
     ];
     for (entered, in_pages, marked, anew) in cases {
         let named = format!(
@@ -3132,10 +3157,10 @@ fn drop_records_as_made() -> Result<(), String> {
             done.map_err(|error| format!("{named}: {what}: {error}"))
         };
         let dir = tempfile::tempdir().expect("a directory");
-        let store = OnDisk::made(dir.path());
+        let mut store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.with_a_merk_of_the_type_below_the_root(entered);
-        if marked == Marked::InThePages {
+        if matches!(marked, Marked::InThePages | Marked::InThePagesAlone) {
             said(
                 store.lower_written_by_a_batch_that_is_not_tight(),
                 "the mark",
@@ -3143,6 +3168,12 @@ fn drop_records_as_made() -> Result<(), String> {
         }
         if in_pages {
             store.hand_over();
+        }
+        if marked == Marked::InThePagesAlone {
+            assert!(in_pages, "{named}");
+            drop(store);
+            store = OnDisk::again(dir.path());
+            assert_eq!(store.session.holds().unreached, 0, "{named}");
         }
         if marked == Marked::InTheLog {
             said(
@@ -3187,6 +3218,180 @@ fn drop_records_as_made() -> Result<(), String> {
 #[test]
 fn the_drop_record_of_a_merk_states_the_tree_type_and_the_mark_that_the_merk_was_made_with() {
     assert_eq!(drop_records_as_made(), Ok(()));
+}
+
+/// A Merk whose mark the pages alone hold, behind an open: no view of
+/// the session has the mark. Five commits state the host of the Merk
+/// whole. One writes the host, and the group takes what it hosts from
+/// its page. One writes the host and states the root of the Merk as
+/// it is, so that the transaction names the Merks of the host itself.
+/// One writes the host as an element that hosts nothing and takes the
+/// one node of the Merk out, behind a commit whose record of the host
+/// names the Merk: the put leaves the Merk out, it hangs under the
+/// node still, and the record names it with no root. One moves the
+/// root of the Merk and so brings the host, as its page has it; and
+/// one does so behind a commit whose record of the host names the
+/// Merk, and brings that record. Each states the Merk with
+/// its mark in the record of its host, and no other Merk with one,
+/// which the bytes of the group show. The views of the session state
+/// the host the same: the dry run of an open holds behind each. The
+/// pages that are made of the commit keep the mark, and behind
+/// another open the drop record of the Merk states it.
+#[test]
+fn a_mark_that_the_pages_alone_hold_is_stated_with_the_host_behind_an_open() {
+    #[derive(Debug, Clone, Copy)]
+    enum Behind {
+        TheHost,
+        TheHostAndTheRootAsItIs,
+        TheHostThatLeavesTheMerkOut,
+        AnotherRoot,
+        AnotherRootBehindARecordThatNamesTheMerk,
+    }
+    let commits = [
+        Behind::TheHost,
+        Behind::TheHostAndTheRootAsItIs,
+        Behind::TheHostThatLeavesTheMerkOut,
+        Behind::AnotherRoot,
+        Behind::AnotherRootBehindARecordThatNamesTheMerk,
+    ];
+    for behind in commits {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_merk_of_the_type_below_the_root(&[3]);
+        let marked = store.lower_written_by_a_batch_that_is_not_tight();
+        marked.expect("the mark");
+        store.hand_over();
+        drop(store);
+        store = OnDisk::again(dir.path());
+        assert_eq!(store.session.holds().unreached, 0);
+        let host_written = |root: Option<MerkWrite<'_>>| {
+            let mut lower = put(b"g", &TWO, ValuePut::Value(b"a tree, again"), None);
+            lower.hosted = Hosted::Set(&[LOWER]);
+            let above = [lower, OnDisk::top_over_g(&ONE)];
+            let above = merk(ROOT, &above, &[], RootPut::Keep);
+            let merks: Vec<MerkWrite<'_>> = [above].into_iter().chain(root).collect();
+            store.commit_told(&merks, &[])
+        };
+        let written = match behind {
+            Behind::TheHost => host_written(None),
+            Behind::TheHostAndTheRootAsItIs => {
+                let as_it_is = RootPut::Set(Some(b"x"));
+                host_written(Some(merk(LOWER, &[], &[], as_it_is)))
+            }
+            Behind::TheHostThatLeavesTheMerkOut => {
+                let as_it_is = RootPut::Set(Some(b"x"));
+                let named = host_written(Some(merk(LOWER, &[], &[], as_it_is)));
+                named.expect("a commit whose record of the host names the Merk");
+                let mut lower = put(b"g", &ONE, ValuePut::Value(b"a tree, emptied"), None);
+                lower.hosted = Hosted::Set(&[]);
+                let above = [lower, OnDisk::top_over_g(&TWO)];
+                let above = merk(ROOT, &above, &[], RootPut::Keep);
+                let emptied = merk(LOWER, &[], &[b"x"], RootPut::Set(None));
+                store.commit_told(&[above, emptied], &[])
+            }
+            Behind::AnotherRoot | Behind::AnotherRootBehindARecordThatNamesTheMerk => {
+                if matches!(behind, Behind::AnotherRootBehindARecordThatNamesTheMerk) {
+                    let as_it_is = RootPut::Set(Some(b"x"));
+                    let named = host_written(Some(merk(LOWER, &[], &[], as_it_is)));
+                    named.expect("a commit whose record of the host names the Merk");
+                }
+                let mut low = put(b"w", &ONE, ValuePut::Value(b"low, over x"), None);
+                low.right = link(b"x", &TWO);
+                let root = RootPut::Set(Some(b"w"));
+                let below = merk(LOWER, std::slice::from_ref(&low), &[], root);
+                store.commit_told(&[below], &[])
+            }
+        };
+        written.unwrap_or_else(|error| panic!("{behind:?}: {error}"));
+        // The marks of the Merks that each record of the group hosts,
+        // by the key of the record: the node `g` hosts the Merk that
+        // the pages mark, and the root `h`, where the group states
+        // what it hosts, a Merk that nothing marks.
+        let marks = store.said_by_the_last_commit(|entry| match entry {
+            lignin_format::v2::log::Entry::Record(record) => match record.hosting {
+                lignin_format::v2::log::LogHosting::Merks(merks) => {
+                    let marks = merks.iter().map(|merk| merk.unlinked).collect::<Vec<_>>();
+                    Some((record.key.to_vec(), marks))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let of_the_host = marks.iter().filter(|(key, _)| key == b"g");
+        let of_the_host: Vec<&Vec<bool>> = of_the_host.map(|(_, marks)| marks).collect();
+        assert_eq!(of_the_host, [&vec![true]], "{behind:?}: {marks:?}");
+        let others = marks.iter().filter(|(key, _)| key != b"g");
+        let others: Vec<bool> = others.flat_map(|(_, marks)| marks.clone()).collect();
+        assert!(!others.contains(&true), "{behind:?}: {marks:?}");
+        let tried = store.pages.would_recover(&store.session);
+        tried.unwrap_or_else(|error| panic!("{behind:?}: the dry run: {error}"));
+        store.hand_over();
+        drop(store);
+        store = OnDisk::again(dir.path());
+        store.lower_is_dropped(&[]).expect("the drop");
+        let stated = store.dropped_by_the_last_commit();
+        assert_eq!(stated, [(3, true)], "{behind:?}");
+    }
+}
+
+/// The base Merk, which no element hosts, is marked by a batch that
+/// is not tight, and a hand-over makes pages of the commit: its entry
+/// among the namespaces has the mark. Behind an open no view of the
+/// session has it. A commit moves the root of the base Merk and so
+/// states that entry again, with the mark that the pages alone hold:
+/// the pages that are made of it keep the mark, and so does the store
+/// that is opened behind them.
+#[test]
+fn a_mark_that_the_pages_alone_hold_is_stated_with_the_entry_of_a_merk_that_no_element_hosts() {
+    let marked = |store: &OnDisk| {
+        let view = store.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        let entry = Base::entry(&**pages, ROOT).expect("a read of the pages");
+        let merk = entry.and_then(|entry| entry.merk);
+        merk.expect("the base Merk by its generation").unlinked
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    assert!(!marked(&store), "no commit marked the base Merk");
+    {
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let top = OnDisk::host_again(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: std::slice::from_ref(&above),
+            ..Batch::default()
+        };
+        let staged = Staged {
+            tight: false,
+            ..Staged::at(txn.stamp())
+        };
+        let applied = txn.apply(&batch, &staged, &*pages);
+        applied.expect("a batch that is not tight");
+        txn.commit().expect("the commit that marks the base Merk");
+    }
+    store.hand_over();
+    assert!(marked(&store), "the pages mark the base Merk");
+    drop(store);
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.session.holds().unreached, 0);
+    let mut over = put(b"a", &ONE, ValuePut::Value(b"over the root"), None);
+    over.right = link(b"h", &TWO);
+    let root = RootPut::Set(Some(b"a"));
+    let above = merk(ROOT, std::slice::from_ref(&over), &[], root);
+    let moved = store.commit_told(&[above], &[]);
+    moved.expect("the root of the base Merk moves");
+    let tried = store.pages.would_recover(&store.session);
+    tried.expect("the dry run of the open");
+    store.hand_over();
+    assert!(marked(&store), "the pages that are made keep the mark");
+    drop(store);
+    let store = OnDisk::again(dir.path());
+    assert!(marked(&store), "the store that is opened has the mark");
+    assert!(store.in_pages(ROOT, b"a").is_some());
 }
 
 /// A commit writes into two Merks that lie one below the other under

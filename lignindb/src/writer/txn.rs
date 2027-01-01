@@ -2428,6 +2428,7 @@ impl State {
                     root: None,
                     cleared: merk.cleared || committed,
                     first: false,
+                    marked_in_pages: false,
                     ..Standing::clone(merk)
                 }))
             }
@@ -2483,7 +2484,8 @@ impl State {
                 tree_type: session.kind_of(&committed.tree_type),
                 root,
                 unreached: self.unreached.contains(&generation)
-                    || marked.get(&generation.get().to_be_bytes()).is_some(),
+                    || marked.get(&generation.get().to_be_bytes()).is_some()
+                    || session.marked_by_pages(generation),
                 hosted: committed.host.is_some(),
                 at: committed.host.clone(),
                 cleared: clear,
@@ -4188,6 +4190,7 @@ impl<'s> Txn<'s> {
                 // removed the node since has noted its key.
                 host_in_pages: was.host.as_ref().map(|_| true),
                 first: false,
+                marked_in_pages: false,
             };
             let first = First::IfAbsent {
                 tree_type: merk.tree_type.clone(),
@@ -5936,6 +5939,7 @@ impl<'s> Txn<'s> {
                 cleared: false,
                 host_in_pages,
                 first: state.never_entered(self.session, subtree),
+                marked_in_pages: false,
             };
             // An enter of a prefix that has a committed subtree, which
             // the transaction took out with a Merk above it, is no
@@ -9530,7 +9534,8 @@ impl<'s> Txn<'s> {
                                 tree_type: self.session.kind_of(&merk.tree_type),
                                 root: None,
                                 unreached: state.unreached.contains(&change.merk)
-                                    || marked.get(&bytes).is_some(),
+                                    || marked.get(&bytes).is_some()
+                                    || self.session.marked_by_pages(change.merk),
                                 hosted: true,
                                 at: Some(named.clone()),
                                 cleared: false,
@@ -9842,7 +9847,7 @@ impl<'s> Txn<'s> {
                     generation,
                     tree_type: self.session.kind_of(&merk.tree_type),
                     root,
-                    unreached: marked || marking,
+                    unreached: marked || marking || self.session.marked_by_pages(generation),
                 });
             }
         }
@@ -9960,10 +9965,14 @@ impl<'s> Txn<'s> {
         // A Merk that the commit is the first to mark is stated with its
         // mark, which the record of its host has not: that record is
         // stated whole as well.
+        // A Merk that the pages alone mark is marked still: the
+        // session keeps what they said of each Merk whose entry it
+        // read, and a record names a Merk by a prefix that was asked.
         let marks = &before.subtrees.unreached;
         let marked = |generation: Generation| {
             unreached.contains(&generation)
                 || (!marks.is_empty() && marks.get(&generation.get().to_be_bytes()).is_some())
+                || self.session.marked_by_pages(generation)
         };
         let moved = |generation: Generation| {
             roots.contains_key(&generation)
@@ -10916,6 +10925,7 @@ impl<'s> Txn<'s> {
                 let owed = owed.into_iter().map(|prefix| (prefix, stands(prefix)));
                 self.session.owe_hosts(owed.collect());
                 self.session.touch(touched.into_iter());
+                (self.session).dropped_marked(dropped.iter().map(|gone| gone.generation));
                 let mut outstanding =
                     (self.session.outstanding.lock()).unwrap_or_else(PoisonError::into_inner);
                 outstanding.take(before.version + 1, out);
