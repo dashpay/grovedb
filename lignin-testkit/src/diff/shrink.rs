@@ -6,11 +6,9 @@
 //! the divergence again ([`Divergence::shows_again_as`]): the engines
 //! differ in no part they did not differ in before.
 //!
-//! 1. Everything after the diverging step goes, where that step is an
-//!    operation's. The check at the end of a case that did not end at a
-//!    named difference gives its finding, for a step, the count of the
-//!    operations that were compared less one, or 0 where none was: that
-//!    stream is left whole.
+//! 1. Everything after the diverging step goes. The stream of a finding
+//!    of the check at the end of a case that did not end at a named
+//!    difference is left whole: the check is of all that was run.
 //! 2. Runs of operations are taken out, first half the stream at a time,
 //!    then a quarter, down to single operations, until no single operation
 //!    can be taken out.
@@ -132,8 +130,8 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     }
 
     /// Runs `shorter` in place of `ops`. If it shows the divergence again,
-    /// it takes their place, cut after the step the engines differ at
-    /// where that is the step of an operation.
+    /// it takes their place, cut after the step of the divergence where
+    /// that is the step of an operation.
     fn keep_if_it_diverges(
         &mut self,
         shorter: Vec<Op>,
@@ -158,13 +156,14 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
             return Ok(false);
         };
         *ops = case.ops;
-        // The check at the end of a case that ended at a named
-        // difference gives its finding the step at which the case ended.
-        // Of any other case it gives the count of the operations that
-        // were compared less one, or 0 where none was. That can be below
-        // the number of the last operation that ran, as where the
-        // contract of a put left some out: cut there, the stream could
-        // lose an operation that ran, so it stays whole.
+        // A finding of the check at the end of a case that ended at a
+        // named difference is at the step of that ending, behind which
+        // nothing was run, and the stream is cut there. Of any other
+        // case the check is of all that was run, and its step is that of
+        // the last operation that both engines were given: what came
+        // behind that, an operation that was left out or that one engine
+        // alone was given, was part of the run that showed the finding.
+        // So the stream stays whole.
         if ended || !found.parts.contains(&Part::Check) {
             ops.truncate(found.step + 1);
         }
@@ -486,6 +485,7 @@ mod tests {
             reference: Vec::new(),
             candidate: Vec::new(),
             family: None,
+            at_no_operation: false,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {
@@ -641,6 +641,7 @@ mod tests {
             reference: Vec::new(),
             candidate: Vec::new(),
             family: None,
+            at_no_operation: false,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {

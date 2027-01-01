@@ -286,8 +286,15 @@ impl Part {
 /// The first step of a case two engines answered differently.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Divergence {
-    /// The position of the operation in the case.
+    /// The position of the operation in the case. A finding of the close
+    /// check is of the store at the end of the case: its step is that of
+    /// the last operation that both engines were given, or 0 where they
+    /// were given none ([`Divergence::at_no_operation`]).
     pub step: usize,
+    /// Whether the step is of no operation: so only for a finding of the
+    /// close check of a case in which the engines were given no
+    /// operation. A report names no operation for it.
+    pub at_no_operation: bool,
     /// What differs.
     pub parts: Vec<Part>,
     /// What the reference returned, a line for each value.
@@ -331,7 +338,10 @@ impl Divergence {
     }
 
     /// The divergence for a reader: the operation, what differs, and the
-    /// lines of the two engines that are not the same.
+    /// lines of the two engines that are not the same. For a finding of
+    /// the close check the operation is the last that both engines were
+    /// given, and is named so; where they were given none
+    /// ([`Divergence::at_no_operation`]), no operation is named.
     pub fn report(&self, case: &Case, reference: &str, candidate: &str) -> Vec<String> {
         let parts: Vec<&str> = self.parts.iter().map(|part| part.name()).collect();
         let place = self.family.map_or(String::new(), |family| {
@@ -343,8 +353,15 @@ impl Divergence {
             case.ops.len(),
             parts.join(", ")
         )];
-        if let Some(op) = case.ops.get(self.step) {
-            lines.push(format!("  operation: {}", quoted(op)));
+        // A finding of the close check is of no operation's answer: its
+        // step names the last operation that both engines were given.
+        let label = match self.parts.contains(&Part::Check) {
+            true => "the last operation given to both engines",
+            false => "operation",
+        };
+        let op = case.ops.get(self.step).filter(|_| !self.at_no_operation);
+        if let Some(op) = op {
+            lines.push(format!("  {label}: {}", quoted(op)));
         }
         let pairs = self.reference.len().max(self.candidate.len());
         for index in 0..pairs {
@@ -602,6 +619,10 @@ pub struct Run {
     /// The step at which the reference's own database ended and the
     /// copy took its place.
     pub reference_ended_at: Option<usize>,
+    /// The step of the last operation that both engines were given,
+    /// where they were given one. An operation that the contract of a
+    /// put left out was given to neither.
+    pub last_ran: Option<usize>,
 }
 
 /// What the reference's own check answered.
@@ -925,9 +946,12 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         seen(&candidate_db);
     }
     if run.divergence.is_none() {
-        let step = match &run.ended_with {
-            Some(ended) => ended.step,
-            None => (run.tally.steps as usize).saturating_sub(1),
+        // A finding of the check is at the step at which the case ended
+        // at a named difference, and else at the last operation that
+        // both engines were given.
+        let at = match &run.ended_with {
+            Some(ended) => Some(ended.step),
+            None => run.last_ran,
         };
         // Where the reference's own database ended, its copy is what
         // the candidate's store is held against.
@@ -949,7 +973,8 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         };
         if let Some((reference, candidate)) = wanting {
             run.divergence = Some(Divergence {
-                step,
+                step: at.unwrap_or(0),
+                at_no_operation: at.is_none(),
                 parts: vec![Part::Check],
                 reference,
                 candidate,
@@ -1083,6 +1108,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     // trees that keep flat records put over a tree of another type.
     let mut cleared = ClearedOfRecords::default();
     let failed_steps = std::cell::RefCell::new(Vec::new());
+    let last_ran = std::cell::Cell::new(None::<usize>);
     let passed_costs = std::cell::RefCell::new(Vec::new());
     let passed_refusals = std::cell::RefCell::new(Vec::new());
     let passed_past_the_last_key = std::cell::RefCell::new(Vec::new());
@@ -1106,6 +1132,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             reference_check: None,
             copied_at: copied_at.get(),
             reference_ended_at: reference_ended_at.get(),
+            last_ran: last_ran.get(),
         })
     };
     // The case ends at an answer of a named open difference.
@@ -1127,6 +1154,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             reference_check,
             copied_at: copied_at.get(),
             reference_ended_at: reference_ended_at.get(),
+            last_ran: last_ran.get(),
         })
     };
     let diverged = |tally, step, parts, reference, candidate, family| {
@@ -1136,6 +1164,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             reference,
             candidate,
             family,
+            at_no_operation: false,
         };
         ended(tally, Some(divergence), None, false)
     };
@@ -1441,6 +1470,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         }
         let is = observe(&mut candidate_runner, op);
         tally.steps += 1;
+        last_ran.set(Some(step));
         let (was, is) = match both(was, is, |observed| lines(&observed)) {
             Both::Answered(was, is) => (was, is),
             Both::Alike(why) => return cut_short(tally, step, why),
@@ -1506,6 +1536,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 reference: lines(&was),
                 candidate: lines(&is),
                 family: Some(family),
+                at_no_operation: false,
             };
             return at_a_family(tally, ended_with, None);
         }
@@ -1556,6 +1587,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     reference: lines(&was),
                     candidate: lines(&is),
                     family: Some(family),
+                    at_no_operation: false,
                 };
                 return at_a_family(tally, ended_with, None);
             }
@@ -1845,6 +1877,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     reference: lines(reference_was),
                     candidate: lines(&is),
                     family,
+                    at_no_operation: false,
                 });
             }
             if let Some(family) = family {
@@ -1872,6 +1905,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         reference: lines(was),
                         candidate: lines(&is),
                         family: Some(family),
+                        at_no_operation: false,
                     };
                     return at_a_family(tally, ended_with, reference_check);
                 }
@@ -1886,6 +1920,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     reference: lines(was),
                     candidate: lines(&is),
                     family: Some(family),
+                    at_no_operation: false,
                 };
                 match family {
                     Family::KeptRecordsCost => passed_costs.borrow_mut().push(passed()),
@@ -1942,6 +1977,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 reference: lines(&was),
                 candidate: lines(&is),
                 family: Some(family),
+                at_no_operation: false,
             };
             return at_a_family(tally, ended_with, None);
         }
@@ -2067,6 +2103,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                             reference: lines(&was),
                             candidate: lines(&is),
                             family: Some(family),
+                            at_no_operation: false,
                         };
                         return at_a_family(tally, ended_with, None);
                     }
@@ -2844,6 +2881,7 @@ mod tests {
             reference: vec![reference.to_string()],
             candidate: vec![candidate.to_string()],
             family: None,
+            at_no_operation: false,
         };
         let cost = divergence(&[Part::Cost, Part::RootHash], "cost 1", "cost 2");
         assert!(cost.shows_again_as(&cost));
@@ -2958,6 +2996,7 @@ mod tests {
                 "# only here".to_string(),
             ],
             family: None,
+            at_no_operation: false,
         };
         let report = divergence.report(&case(vec![Op::Commit]), "one", "two");
         assert_eq!(

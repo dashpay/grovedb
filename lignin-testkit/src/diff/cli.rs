@@ -1309,6 +1309,7 @@ mod tests {
             reference: vec!["cost 1".to_string()],
             candidate: vec!["cost 2".to_string()],
             family: None,
+            at_no_operation: false,
         }
     }
 
