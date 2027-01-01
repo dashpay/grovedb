@@ -84,7 +84,12 @@ pub enum GroupFault {
         /// The entry's node.
         identity: Identity,
     },
-    /// Two records, or a record and a root, name one node.
+    /// A node is named twice. The walk from the roots reaches an entry
+    /// a second time, through a link of a record that it passes. Or two
+    /// records in memory name one record while a record may still
+    /// move: each of the two is one that the group states or one that
+    /// a page holds, and the record that they name is of a node with
+    /// an entry or of one without.
     ReachedTwice {
         /// The node.
         identity: Identity,

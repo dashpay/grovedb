@@ -1844,8 +1844,8 @@ fn each_statement_of_a_node_that_a_batch_does_not_write_is_found_through_the_wri
 /// The histories that the long search and the drawn histories showed
 /// a rule missing by, each from the store it was found from: each is
 /// held, and with its rule out it is not. Two of the rules are shown
-/// out by a check that only a build with debug assertions makes: a
-/// build without them is asked for the others alone.
+/// out by the maker, which refuses the group that the hand-over gives
+/// it then: two records name one node.
 #[test]
 fn the_histories_that_showed_a_rule_missing_are_held() {
     let deep = Start {
@@ -2051,7 +2051,7 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
             0b11_1111_1111,
         ),
     ];
-    let by_a_debug_build_alone = [
+    let by_the_maker = [
         Fault::DropBesideTheRecordThatNamesIt,
         Fault::RemovedBelowADropLeaves,
     ];
@@ -2061,11 +2061,13 @@ fn the_histories_that_showed_a_rule_missing_are_held() {
         plant(Some(fault));
         let without = goes(start, &history, written);
         plant(None);
-        let unasked = !cfg!(debug_assertions) && by_a_debug_build_alone.contains(&fault);
-        assert!(
-            without.is_some() || unasked,
-            "{fault:?}: held without the rule"
-        );
+        let (_, why) = without.unwrap_or_else(|| panic!("{fault:?}: held without the rule"));
+        if by_the_maker.contains(&fault) {
+            // The words of the maker's refusal of a node: those of a
+            // Merk that is named twice end alike.
+            let words = "no group: node # is named twice";
+            assert!(why.contains(words), "{fault:?}: {why}");
+        }
     }
 }
 

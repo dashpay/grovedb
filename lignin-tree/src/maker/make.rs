@@ -759,8 +759,16 @@ pub struct Layout {
     fresh: HashMap<Identity, usize>,
     /// Once every record is told which record names it: the records
     /// that name a place whose record is not in memory, by that place.
+    /// And the places among them that two records name: a record that
+    /// is read at one ends the layout while a record may still move,
+    /// until the layout is settled. And the first record that a second
+    /// record in memory was found to name while one may still move:
+    /// the pass, or the read of a page, ends the layout by it.
     naming: bool,
     dangling: HashMap<NodePlace, usize>,
+    twice: Vec<NodePlace>,
+    settled: bool,
+    second: Option<usize>,
     /// The pages that were read, by their number.
     by_number: HashMap<PageNumber, usize>,
     /// The pages that may hold too much: every page that a record came
@@ -1032,24 +1040,77 @@ impl Layout {
             for position in 0..self.pages[index].recs.len() {
                 let rec = self.pages[index].recs[position];
                 self.name(rec);
-                if let Some(above) = (self.recs[rec].was).and_then(|was| self.dangling.remove(&was))
-                {
-                    self.recs[rec].above = Some(above);
+                let Some(was) = self.recs[rec].was else {
+                    continue;
+                };
+                if let Some(above) = self.dangling.remove(&was) {
+                    self.named_by(rec, above);
+                }
+                let kept = !self.settled && !self.twice.is_empty() && self.twice.contains(&was);
+                if kept && self.second.is_none() {
+                    self.second = Some(rec);
                 }
             }
+            self.named_once()?;
         }
         Ok(index)
     }
 
     /// Says of every record in memory which record in memory names it.
     /// From then on a page that is read is told the same of its records.
-    fn name_above(&mut self) {
+    ///
+    /// A record that two records in memory name is refused by its name,
+    /// at the end of this pass and of the read of a page, until the
+    /// layout is settled. The
+    /// walk from the roots holds an entry to one name and passes no
+    /// record that the group does not state, and the second record may
+    /// be one that the group states or one that a page holds. A record
+    /// is told of one record: when it moves, the page of that one is
+    /// written, and a second one in a page that nothing else changes
+    /// would keep the place that the record left. Behind the settling
+    /// no record moves. A root of the group is no record, and is told
+    /// to none here.
+    fn name_above(&mut self) -> Result<(), MakeError> {
         self.naming = true;
         self.dangling.clear();
+        self.twice.clear();
         for index in 0..self.recs.len() {
             if !self.recs[index].gone {
                 self.name(index);
             }
+        }
+        self.named_once()
+    }
+
+    /// Tells the record `below` that the record `above` names it. A
+    /// record that was told of one before is looked at apart.
+    fn named_by(&mut self, below: usize, above: usize) {
+        if let Some(other) = self.recs[below].above.replace(above) {
+            self.told_before(below, other, above);
+        }
+    }
+
+    /// The record `below` was told that `other` names it and is told
+    /// now that `above` does. Where the two are two records in memory
+    /// while a record may still move, `below` is kept as the record
+    /// that ends the layout, unless one is kept already.
+    #[cold]
+    fn told_before(&mut self, below: usize, other: usize, above: usize) {
+        let second = other != above && !self.recs[other].gone && !self.settled;
+        if second && self.second.is_none() {
+            self.second = Some(below);
+        }
+    }
+
+    /// Ends the layout by the name of the record that two records in
+    /// memory were found to name.
+    fn named_once(&self) -> Result<(), MakeError> {
+        match self.second {
+            Some(below) => {
+                let identity = self.recs[below].identity;
+                Err(GroupFault::ReachedTwice { identity }.into())
+            }
+            None => Ok(()),
         }
     }
 
@@ -1063,15 +1124,20 @@ impl Layout {
 
     /// Says of the records that the record `index` names that it names
     /// them: of those in memory, and of the others when they are read.
+    /// A place with no record in memory that a second record names is
+    /// kept for that read.
     fn name(&mut self, index: usize) {
         for position in 0..NAMES {
             let Some(to) = self.recs[index].names[position] else {
                 continue;
             };
             match (self.below(index, position), to) {
-                (Some(below), _) => self.recs[below].above = Some(index),
+                (Some(below), _) => self.named_by(below, index),
                 (None, To::Page(place)) => {
-                    self.dangling.insert(place, index);
+                    let other = self.dangling.insert(place, index);
+                    if other.is_some_and(|other| other != index && !self.recs[other].gone) {
+                        self.twice.push(place);
+                    }
                 }
                 (None, To::New(_)) => {}
             }
@@ -1645,6 +1711,9 @@ fn lay_out_with<P: Pages, G: Group>(
         fresh: HashMap::default(),
         naming: false,
         dangling: HashMap::default(),
+        twice: Vec::new(),
+        settled: false,
+        second: None,
         by_number: HashMap::default(),
         suspect: Lowest::default(),
         sparse: Lowest::default(),
@@ -2034,7 +2103,7 @@ fn lay_out_with<P: Pages, G: Group>(
         let identity = layout.recs[below].identity;
         return Err(GroupFault::Removed { identity }.into());
     }
-    layout.name_above();
+    layout.name_above()?;
     // The relayout takes its records before the layout is restored: a
     // page that it leaves under half is joined like any other.
     if let Some((pass, count)) = relay {
@@ -2042,6 +2111,8 @@ fn lay_out_with<P: Pages, G: Group>(
     }
     layout.settle(pages)?;
     debug_assert!(layout.named_right());
+    // Every record lies where it stays.
+    layout.settled = true;
     // A record is as long whichever page its value lies in, so the
     // values are laid out when the records lie where they stay.
     layout.lay_values(pages)?;

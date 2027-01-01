@@ -81,6 +81,11 @@
 //!   node is taken so for a place: the page is read for another node
 //!   that is said there. A page that is read later, where the records
 //!   are laid out anew, shows nothing of this.
+//! - Of every record that is in memory before the records lie where
+//!   they stay, one that the group states or one as its page has it:
+//!   that no two records in memory name it. A record that no record
+//!   names is not refused: a root of the group names its node, or
+//!   nothing does.
 //! - Of a removed node: its generation, wherever the record that named
 //!   it in the epoch below has an entry (G5); and a record that stays
 //!   and names it, where that record's page is read (G3).
@@ -92,10 +97,20 @@
 //! - the identity that is said of a node with no entry, where a record
 //!   that the group states anew or removes named its place by the same
 //!   link, or as the root of the same Merk, and the walk of the group
-//!   reads no page that holds the place: the pages name a node by its
-//!   place, and the place is one that was named so. A group that says
-//!   one node there, and another than the pages have, is laid out, and
-//!   the record that is made links the node of the pages (G2);
+//!   reads no page that holds the place, for a record of the group or
+//!   for another place: the pages name a node by its place, and the
+//!   place is one that was named so. A group that says
+//!   one node there, and another than the pages have, is not refused
+//!   for the place, and the record that a layout of it makes links the
+//!   node of the pages (G2);
+//! - that no second record names a node, where the page of its record
+//!   or of a record that names it is not read, or is first read for
+//!   the values, when every record lies where it stays (G1);
+//! - that no record names a node that a root of the group names, where
+//!   the node has no entry or the walk from the roots does not pass
+//!   that record. This is of the names of a node alone: a Merk that a
+//!   root of the group names and that a record which the walk passes
+//!   hosts is refused as a Merk that is named twice (G1);
 //! - that the record which named a removed node has an entry, where that
 //!   record's page is not read (G3);
 //! - the generation of a removed node that was the root of a Merk no

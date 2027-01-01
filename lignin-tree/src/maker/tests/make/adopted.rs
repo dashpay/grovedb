@@ -427,6 +427,14 @@ fn a_merk_that_the_bulk_builder_lays_out_over_a_load_of_an_open_store_is_adopted
 /// though they do; a Merk that is read whole is asked anew. The same
 /// holds under the host: its record says it of a Merk that is read
 /// whole, and not of a larger one, whatever the entry said.
+///
+/// This is how the maker stands today, and the test holds it as that.
+/// Two rules are still to be built: whoever adopts a load hands the
+/// builder's word to the first group that names the Merk, and the record
+/// of a node that comes to host a Merk takes what the entry that goes
+/// said. With them, what is asserted below of the Merk of 300 nodes
+/// changes: that its entry does not say it where the first group stated
+/// nothing, and that the record of its host does not say it.
 #[test]
 fn groups_over_a_merk_in_adopted_pages_name_it_by_its_entry_and_then_by_a_host() {
     for ((count, value, own), states) in MERKS

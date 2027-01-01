@@ -310,13 +310,72 @@ Pass::taken(made)                               when the write-back is carried o
 - **M38. A group that breaks a rule where the maker sees it is refused by
   the rule's name** (`GroupFault`), by `lay_out`, which takes no number
   and no place. The maker sees a breach in what it is given and in the
-  pages it reads to lay the group out. It reads no page to look for one.
+  pages it reads to lay the group out. It reads one kind of page to
+  look for one, before it lays anything out: the page of a place that
+  a stated record names of a node with no entry, where no page that it
+  has read holds a record at the place and the place is not taken at
+  the word of the epoch below. A record that is in memory at such a
+  place has to be the node's, and a place whose page is read for it
+  has to hold the node's record (`GroupFault::NoRecord`). A place is
+  taken at the word of the epoch below, with no read, where a record
+  that the group states anew or removes named it before by the same
+  link, or as the root of the same Merk, and for one node: a second
+  node that is said at the same place has the page read. When all such
+  places are looked at, a node that was taken at that word is held
+  once more to a record that is in memory at its place by then. A page
+  that is read later, to lay the group out, is not looked at for this.
+  `MakeReport::places_read` counts the names of such nodes for which a
+  page is read for the place, and `MakeReport::places_known` the names
+  for which none is: two names of one node are two.
   `maker::group` lists what it sees and what it takes as it is given:
-  that a node stated as new has no record, what is said of a node with
-  no entry whose page is not read, and the Merk of a removed node that
-  was the root of a Merk no record hosted, among them. What the maker
+  that a node stated as new has no record, the identity that is said of
+  a node with no entry at a place that is taken at that word and shows
+  no record by then, and the Merk of a removed node that was the root
+  of a Merk no record hosted, among them. What the maker
   makes of a group that breaks a rule where it does not see it need not
   be a store. Whoever makes groups holds them to the rules.
+- **M86. A record that two records in memory name ends the layout, in
+  every build, until every record lies where it stays**
+  (`GroupFault::ReachedTwice`). The Merks that a group leaves are trees,
+  as those of the epoch below are: a root of the group or one record
+  names a node, and nothing names it a second time. Whoever makes
+  groups holds them to that (M38). So the record that named a node
+  before the group and does not after it has an entry (G1). The walk
+  from the roots holds an entry to one name, and it passes no record
+  that the group does not state. So a layout looks at the records too:
+  it tells every record in memory which record in memory names it, once
+  it has read what the group states, and tells the records of each page
+  that it reads after that (`Layout::name_above`). Where it tells a
+  record of a second record, another than the first, the layout ends
+  when that pass, or the read of that page, is over.
+  A record is told of one record: when it moves, the page of that one
+  is written anew, and a second one in a page that nothing else changes
+  would keep naming the place that the record left. It is the same
+  whether the record that is named is of a node with an entry or of one
+  without, and whether the second name is one that the group stated or
+  one that a page holds which no builder made: over such a page a group
+  that keeps its rules is refused by this name too. A place that two
+  records name while no record of it is in memory is remembered, and
+  the layout ends when it reads a record at that place. All of this
+  holds until every record lies where it stays (`Layout::settle`): no
+  record moves after that, and a second name that shows at the read of
+  a page for the values is not refused, so that links which lead in a
+  round there end the layout by their own name (M82). The maker reads
+  no page to look for a second name: it refuses none of a record whose
+  page it does not read, and none that is held by a page it does not
+  read. The place of a node with no entry that a stated record names
+  is held to the pages before every record is told which record names
+  it (M38). Where the record at that place is in memory then, read for
+  the group or for the place, a second record in memory that names it
+  is seen, with a relayout or without one. Where it is not in memory
+  then, a second name of it is seen only if its page is read before
+  every record lies where it stays. A root of the group is no
+  record: a node that a root and one
+  record name is not refused by this rule. Neither is a record that one
+  record names by two of its links. The walk from the roots refuses
+  that where it passes the record that names and the node that is named
+  has an entry; and where the two are links within one page that is
+  cut, the page is cut by walks (M84).
 - **M39. A Merk that no record hosts has its root named by the group**
   where the group changed a node of it or its root, **and the root Merk
   by every group** (G8). There are three kinds: the root Merk, a Merk
@@ -909,11 +968,16 @@ only where it must.
 
   The sums are those of a walk from each record where the records of
   the page hang from one another as trees: each is named by one record
-  of the page at most, once, and none names itself through others. A
-  group states nothing else, since an entry that is reached a second
-  time is refused (`GroupFault::ReachedTwice`), and the pages that a
-  layout makes hold nothing else. Where a page that was read is damaged
-  so that they do not, each record of the page is walked from, and a
+  of the page at most, once, and none names itself through others.
+  They hang so in every page, one that is read or one that a layout
+  makes, while the Merks of the epoch and those that the group leaves
+  are trees: the pages of an epoch that its makers wrote hold nothing
+  else, and a group that keeps its rules states nothing else (M86).
+  Of what is stated or held against that, a layout refuses an entry
+  that is reached a second time (`GroupFault::ReachedTwice`) and, until
+  every record lies where it stays, a record that two records in memory
+  name (M86). Where the records of a page that is cut
+  do not hang so, each record of the page is walked from, and a
   walk takes each record once (M41): the pages are what the walks give,
   at the cost of the walks. A build that checks holds the sums of every
   page of up to 1,020 records to the walks.
@@ -1637,14 +1701,15 @@ The tests are in `lignin-tree/src/maker/tests` unless a file is named.
 | M79 | `SpineRecord::places`, `SpineBuilder::{push_records, push_patched}`; `check::Walk` | the format crate: `a_wrong_record_under_a_right_checksum_is_refused_or_goes_byte_for_byte`, in a debug and in a release build; its fuzz target `v2_spine`, which puts every record of every page that opens through the copy and the patch |
 | M80 | `Layout::{below, used, sum}`, `make/fast.rs` | `the_lowest_page_of_a_set_is_the_one_an_ordered_set_gives`, `numbers_in_a_row_have_places_of_their_own_in_a_table`; every test of the maker of one group, in a build that checks: a sum that is kept is held to the sum |
 | M81 | `make/spare.rs` | `a_box_that_was_given_back_holds_the_next_image_and_nothing_of_the_one_before` |
+| M86 | `Layout::{name_above, name, named_by, told_before, named_once}`, and `Layout::load` for a page that is read behind the pass | `a_record_that_two_records_read_for_the_group_name_ends_the_layout_by_name`, `a_place_that_two_records_name_ends_the_layout_when_its_record_is_read` (with no relayout no record at the place is read, and the group is laid out), `a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name`, `a_record_that_a_record_of_its_page_and_one_read_before_name_ends_the_layout_by_name`, `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`, in a build with debug assertions and in one without; in the writer's tests (`lignindb/src/writer/tests`), three rules of a hand-over that are taken out each give a group in which two records name one record, and the hand-over ends by the words of this refusal in both builds: `the_histories_that_showed_a_rule_missing_are_held`, `a_host_in_a_dropped_merk_is_given_with_what_the_commits_said_it_hosts` |
 | M82 | `Layout::{seek, beside, deeper}` (`make/outside.rs`), `Layout::fchild` (`make/rows.rs`), `check::DEEPEST`, `MakeError::{TooDeep, FlatLevel}` | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`, `a_way_by_key_passes_as_many_records_as_the_walk_allows_and_no_more` and `a_flat_page_that_is_not_one_level_under_its_branch_ends_the_layout_by_name`, in a build that checks and in a release build: the first two lay a group out over pages with a round of two records and of three and then over the pages as a builder made them, the third over a Merk with a way of 257 records and one of 258, with no round, and the fourth over a tree with a branch where a leaf has to lie, over one with a round of two pages, and over the tree as a builder makes it; `links_to_the_right_that_lead_deeper_than_a_merk_is_are_refused` holds the walk to the same count |
 | M83 | `Layout::{whole, enter_whole, together, own_pages}` (`make/outside.rs`) | `a_merk_that_a_group_makes_with_more_nodes_than_are_read_whole_gets_pages_of_its_own`, `half_a_page_of_values_is_where_a_merk_that_a_group_makes_gets_pages_of_its_own`, `a_merk_with_a_node_that_gets_more_than_are_read_whole_in_one_group_is_laid_whole`, `a_merk_is_read_whole_while_at_most_64_of_its_nodes_were_there_before_the_group`, `a_merk_that_is_laid_whole_with_less_than_half_a_page_keeps_its_values_in_one_shared_page`, `a_merk_with_pages_of_its_own_that_gets_many_nodes_in_one_group_keeps_them_in_its_pages`, `a_merk_of_more_nodes_than_are_read_whole_that_was_there_gets_no_page_of_its_own`; `a_forest_that_groups_change_reads_back_after_every_write_back` (the first group of a run makes Merks of more than 64 nodes: what the rule lays out reads back) |
 | M84 | `Layout::{under_each, walked_each, in_page, move_subtree, split, near, read_near}`, `make/fast.rs` (`Met`, `Once`), `MakeReport::looked` | `a_group_that_makes_a_long_layer_looks_at_a_record_a_few_times_for_each_halving_of_its_page` (`tests/forest.rs`), `a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record`, `the_records_that_a_walk_met_are_those_of_its_list`, `values_that_come_again_are_taken_once_in_the_order_they_first_came`; `a_forest_that_groups_change_reads_back_after_every_write_back` lays every group out a second time with the sums made by walks and holds the two write-backs to one another byte for byte; every test of the maker of one group, in a build that checks: the sums of a page that is cut are held to the walks |
 | The forest in memory | `maker::forest` | `what_a_forest_holds_is_what_the_pages_hold_after_every_group`, `a_merk_that_loses_its_last_node_and_then_its_host_in_one_group_has_ended`, `a_host_that_goes_takes_the_merks_under_its_merk_with_it`, `a_forest_says_where_each_node_hangs_and_gives_a_new_node_the_shape_it_is_told` |
 | The runs | `lignin_testkit::maker::{drive, run}` | `the_aging_run_through_the_maker_gives_the_grove_that_grovedb_makes_of_it`, `a_state_that_is_grown_node_by_node_holds_the_state`, `a_tree_that_goes_and_comes_again_is_another_merk_for_the_driver` (`lignin-testkit/tests/v2_drive.rs`) |
-| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does` (`lignin-testkit/tests/v2_bulk.rs`); a fed store held to the checks of the migrator, as it is and with one thing changed, and read as a migrated one is read: `a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it`, `what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one` (`lignin-testkit/tests/migrate_pages.rs`) |
+| The feeder and the measurement | `lignin_testkit::maker::{feed, measure}` | `the_groves_of_the_corpus_are_fed_and_read_back_as_rocksdb_has_them`, `the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name`, `the_measurement_refuses_a_grove_that_lost_or_gained_its_only_node`, `a_feed_says_whether_the_builder_or_the_source_stopped_it`, `moves_swaps_and_deletes_leave_a_secondary_no_root_by_its_record_and_a_tree_put_over_a_tree_does`, and of pages that are given, which are measured from the entry of their root Merk (`measure::measure_at`), `pages_that_are_given_are_measured_from_the_entry_of_their_root_merk` (`lignin-testkit/tests/v2_bulk.rs`); a fed store held to the checks of the migrator, as it is and with one thing changed, and read as a migrated one is read: `a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it`, `what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one` (`lignin-testkit/tests/migrate_pages.rs`) |
 | The builder over the load of an open store, and groups over a Merk in adopted pages | `maker::{bulk, make}` | `a_merk_that_the_bulk_builder_lays_out_over_a_load_of_an_open_store_is_adopted_whole`, `groups_over_a_merk_in_adopted_pages_name_it_by_its_entry_and_then_by_a_host` (`lignin-tree/src/maker/tests/make/adopted.rs`) |
-| The migrator into a store of pages, which gives a RocksDB grove at rest to the two builders | `lignin-tools/src/migrate/{page_store, page_run, page_check}` | `lignin-testkit/tests/migrate_pages.rs`: `a_grove_becomes_a_store_of_pages_under_the_name_of_the_target`, `every_grove_of_the_corpus_becomes_a_store_of_pages_that_is_its_source`, `a_power_cut_at_every_change_of_the_run_leaves_no_store_or_a_whole_one`, `a_migration_writes_the_rows_of_the_fringe_as_every_maker_of_a_store_does` |
+| The migrator into a store of pages, which gives a RocksDB grove at rest to the two builders | `lignin-tools/src/migrate/{page_store, page_run, page_check}` | `lignin-testkit/tests/migrate_pages.rs`: `a_grove_becomes_a_store_of_pages_under_the_name_of_the_target`, `every_grove_of_the_corpus_becomes_a_store_of_pages_that_is_its_source`, `a_power_cut_at_every_change_of_the_run_leaves_no_store_or_a_whole_one`, `a_migration_writes_the_rows_of_the_fringe_as_every_maker_of_a_store_does`, `a_store_with_another_word_in_the_entry_of_a_hosted_merk_or_of_a_carried_prefix_is_not_named` |
 
 M22 and M26 state what the builder does not do; no test holds them.
 
@@ -1697,6 +1762,14 @@ refusal test" is `a_group_that_breaks_a_rule_is_refused_by_the_rules_name`.
 | M57 | the branch above is not told of the pages that came of one | five tests: the rows read back are not the model's |
 | M58 | only a page with no entry joins | `leaves_that_lost_rows_and_are_under_half_join_the_leaf_beside_them`, `two_leaves_that_fill_more_than_nine_tenths_together_stay_two`, `branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to` |
 | M58 | two pages join where one page holds them | `two_leaves_that_fill_more_than_nine_tenths_together_stay_two` |
+| M86 | a second record in memory that names a record is taken like the first | `a_record_that_two_records_read_for_the_group_name_ends_the_layout_by_name`, `a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name`, `a_record_that_a_record_of_its_page_and_one_read_before_name_ends_the_layout_by_name`, `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`: a build without debug assertions lays the group out, and one with them stops at its assertion behind the settling (in `a_record_that_two_records_read_for_the_group_name_ends_the_layout_by_name` and in `a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name`) or at an assertion of the relayout (in the other two); in the second case of the last test a build without debug assertions ends the layout by the other of the two records |
+| M86 | a place that two records name is not remembered for the read of its record | `a_place_that_two_records_name_ends_the_layout_when_its_record_is_read`: a build without debug assertions lays the group out, and one with them stops at an assertion of the relayout |
+| M86 | a record that is read is told of the record that waited for it with no look at what names it already | `a_record_that_a_record_of_its_page_and_one_read_before_name_ends_the_layout_by_name`, where the record that is read is told of the record of its page first, and `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`: a build without debug assertions lays the group out, and one with them stops at an assertion of the relayout; in the second case of the last test a build without debug assertions ends the layout by the other of the two records |
+| M86 | the pass ends with no look at the record that it kept | `a_record_that_two_records_read_for_the_group_name_ends_the_layout_by_name`: a build without debug assertions lays the group out, and one with them stops at its assertion behind the settling |
+| M86 | the read of a page ends with no look at the record that was kept | `a_place_that_two_records_name_ends_the_layout_when_its_record_is_read`, `a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name`, `a_record_that_a_record_of_its_page_and_one_read_before_name_ends_the_layout_by_name`, `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`: a build without debug assertions lays the group out, and one with them stops at its assertion behind the settling (in `a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name`) or at an assertion of the relayout (in the other three) |
+| M86 | of two records that are found when each is told of the record that waited, the one found last is kept | `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`: the layout ends by the other of the two records, in both builds |
+| M86 | a record that is found by its place is kept though one is kept already | `of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout`, its second case: the layout ends by the other of the two records, in both builds |
+| M86 | a second name is refused behind the settling too | `links_in_a_round_below_a_record_whose_value_asks_its_neighbours_end_the_layout_by_name`, `links_in_a_round_above_a_value_that_goes_to_another_page_end_the_layout_by_name`: the layout ends by the name of this rule, in both builds |
 | M58 | the branch above two branches that shared out is not looked at | `branches_that_share_out_give_the_branch_above_a_key_that_it_is_held_to`: the format refuses a page that holds too much |
 | M59 | the rows of the roots are not written | seventeen tests: the rows read back are not the model's |
 | M59 | the row of a root keeps the place it waited with | the model test: the rows read back are not the model's |
