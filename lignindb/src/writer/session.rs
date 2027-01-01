@@ -298,6 +298,18 @@ pub struct Counts {
     /// Of those, the hosts that the pages alone held, which the commit
     /// read by their key.
     pub ties_read: AtomicU64,
+    /// Commits to a log that brought the way to a node: their group
+    /// stated a node that no record of the log led to, and states the
+    /// records from the root of its Merk down to it.
+    pub ways: AtomicU64,
+    /// The nodes that those commits brought on a way.
+    pub ways_brought: AtomicU64,
+    /// Commits to a log that were refused because they removed a node
+    /// which a record of the tree names still.
+    pub removed_and_named: AtomicU64,
+    /// Commits to a log that were refused because they stated a node
+    /// as the host of a Merk which another node hosts.
+    pub second_hosts: AtomicU64,
 }
 
 /// Who asks what the pages hold of a prefix.
@@ -622,6 +634,36 @@ impl Outstanding {
     }
 }
 
+/// The Merks that the pages of a session mark as ones that may hold a
+/// record which no node links, as far as the session has read them:
+/// each by its generation, from the first time that the session read
+/// the entry of the Merk in the pages. No view has such a mark behind
+/// an open.
+///
+/// A generation names one Merk, and a mark only goes on: no commit
+/// takes the mark of a Merk away while the Merk stands. Every
+/// statement of the Merk says the mark again, and what a clear leaves
+/// is a Merk of another generation. So what the pages of one epoch
+/// said of a generation holds of it over the pages of every later one,
+/// and the Merks are kept by their generations alone.
+///
+/// Only marked Merks are kept. A Merk that is not here is one that the
+/// session made, whose marks its views hold, or one whose entry it
+/// read and found unmarked: a record names a Merk under a prefix, and
+/// the session has the prefix of a Merk of the pages from the entry of
+/// the Merk alone. A commit that would name a Merk whose prefix the
+/// session does not hold is refused by name.
+///
+/// A Merk leaves when its drop is in the pages that every view is read
+/// over: no view names it then.
+#[derive(Debug, Default)]
+struct MarkedByPages {
+    merks: BTreeSet<Generation>,
+    /// Those of them that a commit dropped, each with the epoch of the
+    /// pages that a hand-over made of its drop, once one did.
+    dropped: Vec<(Generation, Option<u64>)>,
+}
+
 /// What a session knows of a prefix.
 struct Known {
     /// The generation of the Merk that the pages have there: the one
@@ -783,6 +825,10 @@ pub struct Session {
     /// the groups of the log over those pages reaches through them
     /// ([`Self::linked`]).
     linked: Mutex<BTreeSet<Identity>>,
+    /// The Merks that the pages mark as ones that may hold a record
+    /// which no node links, as far as the session has read them
+    /// ([`MarkedByPages`], [`Self::marked_by_pages`]).
+    marked_by_pages: Mutex<MarkedByPages>,
     /// Whether the pages hold only what this session handed over to
     /// them ([`Self::over_empty_pages`]): what is entered under a
     /// prefix is then what the views say, and the pages are not asked
@@ -848,6 +894,42 @@ impl std::fmt::Debug for Session {
 /// What makes pages of a group of commits that is given to it, and
 /// answers the epoch of those pages ([`Session::hand_over`]).
 pub type Make<'a> = dyn FnMut(&Given<'_>) -> Result<Arc<dyn Epoch>, NotMade> + 'a;
+
+/// A session of which no commit and no hand-over runs: the lock that
+/// both hold is held until this is let go ([`Session::held`]).
+pub(super) struct Held<'a> {
+    session: &'a Session,
+    _one_at_a_time: MutexGuard<'a, ()>,
+}
+
+impl Held<'_> {
+    /// [`Session::would_hand_over`].
+    pub(super) fn would_hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
+        self.session.handed_over_held(make, None, true, None)
+    }
+
+    /// [`Session::would_recover`], over `pages`.
+    pub(super) fn would_recover(
+        &self,
+        pages: Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<Recovered, WriterError> {
+        let session = self.session;
+        let (first, groups) = {
+            let outstanding = session
+                .outstanding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (outstanding.first, outstanding.bytes.clone())
+        };
+        if groups.is_empty() {
+            return Ok(Recovered::default());
+        }
+        let covered = first - 1;
+        let opened = session.as_opened(session.view().covered, covered, pages);
+        opened.recover(covered, &groups, make)
+    }
+}
 
 /// Why a maker made no pages of the group that it was given
 /// ([`Session::hand_over`]).
@@ -929,6 +1011,9 @@ pub struct Holds {
     /// hand-over goes over the Merks that stand under them, and over
     /// those that the commits owe it besides.
     pub touched: usize,
+    /// The Merks that the pages mark as ones that may hold a record
+    /// which no node links, as far as the session has read them.
+    pub marked_by_pages: usize,
 }
 
 /// How many answers of what the pages hold under one prefix a session
@@ -1050,6 +1135,7 @@ impl Session {
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
             linked: Mutex::default(),
+            marked_by_pages: Mutex::default(),
             made_every_page: false,
             #[cfg(debug_assertions)]
             every_prefix: false,
@@ -1178,6 +1264,21 @@ impl Session {
         let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
         epochs.retain(|(_, pages)| pages.strong_count() > 0);
         epochs.push((epoch, Arc::downgrade(under)));
+        let oldest = epochs.iter().map(|(read, _)| *read).min();
+        drop(epochs);
+        // A marked Merk that a commit dropped is in no pages from these
+        // on, and leaves what is kept of the marks once every view is
+        // read over pages that were made of its drop.
+        let mut marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        let MarkedByPages { merks, dropped } = &mut *marked;
+        dropped.retain_mut(|(generation, made)| {
+            let made = *made.get_or_insert(epoch);
+            let read_before = oldest.is_some_and(|oldest| oldest < made);
+            if !read_before {
+                merks.remove(generation);
+            }
+            read_before
+        });
     }
 
     /// Makes the commits since the last hand-over into pages, and says
@@ -1208,14 +1309,51 @@ impl Session {
     /// The session has to be over pages ([`Self::over_pages`]) and to
     /// know the prefix of the base Merk ([`Self::with_base`]).
     pub fn hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, None, false)
+        self.handed_over(make, None, false, None)
     }
 
     /// [`Self::hand_over`] as a try: `make` is to write nothing and to
     /// answer that it made no pages, and the session holds its commits
     /// as before. A try stops no session, whatever it is refused for.
     pub fn would_hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, None, true)
+        self.handed_over(make, None, true, None)
+    }
+
+    /// [`Self::hand_over`] of a session whose commits go to a log: the
+    /// group that `make` is given is the one that an open of the store
+    /// makes of that log. A session as an open makes it, over `pages`
+    /// and told what this one was told, takes the groups that this
+    /// session holds as an open takes them, and hands them over
+    /// ([`Self::recover`]). `pages` gives the pages under this session
+    /// as an open finds them, with nothing that this session asked of
+    /// them. It is asked under the lock that a commit holds, as the
+    /// groups are taken: a hand-over that ran before this one has made
+    /// its pages by then, and the groups lie over those. Neither
+    /// `pages` nor `make` may ask this session for a commit, a
+    /// hand-over or the try of one: each takes that lock.
+    ///
+    /// So the pages are made of the groups and of the pages under
+    /// them, and of nothing that this session's views hold beside: a
+    /// store that is cut off before the hand-over opens with the pages
+    /// that the hand-over would have made, under a tree that a commit
+    /// of the group deleted too. This session then reads over them as
+    /// behind any hand-over, and the other one is let go.
+    pub fn hand_over_as_opened(
+        &self,
+        pages: &dyn Fn() -> Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<bool, WriterError> {
+        self.handed_over(make, None, false, Some(pages))
+    }
+
+    /// [`Self::hand_over_as_opened`] as a try
+    /// ([`Self::would_hand_over`]).
+    pub fn would_hand_over_as_opened(
+        &self,
+        pages: &dyn Fn() -> Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<bool, WriterError> {
+        self.handed_over(make, None, true, Some(pages))
     }
 
     /// Why the session takes no commit, where it takes none
@@ -1225,9 +1363,14 @@ impl Session {
         self.stopped.get().map(String::as_str)
     }
 
-    /// The nodes that a record of the log links: every child that a
-    /// record names which a commit stated since the pages under the
-    /// session were made. A commit adds the links of its group once
+    /// The nodes that a record of the log leads to: every child of a
+    /// record which a commit stated since the pages under the session
+    /// were made, whole or by a change of its hashes alone. A record
+    /// of the second kind names no child in the log: an open lays it
+    /// over the record that an earlier group states of the node, or
+    /// over the record of its page where none does, which links the
+    /// same children, and goes on through them. A commit adds the
+    /// links of its group once
     /// the group is appended, and a hand-over that made pages lets all
     /// of them go: the pages are what an open goes on from then, and
     /// the groups before them are laid over nothing. Both hold the
@@ -1244,13 +1387,31 @@ impl Session {
     /// in a debug build, the nodes that the group states of Merks
     /// which stand behind it, and holds each to its page
     /// ([`Self::recovered_as_stated`]).
+    ///
+    /// With `as_opened` the group is made by a session as an open
+    /// makes it, over the pages that `as_opened` gives
+    /// ([`Self::hand_over_as_opened`]). They are asked for under the
+    /// lock of a commit, as the groups are taken.
     fn handed_over(
         &self,
         make: &mut Make<'_>,
         replayed: Option<&mut Vec<Identity>>,
         tried: bool,
+        as_opened: Option<&dyn Fn() -> Arc<dyn Epoch>>,
     ) -> Result<bool, WriterError> {
         let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+        self.handed_over_held(make, replayed, tried, as_opened)
+    }
+
+    /// [`Self::handed_over`] for a caller that holds the lock of a
+    /// commit.
+    fn handed_over_held(
+        &self,
+        make: &mut Make<'_>,
+        replayed: Option<&mut Vec<Identity>>,
+        tried: bool,
+        as_opened: Option<&dyn Fn() -> Arc<dyn Epoch>>,
+    ) -> Result<bool, WriterError> {
         let refused = |why: String| WriterError::HandOver(why);
         let view = self.view();
         let Some(under) = view.under.0.clone() else {
@@ -1297,7 +1458,12 @@ impl Session {
                     }
                 })
             };
-            self.made_of(&view, &under, base, &outstanding, told, &mut make)
+            match as_opened {
+                None => self.made_of(&view, &under, base, &outstanding, told, &mut make),
+                Some(pages) => {
+                    self.made_as_opened(&view, pages(), base, &outstanding, told, &mut make)
+                }
+            }
         };
         let next = match made {
             Ok(next) => next,
@@ -1334,7 +1500,9 @@ impl Session {
         // What a reader has under the prefixes that the group names,
         // before the pages of the group are read.
         #[cfg(debug_assertions)]
-        let stood = (replayed.is_none()).then(|| self.shown_before(&view, &named));
+        let stood = (replayed.is_none())
+            .then(|| self.shown_before(&view, &named))
+            .flatten();
         // The commits are pages now: the next group is folded anew.
         #[cfg(debug_assertions)]
         {
@@ -1417,13 +1585,6 @@ impl Session {
     /// replay and the hand-over finds no Merk by its prefix. The
     /// identities go on behind the counter of the last group.
     ///
-    /// One thing comes back otherwise than it was committed: a subtree
-    /// that a commit of the log stated anew with another tree type has
-    /// the tree type that it had before (the documentation of the
-    /// module, "What an open gives back otherwise than it was
-    /// written"). Only tests reach this, and the next change to the
-    /// writer mends it.
-    ///
     /// Where this fails ([`WriterError::Recover`]) the session is to be
     /// dropped: its layer may hold the commits, and nothing reads it
     /// rightly. Nothing is lost by it: the groups are in the log, the
@@ -1498,13 +1659,18 @@ impl Session {
             }
         };
         let mut standing = Vec::new();
-        let handed = self.handed_over(make, Some(&mut standing), false);
+        let handed = self.handed_over(make, Some(&mut standing), false, None);
         handed.map_err(|error| match error {
             WriterError::HandOver(why) => refused(why),
             other => other,
         })?;
+        // The pages are made, and the log is cut behind them: nothing
+        // from here on refuses the recovery. A debug build holds what
+        // the replay laid to those pages and panics on a difference;
+        // where it cannot read one of them the check is left unmade,
+        // and a reader of that page is answered by its own read.
         #[cfg(debug_assertions)]
-        self.recovered_as_stated(&laid, &standing)?;
+        let _ = self.recovered_as_stated(&laid, &standing);
         Ok(recovered)
     }
 
@@ -1513,29 +1679,41 @@ impl Session {
     /// an open makes it, over `pages` and told what this one was told,
     /// takes the groups that this session holds for its hand-over as an
     /// open takes them from the log ([`Self::recover`]), and `make` is
-    /// given the group that it would make pages of. `pages` are the
+    /// given the group that it would make pages of. `pages` gives the
     /// pages under this session as an open finds them, with nothing
-    /// that this session asked of them.
+    /// that this session asked of them. It is asked under the lock
+    /// that a commit holds, which is held until the answer: the groups
+    /// lie over those pages. Neither `pages` nor `make` may ask this
+    /// session for a commit, a hand-over or the try of one: each takes
+    /// that lock.
     ///
     /// The other session is let go whatever is answered, and this one
     /// is as it was: nothing of it is read but its groups.
     pub fn would_recover(
         &self,
-        pages: Arc<dyn Epoch>,
+        pages: &dyn Fn() -> Arc<dyn Epoch>,
         make: &mut Make<'_>,
     ) -> Result<Recovered, WriterError> {
-        let (first, groups) = {
-            let outstanding = self
-                .outstanding
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (outstanding.first, outstanding.bytes.clone())
-        };
-        if groups.is_empty() {
-            return Ok(Recovered::default());
+        let held = self.held();
+        held.would_recover(pages(), make)
+    }
+
+    /// Holds the lock that a commit and a hand-over hold, until the
+    /// answer is let go: what is asked through it is asked of one state
+    /// of the session, with no commit and no hand-over between.
+    pub(super) fn held(&self) -> Held<'_> {
+        Held {
+            session: self,
+            _one_at_a_time: self.commit.lock().unwrap_or_else(PoisonError::into_inner),
         }
-        let covered = first - 1;
-        let opened = Self::after(self.view().covered).beginning_at(covered);
+    }
+
+    /// A session as an open of the store makes it: over `pages`, which
+    /// cover the commit `covered` and the identities up to `given`,
+    /// and told what this one was told. Nothing of this session's
+    /// views, of its layer or of what it asked of its pages is in it.
+    fn as_opened(&self, given: Counter, covered: u64, pages: Arc<dyn Epoch>) -> Self {
+        let opened = Self::after(given).beginning_at(covered);
         let opened = opened.over_pages(pages);
         let mut opened = opened.with_namespaces(Namespaces::these(std::iter::empty()));
         opened.base = self.base;
@@ -1544,7 +1722,64 @@ impl Session {
         opened.merk_trees = self.merk_trees;
         opened.no_tree_type = self.no_tree_type;
         opened.types.clone_from(&self.types);
-        opened.recover(covered, &groups, make)
+        opened
+    }
+
+    /// The epoch that `make` makes of the outstanding groups as an
+    /// open of the store makes pages of them, with the identity
+    /// counter that those groups end with
+    /// ([`Self::hand_over_as_opened`]): a session as an open makes it,
+    /// over `pages`, recovers the groups. What it answers of the group
+    /// is answered here by the reason alone.
+    ///
+    /// A debug build notes what the group names over `view`, for the
+    /// check that a reader has behind the hand-over what it had
+    /// before.
+    fn made_as_opened(
+        &self,
+        view: &View,
+        pages: Arc<dyn Epoch>,
+        base: Subtree,
+        outstanding: &Outstanding,
+        (_, touched, looked): OfTheGroup<'_>,
+        make: &mut Sealed<'_>,
+    ) -> Result<(Arc<dyn Epoch>, Counter), String> {
+        let covered = (outstanding.first.checked_sub(1)).ok_or("a group of no commit")?;
+        // What the group names is noted before anything is made of
+        // it: nothing behind pages that are made refuses the
+        // hand-over. A debug build holds the new pages to what a
+        // reader had before, and panics on a difference alone.
+        if cfg!(debug_assertions) {
+            let fault =
+                |error: lignin_format::v2::Error| format!("the groups of the commits: {error}");
+            let start = LogStart {
+                base: 0,
+                after: CommitVersion::new(covered).ok_or("a group of no commit")?,
+            };
+            let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+            let mut file = Vec::with_capacity(outstanding.bytes.len() + 64);
+            write_file_start(&header, &start, &mut file).map_err(fault)?;
+            file.extend_from_slice(&outstanding.bytes);
+            let (_, _, mut groups) = scan(&file).map_err(fault)?;
+            let mut stated = Stated::default();
+            for (_, group) in groups.by_ref() {
+                let read = stated.read(&group, base.as_bytes());
+                read.map_err(|error| format!("a group of the commits: {error}"))?;
+            }
+            looked.take(view, &stated, touched);
+        }
+        let opened = self.as_opened(view.covered, covered, pages);
+        let mut make = |given: &Given<'_>| make(given).map_err(NotMade::Group);
+        match opened.recover(covered, &outstanding.bytes, &mut make) {
+            Ok(_) => {}
+            Err(WriterError::Recover(why) | WriterError::HandOver(why)) => return Err(why),
+            Err(other) => return Err(other.to_string()),
+        }
+        let made = opened.view();
+        let Some(next) = made.under.0.clone() else {
+            return Err("the session that made the pages is over none".to_owned());
+        };
+        Ok((next, made.covered))
     }
 
     /// In a debug build, behind the hand-over of a recovery: holds what
@@ -1772,13 +2007,11 @@ impl Session {
     /// `at`: those that it names, or every one where the session is
     /// told so ([`Self::held_under_every_prefix`]).
     #[cfg(debug_assertions)]
-    fn held_under(&self, at: &View, named: &HandedOver) -> BTreeSet<Subtree> {
-        if !self.every_prefix {
-            return named.prefixes.clone();
+    fn held_under(&self, at: &View, named: &HandedOver) -> Result<BTreeSet<Subtree>, WriterError> {
+        match self.every_prefix {
+            false => Ok(named.prefixes.clone()),
+            true => Self::every_prefix_of(at),
         }
-        Self::every_prefix_of(at).unwrap_or_else(|error| {
-            panic!("the prefixes that the pages know at a hand-over are not read: {error}")
-        })
     }
 
     /// What a reader has under every prefix that the hand-over is held
@@ -1786,19 +2019,30 @@ impl Session {
     /// ([`Self::shown`]), with the counts of the session as they stand:
     /// the look counts as a reader does, and the counts are set back
     /// behind it.
+    ///
+    /// `None` where one of those reads fails. The pages of the
+    /// hand-over are made by then and its view is not published yet,
+    /// so nothing is answered here but what was read: the check that
+    /// this is for is left unmade, and the counts are set back.
     #[cfg(debug_assertions)]
-    fn shown_before(&self, view: &Arc<View>, named: &HandedOver) -> Shown {
+    fn shown_before(&self, view: &Arc<View>, named: &HandedOver) -> Option<Shown> {
         let counted: Vec<u64> = (self.counters().iter())
             .map(|count| count.load(Ordering::Relaxed))
             .collect();
-        let shown = (self.held_under(view, named).into_iter()).map(|prefix| {
-            let shown = self.shown(view, prefix);
-            let shown = shown.unwrap_or_else(|error| {
-                panic!("what stands under {prefix:?} before a hand-over is not read: {error}")
-            });
-            (prefix, shown)
+        let shown = self.held_under(view, named).and_then(|held| {
+            (held.into_iter())
+                .map(|prefix| self.shown(view, prefix).map(|shown| (prefix, shown)))
+                .collect::<Result<BTreeMap<Subtree, Records>, WriterError>>()
         });
-        (counted, shown.collect())
+        match shown {
+            Ok(shown) => Some((counted, shown)),
+            Err(_) => {
+                for (count, before) in self.counters().iter().zip(counted) {
+                    count.store(before, Ordering::Relaxed);
+                }
+                None
+            }
+        }
     }
 
     /// Holds the hand-over that made the newest view to what a reader
@@ -1810,21 +2054,34 @@ impl Session {
     /// under every prefix that its views or its pages know, before and
     /// after ([`Self::held_under_every_prefix`]). A debug build asks
     /// at every hand-over, and a difference is a panic that names the
-    /// prefix, the column and the key.
+    /// prefix, and of a record the column and the key. A read that
+    /// fails is no difference: what is left of the check is left
+    /// unmade.
     #[cfg(debug_assertions)]
     fn changed_no_stored_record(&self, (counted, stood): Shown, named: &HandedOver) {
+        let _ = self.held_to_what_stood(&stood, named);
+        for (count, before) in self.counters().iter().zip(counted) {
+            count.store(before, Ordering::Relaxed);
+        }
+    }
+
+    /// [`Self::changed_no_stored_record`], up to the first read that
+    /// fails.
+    #[cfg(debug_assertions)]
+    fn held_to_what_stood(
+        &self,
+        stood: &BTreeMap<Subtree, Records>,
+        named: &HandedOver,
+    ) -> Result<(), WriterError> {
         let view = self.view();
         let pages = view.under.0.as_ref();
         let pages = pages.expect("a hand-over leaves the view over pages");
         let mut held: BTreeSet<Subtree> = stood.keys().copied().collect();
-        held.extend(self.held_under(&view, named));
+        held.extend(self.held_under(&view, named)?);
         let nothing = Records::new();
         for prefix in &held {
             let before = stood.get(prefix).unwrap_or(&nothing);
-            let after = self.shown(&view, *prefix);
-            let after = after.unwrap_or_else(|error| {
-                panic!("what stands under {prefix:?} after a hand-over is not read: {error}")
-            });
+            let after = self.shown(&view, *prefix)?;
             if *before == after {
                 continue;
             }
@@ -1854,10 +2111,7 @@ impl Session {
         }
         let dropped: BTreeSet<Generation> = named.dropped.iter().map(|(merk, _)| *merk).collect();
         for prefix in &named.prefixes {
-            let entry = Base::entry(&**pages, *prefix);
-            let entry = entry.unwrap_or_else(|error| {
-                panic!("the entry under {prefix:?} after a hand-over is not read: {error}")
-            });
+            let entry = Base::entry(&**pages, *prefix).map_err(WriterError::Base)?;
             let merk = entry.and_then(|entry| entry.merk);
             assert!(
                 !merk.is_some_and(|merk| dropped.contains(&merk.generation)),
@@ -1865,9 +2119,7 @@ impl Session {
                  {prefix:?} that the group dropped"
             );
         }
-        for (count, before) in self.counters().iter().zip(counted) {
-            count.store(before, Ordering::Relaxed);
-        }
+        Ok(())
     }
 
     /// The epoch that `make` makes of the outstanding groups over
@@ -1976,10 +2228,30 @@ impl Session {
         // The hand-over goes over the Merks that the commits of the
         // group touched, as they stand, and over no other Merk of the
         // session: what it costs is by the group.
+        //
+        // A view holds what stands under a prefix once a commit of the
+        // session said something of it there. Of a Merk of the pages
+        // that no commit said anything of so, the session has what
+        // the pages of the view answered for its prefix, where a
+        // commit asked them and they hold a Merk there: so, at first,
+        // of every Merk for a session over pages that it did not
+        // make, as one that an open made. A touched prefix that no
+        // view holds and of which the pages answered nothing is not
+        // gone over.
+        let of_pages: Vec<(Subtree, Arc<Standing>)> = (touched.iter())
+            .filter(|prefix| view.subtrees.stands.get(prefix.as_bytes()).is_none())
+            .filter_map(|prefix| Some((*prefix, self.cached(*prefix, view.epoch)??)))
+            .collect();
+        // They come in the order of the touched prefixes.
+        let mut from_pages = of_pages.iter().peekable();
         let under_touched: Touched<'_> = (touched.iter())
             .filter_map(|prefix| match view.subtrees.stands.get(prefix.as_bytes()) {
                 Some(Some(merk)) => Some((*prefix, merk)),
-                Some(None) | None => None,
+                Some(None) => None,
+                None => {
+                    let known = from_pages.next_if(|(known, _)| known == prefix);
+                    known.map(|(_, merk)| (*prefix, merk))
+                }
             })
             .collect();
         // A Merk that is owed its host is owed it under the prefix
@@ -2151,8 +2423,12 @@ impl Session {
                 }
             }
         }
+        // A Merk that is owed its host and that no view holds is
+        // among those as the pages answered for it, where a commit
+        // touched its prefix: it is made whole once.
         for prefix in owed {
             if view.subtrees.stands.get(prefix.as_bytes()).is_none()
+                && !whole.iter().any(|(known, ..)| known == prefix)
                 && let Some(Some(merk)) = self.cached(*prefix, view.epoch)
             {
                 whole.push((*prefix, merk, true));
@@ -2402,11 +2678,14 @@ impl Session {
                     ));
                 }
             }
+            // Its mark is one that a commit of the session set, or
+            // the one that the pages it was read from have.
             let marks = &view.subtrees.unreached;
+            let marked = marks.get(&merk.generation.get().to_be_bytes()).is_some();
             let hosted = MerkStated {
                 generation: merk.generation,
                 tree_type: self.kind_of(&merk.tree_type),
-                unlinked: marks.get(&merk.generation.get().to_be_bytes()).is_some(),
+                unlinked: marked || self.marked_by_pages(merk.generation),
             };
             if planted(Fault::MadeMerkUnnamed) {
                 continue;
@@ -3311,10 +3590,12 @@ impl Session {
         let mut to = to.clone();
         loop {
             let subtree = to.subtree;
-            let (merk, pages, above, kind) = match view.subtrees.stands.get(subtree.as_bytes()) {
+            let stands = view.subtrees.stands.get(subtree.as_bytes());
+            let (merk, pages, above, kind, in_pages) = match stands {
                 Some(Some(merk)) => {
                     let kind = self.kind_of(&merk.tree_type);
-                    (merk.generation, merk.pages, merk.host.clone(), kind)
+                    let marked = self.marked_by_pages(merk.generation);
+                    (merk.generation, merk.pages, merk.host.clone(), kind, marked)
                 }
                 Some(None) => return Err(lost(subtree, "nothing stands under the prefix")),
                 None => {
@@ -3325,7 +3606,8 @@ impl Session {
                     };
                     let entry = entry.as_ref().expect("an entry with a Merk");
                     let kind = self.kind_of(&entry.tree_type);
-                    (named.generation, Some(subtree), entry.host.clone(), kind)
+                    let host = entry.host.clone();
+                    (named.generation, Some(subtree), host, kind, named.unlinked)
                 }
             };
             let Some(pages) = pages else {
@@ -3381,7 +3663,7 @@ impl Session {
             let hosted = MerkStated {
                 generation: merk,
                 tree_type: kind,
-                unlinked: marks.get(&merk.get().to_be_bytes()).is_some(),
+                unlinked: in_pages || marks.get(&merk.get().to_be_bytes()).is_some(),
             };
             below = Some((above.position, hosted, root));
             to = above;
@@ -3556,6 +3838,10 @@ impl Session {
             answers: known.values().map(|known| known.pages.len()).sum(),
             touched: (self.touched.lock())
                 .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            marked_by_pages: (self.marked_by_pages.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .merks
                 .len(),
         }
     }
@@ -4309,6 +4595,40 @@ impl Session {
         near.copied()
     }
 
+    /// Whether the pages hold only what this session handed over to
+    /// them ([`Self::over_empty_pages`]).
+    pub(super) fn made_every_page(&self) -> bool {
+        self.made_every_page
+    }
+
+    /// Whether the pages mark the Merk of the generation `generation`
+    /// as one that may hold a record which no node links, where the
+    /// session has read the entry of the Merk in them. Whatever states
+    /// the mark of a Merk asks this beside the marks of the commits:
+    /// the drop record of the Merk, its entry where no element hosts
+    /// it, and the record of its host, as a commit states it and as a
+    /// hand-over states it from the views.
+    pub(super) fn marked_by_pages(&self, generation: Generation) -> bool {
+        let marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        marked.merks.contains(&generation)
+    }
+
+    /// A commit that dropped the Merks of `dropped` is published. Those
+    /// of them that the pages mark leave what the session keeps of the
+    /// marks ([`MarkedByPages`]) when a hand-over has made pages of
+    /// the drop and no view is read over pages from before it.
+    pub(super) fn dropped_marked(&self, dropped: impl Iterator<Item = Generation>) {
+        let mut marked = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+        if marked.merks.is_empty() {
+            return;
+        }
+        for generation in dropped {
+            if marked.merks.contains(&generation) {
+                marked.dropped.push((generation, None));
+            }
+        }
+    }
+
     /// What the pages hold of the subtree under `subtree`, where that
     /// was asked already of the epoch `epoch` of them: `Some(None)`
     /// where they hold none. An answer of other pages is none for that
@@ -4445,6 +4765,12 @@ impl Session {
             }
             None => None,
         };
+        // What the pages say of the mark of a Merk is said of the Merk
+        // from here on.
+        if let Some(marked) = entry.as_ref().filter(|merk| merk.marked_in_pages) {
+            let mut kept = (self.marked_by_pages.lock()).unwrap_or_else(PoisonError::into_inner);
+            kept.merks.insert(marked.generation);
+        }
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(known) = known.get_mut(&subtree) else {
             return Ok(Ok(None));

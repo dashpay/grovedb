@@ -89,10 +89,22 @@
 //!   place of its record, where the commit has it from the pages or an
 //!   entry of the root has one (`placed`). A place is of the pages
 //!   that the commit was made over: the pages that an open finds under
-//!   the groups which no write-back covers. It is a hint all the same:
-//!   an open lays a change, a kept value and a removal only where the
-//!   record at the place is the node's, and fails by name where it is
-//!   not.
+//!   the groups which no write-back covers. The place of a node's own
+//!   record is a hint all the same: an open lays a change, a kept
+//!   value and a removal only where the record at the place is the
+//!   node's, and fails by name where it is not. The place of a child
+//!   and of a root is more than one where the group does not state
+//!   that node and the last hand-over gave it no place: it is all that
+//!   an open has of the node then, and goes into the record that is
+//!   made. The maker of the pages holds the record at that place to
+//!   the node where its walk of the group reads the page, and an open
+//!   fails by name where the record is another's or none. It does not
+//!   read the page for a place that a record which the group states
+//!   again or removes named before by the same link, or as the root
+//!   of the same Merk: that place is the one that the pages linked
+//!   so, and one node is taken there, with the identity that the
+//!   group says of it held to nothing. For a second node that the
+//!   group says at that place the page is read.
 //! - **No adopted entry.** The hand-over gives the maker nodes of the
 //!   pages that no commit wrote, as their pages have them: those on the
 //!   way to a host that no commit stated, and to a node that a commit
@@ -108,6 +120,7 @@
 //!   none.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -132,7 +145,7 @@ use lignin_tree::layer::{
 };
 
 use super::{
-    fault::{planted, Fault},
+    fault::{planted, Fault, Said},
     session::FlatPart,
     stands::Dropped,
     WriterError,
@@ -229,6 +242,13 @@ pub(super) struct Commit<'a> {
     /// The hosts that the transaction holds no entry of and whose
     /// record the group states all the same.
     pub(super) brought: &'a [Brought],
+    /// The nodes on the way to a node that the group states and that
+    /// no record of the log leads to, each as it is committed and with
+    /// nothing of it changed: the group states them behind the hosts
+    /// that it brings. They are found from a group that was stated
+    /// without them, so the commit fills them in and states its group
+    /// once more ([`Txn::commit`](super::Txn::commit), the way).
+    pub(super) way: &'a RefCell<Vec<Brought>>,
     /// How many places for a Merk the element of a node has whose
     /// record states this value (`Session::places_of`): `None` where
     /// the session is told nothing of it, and for a value that is the
@@ -253,6 +273,23 @@ pub(super) struct Commit<'a> {
     /// generation of its Merk: the transaction's own and the brought
     /// ones, as whoever reads the group has them.
     pub(super) stays: &'a dyn Fn(Generation, Identity, &Record),
+    /// Told each node that the group states as removed, with the
+    /// generation of its Merk and its key.
+    pub(super) gone: &'a dyn Fn(Generation, Identity, &[u8]),
+    /// Told each Merk that a whole record of the group names as one
+    /// that its node hosts, with that record: the record that is told
+    /// last ([`Self::stays`]).
+    pub(super) hosts: &'a dyn Fn(&Record, &HostedMerk),
+    /// The tree type that the group states of a Merk which a whole
+    /// record names, as its one byte, where the record or the cell of
+    /// the node says the byte that is given with the Merk's
+    /// generation: zero leaves the type unsaid. A session whose
+    /// commits go to a log states the type of a Merk that the commit
+    /// enters and of one that its transaction stated anew, and leaves
+    /// every other unsaid: what a record said of a Merk before is no
+    /// statement of this commit, and may be older than a statement
+    /// anew.
+    pub(super) kind: &'a dyn Fn(Generation, u8) -> u8,
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -295,14 +332,106 @@ fn placed(
 ) -> Option<(Identity, Option<Place>)> {
     let (identity, hint) = root?;
     if hint.is_some() || planted(Fault::RootOfPagesUnplaced) {
-        return Some((identity, hint));
+        return Some((identity, root_otherwise(hint)));
     }
     let entry = (commit.own.get(identity)).or_else(|| commit.before.get(identity));
     let cell = match entry {
         Some(Entry::Record(record) | Entry::Hashes(record)) => record.cell,
         Some(Entry::Removed(_)) | None => None,
     };
-    Some((identity, cell))
+    Some((identity, root_otherwise(cell)))
+}
+
+/// The place `at` of a root, or another where a test makes the commits
+/// state the place of a root otherwise.
+fn root_otherwise(at: Option<Place>) -> Option<Place> {
+    let place = at?;
+    let slot = match () {
+        () if otherwise(Said::RootPlaceOfNothing) => Some(lignin_format::v2::Slot::MAX),
+        () if otherwise(Said::RootPlaceOfAnother) => {
+            lignin_format::v2::Slot::new(place.slot().index() + 1)
+        }
+        () => return at,
+    };
+    slot.map(|slot| Place::new(place.page(), slot)).or(at)
+}
+
+/// Whether a test makes the commits state `said` otherwise than they
+/// have it: in no build that plants nothing.
+fn otherwise(said: Said) -> bool {
+    planted(Fault::SaidOtherwiseToTheLog(said))
+}
+
+/// `record` with one thing otherwise, where a test makes the commits
+/// state that thing of a record otherwise.
+#[cfg(any(test, feature = "planted"))]
+fn record_otherwise(record: &Record) -> Option<Record> {
+    let longer = |bytes: &[u8]| [bytes, &[0xff]].concat();
+    let said = Said::ALL.into_iter().find(|said| otherwise(*said))?;
+    let mut other = record.clone();
+    match said {
+        Said::Key => other.key = (&*longer(&record.key[..])).into(),
+        Said::Place => other.cell = None,
+        Said::Feature => other.feature = (&*longer(&record.feature[..])).into(),
+        Said::ValueHash => other.value_hash[0] ^= 0xff,
+        Said::Value => {
+            let Value::Bytes(bytes) = &record.value else {
+                return None;
+            };
+            let mut bytes = bytes.to_vec();
+            *bytes.last_mut()? ^= 0xff;
+            other.value = Value::Bytes(bytes.into());
+        }
+        Said::Link => {
+            if other.left.take().is_none() {
+                other.right.take()?;
+            }
+        }
+        Said::ChildPlaceOfNothing => {
+            let cell = other.cell;
+            for link in [&mut other.left, &mut other.right].into_iter().flatten() {
+                let page = link.hint.or(cell)?.page();
+                link.hint = Some(Place::new(page, lignin_format::v2::Slot::MAX));
+            }
+        }
+        Said::ChildPlaceOfTheSibling => match (&mut other.left, &mut other.right) {
+            (Some(left), Some(right)) => std::mem::swap(&mut left.hint, &mut right.hint),
+            _ => return None,
+        },
+        Said::ChildPlaceOfAnother => {
+            let link = [&mut other.left, &mut other.right]
+                .into_iter()
+                .flatten()
+                .next()?;
+            let at = link.hint?;
+            let behind = lignin_format::v2::Slot::new(at.slot().index() + 1)?;
+            link.hint = Some(Place::new(at.page(), behind));
+        }
+        Said::ChildPlace
+        | Said::ChildKey
+        | Said::ChildHeights
+        | Said::ChildHash
+        | Said::ChildAggregate => {
+            for link in [&mut other.left, &mut other.right].into_iter().flatten() {
+                match said {
+                    Said::ChildPlace => link.hint = None,
+                    Said::ChildKey => link.key = (&*longer(&link.key[..])).into(),
+                    Said::ChildHeights => link.side.heights.0 += 1,
+                    Said::ChildHash => link.side.hash[0] ^= 0xff,
+                    _ => link.side.aggregate = (&*longer(&link.side.aggregate[..])).into(),
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(other)
+}
+
+/// No record is stated otherwise in a build that plants nothing.
+#[cfg(not(any(test, feature = "planted")))]
+#[inline(always)]
+const fn record_otherwise(_record: &Record) -> Option<Record> {
+    None
 }
 
 /// The columns that hold records.
@@ -327,7 +456,11 @@ fn not_stated(what: &'static str) -> WriterError {
 pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, WriterError> {
     let version = CommitVersion::new(commit.version);
     let version = version.ok_or_else(|| not_stated("a commit with no version"))?;
-    let mut group = GroupWriter::new(version, commit.counter, out);
+    let counter = match otherwise(Said::Counter) {
+        true => (commit.counter.next()).map_or(commit.counter, |(_, next)| next),
+        false => commit.counter,
+    };
+    let mut group = GroupWriter::new(version, counter, out);
     // The Merk that was named last, and where the Merk of the node
     // before was found among those that stand.
     let (mut named, mut found) = (None, 0);
@@ -366,18 +499,26 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
                     MerkEntry::Unhosted(*generation, prefix.as_bytes())
                 }
             };
-            group.merk(merk).map_err(refused)?;
+            if named.is_none() || !otherwise(Said::MerkOfNodes) {
+                group.merk(merk).map_err(refused)?;
+            }
             named = Some(*generation);
         }
         match entry {
-            Entry::Removed(gone) => group.removed(*identity, gone.1, &gone.0).map_err(refused)?,
+            Entry::Removed(gone) => {
+                (commit.gone)(*generation, *identity, &gone.0);
+                if !otherwise(Said::Removal) {
+                    group.removed(*identity, gone.1, &gone.0).map_err(refused)?;
+                }
+            }
             Entry::Record(record) | Entry::Hashes(record) => {
                 (commit.stays)(*generation, *identity, record);
                 node(&mut group, *identity, record, commit)?;
             }
         }
     }
-    for host in commit.brought {
+    let way = commit.way.borrow();
+    for host in commit.brought.iter().chain(way.iter()) {
         // A node is stated once in a group. One of which the
         // transaction's own entry is stated above is brought by
         // nothing: the two would say two things of one node, and
@@ -438,6 +579,10 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         }
         .map_err(refused)?;
     }
+    // The rows that name a root, as the commit has them: a debug
+    // build holds what was encoded to them (`round_trip`).
+    #[cfg(debug_assertions)]
+    let mut rows: Vec<(bool, LogNamespace<'_>)> = Vec::new();
     for merk in commit.unhosted {
         if planted(Fault::EntryLeftOut) {
             break;
@@ -452,7 +597,11 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
                 root: placed(commit, merk.root),
             }),
         };
-        group.namespace(&entry).map_err(refused)?;
+        #[cfg(debug_assertions)]
+        rows.push((false, entry));
+        group
+            .namespace(&row_otherwise(entry, true))
+            .map_err(refused)?;
     }
     for merk in commit.dropped {
         if planted(Fault::DropRecordLeftOut) {
@@ -469,7 +618,11 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             unlinked: merk.unreached,
             unhosted: Some(LogUnhosted { root: merk.root }),
         };
-        group.dropped(&record).map_err(refused)?;
+        #[cfg(debug_assertions)]
+        rows.push((true, record));
+        group
+            .dropped(&row_otherwise(record, !merk.cleared))
+            .map_err(refused)?;
         // The entry of a Merk that nothing hosted goes with the Merk. A
         // clear leaves the namespace, whose entry is of the new Merk.
         if !merk.hosted && !merk.cleared {
@@ -483,7 +636,72 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             group.flat_remove(&key).map_err(refused)?;
         }
     }
-    group.finish().map_err(refused)
+    let len = group.finish().map_err(refused)?;
+    // Only the two loops above encode such a row, and each notes what
+    // it encodes: a group with none is not read back.
+    #[cfg(debug_assertions)]
+    if !rows.is_empty() {
+        round_trip(commit.version, &out[out.len() - len..], &rows);
+    }
+    Ok(len)
+}
+
+/// Holds the group `bytes` of the commit `version`, as it was encoded,
+/// to the rows that name a root as the commit has them: `given` is
+/// each entry of a namespace (`false`) and each drop record (`true`),
+/// in their order. A debug build asks behind every group that it
+/// encodes with such a row.
+///
+/// Such a row states the tree type, the columns and the mark of its
+/// Merk. Whoever makes pages of the log reads them from the log, and
+/// so does the dry run of an open on both of its sides; once the
+/// commit is made, no view of the session says anything of a Merk that
+/// stands no more. So this is what holds the encoder in them, and it
+/// holds nothing before the encoder.
+#[cfg(debug_assertions)]
+fn round_trip(version: u64, bytes: &[u8], given: &[(bool, LogNamespace<'_>)]) {
+    let read = |what: Error| -> ! { panic!("the group that was encoded is no group: {what}") };
+    let after = version.checked_sub(1).and_then(CommitVersion::new);
+    let Some(after) = after else {
+        return;
+    };
+    let header = FileHeader::new(FileKind::Log, 1).unwrap_or_else(|what| read(what));
+    let mut file = Vec::new();
+    let start = LogStart { base: 0, after };
+    write_file_start(&header, &start, &mut file).unwrap_or_else(|what| read(what));
+    file.extend_from_slice(bytes);
+    let (_, _, mut groups) = scan(&file).unwrap_or_else(|what| read(what));
+    let Some((_, group)) = groups.next() else {
+        panic!("the group that was encoded is not read");
+    };
+    let mut stated = Vec::new();
+    for entry in group.entries() {
+        match entry {
+            Stated::Namespace(entry) => stated.push((false, entry)),
+            Stated::Dropped(record) => stated.push((true, record)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stated, given,
+        "the group of the commit {version} states the rows that name a root otherwise than the \
+         commit has them"
+    );
+}
+
+/// `row` with one thing otherwise, where a test makes the commits
+/// state that thing of a row that names a root otherwise: `whole` says
+/// that the row names every column that holds records.
+fn row_otherwise(mut row: LogNamespace<'_>, whole: bool) -> LogNamespace<'_> {
+    row.tree_type ^= u8::from(otherwise(Said::RowTreeType));
+    if otherwise(Said::RowColumns) {
+        row.columns = match whole {
+            true => columns(&[RowColumn::Data]),
+            false => columns(&RowColumn::RECORDS),
+        };
+    }
+    row.unlinked ^= otherwise(Said::RowMark);
+    row
 }
 
 /// States what the transaction changed of the node `identity`, whose
@@ -494,6 +712,11 @@ fn node(
     record: &Record,
     commit: &Commit<'_>,
 ) -> Result<(), WriterError> {
+    // What the commit is told of the record is of the record as it
+    // is, also where a test makes the group state it otherwise.
+    let told = record;
+    let other = record_otherwise(record);
+    let record = other.as_ref().unwrap_or(record);
     let changed = record.changed;
     let whole = changed.is_whole() || roots_moved(record, commit.moved) || (commit.whole)(identity);
     if changed.is_nothing() && !whole {
@@ -536,6 +759,8 @@ fn node(
                     hosted[..known.len()].copy_from_slice(known);
                     for merk in &mut hosted[..known.len()] {
                         merk.root = placed(commit, merk.root);
+                        merk.tree_type = (commit.kind)(merk.generation, merk.tree_type);
+                        merk.unlinked &= !otherwise(Said::MerkMark);
                     }
                     known
                         .iter()
@@ -572,15 +797,15 @@ fn node(
                     None => {}
                 }
                 let tree_type = merk.tree_type.as_ref();
+                let tree_type = tree_type.and_then(|bytes| bytes.first().copied());
                 hosted[at] = LogMerk {
-                    tree_type: tree_type
-                        .and_then(|bytes| bytes.first().copied())
-                        .unwrap_or(0),
+                    tree_type: (commit.kind)(merk.generation, tree_type.unwrap_or(0)),
                     generation: merk.generation,
                     root: placed(commit, (commit.rooted)(merk)),
-                    unlinked: (commit.marked)(merk.generation),
+                    unlinked: (commit.marked)(merk.generation) && !otherwise(Said::MerkMark),
                 };
                 (commit.named)(merk.generation);
+                (commit.hosts)(told, merk);
             }
             let merks = LogMerks::new(&hosted[..merks.len()]);
             LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)

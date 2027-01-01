@@ -32,14 +32,14 @@ pub enum Unlogged {
     /// element hosts is entered and takes flat records: only its entry
     /// with no root is stated of it.
     Unhosted,
-    /// The commit states a node that is not the root of its Merk, and
-    /// no record links it that the log holds since the pages under the
-    /// session were made: none of this commit, and none of a commit
-    /// that no hand-over has made pages of. An open reaches a node
-    /// from the root of its Merk through the records of the log, and
-    /// through none that the pages alone hold. A commit states such a
-    /// node where it brings the host of a Merk whose element it did
-    /// not write: the record of the host, and no record over it.
+    /// The commit states a node that is not the root of its Merk, no
+    /// record links it that the log holds since the pages under the
+    /// session were made, and the commit found no way to bring: the
+    /// tree of its Merk does not hold the node under its key. An open
+    /// reaches a node from the root of its Merk through the records of
+    /// the log, and through none that the pages alone hold, so a
+    /// commit brings the records on the way to such a node
+    /// ([`Txn::commit`](super::Txn::commit)).
     NoWay,
 }
 
@@ -143,6 +143,13 @@ pub enum WriterError {
     Unlogged(Unlogged),
     /// A subtree is entered with a tree type that the pages under the
     /// layer cannot name: they keep one byte of it.
+    ///
+    /// A commit of a session whose commits go to a log is refused so
+    /// too, where its transaction stated a Merk that has another tree
+    /// type anew as a tree of the type whose byte is zero: a record of
+    /// the log says nothing of a tree type by that byte, and the
+    /// format of the log is fixed, so this limit stays. Nothing was
+    /// appended, kept or published, and the transaction is as it was.
     TreeType(String),
     /// The commits since the last hand-over were not made into pages:
     /// they stay in the layer as they were, and the pages under it are

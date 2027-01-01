@@ -2428,6 +2428,7 @@ impl State {
                     root: None,
                     cleared: merk.cleared || committed,
                     first: false,
+                    marked_in_pages: false,
                     ..Standing::clone(merk)
                 }))
             }
@@ -2483,7 +2484,8 @@ impl State {
                 tree_type: session.kind_of(&committed.tree_type),
                 root,
                 unreached: self.unreached.contains(&generation)
-                    || marked.get(&generation.get().to_be_bytes()).is_some(),
+                    || marked.get(&generation.get().to_be_bytes()).is_some()
+                    || session.marked_by_pages(generation),
                 hosted: committed.host.is_some(),
                 at: committed.host.clone(),
                 cleared: clear,
@@ -4188,6 +4190,7 @@ impl<'s> Txn<'s> {
                 // removed the node since has noted its key.
                 host_in_pages: was.host.as_ref().map(|_| true),
                 first: false,
+                marked_in_pages: false,
             };
             let first = First::IfAbsent {
                 tree_type: merk.tree_type.clone(),
@@ -5936,6 +5939,7 @@ impl<'s> Txn<'s> {
                 cleared: false,
                 host_in_pages,
                 first: state.never_entered(self.session, subtree),
+                marked_in_pages: false,
             };
             // An enter of a prefix that has a committed subtree, which
             // the transaction took out with a Merk above it, is no
@@ -7838,8 +7842,13 @@ impl<'s> Txn<'s> {
                     // under the node: two nodes would name it.
                     let left =
                         (told.left)(subtree, node.key) && !planted(Fault::OldHostKeepsItsCell);
+                    // A node that is made has no cell that says what
+                    // it hosts: its record states the Merks that its
+                    // put names.
+                    let made = matches!(old, Old::None) && !hosted.is_empty();
                     let mut says = carried
                         || left
+                        || made
                         || hosted.iter().any(entered)
                         || (!hashes_alone && hosted.iter().any(rooted));
                     // A Merk whose root an earlier write moved, with no
@@ -8850,6 +8859,24 @@ impl<'s> Txn<'s> {
         if !state.found.is_empty() {
             self.lay_found(&mut state);
         }
+        // The commit is laid over the pages of its view, and says of
+        // each prefix what those pages hold there. A transaction that
+        // wrote a node before a hand-over is over pages that it asked
+        // nothing: each batch asked the pages that it was applied
+        // over. They are asked here for every prefix that the
+        // transaction wrote under. Pages that hold only what the
+        // session handed over are not asked: the views say what
+        // stands under every prefix of them.
+        if state.view.epoch != state.from_epoch && !self.session.made_every_page() {
+            let mut asked = None;
+            let flat = state.flat.keys().map(|(unit, _)| unit);
+            for unit in state.keys.keys().chain(flat) {
+                if asked != Some(unit.subtree) {
+                    state.generation(self.session, unit.subtree)?;
+                    asked = Some(unit.subtree);
+                }
+            }
+        }
         // A Merk whose host's node the transaction removed with no
         // drop of the Merk, or wrote with what the node hosts and
         // without the Merk, hangs under no node from this commit on,
@@ -9054,6 +9081,43 @@ impl<'s> Txn<'s> {
             };
             anew.push((*subtree, merk));
         }
+        // The group says the tree type of such a Merk where a log
+        // takes it: an open makes its pages of the log and the pages
+        // before it, and has no view to read the statement from.
+        let says_anew = self.session.log.is_some() && !planted(Fault::AnewUnsaidToTheLog);
+        // The Merks that this commit enters: those that the
+        // transaction entered itself and that stand as its own. The
+        // group states the tree type of these and of those that were
+        // stated anew, and of no other Merk.
+        let entered: BTreeSet<Generation> = match says_anew {
+            true => {
+                let own = state.subtrees.stands.values();
+                own.filter_map(|held| Some(held.merk.as_ref()?.generation))
+                    .collect()
+            }
+            false => BTreeSet::new(),
+        };
+        // The byte that a record of the log names a tree type by says
+        // nothing of the type where it is zero. So a Merk that has
+        // another type cannot be stated anew as a tree of the type
+        // whose byte is zero while the commits go to a log: an open
+        // would read the type that the Merk had. The transaction is as
+        // it was, and a later statement of its own may say another
+        // type.
+        if self.session.log.is_some() {
+            for (subtree, merk) in &anew {
+                let was = state.committed_under(self.session, *subtree);
+                let was = was.filter(|was| was.generation == merk.generation);
+                let other = was.is_some_and(|was| self.session.kind_of(&was.tree_type) != 0);
+                if other && self.session.kind_of(&merk.tree_type) == 0 {
+                    let subtree = *subtree;
+                    return Err(WriterError::TreeType(format!(
+                        "the subtree under {subtree:?} is stated anew as a tree of the type \
+                         whose byte says nothing of a type in a record of the log"
+                    )));
+                }
+            }
+        }
         let mut flat_under: BTreeMap<Unit, Option<Generation>> = BTreeMap::new();
         for (unit, _) in state.flat.keys() {
             if flat_under.contains_key(unit) {
@@ -9171,6 +9235,9 @@ impl<'s> Txn<'s> {
         // that are made of the commits the cell says what the node
         // hosts, and the group states the record whole.
         let mut whole_hosts: Vec<Identity> = Vec::new();
+        // The hosts of the Merks that the transaction stated anew, of
+        // which it holds an entry.
+        let mut anew_hosts: Vec<Identity> = Vec::new();
         if !planted(Fault::HostNotBrought) {
             // A Merk that the transaction is the first to mark as one
             // that may hold a record which its tree does not reach is
@@ -9184,9 +9251,29 @@ impl<'s> Txn<'s> {
                     && theirs.get(&merk.generation.get().to_be_bytes()).is_none()
             };
             let roots = |merk: &Standing| state.subtrees.roots.contains_key(&merk.generation);
-            for (subtree, merk) in &under_hosts {
+            // A Merk that the transaction stated anew is said with
+            // its tree type in the same way: by the whole record of
+            // its host. Those of which it wrote no node are gone over
+            // behind the others.
+            let anew_alone: Vec<(Subtree, Arc<Standing>)> = (anew.iter())
+                .filter(|(_, merk)| says_anew && merk.host.is_some() && !let_go_of(merk))
+                .filter(|(_, merk)| {
+                    let known =
+                        |(_, known): &(Subtree, Arc<Standing>)| known.generation == merk.generation;
+                    !under_hosts.iter().any(known)
+                })
+                .cloned()
+                .collect();
+            let is_anew = |merk: &Standing| {
+                says_anew
+                    && anew
+                        .iter()
+                        .any(|(_, known)| known.generation == merk.generation)
+            };
+            for (subtree, merk) in under_hosts.iter().chain(&anew_alone) {
                 let rooted = roots(merk);
-                if !rooted && !marks(merk) {
+                let anew_here = is_anew(merk);
+                if !rooted && !marks(merk) && !anew_here {
                     continue;
                 }
                 let subtree = *subtree;
@@ -9240,6 +9327,12 @@ impl<'s> Txn<'s> {
                 // that keeps the hosts of its cell names none.
                 match state.own.get(identity) {
                     Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                        // The record of such a host is stated whole for
+                        // the Merk that was stated anew: the tie
+                        // brings none of it.
+                        if anew_here {
+                            anew_hosts.push(identity);
+                        }
                         hosts_left_out |= !names(record) && !passed && !unplaced(record);
                         if matches!(record.hosts, Hosts::Cell)
                             && record.cell.is_some()
@@ -9464,7 +9557,8 @@ impl<'s> Txn<'s> {
                                 tree_type: self.session.kind_of(&merk.tree_type),
                                 root: None,
                                 unreached: state.unreached.contains(&change.merk)
-                                    || marked.get(&bytes).is_some(),
+                                    || marked.get(&bytes).is_some()
+                                    || self.session.marked_by_pages(change.merk),
                                 hosted: true,
                                 at: Some(named.clone()),
                                 cleared: false,
@@ -9643,9 +9737,17 @@ impl<'s> Txn<'s> {
         // nothing. Such a record is an entry of a node of its Merk:
         // the tie holds that Merk to its host too, and so on up.
         if tied {
-            let stated = |identity: Identity| hosting.iter().any(|now| now.node == identity);
+            let stated = |identity: Identity| {
+                hosting.iter().any(|now| now.node == identity) || anew_hosts.contains(&identity)
+            };
             let mut ahead = hosted_in;
             ahead.extend(under_hosts.iter().map(|(_, merk)| Arc::clone(merk)));
+            // The host of a Merk that was stated anew is in the group
+            // too, also where the transaction wrote no node of the
+            // Merk.
+            if says_anew {
+                ahead.extend(anew.iter().map(|(_, merk)| Arc::clone(merk)));
+            }
             self.tie(&state, &mut brought, ahead, &let_go_of, &stated)?;
         }
         // A Merk that nothing hosts is stated by an entry of its own:
@@ -9768,7 +9870,7 @@ impl<'s> Txn<'s> {
                     generation,
                     tree_type: self.session.kind_of(&merk.tree_type),
                     root,
-                    unreached: marked || marking,
+                    unreached: marked || marking || self.session.marked_by_pages(generation),
                 });
             }
         }
@@ -9817,6 +9919,37 @@ impl<'s> Txn<'s> {
             let merged = merged.iter().find(|(_, from, _)| *from == merk);
             merged.map_or(merk, |(.., to)| *to)
         };
+        // The tree type of a Merk that the transaction stated anew, as
+        // the one byte that a record of the log states. The log says
+        // the tree type of a Merk in the whole record of its host, and
+        // an open has the log and the pages: the record that names
+        // such a Merk is stated whole, with this type.
+        let stated_anew = |generation: Generation| -> Option<u8> {
+            if !says_anew {
+                return None;
+            }
+            let of = |(_, merk): &&(Subtree, Arc<Standing>)| now(merk.generation) == generation;
+            let merk = anew.iter().find(of);
+            merk.map(|(_, merk)| self.session.kind_of(&merk.tree_type))
+        };
+        // The byte that a whole record states of the tree type of a
+        // Merk that it names, where the record or its cell says
+        // `stated`. To a log a commit says the type of a Merk that it
+        // enters or that its transaction stated anew. Of any other it
+        // says nothing: the record of a host may name a Merk with the
+        // type that it was entered with, which a statement anew behind
+        // that left standing in the record, and an open reads the
+        // last type that the log states.
+        let kind = |generation: Generation, stated: u8| -> u8 {
+            if !says_anew {
+                return stated;
+            }
+            match stated_anew(generation) {
+                Some(kind) => kind,
+                None if entered.contains(&generation) && now(generation) == generation => stated,
+                None => 0,
+            }
+        };
         let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
         let mut page_roots: BTreeMap<Generation, _> = (subtrees.page_roots.into_iter())
             .map(|(merk, kept)| (now(merk), kept))
@@ -9855,13 +9988,18 @@ impl<'s> Txn<'s> {
         // A Merk that the commit is the first to mark is stated with its
         // mark, which the record of its host has not: that record is
         // stated whole as well.
+        // A Merk that the pages alone mark is marked still: the
+        // session keeps what they said of each Merk whose entry it
+        // read, and a record names a Merk by a prefix that was asked.
         let marks = &before.subtrees.unreached;
         let marked = |generation: Generation| {
             unreached.contains(&generation)
                 || (!marks.is_empty() && marks.get(&generation.get().to_be_bytes()).is_some())
+                || self.session.marked_by_pages(generation)
         };
         let moved = |generation: Generation| {
             roots.contains_key(&generation)
+                || stated_anew(generation).is_some()
                 || (!planted(Fault::MarkLeavesTheHostInPart)
                     && unreached.contains(&generation)
                     && marks.get(&generation.get().to_be_bytes()).is_none())
@@ -10177,6 +10315,18 @@ impl<'s> Txn<'s> {
             // records link.
             let stays: RefCell<Vec<(Generation, Identity)>> = RefCell::default();
             let links: RefCell<Vec<Identity>> = RefCell::default();
+            // The nodes that the commit brings on the way to a node
+            // which nothing of the log leads to: none until the group
+            // was stated once.
+            let way: RefCell<Vec<group::Brought>> = RefCell::default();
+            // The nodes that the group states as removed, each with the
+            // generation of its Merk and its key.
+            let removed: RefCell<Vec<(Generation, Identity, Key)>> = RefCell::default();
+            // The Merk of the record that the group states last, and a
+            // Merk that such a record names while another node hosts
+            // it.
+            let stating: std::cell::Cell<Option<Generation>> = std::cell::Cell::new(None);
+            let second_host: std::cell::Cell<Option<Generation>> = std::cell::Cell::new(None);
             let stated = group::Commit {
                 version: before.version + 1,
                 counter: self.session.source.given(),
@@ -10193,6 +10343,8 @@ impl<'s> Txn<'s> {
                 rooted: &rooted,
                 marked: &marked,
                 brought: &brought,
+                way: &way,
+                kind: &kind,
                 places: &|value| self.session.places_of(value),
                 under_no_tree: &|| {
                     under_no_tree.set(true);
@@ -10201,7 +10353,47 @@ impl<'s> Txn<'s> {
                 named: &|merk| named_by_a_host.borrow_mut().push(merk),
                 alone: &|| named_alone.set(true),
                 whole: &|node| whole_hosts.contains(&node),
+                gone: &|merk, node, key| {
+                    removed.borrow_mut().push((merk, node, Key::new(key)));
+                },
+                // A Merk is hosted by one node: the node that the
+                // transaction, or else its view, has as the host of the
+                // Merk is the one whose record names it. Of a Merk of
+                // the pages that neither holds, it is the host that the
+                // pages of the view answered for the prefix.
+                hosts: &|record, named| {
+                    let standing = match standing_named(named) {
+                        Ok(Some(standing)) => standing,
+                        Ok(None) => return,
+                        Err(()) => {
+                            let subtree = Subtree::new(named.subtree);
+                            let of_pages = self.session.cached(subtree, before.epoch);
+                            match of_pages.flatten() {
+                                Some(merk) if merk.generation == named.generation => merk,
+                                _ => return,
+                            }
+                        }
+                    };
+                    let Some(host) = &standing.host else {
+                        return;
+                    };
+                    let own = subtrees.stands.get(&host.subtree);
+                    let above = match own.and_then(|own| own.merk.as_ref()) {
+                        Some(merk) => Some(now(merk.generation)),
+                        None => match before.subtrees.stands.get(host.subtree.as_bytes()) {
+                            Some(stands) => stands.as_ref().map(|merk| merk.generation),
+                            None => {
+                                let cached = self.session.cached(host.subtree, before.epoch);
+                                cached.flatten().map(|merk| merk.generation)
+                            }
+                        },
+                    };
+                    if *host.key != *record.key.as_slice() || above != stating.get() {
+                        second_host.set(Some(named.generation));
+                    }
+                },
                 stays: &|merk, node, record| {
+                    stating.set(Some(merk));
                     stays.borrow_mut().push((merk, node));
                     let below = [&record.left, &record.right].into_iter().flatten();
                     (links.borrow_mut()).extend(below.filter_map(|link| link.child));
@@ -10214,7 +10406,7 @@ impl<'s> Txn<'s> {
                 Some(error) => Err(error),
                 None => encoded,
             };
-            let len = match encoded {
+            let mut len = match encoded {
                 Ok(len) => len,
                 Err(error) => {
                     out.clear();
@@ -10308,7 +10500,8 @@ impl<'s> Txn<'s> {
                 // from the root of its Merk through the records of the
                 // log, and through none that the pages alone hold. A
                 // commit that brings the host of a Merk states the
-                // record of the host and none over it ([`Self::tie`]).
+                // record of the host ([`Self::tie`]), and one whose
+                // value changes with no hash states its node alone.
                 //
                 // A link that a later record of the log took back stays
                 // in the session's set. No change set of a Merk comes
@@ -10317,34 +10510,45 @@ impl<'s> Txn<'s> {
                 // that links the child from then on. And no tie does:
                 // it brings the host of a Merk, which the record over
                 // it links for as long as the host is a node.
-                let no_way = !planted(Fault::NoWayToTheLog) && {
+                //
+                // The Merk of the generation `merk` as it stands for
+                // the commit, where it is known by the generation
+                // alone, else under the prefix `under`.
+                let standing_of = |merk: Generation, under: Option<Subtree>| {
+                    stood(merk).or_else(|| {
+                        let prefix = under?;
+                        let committed = match before.subtrees.stands.get(prefix.as_bytes()) {
+                            Some(stands) => stands.clone(),
+                            None => self.session.cached(prefix, before.epoch).flatten(),
+                        };
+                        committed.filter(|standing| standing.generation == merk)
+                    })
+                };
+                // The key of the root of a Merk as the commit leaves
+                // it: what it states, else what a commit before stated,
+                // else what the pages have.
+                let root_of = |merk: Generation, under: Option<Subtree>| -> Option<Key> {
+                    if let Some(stated) = roots.get(&merk) {
+                        return stated.clone();
+                    }
+                    if let Some(root) = before.subtrees.roots.get(&merk.get().to_be_bytes()) {
+                        return root.clone();
+                    }
+                    let standing = standing_of(merk, under)?;
+                    match standing.pages {
+                        Some(_) => standing.root.clone(),
+                        None => None,
+                    }
+                };
+                // The nodes that the group states as it is stated now
+                // and that nothing leads to.
+                let unled = || -> Vec<(Generation, Identity)> {
                     let now: BTreeSet<Identity> = links.borrow().iter().copied().collect();
                     let kept = self.session.linked();
-                    // The key of the root of a Merk as the commit
-                    // leaves it: what it states, else what a commit
-                    // before stated, else what the pages have.
-                    let root_of = |merk: Generation, under: Option<Subtree>| -> Option<Key> {
-                        if let Some(stated) = roots.get(&merk) {
-                            return stated.clone();
-                        }
-                        if let Some(root) = before.subtrees.roots.get(&merk.get().to_be_bytes()) {
-                            return root.clone();
-                        }
-                        let standing = stood(merk).or_else(|| {
-                            let prefix = under?;
-                            let committed = match before.subtrees.stands.get(prefix.as_bytes()) {
-                                Some(stands) => stands.clone(),
-                                None => self.session.cached(prefix, before.epoch).flatten(),
-                            };
-                            committed.filter(|standing| standing.generation == merk)
-                        })?;
-                        match standing.pages {
-                            Some(_) => standing.root.clone(),
-                            None => None,
-                        }
-                    };
+                    let way = way.borrow();
                     let is_root = |merk: Generation, node: Identity| -> bool {
-                        let host = brought.iter().find(|host| host.identity == node);
+                        let mut hosts = brought.iter().chain(way.iter());
+                        let host = hosts.find(|host| host.identity == node);
                         let (key, under) = match (host, own.get(node)) {
                             (Some(host), _) => (&host.record.key, Some(host.under)),
                             (None, Some(Entry::Record(record) | Entry::Hashes(record))) => {
@@ -10354,11 +10558,216 @@ impl<'s> Txn<'s> {
                         };
                         root_of(merk, under).is_some_and(|root| root == *key)
                     };
-                    let unled = |(merk, node): &(Generation, Identity)| {
+                    let stays = stays.borrow();
+                    let unled = stays.iter().filter(|(merk, node)| {
                         !now.contains(node) && !kept.contains(node) && !is_root(*merk, *node)
-                    };
-                    stays.borrow().iter().any(unled)
+                    });
+                    unled.copied().collect()
                 };
+                // The newest record of a node: the transaction's, else
+                // the layer's, else that of its page, which is read in
+                // the Merk whose pages are under `in_pages`.
+                let newest = |in_pages: Option<Subtree>, at: Handle, key: &[u8]| {
+                    let entry = own.get(at.identity);
+                    match entry.or_else(|| before.nodes.get(at.identity)) {
+                        Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                            return Ok::<_, String>(Some(Arc::clone(record)));
+                        }
+                        Some(Entry::Removed(_)) => return Ok(None),
+                        None => {}
+                    }
+                    let (Some(pages), Some(in_pages)) = (before.under.pages(), in_pages) else {
+                        return Ok(None);
+                    };
+                    let read = match at.place {
+                        Some(_) => Base::node(&**pages, in_pages, key, at)?,
+                        None => None,
+                    };
+                    Ok(match read {
+                        Some(record) => Some(Arc::new(record)),
+                        None => match Base::find(&**pages, in_pages, key)? {
+                            Some((found, record)) if found == at.identity => Some(Arc::new(record)),
+                            Some(_) | None => None,
+                        },
+                    })
+                };
+                // The node of the root of a Merk as the commit leaves
+                // it, by the prefix and the generation of the Merk.
+                let root_node = &rooted;
+                // The prefix that the Merk of the generation `merk`
+                // stands under, of which the transaction wrote a node,
+                // with what the log names the Merk as.
+                let stands_under = |merk: &Generation| -> Option<(Subtree, group::Kind)> {
+                    let (_, kind) = merks.iter().find(|(known, _)| known == merk)?;
+                    let under = match kind {
+                        group::Kind::Base => self.session.base,
+                        group::Kind::Unhosted(subtree) => Some(*subtree),
+                        group::Kind::Hosted => {
+                            let written =
+                                under_hosts.binary_search_by_key(merk, |(_, merk)| merk.generation);
+                            written.ok().map(|at| under_hosts[at].0)
+                        }
+                    };
+                    Some((under?, *kind))
+                };
+                let mut no_way = match planted(Fault::NoWayToTheLog) {
+                    true => Vec::new(),
+                    false => unled(),
+                };
+                // The way. Of each such node the commit brings the
+                // record over it, as it is committed and with nothing
+                // of it changed, and the record over that one, up to a
+                // node that a record of the log links or to the root of
+                // the Merk: the tree is walked from its root to the
+                // key of the node, through the entries of the
+                // transaction, then those of the layer, then the pages.
+                // The group is stated once more with them. A node that
+                // this walk does not come to is under no key of its
+                // tree: nothing is brought for it, and the commit is
+                // refused.
+                let brings = !no_way.is_empty()
+                    && !planted(Fault::WayNotBroughtToTheLog)
+                    && before.under.pages().is_some();
+                if brings {
+                    let mut found: Vec<group::Brought> = Vec::new();
+                    let mut lost: Option<String> = None;
+                    {
+                        let now: BTreeSet<Identity> = links.borrow().iter().copied().collect();
+                        let kept = self.session.linked();
+                        // The nodes from the root of the Merk down to
+                        // the one over `node`, where the tree has
+                        // `node` under `key`.
+                        let over = |merk: Generation, under: Subtree, node: Identity, key: &Key| {
+                            let none = Ok::<_, String>(Vec::new());
+                            let Some(root_key) = root_of(merk, Some(under)) else {
+                                return none;
+                            };
+                            let named = HostedMerk {
+                                subtree: *under.as_bytes(),
+                                generation: merk,
+                                tree_type: None,
+                            };
+                            let Some((root, place)) = rooted(&named) else {
+                                return none;
+                            };
+                            let standing = standing_of(merk, Some(under));
+                            let in_pages = standing.and_then(|standing| standing.pages);
+                            let mut path: Vec<(Identity, Arc<Record>)> = Vec::new();
+                            let root = Handle {
+                                identity: root,
+                                place,
+                            };
+                            let mut at = (root, root_key);
+                            // A tree of this height holds more nodes
+                            // than identities are given.
+                            while path.len() < 128 {
+                                let (handle, at_key) = at;
+                                let Some(record) = newest(in_pages, handle, &at_key)? else {
+                                    return none;
+                                };
+                                let link = match key.as_slice().cmp(record.key.as_slice()) {
+                                    std::cmp::Ordering::Equal => {
+                                        return match handle.identity == node {
+                                            true => Ok(path),
+                                            false => none,
+                                        };
+                                    }
+                                    std::cmp::Ordering::Less => record.left.clone(),
+                                    std::cmp::Ordering::Greater => record.right.clone(),
+                                };
+                                path.push((handle.identity, record));
+                                let Some(link) = link else {
+                                    return none;
+                                };
+                                let Some(child) = link.child else {
+                                    return none;
+                                };
+                                let child = Handle {
+                                    identity: child,
+                                    place: link.hint,
+                                };
+                                at = (child, link.key);
+                            }
+                            none
+                        };
+                        let stated: BTreeSet<Identity> =
+                            stays.borrow().iter().map(|(_, node)| *node).collect();
+                        for (merk, node) in &no_way {
+                            let host = brought.iter().find(|host| host.identity == *node);
+                            let of = match (host, own.get(*node)) {
+                                (Some(host), _) => {
+                                    Some((host.record.key.clone(), host.under, host.kind))
+                                }
+                                (None, Some(Entry::Record(record) | Entry::Hashes(record))) => {
+                                    let stands = stands_under(merk);
+                                    stands.map(|(under, kind)| (record.key.clone(), under, kind))
+                                }
+                                (None, Some(Entry::Removed(_)) | None) => None,
+                            };
+                            let Some((key, under, kind)) = of else {
+                                continue;
+                            };
+                            let path = match over(*merk, under, *node, &key) {
+                                Ok(path) => path,
+                                Err(why) => {
+                                    lost = Some(why);
+                                    break;
+                                }
+                            };
+                            for (identity, record) in path.into_iter().rev() {
+                                let known = |known: &group::Brought| known.identity == identity;
+                                if stated.contains(&identity) || found.iter().any(known) {
+                                    break;
+                                }
+                                found.push(group::Brought {
+                                    merk: *merk,
+                                    kind,
+                                    under,
+                                    identity,
+                                    record: Arc::new(Record {
+                                        changed: Changed::WHOLE,
+                                        ..Record::clone(&record)
+                                    }),
+                                });
+                                if now.contains(&identity) || kept.contains(&identity) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let lost = match (unread.borrow_mut().take(), lost) {
+                        (Some(error), _) => Some(error),
+                        (None, lost) => lost.map(WriterError::Base),
+                    };
+                    if let Some(error) = lost {
+                        out.clear();
+                        *state = State::fresh(Arc::clone(&before), count);
+                        return Err(error);
+                    }
+                    if !found.is_empty() {
+                        way.borrow_mut().extend(found);
+                        stays.borrow_mut().clear();
+                        links.borrow_mut().clear();
+                        removed.borrow_mut().clear();
+                        named_by_a_host.borrow_mut().clear();
+                        out.clear();
+                        let again = group::encode(&stated, out);
+                        let again = match unread.borrow_mut().take() {
+                            Some(error) => Err(error),
+                            None => again,
+                        };
+                        len = match again {
+                            Ok(len) => len,
+                            Err(error) => {
+                                out.clear();
+                                *state = State::fresh(Arc::clone(&before), count);
+                                return Err(error);
+                            }
+                        };
+                        no_way = unled();
+                    }
+                }
+                let no_way = !no_way.is_empty();
                 let based = |subtree: Subtree| self.session.base == Some(subtree);
                 // The entry of a namespace that no element hosts, with
                 // no root and no mark, is all that is taken of one: it
@@ -10404,6 +10813,130 @@ impl<'s> Txn<'s> {
                     Counts::add(&self.session.counts().unlogged[at.unwrap_or(0)]);
                     return Err(WriterError::Unlogged(why));
                 }
+                // What no Merk stages. A change set that removes a node
+                // states the record that named it, which names it no
+                // more, and a Merk hangs under one node. No pages are
+                // made of a group that is otherwise, by a hand-over or
+                // by an open, so its commit is refused here, with
+                // nothing appended.
+                //
+                // Whether a record names a node that the commit removes
+                // is asked by a walk from the root of its Merk to its
+                // key, as the commit leaves the tree: the record that
+                // named it lies on that way. A record that the group
+                // states and that links the node names it on whichever
+                // side the link is, where the walk by the key does not
+                // come.
+                let names = |merk: Generation, node: Identity, key: &Key| {
+                    let gone = Ok::<_, String>(false);
+                    if dropped.iter().any(|gone| gone.generation == merk) {
+                        return gone;
+                    }
+                    let Some((under, _)) = stands_under(&merk) else {
+                        return gone;
+                    };
+                    let Some(root_key) = root_of(merk, Some(under)) else {
+                        return gone;
+                    };
+                    let named = HostedMerk {
+                        subtree: *under.as_bytes(),
+                        generation: merk,
+                        tree_type: None,
+                    };
+                    let Some((root, place)) = root_node(&named) else {
+                        return gone;
+                    };
+                    let standing = standing_of(merk, Some(under));
+                    let in_pages = standing.and_then(|standing| standing.pages);
+                    let root = Handle {
+                        identity: root,
+                        place,
+                    };
+                    let mut at = (root, root_key);
+                    for _ in 0..128 {
+                        let (handle, at_key) = at;
+                        let Some(record) = newest(in_pages, handle, &at_key)? else {
+                            return gone;
+                        };
+                        let link = match key.as_slice().cmp(record.key.as_slice()) {
+                            std::cmp::Ordering::Equal => return gone,
+                            std::cmp::Ordering::Less => record.left.clone(),
+                            std::cmp::Ordering::Greater => record.right.clone(),
+                        };
+                        let Some((link, child)) =
+                            link.and_then(|link| Some((link.clone(), link.child?)))
+                        else {
+                            return gone;
+                        };
+                        if child == node {
+                            return Ok(true);
+                        }
+                        let child = Handle {
+                            identity: child,
+                            place: link.hint,
+                        };
+                        at = (child, link.key);
+                    }
+                    gone
+                };
+                if !planted(Fault::UnstagedToTheLog) {
+                    let mut unstaged: Option<(&std::sync::atomic::AtomicU64, String)> = None;
+                    let counts = self.session.counts();
+                    let linked: BTreeSet<Identity> = match removed.borrow().is_empty() {
+                        true => BTreeSet::new(),
+                        false => {
+                            let removed = removed.borrow();
+                            let gone: BTreeSet<Identity> =
+                                removed.iter().map(|(_, node, _)| *node).collect();
+                            let links = links.borrow();
+                            let named = links.iter().filter(|link| gone.contains(link));
+                            named.copied().collect()
+                        }
+                    };
+                    for (merk, node, key) in removed.borrow().iter() {
+                        let stands = !dropped.iter().any(|gone| gone.generation == *merk);
+                        let named = match stands && linked.contains(node) {
+                            true => Ok(true),
+                            false => names(*merk, *node, key),
+                        };
+                        match named {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                let why = format!(
+                                    "the commit removes the node under the key {:02x?} of the \
+                                     Merk of the {merk:?}, and leaves a record that names it",
+                                    key.as_slice()
+                                );
+                                unstaged = Some((&counts.removed_and_named, why));
+                                break;
+                            }
+                            Err(why) => {
+                                out.clear();
+                                *state = State::fresh(Arc::clone(&before), count);
+                                return Err(WriterError::Base(why));
+                            }
+                        }
+                    }
+                    let lost = unread.borrow_mut().take();
+                    if let Some(error) = lost {
+                        out.clear();
+                        *state = State::fresh(Arc::clone(&before), count);
+                        return Err(error);
+                    }
+                    if let (None, Some(merk)) = (&unstaged, second_host.get()) {
+                        let why = format!(
+                            "the commit states a node as the host of the Merk of the {merk:?}, \
+                             which another node hosts"
+                        );
+                        unstaged = Some((&counts.second_hosts, why));
+                    }
+                    if let Some((count_of, why)) = unstaged {
+                        out.clear();
+                        *state = State::fresh(Arc::clone(&before), count);
+                        Counts::add(count_of);
+                        return Err(WriterError::Group(why));
+                    }
+                }
             }
             // A session whose commits go to a log appends the group
             // before anything of the commit is kept or published: a
@@ -10420,6 +10953,15 @@ impl<'s> Txn<'s> {
             // pages.
             if self.session.log.is_some() {
                 self.session.linked().extend(links.take());
+                // A way is counted where its group is in the log: a
+                // commit that is refused behind it, or whose group the
+                // log did not take, brought none.
+                let brought = way.borrow().len() as u64;
+                if brought > 0 {
+                    let counts = self.session.counts();
+                    Counts::add(&counts.ways);
+                    (counts.ways_brought).fetch_add(brought, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             // The session keeps the group for the hand-over, with the
             // hosts that the hand-over owes and the Merks it goes over:
@@ -10442,6 +10984,7 @@ impl<'s> Txn<'s> {
                 let owed = owed.into_iter().map(|prefix| (prefix, stands(prefix)));
                 self.session.owe_hosts(owed.collect());
                 self.session.touch(touched.into_iter());
+                (self.session).dropped_marked(dropped.iter().map(|gone| gone.generation));
                 let mut outstanding =
                     (self.session.outstanding.lock()).unwrap_or_else(PoisonError::into_inner);
                 outstanding.take(before.version + 1, out);

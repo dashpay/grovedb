@@ -500,10 +500,34 @@ pub enum Fault {
     /// dry run of the open has to name it.
     HostInPartToTheLog,
     /// A commit that states a node which no record of the log leads
-    /// to is not asked whether it does, and its group is appended: how
-    /// a test puts such a group into a log, for the open that has to
-    /// refuse it and the dry run that has to name it.
+    /// to is not asked whether it does and brings no way to it, and
+    /// its group is appended: how a test puts such a group into a
+    /// log, for the open that has to refuse it and the dry run that
+    /// has to name it.
     NoWayToTheLog,
+    /// A commit brings no record on the way to a node that it states
+    /// and that no record of the log leads to: it is refused for that
+    /// node, as a commit is whose node is under no key of its tree.
+    WayNotBroughtToTheLog,
+    /// A commit whose batch is none that a Merk stages, one that
+    /// removes a node which a record names still or that states a
+    /// second node as the host of a Merk, is not asked whether it is
+    /// one, and its group is appended: how a test puts such a group
+    /// into a log, for the hand-over and the open that make no pages
+    /// of it.
+    UnstagedToTheLog,
+    /// A commit to a log says of the tree type of a Merk what the
+    /// record of its host names it with, or what the page of the host
+    /// has: nothing of a statement anew of its transaction, and the
+    /// type that the Merk was entered with behind a statement anew of
+    /// an earlier commit. An open gives such a Merk the type it had
+    /// before: the dry run of the open has to name the commit.
+    AnewUnsaidToTheLog,
+    /// A commit to a log states one thing of its group otherwise than
+    /// it has it ([`Said`]): the log says another thing than the views
+    /// of the session, and the dry run of an open has to name the
+    /// commit.
+    SaidOtherwiseToTheLog(Said),
     /// The dry run of an open leaves out what the drop records take
     /// for the hand-over, as if every node that its walk comes to stood:
     /// a node that lies under a drop for the open alone has to be held
@@ -513,6 +537,106 @@ pub enum Fault {
     /// open would make, and what they take with them: a drop record
     /// that one of the two alone states has to be named.
     DropLeftOutOfTheOpen,
+    /// The dry run of an open takes no Merk for one that the drop
+    /// records of the hand-over take, and keeps the nodes that they
+    /// take: a node that the hand-over has nothing of and that a drop
+    /// takes for the open has to be named, since no drop record of the
+    /// hand-over takes its Merk.
+    NoMerkUnderADropForTheViews,
+}
+
+/// One thing that the group of a commit states, which a test makes
+/// the commit state otherwise ([`Fault::SaidOtherwiseToTheLog`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum Said {
+    /// The identity counter behind the commit: one further.
+    Counter,
+    /// The Merk of the nodes that are stated behind the first Merk of
+    /// the group: they are stated under the Merk that was named first.
+    MerkOfNodes,
+    /// A node that is gone: its removal is not stated.
+    Removal,
+    /// The key of a record: one byte longer.
+    Key,
+    /// The place of a node's record in the pages: none.
+    Place,
+    /// A link of a record: the record is stated without one.
+    Link,
+    /// The place of a link's child in the pages: none.
+    ChildPlace,
+    /// The place of a link's child in the pages: the last slot of the
+    /// page, which holds nothing.
+    ChildPlaceOfNothing,
+    /// The places of the children of a record that links two: each
+    /// has the place of the other.
+    ChildPlaceOfTheSibling,
+    /// The place of the child of a record's first link in the pages:
+    /// the slot behind the child's own on its page, where a page that
+    /// holds more records has the record of another node.
+    ChildPlaceOfAnother,
+    /// The place of a root in the pages, as the record that hosts its
+    /// Merk or a row names it: the last slot of the page, which holds
+    /// nothing.
+    RootPlaceOfNothing,
+    /// The place of a root in the pages: the slot behind the root's
+    /// own on its page.
+    RootPlaceOfAnother,
+    /// The key of a link's child, of which a page keeps the length:
+    /// one byte longer.
+    ChildKey,
+    /// The heights under a link's child: the left one higher.
+    ChildHeights,
+    /// The hash of a link's child: another.
+    ChildHash,
+    /// The aggregate under a link's child: one byte longer.
+    ChildAggregate,
+    /// The feature of a record: one byte longer.
+    Feature,
+    /// The hash of a record's value: another.
+    ValueHash,
+    /// The value of a record: another last byte.
+    Value,
+    /// The mark of a Merk that a record names as hosted, which says
+    /// that the Merk may hold a record that no node links: none.
+    MerkMark,
+    /// The tree type in the row of a Merk that no element hosts, and
+    /// in a drop record: another.
+    RowTreeType,
+    /// The columns in such a row: others.
+    RowColumns,
+    /// The mark in such a row: the other.
+    RowMark,
+}
+
+impl Said {
+    /// Every thing that a test makes a commit state otherwise.
+    #[cfg(any(test, feature = "planted"))]
+    pub const ALL: [Self; 23] = [
+        Self::Counter,
+        Self::MerkOfNodes,
+        Self::Removal,
+        Self::Key,
+        Self::Place,
+        Self::Link,
+        Self::ChildPlace,
+        Self::ChildPlaceOfNothing,
+        Self::ChildPlaceOfTheSibling,
+        Self::ChildPlaceOfAnother,
+        Self::RootPlaceOfNothing,
+        Self::RootPlaceOfAnother,
+        Self::ChildKey,
+        Self::ChildHeights,
+        Self::ChildHash,
+        Self::ChildAggregate,
+        Self::Feature,
+        Self::ValueHash,
+        Self::Value,
+        Self::MerkMark,
+        Self::RowTreeType,
+        Self::RowColumns,
+        Self::RowMark,
+    ];
 }
 
 #[cfg(any(test, feature = "planted"))]

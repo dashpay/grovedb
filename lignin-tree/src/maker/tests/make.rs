@@ -1292,6 +1292,11 @@ struct Held {
     /// Of those subtrees, the ones that lost nodes in more than one
     /// group while they were dropped.
     in_pieces: u64,
+    /// The nodes that a group does not state and that a record names
+    /// as the root of a Merk which no record named so before: the root
+    /// of a Merk that no record hosted, and the node that is the root
+    /// of a hosted Merk once the root before it went.
+    roots_first_named: u64,
 }
 
 impl Held {
@@ -1361,6 +1366,19 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         }
         let group = OwnedGroup::between(&before, &model, round + 1, &mut rng);
         held.count(&model, &group);
+        let hosted_roots = |model: &Model| -> HashMap<u64, Option<u64>> {
+            let hosted = model.nodes.values().flat_map(|held| &held.hosted);
+            hosted.map(|merk| (merk.generation, merk.root)).collect()
+        };
+        let named_before = hosted_roots(&before);
+        for (generation, root) in hosted_roots(&model) {
+            let Some(root) = root else {
+                continue;
+            };
+            let first = named_before.get(&generation) != Some(&Some(root));
+            let stays = before.nodes.contains_key(&root) && !group.entries.contains_key(&root);
+            held.roots_first_named += u64::from(first && stays);
+        }
         for (merk, was) in &before.loose {
             let stays = model.loose.contains_key(merk);
             if was.dropped {
@@ -1455,6 +1473,8 @@ fn run(seed: u64, groups: u64, first: u64, steps: u64, rows_only: bool) -> (Make
         sum.joined += report.joined;
         sum.moved += report.moved;
         sum.held_back += report.held_back;
+        sum.places_known += report.places_known;
+        sum.places_read += report.places_read;
     }
     (sum, held)
 }
@@ -1491,6 +1511,7 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         held.hosted_later += of_run.hosted_later;
         held.reclaimed += of_run.reclaimed;
         held.in_pieces += of_run.in_pieces;
+        held.roots_first_named += of_run.roots_first_named;
         all.value_read += report.value_read;
         all.value_made += report.value_made;
         all.value_new += report.value_new;
@@ -1516,7 +1537,28 @@ fn a_forest_that_groups_change_reads_back_after_every_write_back() {
         all.split += report.split;
         all.joined += report.joined;
         all.held_back += report.held_back;
+        all.places_known += report.places_known;
+        all.places_read += report.places_read;
     }
+    // The groups named nodes that they did not state, and the maker
+    // read a page for the place of some of them. What is held is a
+    // sum over the runs: no more pages were read so than the groups
+    // named roots of Merks which no record named as that root before,
+    // the root of a Merk that no record hosted, which a row named, and
+    // the root behind one that went, which a link named. Which node a
+    // page was read for is not counted.
+    println!(
+        "the groups named {} nodes that they did not state, and a page was read for {} of them; \
+         {} were roots that no record named as roots before",
+        all.places_known + all.places_read,
+        all.places_read,
+        held.roots_first_named
+    );
+    assert!(all.places_known > 0 && all.places_read > 0, "{all:?}");
+    assert!(
+        all.places_read <= held.roots_first_named,
+        "{all:?} {held:?}"
+    );
     // The runs split pages, share between pages, join pages and give
     // pages up.
     assert!(all.split > 0 && all.shared > 0, "{all:?}");
@@ -2021,6 +2063,372 @@ fn a_group_that_breaks_a_rule_is_refused_by_the_rules_name() {
             assert_eq!(fault, GroupFault::Removed { identity: id(gone) })
         }
         other => panic!("{:?}", other.map(|layout| layout.report())),
+    }
+}
+
+/// The places of the keys of a balanced tree in the order that makes
+/// one of a search tree by key: the middle of each run first.
+fn middles(from: usize, to: usize, into: &mut Vec<usize>) {
+    if from < to {
+        let at = from + (to - from) / 2;
+        into.push(at);
+        middles(from, at, into);
+        middles(at + 1, to, into);
+    }
+}
+
+/// A record that an entry states names each child, and the root of
+/// each Merk that it hosts, with the place of that node's record in the
+/// epoch below (G2). Where the group does not state that node, the
+/// maker writes the place into the record as it is given, so the place
+/// has to hold the node's record. One that holds nothing, one that
+/// holds a record which nothing of the group names, and one that
+/// another record of the group named for its own child are each
+/// refused by the rule's name, in pages that the lay-out reads for
+/// nothing else; and so is the place of the other child, in the page
+/// of the record. A group that says the places as they are is laid out
+/// with no page read for one, and where it says another hash of the
+/// child than its link had, the page is read and the node is found.
+/// What the maker does not see is not asked here: the identity that
+/// is said of one node alone at a place which a record before named
+/// by the same link.
+///
+/// Each name of a record is held by itself. Two children that are said
+/// to lie at one place, and the roots of two Merks of one host, are two
+/// nodes to look for there: the one whose record the place does not
+/// hold is refused, whichever of the two is said first and whichever
+/// of them the place was named for before, also where both are said
+/// by the link that the place was named with.
+#[test]
+fn a_node_that_a_record_names_and_no_entry_states_is_held_to_the_place_that_is_said() {
+    let key = |of: u8, at: usize| vec![of, (at >> 8) as u8, at as u8];
+    let mut order = Vec::new();
+    middles(0, 240, &mut order);
+    // The root Merk of 240 nodes, and a Merk of 60 under one of them.
+    let mut bench = Bench::new();
+    let mut host = 0;
+    bench.group(|model| {
+        for &at in &order {
+            model.put(MerkAt::Base, &key(b'b', at), vec![at as u8; 100]);
+        }
+        host = model
+            .seek(MerkAt::Base, &key(b'b', 200))
+            .0
+            .expect("the node");
+        model.given += 1;
+        let hosted = MMerk {
+            generation: model.given,
+            tree_type: 0,
+            unlinked: false,
+            root: None,
+        };
+        model.nodes.get_mut(&host).unwrap().hosted = vec![hosted];
+        for &at in order.iter().filter(|at| **at < 60) {
+            model.put(MerkAt::Hosted(host, 0), &key(b'h', at), vec![at as u8; 100]);
+        }
+    });
+    let before = bench.model.clone();
+    let page = |node: u64| before.places[&node].page();
+    // The pages that a group reads for a node of the root Merk that it
+    // states: the node's own, and those of the nodes above it.
+    let read_for = |node: u64| -> Vec<PageNumber> {
+        let above = way(&before, &before.nodes[&node].key);
+        above.into_iter().map(page).collect()
+    };
+    let refused = |group: &OwnedGroup| match lay_out(&bench.store, bench.store.flat_root(), group) {
+        Err(MakeError::Group(fault)) => fault,
+        other => panic!("{:?}", other.map(|layout| layout.report())),
+    };
+    let laid = |group: &OwnedGroup| {
+        let layout = lay_out(&bench.store, bench.store.flat_root(), group);
+        layout.expect("the group is laid out").report()
+    };
+    let mut rng = Rng::new(5);
+
+    // Two nodes of the root Merk whose left child lies in a page that a
+    // group which states both reads for nothing else, while the right
+    // child lies in the page of its record; and a third node in the
+    // page of the first of those left children.
+    let base = before.nodes_of(MerkAt::Base);
+    let apart: Vec<(u64, u64, u64)> = (base.iter())
+        .filter_map(|&node| {
+            let held = &before.nodes[&node];
+            let (left, right) = (held.left?, held.right?);
+            let apart = !read_for(node).contains(&page(left)) && page(right) == page(node);
+            (node != host && apart).then_some((node, left, right))
+        })
+        .collect();
+    let (one, other) = (apart.iter())
+        .find_map(|one| {
+            let other = apart.iter().find(|other| {
+                // Neither lies under the other: the children of each
+                // are stated by no entry.
+                let above = |node: u64| way(&before, &before.nodes[&node].key);
+                let beside = !above(one.0).contains(&other.0) && !above(other.0).contains(&one.0);
+                let read = [read_for(one.0), read_for(other.0)].concat();
+                let left = [page(one.1), page(other.1)];
+                beside && left[0] != left[1] && !read.contains(&left[0]) && !read.contains(&left[1])
+            })?;
+            Some((*one, *other))
+        })
+        .expect("two such nodes");
+    let (parent, left, right) = one;
+    let third = (base.iter().copied())
+        .find(|&node| node != left && page(node) == page(left))
+        .expect("a third node");
+    let mut after = before.clone();
+    for node in [parent, other.0] {
+        after.put(MerkAt::Base, &before.nodes[&node].key, vec![0xee; 100]);
+    }
+    let good = OwnedGroup::between(&before, &after, 2, &mut rng);
+    for node in [left, right, other.1, other.2, third] {
+        assert!(!good.entries.contains_key(&node), "the node {node}");
+    }
+    let stating = |change: &dyn Fn(&mut OwnedLink)| {
+        let mut group = good.clone();
+        match group.entries.get_mut(&parent) {
+            Some((_, OwnedChange::Record { left, .. })) => change(left.as_mut().unwrap()),
+            _ => unreachable!(),
+        }
+        group
+    };
+    // Each of the two records names one child in its own page, which
+    // is read, and one that it named before.
+    let report = laid(&good);
+    assert_eq!((report.places_known, report.places_read), (4, 0));
+    let nothing = NodePlace::new(page(left), Slot::MAX);
+    let wrong = [
+        nothing,
+        before.places[&third],
+        before.places[&other.1],
+        before.places[&right],
+    ];
+    for place in wrong {
+        let group = stating(&|link| link.named.at = Some(place));
+        let identity = id(left);
+        assert_eq!(refused(&group), GroupFault::NoRecord { identity, place });
+    }
+    // The place as it is, with another hash of the child than its link
+    // had: nothing that was read says that the node lies there.
+    let report = laid(&stating(&|link| link.link.hash[0] ^= 1));
+    assert_eq!((report.places_known, report.places_read), (3, 1));
+    // Both links at the place of the left child, which lies in a page
+    // that is read for nothing else. The right child is not there. And
+    // where the left link says another node with the link as it was,
+    // and the right link the left child, the page that is read for the
+    // right link shows what the left one said.
+    let both_at_the_left = |left_is: u64, right_is: u64| {
+        let place = before.places[&left];
+        let named = |node: u64| Named {
+            identity: id(node),
+            at: Some(place),
+        };
+        let mut group = good.clone();
+        match group.entries.get_mut(&parent) {
+            Some((_, OwnedChange::Record { left, right, .. })) => {
+                left.as_mut().unwrap().named = named(left_is);
+                right.as_mut().unwrap().named = named(right_is);
+            }
+            _ => unreachable!(),
+        }
+        group
+    };
+    let place = before.places[&left];
+    for (left_is, right_is, not_there) in [(left, right, right), (third, left, third)] {
+        let identity = id(not_there);
+        assert_eq!(
+            refused(&both_at_the_left(left_is, right_is)),
+            GroupFault::NoRecord { identity, place },
+            "the left link names {left_is} and the right link {right_is}"
+        );
+        // The same with the link of the left child on both sides,
+        // word for word: what the record before said of the place is
+        // said of both nodes, and one of them alone is taken at that
+        // word.
+        let mut group = both_at_the_left(left_is, right_is);
+        match group.entries.get_mut(&parent) {
+            Some((_, OwnedChange::Record { left, right, .. })) => {
+                right.as_mut().unwrap().link = left.as_ref().unwrap().link.clone();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            refused(&group),
+            GroupFault::NoRecord { identity, place },
+            "with one link: the left names {left_is} and the right {right_is}"
+        );
+    }
+    // Two records of the group say one place, by the same link word
+    // for word: the other record says its own left child where the
+    // left child of the first lies.
+    let mut group = good.clone();
+    let said = match group.entries.get(&parent) {
+        Some((_, OwnedChange::Record { left, .. })) => left.clone().expect("the left link"),
+        _ => unreachable!(),
+    };
+    match group.entries.get_mut(&other.0) {
+        Some((_, OwnedChange::Record { left, .. })) => {
+            let left = left.as_mut().unwrap();
+            left.named = Named {
+                identity: id(other.1),
+                at: Some(place),
+            };
+            left.link = said.link;
+        }
+        _ => unreachable!(),
+    }
+    let identity = id(other.1);
+    assert_eq!(refused(&group), GroupFault::NoRecord { identity, place });
+
+    // The root of the Merk under the host, which the record of the host
+    // names with its place where it states what it hosts.
+    let merk = before.nodes[&host].hosted[0].clone();
+    let top = merk.root.expect("the root of the Merk");
+    let below = before.nodes[&top].left.expect("a child of the root");
+    let mut after = before.clone();
+    after.put(MerkAt::Base, &before.nodes[&host].key, vec![0xee; 100]);
+    let good = OwnedGroup::between(&before, &after, 2, &mut rng);
+    assert!(!good.entries.contains_key(&top));
+    let stating = |at: NodePlace| {
+        let mut group = good.clone();
+        let named = Named {
+            identity: id(top),
+            at: Some(at),
+        };
+        match group.entries.get_mut(&host) {
+            Some((_, OwnedChange::Record { hosted, .. })) => {
+                *hosted = Some(vec![MerkBy {
+                    tree_type: merk.tree_type,
+                    generation: generation(merk.generation),
+                    unlinked: merk.unlinked,
+                    root: Some(named),
+                }]);
+            }
+            _ => unreachable!(),
+        }
+        group
+    };
+    // The root and its child lie in pages that the group reads for
+    // nothing else.
+    let read = read_for(host);
+    assert!(!read.contains(&page(top)) && !read.contains(&page(below)));
+    let report = laid(&stating(before.places[&top]));
+    assert_eq!((report.places_known, report.places_read), (2, 0));
+    let nothing = NodePlace::new(page(below), Slot::MAX);
+    for place in [nothing, before.places[&below]] {
+        let identity = id(top);
+        assert_eq!(
+            refused(&stating(place)),
+            GroupFault::NoRecord { identity, place }
+        );
+    }
+    // A second Merk under the host whose root is said at the place of
+    // the first one's: another node, which is not there.
+    let place = before.places[&top];
+    let mut group = stating(place);
+    match group.entries.get_mut(&host) {
+        Some((_, OwnedChange::Record { hosted, .. })) => {
+            let named = Named {
+                identity: id(below),
+                at: Some(place),
+            };
+            hosted.as_mut().unwrap().push(MerkBy {
+                tree_type: merk.tree_type,
+                generation: generation(before.given + 1),
+                unlinked: false,
+                root: Some(named),
+            });
+        }
+        _ => unreachable!(),
+    }
+    let identity = id(below);
+    assert_eq!(refused(&group), GroupFault::NoRecord { identity, place });
+}
+
+/// The place that a record says of a node which no entry states may
+/// lie in a page that the lay-out has not read where it comes to the
+/// name, and reads behind it for another record of the group. The name
+/// waits until every record that the group states was read, and the
+/// page shows by then what lies at the place: the record of another
+/// node there is refused by the rule's name (G2), as it is in a page
+/// that was read before the name. Two records that lie beside each
+/// other each say a place in the page of the other, at which a node
+/// lies that no entry states: whichever of the two the lay-out comes
+/// to first, its name is read before the page of the place that it
+/// says.
+#[test]
+fn a_place_in_a_page_that_is_read_behind_the_record_that_says_it_is_held_to_that_page() {
+    let key = |at: usize| vec![b'b', (at >> 8) as u8, at as u8];
+    let mut order = Vec::new();
+    middles(0, 240, &mut order);
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for &at in &order {
+            model.put(MerkAt::Base, &key(at), vec![at as u8; 100]);
+        }
+    });
+    let before = bench.model.clone();
+    let page = |node: u64| before.places[&node].page();
+    // The nodes from the root to a node, the node among them: a group
+    // that states the node states them and reads their pages.
+    let above = |node: u64| way(&before, &before.nodes[&node].key);
+    let read_for = |node: u64| -> Vec<PageNumber> { above(node).into_iter().map(page).collect() };
+    let base = before.nodes_of(MerkAt::Base);
+    let with_a_left: Vec<(u64, u64)> = (base.iter())
+        .filter_map(|&node| Some((node, before.nodes[&node].left?)))
+        .collect();
+    // Two nodes beside each other, the page of each off the way to the
+    // other, and in the page of each a node that is on neither way and
+    // is not the left child of the other.
+    let (one, other) = (with_a_left.iter())
+        .find_map(|&(one, one_left)| {
+            with_a_left.iter().find_map(|&(other, other_left)| {
+                let beside = !above(one).contains(&other) && !above(other).contains(&one);
+                let apart =
+                    !read_for(one).contains(&page(other)) && !read_for(other).contains(&page(one));
+                if !(beside && apart) {
+                    return None;
+                }
+                let stated = [above(one), above(other)].concat();
+                let beside_in = |of: u64, not: u64| {
+                    let mut nodes = base.iter().copied();
+                    nodes.find(|&node| {
+                        page(node) == page(of) && !stated.contains(&node) && node != not
+                    })
+                };
+                let in_other = beside_in(other, one_left)?;
+                let in_one = beside_in(one, other_left)?;
+                Some(((one, one_left, in_other), (other, other_left, in_one)))
+            })
+        })
+        .expect("two such nodes");
+    let mut after = before.clone();
+    for node in [one.0, other.0] {
+        after.put(MerkAt::Base, &before.nodes[&node].key, vec![0xee; 100]);
+    }
+    let mut rng = Rng::new(7);
+    let good = OwnedGroup::between(&before, &after, 2, &mut rng);
+    for node in [one.1, one.2, other.1, other.2] {
+        assert!(!good.entries.contains_key(&node), "the node {node}");
+    }
+    let layout = lay_out(&bench.store, bench.store.flat_root(), &good);
+    layout.expect("the group is laid out");
+    for (parent, left, there) in [one, other] {
+        let place = before.places[&there];
+        let mut group = good.clone();
+        match group.entries.get_mut(&parent) {
+            Some((_, OwnedChange::Record { left, .. })) => {
+                left.as_mut().unwrap().named.at = Some(place);
+            }
+            _ => unreachable!(),
+        }
+        let identity = id(left);
+        match lay_out(&bench.store, bench.store.flat_root(), &group) {
+            Err(MakeError::Group(fault)) => {
+                assert_eq!(fault, GroupFault::NoRecord { identity, place })
+            }
+            other => panic!("{:?}", other.map(|layout| layout.report())),
+        }
     }
 }
 

@@ -47,6 +47,7 @@ fn standing(number: u64, host: Option<(Subtree, &[u8], u8)>) -> Arc<Standing> {
         cleared: false,
         host_in_pages: None,
         first: false,
+        marked_in_pages: false,
     })
 }
 

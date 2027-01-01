@@ -60,7 +60,7 @@ use lignin_store::v2::{Pages, Places, WriteBack, TOP_LEVELS};
 
 use super::{
     error::{GroupFault, MakeError},
-    group::{Change, Group, HostingBy, LinkBy, Named, RecordBy, RootKind, ValueBy},
+    group::{Change, Group, HostingBy, LinkBy, MerkBy, Named, RecordBy, RootKind, ValueBy},
     values::Body,
 };
 
@@ -625,6 +625,17 @@ pub struct MakeReport {
     /// it would have taken next lay in a page that holds more records
     /// than a pass takes one out of.
     pub relay_stood: u64,
+    /// The nodes that a stated record names and that the group does not
+    /// state for whose place no page was read: a page that was read
+    /// for another record holds the node's record there, or a record
+    /// that the group states anew or removes named the place before,
+    /// by the same link or as the root of the same Merk. In the second
+    /// case the record at the place is not read, and its identity is
+    /// held to nothing.
+    pub places_known: u64,
+    /// Those for whose place a page was read for the node alone, and
+    /// the record there held to the node.
+    pub places_read: u64,
 }
 
 impl MakeReport {
@@ -668,6 +679,8 @@ impl MakeReport {
             relay_parents,
             relay_joined,
             relay_stood,
+            places_known,
+            places_read,
         } = *other;
         self.value_read += value_read;
         self.value_made += value_made;
@@ -706,6 +719,8 @@ impl MakeReport {
         self.relay_parents += relay_parents;
         self.relay_joined += relay_joined;
         self.relay_stood += relay_stood;
+        self.places_known += places_known;
+        self.places_read += places_read;
     }
 }
 
@@ -1572,10 +1587,12 @@ fn to_of(named: Named) -> To {
 }
 
 /// What a walk from the roots still has to visit: a node, the record
-/// that names it, and its Merk.
+/// that names it with the position of the name among that record's
+/// names, and its Merk.
 struct Visit {
     named: Named,
     from: Option<usize>,
+    via: usize,
     merk: usize,
 }
 
@@ -1724,6 +1741,13 @@ fn lay_out_with<P: Pages, G: Group>(
     // place: of what a record named that the group states anew or
     // removes.
     let mut was_in: HashMap<NodePlace, Generation> = HashMap::default();
+    // What the records that the group states anew or removes said, as
+    // they were read, of the nodes that they named, by the places; and
+    // the nodes with no entry that a stated record names at a place of
+    // which nothing that was read says anything yet, each with what
+    // the record says of it.
+    let mut said_before: HashMap<NodePlace, Was> = HashMap::default();
+    let mut unread: Vec<(Named, Option<Was>)> = Vec::new();
     for (position, root) in group.roots().enumerate() {
         let to = root.root.map(to_of);
         let merk = layout.merk(Mrk::new(
@@ -1744,30 +1768,44 @@ fn lay_out_with<P: Pages, G: Group>(
             waiting.push(Visit {
                 named,
                 from: None,
+                via: 0,
                 merk,
             });
         }
     }
     waiting.reverse();
-    while let Some(Visit { named, from, merk }) = waiting.pop() {
+    while let Some(visit) = waiting.pop() {
+        let Visit {
+            named,
+            from,
+            via,
+            merk,
+        } = visit;
         let identity = named.identity;
         let Some(entry) = group.entry(identity) else {
             // A node the group did not change: it stays where it is.
             let Some(place) = named.at else {
                 return Err(GroupFault::NoEntry { identity }.into());
             };
-            // The record at its place is its own, as far as the entries
-            // and the pages that are read say.
+            // The record at its place is its own: by the entries and
+            // the pages that are read, where they say. A root is read
+            // here, and a node that a record names waits where they
+            // say nothing, until every record that the group states
+            // anew or removes was read.
             let there = (at_place.get(&place).copied()).or_else(|| {
                 (layout.rec_of(To::Page(place))).map(|index| layout.recs[index].identity)
             });
             if there.is_some_and(|there| there != identity) {
                 return Err(GroupFault::NoRecord { identity, place }.into());
             }
-            if from.is_none()
-                && let Some(index) = layout.find(pages, named)?
-            {
-                layout.recs[index].rooted = true;
+            match from {
+                None => {
+                    if let Some(index) = layout.find(pages, named)? {
+                        layout.recs[index].rooted = true;
+                    }
+                }
+                Some(_) if there.is_some() => layout.report.places_known += 1,
+                Some(from) => unread.push((named, layout.said_at(from, via))),
             }
             continue;
         };
@@ -1781,9 +1819,12 @@ fn lay_out_with<P: Pages, G: Group>(
             return Err(GroupFault::ReachedTwice { identity }.into());
         }
         let found = layout.find(pages, named)?;
-        if removes && let (Change::Record(_), Some(index)) = (entry.change, found) {
+        if let (Change::Record(_), Some(index)) = (entry.change, found) {
             let parts = layout.apart(index)?;
-            names_in(&layout.parts[parts], entry.generation, &mut was_in);
+            said_in(&layout.parts[parts], &mut said_before);
+            if removes {
+                names_in(&layout.parts[parts], entry.generation, &mut was_in);
+            }
         }
         let index = match (entry.change, found) {
             (Change::Removed, _) => return Err(GroupFault::Removed { identity }.into()),
@@ -1834,49 +1875,58 @@ fn lay_out_with<P: Pages, G: Group>(
         layout.recs[index].at_hand = true;
         layout.recs[index].rooted = from.is_none();
         layout.touch(index);
-        // The nodes that a stated record names, as it states them.
-        let stated: Vec<Named> = match entry.change {
+        // The nodes that a stated record names, as it states them: a
+        // child by the side of its link, and the root of a Merk that it
+        // hosts by the Merk's position. Each is taken by itself: two
+        // that are said to lie at one place are two nodes to look for
+        // there.
+        let (links, roots): ([Option<Named>; 2], &[MerkBy]) = match entry.change {
             Change::Record(record) => {
-                let links = (record.left.iter().chain(&record.right)).map(|link| link.child);
+                let child = |link: &Option<LinkBy<'_>>| link.as_ref().map(|link| link.child);
                 let roots = match record.hosting {
                     HostingBy::Merks(merks) => merks,
                     _ => &[],
                 };
-                links
-                    .chain(roots.iter().filter_map(|merk| merk.root))
-                    .collect()
+                ([child(&record.left), child(&record.right)], roots)
             }
-            _ => Vec::new(),
+            _ => ([None; 2], &[]),
         };
         // Its children and the roots it hosts, where the group changed
-        // them or the entry states them; and the Merks it hosts.
-        let mut named: Vec<(To, usize)> = (layout.recs[index].names[..2].iter().flatten())
-            .map(|&to| (to, merk))
-            .collect();
+        // them or the entry states them; and the Merks it hosts. Each
+        // with its position among the names of the record, and with
+        // what the entry states of it.
+        let mut named: Vec<(To, usize, usize, Option<Named>)> = Vec::new();
+        for (side, said) in links.into_iter().enumerate() {
+            if let Some(to) = layout.recs[index].names[side] {
+                named.push((to, merk, side, said));
+            }
+        }
         let hosted = layout.hosted_of(index)?;
-        for hosted in hosted {
+        for (position, hosted) in hosted.into_iter().enumerate() {
             let root = hosted.root;
             let hosted = layout.merk(hosted)?;
-            named.extend(root.map(|root| (root, hosted)));
+            let said = roots.get(position).and_then(|merk| merk.root);
+            named.extend(root.map(|root| (root, hosted, 2 + position, said)));
         }
-        for (to, merk) in named.into_iter().rev() {
+        for (to, merk, via, said) in named.into_iter().rev() {
             let below = match to {
                 To::New(identity) => Named { identity, at: None },
-                To::Page(place) => {
-                    let said = stated.iter().find(|named| named.at == Some(place));
-                    match (said, at_place.get(&place)) {
-                        (Some(&named), _) => named,
-                        (None, Some(&identity)) => Named {
-                            identity,
-                            at: Some(place),
-                        },
-                        (None, None) => continue,
+                To::Page(place) => match (said, at_place.get(&place)) {
+                    (Some(named), _) => {
+                        debug_assert_eq!(named.at, Some(place));
+                        named
                     }
-                }
+                    (None, Some(&identity)) => Named {
+                        identity,
+                        at: Some(place),
+                    },
+                    (None, None) => continue,
+                },
             };
             waiting.push(Visit {
                 named: below,
                 from: Some(index),
+                via,
                 merk,
             });
         }
@@ -1898,6 +1948,7 @@ fn lay_out_with<P: Pages, G: Group>(
                 if let Some(index) = layout.find(pages, named)? {
                     let parts = layout.apart(index)?;
                     names_in(&layout.parts[parts], entry.generation, &mut was_in);
+                    said_in(&layout.parts[parts], &mut said_before);
                     removed.extend(entry.at.map(|place| (identity, place, entry.generation)));
                     layout.take(index);
                     layout.recs[index].gone = true;
@@ -1920,6 +1971,51 @@ fn lay_out_with<P: Pages, G: Group>(
                 return Err(GroupFault::Unreached { identity }.into())
             }
             _ => {}
+        }
+    }
+    // A node that a stated record names and that the group does not
+    // state lies where the record says (G2). A page that the walk
+    // above has read shows it: the record at the place has to be the
+    // node's. Where none that was read holds the place, a record that
+    // the group states anew or removes may have named the place
+    // before and said of the node there what the stated record says,
+    // by the same link or as the root of the same Merk. The pages then
+    // have at that place the node that they linked so, and the place
+    // is taken with no read: the identity that the group says of the
+    // node is held to no record. Any other place is read, and the
+    // record there has to be the node's. One node is taken for a
+    // place at the word of the record before: the page is read for
+    // another node that is said there. And a node that is taken at
+    // that word is held once more to the pages that were read for the
+    // others. A page that is read behind this, where the records are
+    // laid out anew, shows nothing of it.
+    let mut at_a_word: HashMap<NodePlace, Identity> = HashMap::default();
+    for (named, said) in unread {
+        let Some(place) = named.at else {
+            continue;
+        };
+        let identity = named.identity;
+        let known = match layout.rec_of(To::Page(place)) {
+            Some(index) if layout.recs[index].identity != identity => {
+                return Err(GroupFault::NoRecord { identity, place }.into());
+            }
+            Some(_) => true,
+            None => {
+                let said = said.is_some() && said_before.get(&place) == said.as_ref();
+                said && *at_a_word.entry(place).or_insert(identity) == identity
+            }
+        };
+        if known {
+            layout.report.places_known += 1;
+        } else {
+            layout.find(pages, named)?;
+            layout.report.places_read += 1;
+        }
+    }
+    for (place, identity) in at_a_word {
+        let read = layout.rec_of(To::Page(place));
+        if read.is_some_and(|index| layout.recs[index].identity != identity) {
+            return Err(GroupFault::NoRecord { identity, place }.into());
         }
     }
     // A removed node is of the Merk in which the epoch below named it.
@@ -1998,6 +2094,46 @@ fn names_in(rec: &Parts, generation: Generation, into: &mut HashMap<NodePlace, G
     }
 }
 
+/// What a record says of the node that it names at a place: of a child
+/// what its link holds, and of the root of a Merk that it hosts the
+/// Merk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Was {
+    Child {
+        key_len: u8,
+        heights: Heights,
+        hash: Hash,
+    },
+    Root(Generation),
+}
+
+impl Was {
+    fn of(link: &Lk) -> Self {
+        Self::Child {
+            key_len: link.key_len,
+            heights: link.heights,
+            hash: link.hash,
+        }
+    }
+}
+
+/// Says of each place that the record `rec` names, as it was read, what
+/// the record says of the node there.
+fn said_in(rec: &Parts, into: &mut HashMap<NodePlace, Was>) {
+    for link in rec.left.iter().chain(&rec.right) {
+        if let To::Page(place) = link.to {
+            into.insert(place, Was::of(link));
+        }
+    }
+    if let Host::Merks(merks) = &rec.hosting {
+        for merk in merks {
+            if let Some(To::Page(place)) = merk.root {
+                into.insert(place, Was::Root(merk.generation));
+            }
+        }
+    }
+}
+
 /// Whether a row with this key and this value names a root: a drop
 /// record, or an entry among the namespaces that says no element hosts
 /// its Merk.
@@ -2012,6 +2148,24 @@ fn names_root(key: &[u8], value: &[u8]) -> bool {
 }
 
 impl Layout {
+    /// What the record `index`, which an entry states, says of the node
+    /// that is the name `via` among its names: a child by its side, and
+    /// behind them the root of each Merk that it hosts.
+    fn said_at(&self, index: usize, via: usize) -> Option<Was> {
+        let parts = self.parts.get(self.recs[index].parts as usize)?;
+        match via {
+            0 => parts.left.as_ref().map(Was::of),
+            1 => parts.right.as_ref().map(Was::of),
+            _ => match &parts.hosting {
+                Host::Merks(merks) => {
+                    let merk = merks.get(via - 2)?;
+                    Some(Was::Root(merk.generation))
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// Takes the record that an entry states: over the record `found` of
     /// the epoch below, or as a new record in the page of the record
     /// `from` that names it.
