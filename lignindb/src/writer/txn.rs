@@ -987,6 +987,14 @@ impl State {
     /// transaction's own writes are as they are. How it reads under a
     /// prefix was resolved for its own view, and is set aside for the
     /// call.
+    ///
+    /// A Merk that a move of the transaction brought, or that a clear
+    /// of it left, is held as the pages of the transaction's own view
+    /// have it. Where `at` is read over the pages of another epoch, a
+    /// cursor that was opened before a hand-over, each such Merk is
+    /// as those pages have it for the call ([`Backing`]). That walks
+    /// the standings of both views at each call, and only for a
+    /// transaction that holds a move or a clear.
     fn at_view<T>(&mut self, at: &Arc<View>, read: impl FnOnce(&Self) -> T) -> T {
         if Arc::ptr_eq(&self.view, at) {
             return read(self);
@@ -995,7 +1003,24 @@ impl State {
         let resolved = std::mem::take(self.resolved.get_mut());
         let last = self.resolved_last.take();
         let standing = std::mem::take(self.standing.get_mut());
+        let mut held: Vec<(Subtree, Arc<Standing>)> = Vec::new();
+        let other_pages = newest.epoch != at.epoch && took_committed(&self.took);
+        if other_pages && !planted(Fault::StandingsOfThePagesBefore) {
+            let backing = Backing::between(&newest, at);
+            for (subtree, under) in &mut self.subtrees.stands {
+                if let Some(merk) = &mut under.merk
+                    && let Some(there) = backing.of(merk)
+                {
+                    held.push((*subtree, std::mem::replace(merk, Arc::new(there))));
+                }
+            }
+        }
         let answer = read(self);
+        for (subtree, merk) in held {
+            if let Some(under) = self.subtrees.stands.get_mut(&subtree) {
+                under.merk = Some(merk);
+            }
+        }
         self.view = newest;
         *self.resolved.get_mut() = resolved;
         self.resolved_last.set(last);
@@ -2399,12 +2424,16 @@ impl State {
             resolved_last: _,
             standing: _,
             // Let go: a node of the pages that was kept as the root of
-            // a Merk is the pages' to name again. The rest is by the
+            // a Merk is the pages' to name again. Made exact: where
+            // the pages have the nodes and the flat records of a Merk
+            // that a move of the transaction brought or that a clear
+            // of it left, and what they mark of it. The rest is by the
             // prefix, the name and the generation.
             subtrees,
             // Made exact: the places in its entries, with the roots of
             // the Merks that it dropped, and in the entries that a
-            // rewind puts back.
+            // rewind puts back; and the Merks that a rewind puts back,
+            // as those that stand.
             own,
             took,
             undo,
@@ -2449,6 +2478,22 @@ impl State {
         // before and the transaction goes through each hand-over
         // between the two.
         let one = *from_epoch == view.epoch && each;
+        // The Merks that stand for the view `to`, in the order of
+        // their generations, where one has to be found by its
+        // generation: the standings of the view are walked for them
+        // once.
+        let by_generation: OnceCell<Vec<&Arc<Standing>>> = OnceCell::new();
+        let standings = || {
+            let stands = to.subtrees.stands.range(Bound::Unbounded, false);
+            stands.filter_map(|(_, merk)| merk.as_ref())
+        };
+        let by_generation = || {
+            by_generation.get_or_init(|| {
+                let mut held: Vec<&Arc<Standing>> = standings().collect();
+                held.sort_unstable_by_key(|merk| merk.generation);
+                held
+            })
+        };
         for (at, pages) in over.into_iter().enumerate() {
             let below: &dyn Epoch = &**pages;
             // A node that a commit under the view before stated is
@@ -2464,13 +2509,26 @@ impl State {
                 (Below::moved(below, node).or(was)).or_else(|| lay(node))
             };
             // The Merks that the view `to` says the pages have: every
-            // one that a commit entered. A record finds its Merk under
-            // the prefix that it names while no move is taken.
+            // one that a commit entered. A record names a Merk by the
+            // prefix that it stood under when the record was stated:
+            // for the transaction, which may have moved the Merk
+            // itself before it stated the record, and a move rewrites
+            // no record. So where no Merk of that generation stands
+            // under the prefix for the view, the Merk is the one that
+            // stands elsewhere by its generation, or none of the
+            // view: one that the transaction entered.
             let in_pages = |named: &HostedMerk| {
-                let stands = to.subtrees.stands.get(&named.subtree);
-                stands
-                    .and_then(Option::as_ref)
-                    .is_some_and(|merk| merk.generation == named.generation && merk.pages.is_some())
+                let of_it = |merk: &&Arc<Standing>| merk.generation == named.generation;
+                let there = to.subtrees.stands.get(&named.subtree);
+                if let Some(merk) = there.and_then(Option::as_ref).filter(of_it) {
+                    return merk.pages.is_some();
+                }
+                if planted(Fault::MovedMerkByThePrefixOfItsRecord) {
+                    return false;
+                }
+                let held = by_generation();
+                let found = held.binary_search_by_key(&named.generation, |merk| merk.generation);
+                found.is_ok_and(|at| held[at].pages.is_some())
             };
             let placed = |node: Identity, entry: &Entry| placed(node, entry, &exact, &in_pages);
             if !planted(Fault::PlacesOfThePagesBefore) {
@@ -2494,6 +2552,35 @@ impl State {
                     {
                         *entry = now;
                     }
+                }
+            }
+        }
+        // A Merk that a move of the transaction brought, and one that
+        // a clear of it left, stands for the transaction as the
+        // committed Merk stood when it took it. What the view `to`
+        // says of that Merk is what holds now ([`Backing`]). A Merk
+        // that the transaction entered is none of the view, and stays
+        // as it is.
+        if took_committed(took) && !planted(Fault::StandingsOfThePagesBefore) {
+            let backing = Backing::between(view, to);
+            let exact = |merk: &mut Arc<Standing>| {
+                if let Some(now) = backing.of(merk) {
+                    *merk = Arc::new(now);
+                }
+            };
+            for merk in subtrees
+                .stands
+                .values_mut()
+                .filter_map(|held| held.merk.as_mut())
+            {
+                exact(merk);
+            }
+            let scoped = scoped.iter_mut().flat_map(|(_, undo)| undo);
+            for undo in undo.iter_mut().chain(scoped) {
+                if let Undo::Stands(_, Some(before)) = undo
+                    && let Some(merk) = &mut before.merk
+                {
+                    exact(merk);
                 }
             }
         }
@@ -3998,6 +4085,84 @@ enum Wanted<'a> {
     Carried(&'a [Option<Subtree>]),
     /// Those that the record named before.
     AsBefore,
+}
+
+/// Whether a transaction that took `took` holds a Merk as a move of it
+/// brought it or as a clear of it left it: a copy of the committed
+/// Merk as it stood then ([`Backing`]).
+fn took_committed(took: &[Took]) -> bool {
+    (took.iter()).any(|took| took.moved || took.dropped.iter().any(|merk| merk.cleared))
+}
+
+/// Where the pages of a view have a Merk that a transaction holds as a
+/// move of it brought it, or as a clear of it left it. The transaction
+/// holds such a Merk as the committed one stood when it took it, and a
+/// hand-over changes where the pages have the nodes and the flat
+/// records of a Merk, what they mark of it, and, for a Merk that a
+/// commit cleared, the generation that its flat records are kept
+/// under: it writes them under the generation of the nodes. `current`
+/// is the view that the transaction's Merks are exact for, and
+/// `target` the view whose pages are read.
+struct Backing<'a> {
+    /// The Merks that stand for the target view, in the order of the
+    /// generations of their nodes.
+    target: Vec<&'a Arc<Standing>>,
+    /// Those that stand for the current view, in the order of the
+    /// generations that their flat records are kept under.
+    current: Vec<&'a Arc<Standing>>,
+}
+
+impl<'a> Backing<'a> {
+    /// Walks the standings of both views.
+    fn between(current: &'a View, target: &'a View) -> Self {
+        let stands = |view: &'a View| -> Vec<&'a Arc<Standing>> {
+            let stands = view.subtrees.stands.range(Bound::Unbounded, false);
+            stands.filter_map(|(_, merk)| merk.as_ref()).collect()
+        };
+        let (mut current, mut target) = (stands(current), stands(target));
+        current.sort_unstable_by_key(|merk| merk.flat);
+        target.sort_unstable_by_key(|merk| merk.generation);
+        Self { target, current }
+    }
+
+    /// `merk` as the pages of the target view have it, where that is
+    /// otherwise than it says. A Merk that a move brought keeps the
+    /// generation of its nodes: it is that Merk of the target view,
+    /// and has its nodes, its mark and its flat records as that one.
+    /// A Merk that a clear left has a generation of the transaction's
+    /// for its nodes, and the flat records of the Merk that it
+    /// cleared: the one whose flat records the current view has under
+    /// the same generation, which is followed to the target view by
+    /// the generation of its nodes. A Merk that the transaction
+    /// entered is neither.
+    fn of(&self, merk: &Standing) -> Option<Standing> {
+        let now = |generation: Generation| {
+            let target = &self.target;
+            let at = target.binary_search_by_key(&generation, |now| now.generation);
+            at.ok().map(|at| target[at])
+        };
+        let (theirs, nodes) = match now(merk.generation) {
+            Some(theirs) => (theirs, true),
+            None => {
+                let current = &self.current;
+                let at = current.binary_search_by_key(&merk.flat, |stood| stood.flat);
+                (at.ok().and_then(|at| now(current[at].generation))?, false)
+            }
+        };
+        let (pages, marked_in_pages) = match nodes {
+            true => (theirs.pages, theirs.marked_in_pages),
+            false => (merk.pages, merk.marked_in_pages),
+        };
+        let exact = (pages, marked_in_pages, theirs.flat, theirs.flat_pages);
+        let held = (merk.pages, merk.marked_in_pages, merk.flat, merk.flat_pages);
+        (exact != held).then(|| Standing {
+            pages,
+            marked_in_pages,
+            flat: theirs.flat,
+            flat_pages: theirs.flat_pages,
+            ..merk.clone()
+        })
+    }
 }
 
 /// What the commit of a transaction is refused with that holds a node

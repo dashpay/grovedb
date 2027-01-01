@@ -434,11 +434,12 @@ type Records = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
 type Shown = (Vec<u64>, BTreeMap<Subtree, Records>);
 
 /// The pages of one epoch as a read goes to them, for the reader that
-/// holds a hand-over to what stood before it.
-#[cfg(debug_assertions)]
-struct Through<'a>(&'a dyn Epoch);
+/// holds a hand-over to what stood before it, and for a test that
+/// reads through a transaction.
+#[cfg(any(test, debug_assertions))]
+pub(super) struct Through<'a>(pub(super) &'a dyn Epoch);
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 impl Pages for Through<'_> {
     type Node = super::lower::Node;
     type Error = WriterError;

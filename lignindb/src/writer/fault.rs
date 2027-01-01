@@ -348,6 +348,21 @@ pub enum Fault {
     /// at a first use what it asked the pages before: the ask fails as
     /// a page that cannot be read fails it.
     AskOfTheFirstUseUnread,
+    /// A transaction that goes onto the pages of another epoch takes a
+    /// Merk that a record names for one of those pages only where it
+    /// stands under the prefix of the record for the view that it
+    /// goes onto: a Merk that the transaction moved itself is named
+    /// with the tree type of the entry that entered it, as one that
+    /// the pages do not have.
+    MovedMerkByThePrefixOfItsRecord,
+    /// A transaction that goes onto the pages of another epoch keeps a
+    /// Merk that a move of it brought, or that a clear of it left, as
+    /// the committed Merk stood when it took it: with the prefix under
+    /// which the pages before had its nodes and its flat records, or
+    /// with none where they had none. It reads no node of such a Merk
+    /// in the pages that have them now, and its commit states the Merk
+    /// with no root.
+    StandingsOfThePagesBefore,
     /// A hand-over gives its pages to no open transaction: how a test
     /// has a transaction come to the new view before the session has
     /// given it the pages of that view, as one does that begins an
