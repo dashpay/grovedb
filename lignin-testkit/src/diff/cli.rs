@@ -34,8 +34,9 @@ options:
   --seed N            the seed of the run, or for case the seed of the case,
                       as a run reports it (default: 1)
   --duration SECONDS  how long the run lasts (default: 60)
-  --cases N           fuzz: how many cases the run has, in place of a
-                      duration
+  --cases N           fuzz: the most cases the run has. A run that is given
+                      them has no duration unless it is given one; given
+                      both, it ends at the first of the two
   --first-case N      fuzz: the number of the run's first case (default: 0).
                       The cases of the seed before it are not run. A run
                       that reports a divergence numbers the case it is in:
