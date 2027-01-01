@@ -310,11 +310,28 @@ Pass::taken(made)                               when the write-back is carried o
 - **M38. A group that breaks a rule where the maker sees it is refused by
   the rule's name** (`GroupFault`), by `lay_out`, which takes no number
   and no place. The maker sees a breach in what it is given and in the
-  pages it reads to lay the group out. It reads no page to look for one.
+  pages it reads to lay the group out. It reads one kind of page to
+  look for one, before it lays anything out: the page of a place that
+  a stated record names of a node with no entry, where no page that it
+  has read holds a record at the place and the place is not taken at
+  the word of the epoch below. A record that is in memory at such a
+  place has to be the node's, and a place whose page is read for it
+  has to hold the node's record (`GroupFault::NoRecord`). A place is
+  taken at the word of the epoch below, with no read, where a record
+  that the group states anew or removes named it before by the same
+  link, or as the root of the same Merk, and for one node: a second
+  node that is said at the same place has the page read. When all such
+  places are looked at, a node that was taken at that word is held
+  once more to a record that is in memory at its place by then. A page
+  that is read later, to lay the group out, is not looked at for this.
+  `MakeReport::places_read` counts the names of such nodes for which a
+  page is read for the place, and `MakeReport::places_known` the names
+  for which none is: two names of one node are two.
   `maker::group` lists what it sees and what it takes as it is given:
-  that a node stated as new has no record, what is said of a node with
-  no entry whose page is not read, and the Merk of a removed node that
-  was the root of a Merk no record hosted, among them. What the maker
+  that a node stated as new has no record, the identity that is said of
+  a node with no entry at a place that is taken at that word and shows
+  no record by then, and the Merk of a removed node that was the root
+  of a Merk no record hosted, among them. What the maker
   makes of a group that breaks a rule where it does not see it need not
   be a store. Whoever makes groups holds them to the rules.
 - **M86. A record that two records in memory name ends the layout, in
