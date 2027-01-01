@@ -25,7 +25,7 @@ usage: lignin-diff <command> [options]
 commands:
   fuzz      apply random operation streams to the reference engine and to
             the candidate, and compare them after every step, until they
-            differ or the time is up
+            differ, the time is up or the run has had its cases (--cases)
   seeded    plant a defect in the stand-in engine and require the fuzzer to
             find it in time: the acceptance test of the fuzzer itself
   case      run the case of one seed again
@@ -36,6 +36,13 @@ options:
   --duration SECONDS  how long the run lasts (default: 60)
   --cases N           fuzz: how many cases the run has, in place of a
                       duration
+  --first-case N      fuzz: the number of the run's first case (default: 0).
+                      The cases of the seed before it are not run. A run
+                      that reports a divergence numbers the case it is in:
+                      a run with the same seed and case options and the
+                      number that follows goes on behind that case. With
+                      more than one case at once the first run can have
+                      compared cases behind that one, whole or in part
   --jobs N            how many cases run at once (default: one per
                       processor, four at most)
   --scratch DIR       where databases are created (default: the temporary
@@ -153,6 +160,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut grove_version = None;
     let mut workloads: Option<String> = None;
     let mut shrink_time = None;
+    let mut first_case = None;
     while let Some(option) = arguments.next() {
         let mut value = || {
             arguments
@@ -171,6 +179,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--seed" => settings.seed = number(value()?)?,
             "--duration" => settings.duration = Some(Duration::from_secs(number(value()?)?)),
             "--cases" => settings.cases = Some(number(value()?)?),
+            "--first-case" => first_case = Some(number(value()?)?),
             "--jobs" => settings.jobs = number(value()?)?.max(1) as usize,
             "--scratch" => settings.scratch = PathBuf::from(value()?),
             "--grove-version" => grove_version = Some(number(value()?)?),
@@ -246,6 +255,9 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         Command::Seeded | Command::Case if settings.cases.is_some() => {
             return Err("`--cases` is an option of fuzz".to_string());
         }
+        Command::Seeded | Command::Case if first_case.is_some() => {
+            return Err("`--first-case` is an option of fuzz".to_string());
+        }
         Command::Case if settings.duration.is_some() => {
             return Err("`--duration` is an option of fuzz and seeded".to_string());
         }
@@ -256,6 +268,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         }
         _ => {}
     }
+    settings.first = first_case.unwrap_or(0);
     Ok(Invocation {
         command,
         settings,
@@ -540,9 +553,14 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         .iter()
         .map(|grove_version| grove_version.protocol_version.to_string())
         .collect();
+    // Where the run does not start at the first case of its seed.
+    let from = match settings.first {
+        0 => String::new(),
+        first => format!(", from case {first} on"),
+    };
     let _ = writeln!(
         out,
-        "{} against {}: seed {:#x}, {} at once, grove versions {}, {}",
+        "{} against {}: seed {:#x}, {} at once, grove versions {}, {}{from}",
         reference.name(),
         candidate.name(),
         settings.seed,
@@ -1016,6 +1034,12 @@ mod tests {
         );
         assert_eq!(cases.settings.stored, Stored::Every(4));
         assert_eq!(cases.settings.shrink, Some(Budget::default()));
+        assert_eq!(cases.settings.first, 0);
+        let taken_up = parse(&arguments("fuzz --cases 7 --first-case 3")).expect("an invocation");
+        assert_eq!(
+            (taken_up.settings.first, taken_up.settings.cases),
+            (3, Some(7))
+        );
         let patient = parse(&arguments("fuzz --shrink-seconds 7")).expect("an invocation");
         assert_eq!(
             patient.settings.shrink,
@@ -1130,6 +1154,16 @@ mod tests {
             ("seeded --cases 3", "`--cases` is an option of fuzz"),
             ("case --cases 3", "`--cases` is an option of fuzz"),
             (
+                "seeded --first-case 3",
+                "`--first-case` is an option of fuzz",
+            ),
+            ("case --first-case 3", "`--first-case` is an option of fuzz"),
+            (
+                "seeded --first-case 0",
+                "`--first-case` is an option of fuzz",
+            ),
+            ("case --first-case 0", "`--first-case` is an option of fuzz"),
+            (
                 "case --duration 3",
                 "`--duration` is an option of fuzz and seeded",
             ),
@@ -1164,6 +1198,28 @@ mod tests {
         assert!(run.ends_with(", 0 cases cut short"));
         assert!(held.starts_with("  the databases held at most "));
         assert_eq!(verdict, "the engines answered the same");
+
+        // A run that is taken up says from which case on, and has the
+        // cases it was given.
+        let taken_up = "fuzz --cases 2 --first-case 3 --jobs 2 --max-ops 60";
+        let (code, text) = ran(taken_up, scratch.path());
+        assert_eq!(code, 0, "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "RocksDbEngine against LigninEngine: seed 0x1, 2 at once, grove versions 1 2 3 4 5, \
+             2 cases, from case 3 on"
+        );
+        let [.., run, _, verdict] = lines[..] else {
+            panic!("{text}")
+        };
+        assert!(run.contains(": 2 cases, "), "{run}");
+        // Its two cases are others than the three above, and whether
+        // one of them met an open difference is theirs.
+        assert!(
+            verdict.starts_with("the engines answered the same"),
+            "{verdict}"
+        );
     }
 
     #[test]
