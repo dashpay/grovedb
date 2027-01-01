@@ -10714,6 +10714,7 @@ impl<'s> Txn<'s> {
                         way.borrow_mut().extend(found);
                         stays.borrow_mut().clear();
                         links.borrow_mut().clear();
+                        removed.borrow_mut().clear();
                         named_by_a_host.borrow_mut().clear();
                         out.clear();
                         let again = group::encode(&stated, out);
@@ -10788,7 +10789,10 @@ impl<'s> Txn<'s> {
                 // Whether a record names a node that the commit removes
                 // is asked by a walk from the root of its Merk to its
                 // key, as the commit leaves the tree: the record that
-                // named it lies on that way.
+                // named it lies on that way. A record that the group
+                // states and that links the node names it on whichever
+                // side the link is, where the walk by the key does not
+                // come.
                 let names = |merk: Generation, node: Identity, key: &Key| {
                     let gone = Ok::<_, String>(false);
                     if dropped.iter().any(|gone| gone.generation == merk) {
@@ -10844,8 +10848,24 @@ impl<'s> Txn<'s> {
                 if !planted(Fault::UnstagedToTheLog) {
                     let mut unstaged: Option<(&std::sync::atomic::AtomicU64, String)> = None;
                     let counts = self.session.counts();
+                    let linked: BTreeSet<Identity> = match removed.borrow().is_empty() {
+                        true => BTreeSet::new(),
+                        false => {
+                            let removed = removed.borrow();
+                            let gone: BTreeSet<Identity> =
+                                removed.iter().map(|(_, node, _)| *node).collect();
+                            let links = links.borrow();
+                            let named = links.iter().filter(|link| gone.contains(link));
+                            named.copied().collect()
+                        }
+                    };
                     for (merk, node, key) in removed.borrow().iter() {
-                        match names(*merk, *node, key) {
+                        let stands = !dropped.iter().any(|gone| gone.generation == *merk);
+                        let named = match stands && linked.contains(node) {
+                            true => Ok(true),
+                            false => names(*merk, *node, key),
+                        };
+                        match named {
                             Ok(false) => {}
                             Ok(true) => {
                                 let why = format!(

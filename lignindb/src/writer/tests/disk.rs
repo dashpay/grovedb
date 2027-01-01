@@ -2094,6 +2094,48 @@ fn a_commit_of_a_batch_that_no_merk_stages_is_refused_before_its_group_is_append
     }
 }
 
+/// A record that the commit states and that links a node which the
+/// commit removes names it, on whichever side the link is. A batch
+/// states the root `m` with the node `c` on its right, where the key of
+/// `c` does not lie, and a batch behind it removes `c` by its key and
+/// leaves the record of `m`: the walk to the key of `c` goes to the
+/// left of `m` and finds no link. The commit is refused by name all the
+/// same, with nothing appended, kept or published.
+#[test]
+fn a_removal_is_refused_where_a_stated_record_links_the_node_on_the_other_side() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let session = &store.session;
+    let before = (session.view().version(), session.outstanding_bytes());
+    let (txn, pages) = store.begin();
+    txn.tell_host(UNDER, || Some(host()));
+    let apply = |part: MerkWrite<'_>, staged: &Staged| {
+        let batch = Batch {
+            merks: std::slice::from_ref(&part),
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, staged, &*pages);
+        applied.map(|_| ()).expect("the batch is applied");
+    };
+    let mut top = put(b"m", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"m")));
+    top.right = link(b"c", &ONE);
+    let stated = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+    apply(stated, &Staged::at(txn.stamp()));
+    apply(merk(UNDER, &[], &[b"c"], RootPut::Keep), &Staged::UNTOLD);
+    let refused = txn.commit();
+    let Err(WriterError::Group(why)) = &refused else {
+        panic!("the commit answers {refused:?}");
+    };
+    assert!(why.contains("leaves a record that names it"), "{why}");
+    let after = (session.view().version(), session.outstanding_bytes());
+    assert_eq!(after, before, "nothing is kept or published");
+    let counts = session.counts();
+    assert_eq!(counts.removed_and_named.load(Relaxed), 1);
+    assert_eq!(store.refused(), [0; 6]);
+}
+
 /// The group of such a batch, in a log: with the refusal of the commit
 /// taken out, the commit is taken and no pages are made of its group.
 /// The dry run of the open names the commit by what the hand-over is
