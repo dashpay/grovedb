@@ -16,9 +16,11 @@
 //! setting of LigninDB as `bench/lignindb.rs` lists them, `pace`
 //! excepted), `--label TEXT`, `--commit SHA`, `--continue-after-blocks N`
 //! (DIR holds `db`, the database an earlier soak with the same workload
-//! left after N blocks of its churn, and no record of a run; see
-//! [`SoakSettings::continue_after`]). `run` prints a line for
-//! every window and exits 0 when the run ends as done, 1 when it fails.
+//! left after N blocks of its churn, and no record of a run; N is what
+//! that soak's `end.json` states as `churn_blocks` where it ended as
+//! done, and its report prints; see [`SoakSettings::continue_after`]).
+//! `run` prints a line for every window and exits 0 when the run ends as
+//! done, 1 when it fails.
 
 use std::{
     io::Write as _,
@@ -216,14 +218,16 @@ mod tests {
 
     /// `status` prints the report and exits 0 whatever the verdict;
     /// `check` exits by the verdict. A short run that ended at a stop file
-    /// fails the check.
+    /// fails the check. The runs here end at their first sample, one by
+    /// the stop file and one past its disk bound: their twelve minutes
+    /// are a guard, and a run that the soak ends at them fails the test.
     #[test]
     fn status_and_check_read_the_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         std::fs::write(dir.path().join("STOP"), b"").unwrap();
         let (said, code) = main_with(&args(&format!(
-            "run --dir {path} --documents 40 --owners 4 --hours 0.01 --window-secs 1 \
+            "run --dir {path} --documents 40 --owners 4 --hours 0.2 --window-secs 1 \
              --sample-secs 0.5 --blocks-per-second 0"
         )))
         .unwrap();
@@ -235,6 +239,7 @@ mod tests {
             status.contains("ended done") && status.contains("verdict: FAIL"),
             "{status}"
         );
+        assert!(status.contains("STOP was found"), "{status}");
         let (check, code) = main_with(&args(&format!("check {path}"))).unwrap();
         assert_eq!((check, code), (status, 1));
         std::fs::remove_file(dir.path().join("end.json")).unwrap();
@@ -244,7 +249,7 @@ mod tests {
         let failing = tempfile::tempdir().unwrap();
         let path = failing.path().to_str().unwrap();
         let (said, code) = main_with(&args(&format!(
-            "run --dir {path} --documents 40 --owners 4 --hours 0.01 --window-secs 1 \
+            "run --dir {path} --documents 40 --owners 4 --hours 0.2 --window-secs 1 \
              --sample-secs 0.5 --max-disk-gib 0"
         )))
         .unwrap();

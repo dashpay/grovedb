@@ -790,15 +790,23 @@ fn the_fields_of_two_cost_lines_are_compared() {
 /// with no subquery returns it. A proof binds such a tree to its own
 /// records, where RocksDB reads those it kept of the dropped tree.
 ///
-/// In a release build RocksDB's proof is refused by its own verifier,
-/// LigninDB's verifies and gives the rows both returned, and the case
-/// ends there, counted apart (D-348). In a debug build GroveDB's
-/// assertion fails on RocksDB and the reference panics, which is a
-/// divergence of the run; with the switch that keeps the contract of a
-/// flat drop's caller the tree is not made again, and the case of the
-/// seed has no divergence.
+/// In a release build RocksDB's proof is refused by its own verifier.
+/// LigninDB's verifies and gives the rows both returned, and so does the
+/// proof of the copy of RocksDB that the case keeps from before the
+/// query on, which has lost the records of the dropped tree. So LigninDB
+/// answers as the copy does: the step is counted apart (D-348), as one
+/// that the copy alone judged, and the case goes on to its end. Two
+/// later queries that return the tree are counted so as well, and so
+/// are three reads between them, counted for a tree that was dropped
+/// flat and not yet drained: in them LigninDB and the copy differ from
+/// RocksDB in the result and the cost.
+///
+/// In a debug build GroveDB's assertion fails on RocksDB and the
+/// reference panics, which is a divergence of the run; with the switch
+/// that keeps the contract of a flat drop's caller the tree is not made
+/// again, and the case of the seed has no divergence.
 #[test]
-fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
+fn a_proof_of_a_tree_made_again_before_the_drain_is_counted_apart_and_the_case_goes_on() {
     use lignin_testkit::{
         diff::{run, Case, Family, Part, Stored},
         golden::run::STACK_BYTES,
@@ -881,27 +889,66 @@ fn a_proof_of_a_tree_made_again_before_the_drain_ends_the_case_counted_apart() {
             divergence.report(&case, "RocksDB", "LigninDB").join("\n")
         );
     }
-    let ended = ran.ended_with.as_ref().expect("the answers it ended with");
-    assert_eq!(ended.step, step, "{ended:?}");
-    assert_eq!(ended.parts, [Part::Proof]);
-    // LigninDB returned the tree that was made again, its proof verifies,
-    // RocksDB's is refused, and both returned the same rows.
+    // The case keeps a copy of RocksDB from before the query on, and
+    // goes on to its end.
+    assert_eq!((ran.ended_at, ran.cut_short.as_deref()), (None, None));
+    assert!(ran.ended_with.is_none());
+    assert_eq!(ran.tally.steps as usize, case.ops.len());
+    assert!(ran.copied_at.is_some_and(|copied| copied < step));
+    // What the copy alone judged: three queries that return the tree,
+    // each through a proof, and three reads between them.
+    let alone = &ran.against_the_copy_alone;
+    let through_a_proof = Some(Family::DroppedTreeProof);
+    let until_the_drain = Some(Family::DroppedTree);
+    let proof: &[Part] = &[Part::Proof];
+    let read: &[Part] = &[Part::Cost, Part::Result];
+    let judged: Vec<_> = alone
+        .iter()
+        .map(|answer| (answer.step, answer.family, answer.parts.as_slice()))
+        .collect();
+    assert_eq!(
+        judged,
+        [
+            (step, through_a_proof, proof),
+            (1560, until_the_drain, read),
+            (1561, until_the_drain, read),
+            (1562, until_the_drain, read),
+            (1611, through_a_proof, proof),
+            (1670, through_a_proof, proof),
+        ]
+    );
+    // In each of the three queries LigninDB returned the tree that was
+    // made again, its proof verifies, RocksDB's is refused, and both
+    // returned the same rows.
     let row = format!("row {} {made_again} ", hex(b"drops"));
     let returned = |line: &String| line.starts_with(&row);
-    assert!(ended.candidate.iter().any(returned), "{ended:?}");
-    assert!(has(&ended.candidate, "verification verified"), "{ended:?}");
-    assert!(has(&ended.reference, "verification refused"), "{ended:?}");
     let rows = |lines: &[String]| -> Vec<String> {
         let rows = lines.iter().filter(|line| line.starts_with("row "));
         rows.cloned().collect()
     };
-    assert_eq!(rows(&ended.reference), rows(&ended.candidate));
-    assert_eq!(ran.ended_at, Some(Family::DroppedTreeProof));
+    for counted in alone {
+        let op = &case.ops[counted.step];
+        if counted.family != through_a_proof {
+            assert!(matches!(op, Op::Read(_)), "{op:?}: {counted:?}");
+            continue;
+        }
+        assert!(matches!(op, Op::Read(Read::Query(_))), "{op:?}");
+        assert!(counted.candidate.iter().any(returned), "{counted:?}");
+        assert!(
+            has(&counted.candidate, "verification verified"),
+            "{counted:?}"
+        );
+        assert!(
+            has(&counted.reference, "verification refused"),
+            "{counted:?}"
+        );
+        assert_eq!(rows(&counted.reference), rows(&counted.candidate));
+    }
+    // The case is counted once for the proof, with every such query of
+    // it, each of which the copy alone judged.
     let families = ran.tally.families;
-    assert_eq!(
-        families.answers,
-        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    );
+    assert_eq!(families.answers_of(Family::DroppedTreeProof), 1);
+    assert_eq!(families.passed_of(Family::DroppedTreeProof), 3);
     assert_eq!(families.answer_seed[4], Some(case.seed));
 }
 

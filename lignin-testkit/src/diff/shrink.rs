@@ -6,7 +6,11 @@
 //! the divergence again ([`Divergence::shows_again_as`]): the engines
 //! differ in no part they did not differ in before.
 //!
-//! 1. Everything after the diverging step goes.
+//! 1. Everything after the diverging step goes, where that step is an
+//!    operation's. The check at the end of a case that did not end at a
+//!    named difference gives its finding, for a step, the count of the
+//!    operations that were compared less one, or 0 where none was: that
+//!    stream is left whole.
 //! 2. Runs of operations are taken out, first half the stream at a time,
 //!    then a quarter, down to single operations, until no single operation
 //!    can be taken out.
@@ -17,6 +21,27 @@
 //! operation of every batch, is needed for the engines to differ. It is
 //! not the shortest stream there is. A [`Budget`] bounds the work, and a
 //! stream shrunk on a spent budget says so.
+//!
+//! **How often what the engines store is compared.** The case is first
+//! run once more as the run that found the divergence ran it, with what
+//! the engines store compared on that run's schedule. Only that run says
+//! whether the divergence shows again, and step 1 is made on what it
+//! ran. The shrinker has a schedule of its own: a comparison after every
+//! operation that is not a read, and after the last, where the
+//! divergence is in what is stored, and no comparison of what is stored
+//! where it is not. Where the first run shows the divergence and the
+//! shrinker's schedule is another than the run's, the stream that step 1
+//! left is run once on the shrinker's schedule. Where that run shows the
+//! divergence too, or the two schedules are one, the shorter streams are
+//! compared on the shrinker's schedule. Where it does not, they are
+//! compared on the run's, and what was shrunk says so
+//! ([`Shrunk::not_at`]); whether the stream that is left shows the
+//! divergence on the shrinker's schedule is not tried again. The two
+//! schedules can find different things. In the test of this module
+//! that shrinks as the run compared, a comparison lists the keyspace of
+//! a tree that is gone and does not hand it on, and a record that is
+//! written there afterwards shows in the run whose comparisons had not
+//! yet listed that keyspace, and not in the run whose comparisons had.
 
 use std::{
     path::Path,
@@ -32,13 +57,19 @@ use crate::{
     workload::{Op, StreamEngine},
 };
 
-/// How much work a shrinking may do, beyond the one run that shows the
-/// divergence again, which is always made.
+/// How much work a shrinking may do to take something out. The runs
+/// that show the divergence again are made whatever the budget, and
+/// count against it: one as the run that found it compared what the
+/// engines store and, where that one shows it and the shrinker's own
+/// schedule is another, one on that schedule. The budget is asked before
+/// each run that would take something out, and once it is reached there
+/// no such run is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// The most streams it runs.
+    /// The count of runs, those that show the divergence again among
+    /// them, at which the budget is reached.
     pub runs: u64,
-    /// The longest it takes.
+    /// The time since the shrinking began at which the budget is reached.
     pub time: Duration,
 }
 
@@ -63,11 +94,23 @@ pub struct Shrunk {
     /// How long it took.
     pub took: Duration,
     /// Whether the divergence showed again when the case was run a second
-    /// time. If not, the engines do not answer the same stream the same
-    /// way twice, and nothing was shrunk.
+    /// time, as the run that found it ran it. If not, nothing was shrunk:
+    /// the case and the divergence here are the ones that were given.
     pub reproduced: bool,
-    /// Whether no operation can be taken out any more. False when the
-    /// budget ran out first.
+    /// The schedule that was chosen for the runs that take something
+    /// out: the shrinker's own, or the run's where [`Shrunk::not_at`] is
+    /// set. Where the divergence did not show again it is the run's, and
+    /// no such run was made.
+    pub stored: Stored,
+    /// The shrinker's own schedule, where the stream that step 1 left did
+    /// not show the divergence on it: the stream was then shrunk as the
+    /// run that found the divergence compared what the engines store
+    /// ([`Shrunk::stored`]).
+    pub not_at: Option<Stored>,
+    /// Whether the divergence showed again and the budget was not reached
+    /// when the shrinking ended: it then ended because it found no
+    /// operation to take out. False otherwise, also where the last run
+    /// that the budget had room for found none.
     pub minimal: bool,
 }
 
@@ -89,7 +132,8 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     }
 
     /// Runs `shorter` in place of `ops`. If it shows the divergence again,
-    /// it takes their place, cut after the step the engines differ at.
+    /// it takes their place, cut after the step the engines differ at
+    /// where that is the step of an operation.
     fn keep_if_it_diverges(
         &mut self,
         shorter: Vec<Op>,
@@ -106,6 +150,7 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
             self.stored,
             &|| false,
         )?;
+        let ended = ran.ended_with.is_some();
         let Some(found) = ran
             .divergence
             .filter(|found| self.target.shows_again_as(found))
@@ -113,7 +158,16 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
             return Ok(false);
         };
         *ops = case.ops;
-        ops.truncate(found.step + 1);
+        // The check at the end of a case that ended at a named
+        // difference gives its finding the step at which the case ended.
+        // Of any other case it gives the count of the operations that
+        // were compared less one, or 0 where none was. That can be below
+        // the number of the last operation that ran, as where the
+        // contract of a put left some out: cut there, the stream could
+        // lose an operation that ran, so it stays whole.
+        if ended || !found.parts.contains(&Part::Check) {
+            ops.truncate(found.step + 1);
+        }
         *divergence = found;
         Ok(true)
     }
@@ -178,7 +232,8 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     }
 }
 
-/// Shrinks `case`, on which the two engines differ as `divergence` says.
+/// Shrinks `case`, on which the two engines differ as `divergence` says
+/// in a run that compared what they store as `compared` says.
 ///
 /// Call it on a thread with a stack of
 /// [`STACK_BYTES`](crate::golden::run::STACK_BYTES).
@@ -188,29 +243,41 @@ pub fn shrink<A: StreamEngine, B: StreamEngine>(
     reference: &Side<A>,
     candidate: &Side<B>,
     scratch: &Path,
+    compared: Stored,
     budget: Budget,
 ) -> Result<Shrunk, Error> {
+    // The shrinker's own schedule: a comparison after every operation
+    // that is not a read where stored records differ, and none of what
+    // is stored where they do not.
+    let own = if divergence.parts.contains(&Part::Stored) {
+        Stored::Every(1)
+    } else {
+        Stored::Never
+    };
     let mut shrinker = Shrinker {
         template: case,
         target: divergence,
         reference,
         candidate,
         scratch,
-        // The step at which stored records differ is found by comparing
-        // them after every step. A divergence of a step shows without.
-        stored: if divergence.parts.contains(&Part::Stored) {
-            Stored::Every(1)
-        } else {
-            Stored::Never
-        },
+        stored: compared,
         budget,
         started: Instant::now(),
         runs: 0,
     };
+    // The case once more, as the run ran it.
     let mut ops = case.ops.clone();
-    ops.truncate(divergence.step + 1);
     let mut found = divergence.clone();
     let reproduced = shrinker.keep_if_it_diverges(ops.clone(), &mut ops, &mut found)?;
+    let mut not_at = None;
+    if reproduced && own != compared {
+        // The shrinker's own cadence, where the divergence shows at it.
+        shrinker.stored = own;
+        if !shrinker.keep_if_it_diverges(ops.clone(), &mut ops, &mut found)? {
+            shrinker.stored = compared;
+            not_at = Some(own);
+        }
+    }
     if reproduced {
         loop {
             shrinker.take_out_operations(&mut ops, &mut found)?;
@@ -232,6 +299,8 @@ pub fn shrink<A: StreamEngine, B: StreamEngine>(
         runs: shrinker.runs,
         took: shrinker.started.elapsed(),
         reproduced,
+        stored: shrinker.stored,
+        not_at,
         minimal: reproduced && !shrinker.spent(),
     })
 }
@@ -251,7 +320,7 @@ mod tests {
             },
         },
         golden::record::on_a_deep_stack,
-        workload::{BatchOp, PartialBatch, Write},
+        workload::{BatchOp, PartialBatch, Read, Write},
     };
 
     fn item(len: usize) -> Element {
@@ -301,6 +370,7 @@ mod tests {
                 &reference,
                 candidate,
                 scratch.path(),
+                Stored::AtTheEnd,
                 budget,
             )
             .expect("the case shrinks");
@@ -355,18 +425,21 @@ mod tests {
         let case = Case::of(0, GroveVersion::latest(), ops);
         let candidate = StandIn::side(Fault::AddedByte { when_added });
 
-        // One run shows the divergence again and one takes half the
-        // stream out.
+        // One run shows the divergence again as the run compared, which
+        // was once at the end, one with no comparison of what is stored,
+        // which is the shrinker's own for a divergence of a cost, and one
+        // takes half the stream out.
         let few_runs = Budget {
-            runs: 2,
+            runs: 3,
             ..unhurried()
         };
         let (_, cut) = shrunk(&case, &candidate, few_runs);
         assert!(cut.reproduced && !cut.minimal);
-        assert_eq!((cut.runs, cut.case.ops.len()), (2, 21));
+        assert_eq!((cut.runs, cut.case.ops.len()), (3, 21));
         assert_eq!(cut.divergence.step + 1, cut.case.ops.len());
+        assert_eq!((cut.stored, cut.not_at), (Stored::Never, None));
 
-        // The run that shows it again is made whatever the budget.
+        // The runs that show it again are made whatever the budget.
         for nothing in [
             Budget {
                 time: Duration::ZERO,
@@ -379,7 +452,7 @@ mod tests {
         ] {
             let (_, cut) = shrunk(&case, &candidate, nothing);
             assert!(cut.reproduced && !cut.minimal);
-            assert_eq!((cut.runs, cut.case.ops.len()), (1, 41));
+            assert_eq!((cut.runs, cut.case.ops.len()), (2, 41));
         }
 
         let (_, whole) = shrunk(&case, &candidate, unhurried());
@@ -422,13 +495,135 @@ mod tests {
                 &rocksdb(),
                 &stand_in(),
                 scratch.path(),
+                Stored::Every(32),
                 unhurried(),
             )
         })
         .expect("the case runs");
         assert!(!shrunk.reproduced && !shrunk.minimal);
+        // The one run as the run compared; none at the shrinker's own.
         assert_eq!((shrunk.runs, shrunk.case.ops.len()), (1, 1));
         assert_eq!(shrunk.divergence, claimed);
+        assert_eq!((shrunk.stored, shrunk.not_at), (Stored::Every(32), None));
+    }
+
+    /// A divergence in what is stored can show as the run that found it
+    /// compared and not where what is stored is compared after every
+    /// operation that is not a read: comparing more often finds less. The
+    /// tree of this case is deleted, and no drop of it is pending: the
+    /// first comparison behind the delete looks once more at the keyspace
+    /// that the tree had, and no later one does.
+    ///
+    /// The candidate here writes a record under the prefix of the tree
+    /// once the tree is gone, before the operation that follows the
+    /// delete. Compared after every second write, the tree is reached
+    /// after the second write and its keyspace is looked at again after
+    /// the fourth, when the record is there. Compared after every write,
+    /// the keyspace is looked at after the delete, before the record is
+    /// there, and not again: the case has no divergence. The shrinker
+    /// runs the case as the run compared, finds the divergence again,
+    /// does not find it at its own cadence, and shrinks as the run
+    /// compared: the reads go and the four writes stay. Run again, the
+    /// four writes show the divergence compared after every second write
+    /// and not compared after every write.
+    #[test]
+    fn a_divergence_that_shows_only_as_the_run_compared_is_shrunk_as_the_run_compared() {
+        use grovedb::engine::Engine;
+        use grovedb_path::SubtreePath;
+        use grovedb_storage::StorageContext;
+
+        use crate::diff::state::node_under;
+
+        let (tree, first, second) = (200, 1, 2);
+        let get = || {
+            Op::Read(Read::Get {
+                path: Vec::new(),
+                key: vec![first],
+            })
+        };
+        let needed = [
+            insert(tree, Element::empty_tree()),
+            insert(first, item(4)),
+            Op::Write(Write::Delete {
+                path: Vec::new(),
+                key: vec![tree],
+            }),
+            insert(second, item(5)),
+        ];
+        let mut ops = Vec::new();
+        for op in &needed {
+            ops.extend([get(), op.clone()]);
+        }
+        ops.extend([get(), insert(3, item(6))]);
+        let case = Case::of(0, GroveVersion::latest(), ops);
+        // RocksDB, with a record written under the prefix of the tree once
+        // the tree is gone and the first item stands.
+        let candidate = rocksdb().planted_by(move |db, block, _| {
+            let version = GroveVersion::latest();
+            let stands = |key: u8| {
+                let found = node_under(db, block, &[], &[key], version).expect("a read");
+                found.is_some()
+            };
+            if stands(tree) || !stands(first) {
+                return;
+            }
+            let path = [[tree]];
+            let segments: Vec<&[u8]> = path.iter().map(|segment| segment.as_slice()).collect();
+            let handle = db
+                .engine()
+                .immediate_subtree(SubtreePath::from(segments.as_slice()), block)
+                .unwrap();
+            StorageContext::put(&handle, b"stray", b"record", None, None)
+                .unwrap()
+                .expect("a record");
+        });
+        let scratch = scratch();
+        let on = |case: &Case, stored: Stored| {
+            let ran = run(
+                case,
+                &rocksdb(),
+                &candidate,
+                scratch.path(),
+                stored,
+                &|| false,
+            );
+            ran.expect("the case runs").divergence
+        };
+        let (divergence, shrunk, again) = on_a_deep_stack(|| {
+            assert_eq!(on(&case, Stored::Every(1)), None);
+            let divergence = on(&case, Stored::Every(2)).expect("the engines differ");
+            let shrunk = shrink(
+                &case,
+                &divergence,
+                &rocksdb(),
+                &candidate,
+                scratch.path(),
+                Stored::Every(2),
+                unhurried(),
+            )
+            .expect("the case shrinks");
+            let again = [Stored::Every(2), Stored::Every(1)].map(|stored| on(&shrunk.case, stored));
+            (divergence, shrunk, again)
+        });
+        // The fourth write, after four reads.
+        assert_eq!(
+            (divergence.step, divergence.parts.as_slice()),
+            (7, &[Part::Stored][..])
+        );
+        assert!(shrunk.reproduced && shrunk.minimal);
+        assert_eq!(
+            (shrunk.stored, shrunk.not_at),
+            (Stored::Every(2), Some(Stored::Every(1)))
+        );
+        assert_eq!(shrunk.case.ops, needed);
+        assert_eq!(shrunk.divergence.parts, [Part::Stored]);
+        let [as_the_run_compared, at_its_own] = again;
+        let found = as_the_run_compared.expect("the engines differ");
+        assert_eq!(
+            (found.step, found.parts.as_slice()),
+            (3, &[Part::Stored][..])
+        );
+        assert_eq!(at_its_own, None);
     }
 
     /// A shorter stream on which the engines differ in another way is not
@@ -455,6 +650,7 @@ mod tests {
                 &rocksdb(),
                 &StandIn::side(Fault::Panic { when_added }),
                 scratch.path(),
+                Stored::Never,
                 unhurried(),
             )
         })

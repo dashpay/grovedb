@@ -61,6 +61,11 @@ pub struct Settings {
     /// How many cases the run has. Without a duration and without a number
     /// of cases it runs until the engines differ.
     pub cases: Option<u64>,
+    /// The number of the run's first case. The cases of the seed before it
+    /// are not run. The numbers of a run's cases are below `u64::MAX`: a
+    /// run whose count of cases would take it there ends before, and a
+    /// run whose first case is `u64::MAX` has none.
+    pub first: u64,
     /// How cases are generated.
     pub shape: Shape,
     /// How often the stored records are compared.
@@ -80,6 +85,7 @@ impl Default for Settings {
             scratch: std::env::temp_dir(),
             duration: None,
             cases: None,
+            first: 0,
             shape: Shape::default(),
             stored: Stored::Every(STORED_EVERY),
             shrink: Some(Budget::default()),
@@ -210,7 +216,15 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
     // The lowest number of a case that diverged. The cases above it are
     // abandoned, and no case is started any more.
     let lowest = AtomicU64::new(u64::MAX);
-    let next = AtomicU64::new(0);
+    let next = AtomicU64::new(settings.first);
+    // The exclusive bound of the numbers that workers take: the run's
+    // first number and its count of cases, added without passing
+    // `u64::MAX`, or `u64::MAX` where the run has no count. No number at
+    // or above it is taken, so the numbers do not wrap.
+    let end = match settings.cases {
+        Some(cases) => settings.first.saturating_add(cases),
+        None => u64::MAX,
+    };
     let cases = AtomicU64::new(0);
     let working = AtomicUsize::new(settings.jobs.max(1));
     let tally = Mutex::new(Tally::default());
@@ -222,10 +236,19 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
 
     let work = || -> Result<(), Error> {
         loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
+            let taken = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                if next < end {
+                    Some(next + 1)
+                } else {
+                    None
+                }
+            });
+            let Ok(index) = taken else {
+                return Ok(());
+            };
             let abandoned =
                 || halt.load(Ordering::Relaxed) || lowest.load(Ordering::Relaxed) < index;
-            if abandoned() || settings.cases.is_some_and(|cases| index >= cases) {
+            if abandoned() {
                 return Ok(());
             }
             let case = Case::generate(case_seed(settings.seed, index), &settings.shape);
@@ -383,6 +406,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                                     reference,
                                     candidate,
                                     scratch.path(),
+                                    settings.stored,
                                     budget,
                                 )
                             })
@@ -511,6 +535,61 @@ mod tests {
             },
         );
         assert_eq!(alone.progress.tally, summary.progress.tally);
+    }
+
+    /// A run that is given the number of its first case runs the cases of
+    /// its seed from that number on. A run of twelve cases compares what
+    /// a run of the first five and a run of the seven behind them
+    /// compare. A run that starts at the case on which the engines differ
+    /// finds that case, and one that starts behind it goes on to a later
+    /// case of the seed. The numbers end below the highest there is: a
+    /// run that starts next to it has the one case that is left, and one
+    /// that starts at it has none.
+    #[test]
+    fn a_run_given_its_first_case_takes_up_the_run_of_its_seed() {
+        let scratch = scratch();
+        let run = |first, cases| {
+            fuzzed(
+                &stand_in(),
+                &Settings {
+                    first,
+                    cases: Some(cases),
+                    jobs: 2,
+                    ..settings(scratch.path())
+                },
+            )
+        };
+        let (whole, head, rest) = (run(0, 12), run(0, 5), run(5, 7));
+        assert_eq!((head.progress.cases, rest.progress.cases), (5, 7));
+        let mut both = head.progress.tally;
+        both.add(&rest.progress.tally);
+        assert_eq!(both, whole.progress.tally);
+        let (last, none) = (run(u64::MAX - 1, 5), run(u64::MAX, 5));
+        assert_eq!((last.progress.cases, none.progress.cases), (1, 0));
+        assert!(last.finding.is_none() && none.finding.is_none());
+
+        // The fault is one that most cases meet.
+        let candidate = StandIn::side(Fault::AddedByte { when_added: 0 });
+        let from = |first, cases| {
+            let settings = Settings {
+                first,
+                cases: Some(cases),
+                jobs: 1,
+                shrink: None,
+                ..settings(scratch.path())
+            };
+            fuzzed(&candidate, &settings).finding
+        };
+        let found = from(0, 400).expect("the planted fault");
+        let again = from(found.index, 1).expect("the planted fault");
+        assert_eq!(
+            (again.index, again.case.seed),
+            (found.index, found.case.seed)
+        );
+        assert_eq!(again.divergence, found.divergence);
+        let behind = from(found.index + 1, 400).expect("the planted fault");
+        assert!(behind.index > found.index, "{}", behind.index);
+        assert_eq!(behind.case.seed, case_seed(1, behind.index));
     }
 
     #[test]

@@ -255,6 +255,7 @@ mod tests {
             case::Case,
             engines::{Candidate, Reference, StandIn},
             pair::{run, testing::scratch, Part, Run, Side, Stored},
+            shrink::{shrink, Budget},
         },
         golden::record::on_a_deep_stack,
         workload::{Op, StreamEngine, Write},
@@ -486,6 +487,85 @@ mod tests {
         let interrupted = interrupted.expect("the case runs");
         assert!(interrupted.interrupted);
         assert_eq!(found(interrupted), 0);
+    }
+
+    /// A finding of the close check of a case that did not end at a named
+    /// difference has no operation's step: its step is the count of the
+    /// operations that were compared less one, or 0 where none was. Where
+    /// the contract of a put left an operation out, that can be below the
+    /// number of the last operation that ran, and a stream cut after it
+    /// then loses that operation. The shrinker leaves such a stream
+    /// whole before it takes operations out. Both engines open here with
+    /// a history that the check finds wanting, whatever the case writes.
+    /// The third of the case's four operations is left out, so three are
+    /// compared and the finding's step is 2, and the budget has room for
+    /// the runs that show the finding again and for no other: the four
+    /// operations stay.
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "a database is opened with GroveDB's own error, whatever its size"
+    )]
+    fn a_finding_of_the_close_check_is_shrunk_from_the_whole_stream() {
+        fn with_the_history<E: StreamEngine>(name: &str) -> Side<E> {
+            Side::opened_by(name, |dir| {
+                let db = GroveDb::<E>::open_with_engine(dir)?;
+                made(&db, &GROVE_VERSIONS[2]);
+                Ok(db)
+            })
+        }
+        let later = GROVE_VERSIONS.last().expect("a grove version");
+        let put = |path: &[&[u8]], key: &[u8], element: Element| {
+            Op::Write(Write::Insert {
+                path: path.iter().map(|segment| segment.to_vec()).collect(),
+                key: key.to_vec(),
+                element,
+            })
+        };
+        let item = || Element::new_item(vec![1; 8]);
+        let (tree, below, after): (&[u8], &[u8], &[u8]) = (b"tree", b"below", b"after");
+        let ops = vec![
+            put(&[], tree, Element::empty_tree()),
+            put(&[tree], below, item()),
+            // Left out: an element over a tree that holds an element.
+            put(&[], tree, item()),
+            put(&[], after, item()),
+        ];
+        let case = Case::of(0, later, ops).keeping_the_put_contract(true);
+        let reference = with_the_history::<Reference>("reference");
+        let candidate = with_the_history::<Candidate>("candidate");
+        let ran = compared_on(&case, &reference, &candidate);
+        assert_eq!((ran.tally.steps, ran.tally.left_out), (3, 1));
+        let divergence = ran.divergence.expect("a divergence");
+        assert_eq!(
+            (divergence.step, &divergence.parts[..]),
+            (2, &[Part::Check][..])
+        );
+
+        let scratch = scratch();
+        let budget = Budget {
+            runs: 0,
+            time: std::time::Duration::from_secs(3600),
+        };
+        let shrunk = on_a_deep_stack(|| {
+            let (scratch, compared) = (scratch.path(), Stored::AtTheEnd);
+            shrink(
+                &case,
+                &divergence,
+                &reference,
+                &candidate,
+                scratch,
+                compared,
+                budget,
+            )
+        });
+        let shrunk = shrunk.expect("the case shrinks");
+        assert!(shrunk.reproduced && !shrunk.minimal);
+        // One run as the run compared and one with no comparison of what
+        // is stored, which is the shrinker's own for such a finding.
+        assert_eq!((shrunk.runs, shrunk.case.ops.len()), (2, 4));
+        assert_eq!(shrunk.divergence.parts, [Part::Check]);
+        assert_eq!((shrunk.stored, shrunk.not_at), (Stored::Never, None));
     }
 
     fn at(n: u8) -> ([u8; 32], Vec<u8>) {
