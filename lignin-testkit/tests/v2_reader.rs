@@ -40,6 +40,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Instant,
 };
 
 use grovedb::{
@@ -84,6 +85,7 @@ use lignin_store::v2::{
 use lignin_testkit::{
     golden::{
         plan,
+        record::TraceSpec,
         run::{provable, Runner, STACK_BYTES},
         step::Step,
     },
@@ -1879,37 +1881,68 @@ fn a_record_that_is_handed_out_keeps_its_size() {
 /// A grove on LigninDB.
 type OnLignin = GroveDb<LigninEngine>;
 
-/// One trace of the corpus: its grove version, its name and its
-/// operations.
+/// One trace of the corpus: its grove version, its name and what gives
+/// its operations.
 struct Trace {
     version: &'static GroveVersion,
     name: String,
-    ops: Vec<Op>,
+    spec: TraceSpec,
 }
 
 fn corpus() -> Vec<Trace> {
     let planned = GROVE_VERSIONS.iter().flat_map(plan::standard);
-    let traces = planned.map(|planned| {
-        let spec = planned.spec;
-        let ops = (spec.segments.iter())
-            .flat_map(|segment| segment.source.ops(spec.seed).collect::<Vec<_>>())
-            .collect();
-        Trace {
-            version: spec.grove_version,
-            name: spec.name,
-            ops,
-        }
+    let traces = planned.map(|planned| Trace {
+        version: planned.spec.grove_version,
+        name: planned.spec.name.clone(),
+        spec: planned.spec,
     });
     traces.collect()
 }
 
-/// Applies the trace to `db`, one transaction a block. What an operation
-/// answers is no matter here: the two groves that take a trace are held
-/// to one root hash afterwards.
-fn applied<E: StreamEngine>(db: &GroveDb<E>, trace: &Trace) {
+/// The operations of a trace: those of its streams, one stream behind
+/// the other, each from the seed of the trace.
+fn ops_of(trace: &Trace) -> Vec<Op> {
+    let spec = &trace.spec;
+    (spec.segments.iter())
+        .flat_map(|segment| segment.source.ops(spec.seed).collect::<Vec<_>>())
+        .collect()
+}
+
+/// The operations of each trace, in the order of the traces, made by
+/// `workers` threads, and the milliseconds that those spent on them.
+fn made_by(traces: &[Trace], workers: usize) -> (Vec<Vec<Op>>, u64) {
+    let next = AtomicUsize::new(0);
+    let made = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(trace) = traces.get(at) else {
+                    break;
+                };
+                let mut clock = Instant::now();
+                let ops = ops_of(trace);
+                let spent = lap(&mut clock);
+                made.lock()
+                    .expect("no worker panics")
+                    .push((at, ops, spent));
+            });
+        }
+    });
+    let mut made = made.into_inner().expect("no worker panics");
+    made.sort_by_key(|(at, ..)| *at);
+    assert!((made.iter().map(|(at, ..)| *at)).eq(0..traces.len()));
+    let spent = made.iter().map(|(.., spent)| *spent).sum();
+    (made.into_iter().map(|(_, ops, _)| ops).collect(), spent)
+}
+
+/// Applies the operations of a trace to `db`, one transaction a block.
+/// What an operation answers is no matter here: the two groves that take
+/// a trace are held to one root hash afterwards.
+fn applied<E: StreamEngine>(db: &GroveDb<E>, version: &GroveVersion, ops: &[Op]) {
     let mut transactions = Transactions::new(db);
-    for op in &trace.ops {
-        drop(transactions.apply(op, trace.version));
+    for op in ops {
+        drop(transactions.apply(op, version));
     }
 }
 
@@ -2023,9 +2056,33 @@ fn add(total: &mut ReaderCounts, counts: &ReaderCounts) {
     }
 }
 
+/// The milliseconds that the threads of the traces spent, by what they
+/// did: what the time of the test is made of.
+#[derive(Debug, Default, Clone, Copy)]
+struct Spent {
+    /// The operations of every trace made, before any is applied.
+    ops: u64,
+    /// The grove on RocksDB made of them, and the one on LigninDB.
+    on_rocksdb: u64,
+    on_lignindb: u64,
+    /// The store of pages made of the grove on RocksDB, and opened.
+    store: u64,
+    /// The reads through Merk's path, and those through the reader.
+    through_merk: u64,
+    on_the_epoch: u64,
+}
+
+fn lap(since: &mut Instant) -> u64 {
+    let spent = since.elapsed().as_millis() as u64;
+    *since = Instant::now();
+    spent
+}
+
 /// What the reads of one trace came to.
 #[derive(Debug, Default)]
 struct Came {
+    /// The operations of the trace, which each of its two groves took.
+    ops: u64,
     reads: u64,
     proofs: u64,
     /// What the reader counted while the view of the new store was
@@ -2033,20 +2090,25 @@ struct Came {
     reader: ReaderCounts,
     /// The images that its reads brought in from the files of that store.
     brought_in: u64,
+    spent: Spent,
 }
 
-/// Applies the trace to a grove on RocksDB and to one on LigninDB, makes
-/// a store of pages of the first, and makes every read of the trace on
-/// the second: through Merk's path, and through the reader with a view of
-/// that store joined.
-fn compared(trace: &Trace, keep_top: bool) -> Came {
+/// Applies `ops`, the operations of the trace, to a grove on RocksDB and
+/// to one on LigninDB, makes a store of pages of the first, and makes
+/// every read of the trace on the second: through Merk's path, and
+/// through the reader with a view of that store joined.
+fn compared(trace: &Trace, ops: &[Op], keep_top: bool) -> Came {
     let version = trace.version;
+    let mut spent = Spent::default();
+    let mut clock = Instant::now();
     let dirs = [(); 3].map(|()| tempfile::tempdir().expect("a directory"));
     let rocks =
         GroveDb::<RocksDbEngine>::open_with_engine(dirs[0].path()).expect("a grove on RocksDB");
     let lignin = OnLignin::open_with_engine(dirs[1].path()).expect("a grove on LigninDB");
-    applied(&rocks, trace);
-    applied(&lignin, trace);
+    applied(&rocks, version, ops);
+    spent.on_rocksdb = lap(&mut clock);
+    applied(&lignin, version, ops);
+    spent.on_lignindb = lap(&mut clock);
     assert_eq!(
         root_of(&lignin, version),
         root_of(&rocks, version),
@@ -2054,12 +2116,14 @@ fn compared(trace: &Trace, keep_top: bool) -> Came {
     );
     let (store, view) = store_of(&rocks, version, dirs[2].path(), keep_top);
     drop(rocks);
+    spent.store = lap(&mut clock);
     let at_open = store.stats().brought_in;
     let engine = lignin.engine();
-    let reads = reads_of(&trace.ops);
+    let reads = reads_of(ops);
 
     engine.read_with_the_reader(false);
     let through_merk = answered(&lignin, version, &reads);
+    spent.through_merk = lap(&mut clock);
     engine.read_with_the_reader(true);
     let holds = engine.database().version();
     engine.read_from_epoch(Some(EpochView::new(view, holds)));
@@ -2067,6 +2131,7 @@ fn compared(trace: &Trace, keep_top: bool) -> Came {
     let on_the_epoch = answered(&lignin, version, &reads);
     let reader = since(engine, &before);
     engine.read_from_epoch(None);
+    spent.on_the_epoch = lap(&mut clock);
 
     for (at, (read, _)) in reads.iter().enumerate() {
         assert_eq!(
@@ -2076,10 +2141,12 @@ fn compared(trace: &Trace, keep_top: bool) -> Came {
     }
     let proofs = reads.iter().filter(|(_, proved)| *proved);
     Came {
+        ops: ops.len() as u64,
         reads: reads.len() as u64,
         proofs: proofs.count() as u64,
         reader,
         brought_in: store.stats().brought_in - at_open,
+        spent,
     }
 }
 
@@ -2087,20 +2154,32 @@ fn compared(trace: &Trace, keep_top: bool) -> Came {
 fn the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_through_merk() {
     let traces = corpus();
     assert!(traces.len() >= GROVE_VERSIONS.len());
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    // The workers make the operations of every trace first, which takes
+    // them seconds, and then take the traces of the most operations
+    // first. The groves of a trace that applies every workload take many
+    // times as long to make and to read as any other's, and those of a
+    // few workloads several times as long as the rest: begun in its
+    // turn, such a trace would end long after the others, on one core.
+    // The index of a trace, which says whether its view keeps the top,
+    // stays the one of the plan.
+    let (made, making) = made_by(&traces, workers);
+    let mut order: Vec<usize> = (0..traces.len()).collect();
+    order.sort_by_key(|at| std::cmp::Reverse(made[*at].len()));
     let next = AtomicUsize::new(0);
     let ended = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let Some(trace) = traces.get(at) else {
+                let turn = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&at) = order.get(turn) else {
                     break;
                 };
+                let (trace, ops) = (&traces[at], &made[at]);
                 let came = std::thread::scope(|inner| {
                     std::thread::Builder::new()
                         .stack_size(STACK_BYTES)
-                        .spawn_scoped(inner, || compared(trace, at.is_multiple_of(2)))
+                        .spawn_scoped(inner, || compared(trace, ops, at.is_multiple_of(2)))
                         .expect("a thread")
                         .join()
                 });
@@ -2113,27 +2192,47 @@ fn the_reads_of_the_corpus_are_answered_from_the_pages_of_the_new_store_as_throu
             });
         }
     });
-    let ended = ended.into_inner().expect("no worker panics");
-    assert_eq!(ended.len(), traces.len());
+    let mut ended = ended.into_inner().expect("no worker panics");
+    // Each trace of the plan was taken once, in whatever order.
+    ended.sort_by_key(|(at, _)| *at);
+    assert!(
+        (ended.iter().map(|(at, _)| *at)).eq(0..traces.len()),
+        "{} traces ended, of {}",
+        ended.len(),
+        traces.len()
+    );
     let mut all = Came::default();
+    all.spent.ops = making;
     let mut versions = BTreeSet::new();
+    let mut seeds = BTreeSet::new();
     let mut read_nothing_of_the_store = Vec::new();
     for (at, came) in ended {
         let name = &traces[at].name;
         let version = traces[at].version.protocol_version;
         let came = came.unwrap_or_else(|what| panic!("{name} on grove version {version}: {what}"));
+        seeds.insert(traces[at].spec.seed);
         if came.reader.served > 0 {
             versions.insert(version);
             if came.brought_in == 0 {
                 read_nothing_of_the_store.push(format!("{name} on grove version {version}"));
             }
         }
+        all.ops += came.ops;
         all.reads += came.reads;
         all.proofs += came.proofs;
         add(&mut all.reader, &came.reader);
         all.brought_in += came.brought_in;
+        all.spent.on_rocksdb += came.spent.on_rocksdb;
+        all.spent.on_lignindb += came.spent.on_lignindb;
+        all.spent.store += came.spent.store;
+        all.spent.through_merk += came.spent.through_merk;
+        all.spent.on_the_epoch += came.spent.on_the_epoch;
     }
-    println!("the corpus, {} traces: {all:?}", traces.len());
+    println!(
+        "the corpus, {} traces of {} seeds: {all:?}",
+        traces.len(),
+        seeds.len()
+    );
     // A trace whose reads the reader answered with the store joined read
     // pages of that store.
     assert!(
