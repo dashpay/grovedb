@@ -2,12 +2,19 @@
 //! test can look at a store from another thread while the sync is under
 //! way. Nothing here waits for time: a test waits for the sync to be held,
 //! and the sync waits to be let go.
+//!
+//! A test that fails while a sync is held ends: what it holds of the gate
+//! opens it when it is dropped ([`Opened`]), so that the sync goes on and
+//! its thread ends, and a thread whose syncs are held says that it has
+//! ended however it ends ([`Done`]). Without the two, the test that
+//! failed would wait for the thread that waits for its go, and the
+//! thread's panic would leave the test waiting for its next sync.
 
 use std::{
     any::Any,
     fmt, io,
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
 use lignin_io::{DirEntry, OpenMode, SimVfs, SyncItem, Vfs, VfsFile, VfsLock};
@@ -34,20 +41,36 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    /// The state. Where a thread panicked with the lock held, the guard is
+    /// taken out of the poisoned lock, so that the others are not stopped
+    /// at the lock and the test fails by that panic. That makes no state
+    /// whole that such a panic left half changed.
     fn state(&self) -> MutexGuard<'_, GateState> {
-        self.state.lock().expect("no panic at the gate")
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Has the next sync wait until it is let go.
+    fn wait<'s>(&self, state: MutexGuard<'s, GateState>) -> MutexGuard<'s, GateState> {
+        (self.changed.wait(state)).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the next sync wait until it is let go. The thread whose syncs
+    /// are held is at work: one that ended before is forgotten.
     pub(super) fn arm(&self) {
-        self.state().armed = true;
+        let mut state = self.state();
+        state.armed = true;
+        state.done = false;
     }
 
-    /// Holds no sync any more, and forgets the thread that has ended.
+    /// Holds no sync any more, lets the one that is held go on, and
+    /// forgets the thread that has ended.
     pub(super) fn open(&self) {
         let mut state = self.state();
         state.armed = false;
         state.done = false;
+        if state.held {
+            state.go = true;
+            self.changed.notify_all();
+        }
     }
 
     /// A sync comes by.
@@ -60,7 +83,7 @@ impl Gate {
         state.held = true;
         self.changed.notify_all();
         while !state.go {
-            state = self.changed.wait(state).expect("no panic at the gate");
+            state = self.wait(state);
         }
         state.go = false;
         state.held = false;
@@ -73,7 +96,7 @@ impl Gate {
     pub(super) fn held(&self) -> bool {
         let mut state = self.state();
         while !state.held && !state.done {
-            state = self.changed.wait(state).expect("no panic at the gate");
+            state = self.wait(state);
         }
         state.held
     }
@@ -86,7 +109,7 @@ impl Gate {
         state.go = true;
         self.changed.notify_all();
         while state.left == left {
-            state = self.changed.wait(state).expect("no panic at the gate");
+            state = self.wait(state);
         }
     }
 
@@ -94,6 +117,29 @@ impl Gate {
     pub(super) fn done(&self) {
         self.state().done = true;
         self.changed.notify_all();
+    }
+}
+
+/// Opens the gate when it is dropped, however the test that holds it goes
+/// on. Where a look at a held sync fails, the sync goes on and its thread
+/// ends: the test fails by what the look found, and does not wait for a
+/// thread that waits for its go.
+pub(super) struct Opened<'g>(pub(super) &'g Gate);
+
+impl Drop for Opened<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Says that the thread whose syncs are held has ended when it is dropped,
+/// also where the thread ends by a panic: whoever waits for its next sync
+/// waits no more.
+pub(super) struct Done<'g>(pub(super) &'g Gate);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.done();
     }
 }
 
