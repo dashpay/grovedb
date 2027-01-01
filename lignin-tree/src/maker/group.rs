@@ -54,8 +54,10 @@
 //!
 //! The maker refuses a group by the name of the rule it breaks
 //! ([`GroupFault`](super::GroupFault)) wherever what it is given, and the
-//! pages it reads to lay the group out, show the breach. It reads no
-//! page to look for one. It sees:
+//! pages it reads to lay the group out, show the breach. It reads one
+//! kind of page to look for one: the page of a place that a stated
+//! record names of a node with no entry, where nothing that it read says
+//! that the node lies there. It sees:
 //!
 //! - G4, G6 and G8 whole, and of G7 every key and every row that is
 //!   stated.
@@ -64,9 +66,21 @@
 //!   names it says, and that the record at that place is its node's (G1,
 //!   G2, G3, G5).
 //! - Of a node that a stated record names and that has no entry: that no
-//!   entry of another node lies at the place said of it, and, where the
-//!   page of that place is read for another record, that the record
-//!   there is the node's (G2).
+//!   entry of another node lies at the place said of it, and, where
+//!   the walk of the group reads a page that holds the place, that the
+//!   record there is the node's (G2). Each name of a record is held by
+//!   itself: its two links, and the root of each Merk that it hosts.
+//!   The walk reads the page for another record of the group, or
+//!   behind that for the place alone
+//!   ([`MakeReport::places_read`](super::MakeReport::places_read)). It
+//!   is not read for the place alone where a record that the group
+//!   states anew or removes named that place in the epoch below by the
+//!   same link, with the length of the key, the heights and the hash,
+//!   or as the root of the same Merk: the pages have at that place the
+//!   node that they linked so, and the node is taken there unread. One
+//!   node is taken so for a place: the page is read for another node
+//!   that is said there. A page that is read later, where the records
+//!   are laid out anew, shows nothing of this.
 //! - Of a removed node: its generation, wherever the record that named
 //!   it in the epoch below has an entry (G5); and a record that stays
 //!   and names it, where that record's page is read (G3).
@@ -75,7 +89,13 @@
 //!
 //! - that a node stated with no record in the epoch below has none there
 //!   (G1);
-//! - what is said of a node with no entry whose page is not read (G2);
+//! - the identity that is said of a node with no entry, where a record
+//!   that the group states anew or removes named its place by the same
+//!   link, or as the root of the same Merk, and the walk of the group
+//!   reads no page that holds the place: the pages name a node by its
+//!   place, and the place is one that was named so. A group that says
+//!   one node there, and another than the pages have, is laid out, and
+//!   the record that is made links the node of the pages (G2);
 //! - that the record which named a removed node has an entry, where that
 //!   record's page is not read (G3);
 //! - the generation of a removed node that was the root of a Merk no
