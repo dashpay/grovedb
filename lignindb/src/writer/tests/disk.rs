@@ -2317,6 +2317,10 @@ impl OnDisk {
 /// is counted, and the store is used on and opens with what it took.
 #[test]
 fn a_commit_of_a_batch_that_no_merk_stages_is_refused_before_its_group_is_appended() {
+    Last::both(a_commit_of_a_batch_that_no_merk_stages_is_refused);
+}
+
+fn a_commit_of_a_batch_that_no_merk_stages_is_refused(last: Last) {
     let cases = [
         (true, "leaves a record that names it"),
         (false, "which another node hosts"),
@@ -2327,6 +2331,7 @@ fn a_commit_of_a_batch_that_no_merk_stages_is_refused_before_its_group_is_append
             let store = OnDisk::made(dir.path());
             store.with_a_hosted_merk();
             store.hand_over();
+            let store = store.for_the_last_step(dir.path(), last);
             let session = &store.session;
             let before = (session.view().version(), session.outstanding_bytes());
             let (txn, pages) = store.begin();

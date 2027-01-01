@@ -7842,8 +7842,13 @@ impl<'s> Txn<'s> {
                     // under the node: two nodes would name it.
                     let left =
                         (told.left)(subtree, node.key) && !planted(Fault::OldHostKeepsItsCell);
+                    // A node that is made has no cell that says what
+                    // it hosts: its record states the Merks that its
+                    // put names.
+                    let made = matches!(old, Old::None) && !hosted.is_empty();
                     let mut says = carried
                         || left
+                        || made
                         || hosted.iter().any(entered)
                         || (!hashes_alone && hosted.iter().any(rooted));
                     // A Merk whose root an earlier write moved, with no
@@ -10335,10 +10340,21 @@ impl<'s> Txn<'s> {
                 },
                 // A Merk is hosted by one node: the node that the
                 // transaction, or else its view, has as the host of the
-                // Merk is the one whose record names it.
+                // Merk is the one whose record names it. Of a Merk of
+                // the pages that neither holds, it is the host that the
+                // pages of the view answered for the prefix.
                 hosts: &|record, named| {
-                    let Ok(Some(standing)) = standing_named(named) else {
-                        return;
+                    let standing = match standing_named(named) {
+                        Ok(Some(standing)) => standing,
+                        Ok(None) => return,
+                        Err(()) => {
+                            let subtree = Subtree::new(named.subtree);
+                            let of_pages = self.session.cached(subtree, before.epoch);
+                            match of_pages.flatten() {
+                                Some(merk) if merk.generation == named.generation => merk,
+                                _ => return,
+                            }
+                        }
                     };
                     let Some(host) = &standing.host else {
                         return;
