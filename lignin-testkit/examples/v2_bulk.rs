@@ -4,6 +4,7 @@
 //! ```text
 //! v2_bulk DIR [--fill PERCENT] [--budget MIB] [--fringe PREFIXES | --no-fringe] [--store STORE]
 //!         [--no-source] [--no-check]
+//! v2_bulk DIR --given STORE [--no-source] [--no-check]
 //! v2_bulk DIR --only-walk
 //! ```
 //!
@@ -31,6 +32,16 @@
 //! as a store keeps them; the store verifies itself, and the bytes of its
 //! directory are counted.
 //!
+//! With `--given STORE` nothing is built. `STORE` is a store of pages
+//! that another run made of the grove in `DIR`: this example with
+//! `--store`, or `lignin migrate --trial-page-store`. It is opened as a
+//! store is opened, which writes to it: give it a copy. Its root Merk is
+//! found as a reader finds it, by its entry among the namespaces
+//! (`lignin_testkit::maker::run::base_of`), and from there its pages are
+//! walked, held and counted as those of a feed are. With the source the
+//! grove is walked first, as with `--only-walk`, for the count of the
+//! nodes that the pages have to hold.
+//!
 //! With `--only-walk` the grove is walked as a feed walks it and nothing
 //! is given to a builder (`lignin_testkit::maker::feed::walk_only`): the
 //! instructions of a run with `--no-check` less those of this run are
@@ -42,7 +53,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use grovedb::{GroveDb, RocksDbEngine};
@@ -52,12 +63,15 @@ use lignin_format::{
     CommitVersion,
 };
 use lignin_io::StdVfs;
-use lignin_store::v2::{First, Load, Options as StoreOptions, Pages, Store, TOP_LEVELS};
+use lignin_store::v2::{
+    First, Load, Options as StoreOptions, PageNumber, Pages, Store, TOP_LEVELS,
+};
 use lignin_testkit::maker::{
     feed::{feed, walk_only, Fed},
-    measure::{mean_and_most, measure, Ways},
+    measure::{mean_and_most, measure_at, Ways},
+    run::base_of,
 };
-use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::top, mem::MemStore, BulkParams, Placed};
 
 /// The walk of a grove goes one call deeper for each tree on a path.
 const STACK_BYTES: usize = 256 << 20;
@@ -72,6 +86,7 @@ struct Options {
     budget: Option<usize>,
     fringe: Option<usize>,
     store: Option<PathBuf>,
+    given: Option<PathBuf>,
     source: bool,
     check: bool,
     only_walk: bool,
@@ -84,6 +99,7 @@ fn options() -> Options {
         budget: None,
         fringe: Some(FRINGE),
         store: None,
+        given: None,
         source: true,
         check: true,
         only_walk: false,
@@ -106,6 +122,10 @@ fn options() -> Options {
             "--store" => {
                 let dir = args.next().expect("--store takes a directory");
                 options.store = Some(PathBuf::from(dir));
+            }
+            "--given" => {
+                let dir = args.next().expect("--given takes a directory");
+                options.given = Some(PathBuf::from(dir));
             }
             "--no-source" => options.source = false,
             "--no-check" => options.check = false,
@@ -161,15 +181,17 @@ fn run(options: &Options) {
         );
         return;
     }
+    if let Some(dir) = &options.given {
+        return on_disk(dir, None, None, options, &db, version);
+    }
     match &options.store {
         None => {
             let mut store = MemStore::new();
             let fed = fed(&db, version, &mut store, options);
-            checked(&store, &fed, options, &db, version);
+            checked(&store, &Of::fed(&fed), options, &db, version);
         }
         Some(dir) => {
-            let disk = || Arc::new(StdVfs);
-            let mut making = Store::make(disk(), dir, StoreOptions::default())
+            let mut making = Store::make(Arc::new(StdVfs), dir, StoreOptions::default())
                 .expect("a making in a directory that holds nothing");
             let fed = fed(&db, version, &mut making, options);
             let first = First {
@@ -180,28 +202,97 @@ fn run(options: &Options) {
             let began = Instant::now();
             drop(making.finish(first).expect("the store is made"));
             let finished_in = began.elapsed();
-            // What is walked is what an open reads.
-            let store = Store::open(disk(), dir, StoreOptions::default()).expect("the store opens");
-            let kept = match fed.root.root {
-                Some(root) => top(&store.view(), root, TOP_LEVELS).expect("the top reads"),
-                None => Vec::new(),
-            };
-            let view = store.keep_top(&kept).expect("the top is kept");
-            checked(&view, &fed, options, &db, version);
-            let began = Instant::now();
-            store.verify().expect("the store verifies");
-            let (files, bytes) = directory(dir);
-            println!(
-                "on disk: files={files} bytes={bytes} mb={:.2} top_kept={} brought_in={} \
-                 finish_seconds={:.1} verify_seconds={:.1}",
-                bytes as f64 / 1e6,
-                kept.len(),
-                store.stats().brought_in,
-                finished_in.as_secs_f64(),
-                began.elapsed().as_secs_f64(),
+            on_disk(
+                dir,
+                Some(Of::fed(&fed)),
+                Some(finished_in),
+                options,
+                &db,
+                version,
             );
         }
     }
+}
+
+/// What a walk of the pages starts from, and what it has to find.
+struct Of {
+    /// Where the root of the root Merk lies, and what is said of its
+    /// values.
+    base: Placed,
+    /// The root of the flat tree.
+    flat_root: Option<PageNumber>,
+    /// How many nodes the pages have to hold, where that is known.
+    nodes: Option<u64>,
+    /// The bytes of their records with their slots, where a feed counted
+    /// them.
+    spine_bytes: Option<u64>,
+}
+
+impl Of {
+    /// What a feed stated and counted.
+    fn fed(fed: &Fed) -> Self {
+        Self {
+            base: fed.root,
+            flat_root: fed.flat_root,
+            nodes: Some(fed.counts.nodes),
+            spine_bytes: Some(fed.report.spine_bytes),
+        }
+    }
+}
+
+/// Opens the store of pages in `dir`, and walks and counts what that
+/// open reads, with the pages of the top kept as a store keeps them.
+/// `of` is what the feed that made the store stated, and `finished` how
+/// long the making took to finish. With neither the store is one that
+/// is given: the entry of its root Merk among the namespaces says where
+/// its root lies, and with the source a walk of the grove how many
+/// nodes it has to hold.
+fn on_disk(
+    dir: &Path,
+    of: Option<Of>,
+    finished: Option<Duration>,
+    options: &Options,
+    db: &GroveDb<RocksDbEngine>,
+    version: &GroveVersion,
+) {
+    let store =
+        Store::open(Arc::new(StdVfs), dir, StoreOptions::default()).expect("the store opens");
+    let of = of.unwrap_or_else(|| {
+        let view = store.view();
+        let flat_root = view.table().head().flat_root;
+        let base = base_of(&view, flat_root).expect("the entry of the root Merk");
+        let nodes =
+            (options.source).then(|| walk_only(db, version).expect("the grove is walked").nodes);
+        Of {
+            base: Placed {
+                root: base.root,
+                own_value_pages: base.own_value_pages,
+            },
+            flat_root,
+            nodes,
+            spine_bytes: None,
+        }
+    });
+    let kept = match of.base.root {
+        Some(root) => top(&store.view(), root, TOP_LEVELS).expect("the top reads"),
+        None => Vec::new(),
+    };
+    let view = store.keep_top(&kept).expect("the top is kept");
+    checked(&view, &of, options, db, version);
+    let began = Instant::now();
+    store.verify().expect("the store verifies");
+    let (files, bytes) = directory(dir);
+    let finished = finished.map_or(String::from("not-made-here"), |finished| {
+        format!("{:.1}", finished.as_secs_f64())
+    });
+    println!(
+        "on disk: files={files} bytes={bytes} mb={:.2} top_kept={} brought_in={} \
+         finish_seconds={finished} verify_seconds={:.1}",
+        bytes as f64 / 1e6,
+        kept.len(),
+        store.stats().brought_in,
+        began.elapsed().as_secs_f64(),
+    );
 }
 
 /// The files in `dir` and in the directories under it, and their bytes.
@@ -316,7 +407,7 @@ fn fed<L: Load>(
 /// what a reader relies on and to the grove, and counts the ways.
 fn checked<P: Pages>(
     store: &P,
-    fed: &Fed,
+    of: &Of,
     options: &Options,
     db: &GroveDb<RocksDbEngine>,
     version: &GroveVersion,
@@ -350,7 +441,8 @@ fn checked<P: Pages>(
     }
     let began = Instant::now();
     let source = options.source.then_some((db, version));
-    let measured = measure(store, fed, source).expect("the pages are the grove");
+    let measured = measure_at(store, of.base, of.flat_root, of.nodes, source)
+        .expect("the pages are the grove");
     // Without the source nothing was held to it: the two say so.
     let to_the_source = match options.source {
         true => format!(
@@ -379,7 +471,9 @@ fn checked<P: Pages>(
     ways("of every record", &measured.ways_of_all);
     assert_eq!(measured.lost, 0, "a page that nothing names");
     assert_eq!(measured.unnamed_values, 0, "a value that no record names");
-    assert_eq!(measured.spine_bytes, fed.report.spine_bytes);
+    if let Some(fed) = of.spine_bytes {
+        assert_eq!(measured.spine_bytes, fed);
+    }
 }
 
 fn main() {

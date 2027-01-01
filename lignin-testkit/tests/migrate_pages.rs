@@ -83,6 +83,7 @@ use lignin_testkit::{
     },
     maker::{
         feed::feed,
+        measure::measure_at,
         run::{base_of, forest_of, gets, value_at},
     },
     workload::Op,
@@ -91,7 +92,7 @@ use lignin_tools::{
     migrate::{migrate, work_dir, Migration, Unreachable, WORK_DATABASE},
     Outcome, PAGE_FRINGE,
 };
-use lignin_tree::maker::{check::Walk as PageWalk, mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::Walk as PageWalk, mem::MemStore, BulkParams, Placed};
 use lignindb::{txn::Subtree, Options};
 
 type Rocks = GroveDb<RocksDbEngine>;
@@ -1626,7 +1627,9 @@ fn a_store_that_another_maker_left_is_held_to_what_the_engine_reads_of_it() {
 /// Merk below, with the store's counter. Of one grove the two entries
 /// state the same type, columns and unlinked flag of the root Merk, the
 /// two forests hold as many nodes, and the nodes that host nothing have
-/// the same keys and values.
+/// the same keys and values. A measurement of the pages from that entry
+/// holds every record of both to Merk's own record of its node in the
+/// source, and counts the same pages on the way of each get.
 #[test]
 fn what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1652,12 +1655,27 @@ fn what_reads_a_fed_store_for_a_measurement_reads_a_migrated_one() {
         });
         let mut values: Vec<(Vec<u8>, Vec<u8>)> = values.collect();
         values.sort();
+        let db = rocks(&source);
+        let placed = Placed {
+            root: base.root,
+            own_value_pages: base.own_value_pages,
+        };
+        let held_to = Some((&db, GroveVersion::latest()));
+        let measured = measure_at(&view, placed, head.flat_root, Some(NODES), held_to);
+        let measured = measured.expect("the pages are the grove");
+        assert_eq!(measured.held_to_the_source, NODES, "{}", at.display());
+        assert!(measured.root_hash_held, "{}", at.display());
         let row = base.row;
-        ((row.tree_type, row.columns, row.unlinked), values)
+        (
+            (row.tree_type, row.columns, row.unlinked),
+            values,
+            measured.ways_of_gets,
+        )
     };
     let (of_migrated, of_fed) = (read(&migrated), read(&fed));
     // The seven trees of nodes and the tree of flat records host.
     assert_eq!(of_migrated.1.len() as u64, NODES - 8);
+    assert_eq!(of_migrated.2.values().sum::<u64>(), NODES - 8);
     assert_eq!(of_migrated, of_fed);
 }
 

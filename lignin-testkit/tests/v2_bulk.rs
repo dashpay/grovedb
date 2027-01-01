@@ -25,7 +25,9 @@
 //!
 //! Three more tests hold the refusals, on small groves made here: the
 //! measurement refuses pages that are not the grove, each by its name,
-//! and a feed says whether the builder or the source stopped it.
+//! and a feed says whether the builder or the source stopped it. And one
+//! holds that pages which are given, with no feed of theirs at hand, are
+//! measured from the entry of their root Merk as from the feed.
 
 // The feeder reads a grove through the `Engine` seam, which the engine
 // the golden corpus is pinned to does not have (`build.rs`).
@@ -59,11 +61,12 @@ use lignin_testkit::{
     },
     maker::{
         feed::{feed, walk_only, Fed, FeedError},
-        measure::{mean_and_most, measure, Measured, Mismatch},
+        measure::{mean_and_most, measure, measure_at, Measured, Mismatch},
+        run::base_of,
     },
     workload::Op,
 };
-use lignin_tree::maker::{check::top, mem::MemStore, BulkParams};
+use lignin_tree::maker::{check::top, mem::MemStore, BulkParams, Placed};
 
 /// One trace of the corpus: its grove version, its name and its
 /// operations.
@@ -426,6 +429,44 @@ fn the_measurement_refuses_pages_that_are_not_the_grove_each_by_its_name() {
     let alone = measure(&store, &fed, None).expect("the pages are sound");
     assert_eq!((alone.records, alone.held_to_the_source), (21, 0));
     assert!(!alone.root_hash_held);
+}
+
+/// Pages that no feed of this process built are measured from the
+/// entry of their root Merk among the namespaces. That entry says what
+/// the feed stated of the root, the measurement from it is the
+/// measurement of the feed, and with the count of a walk of the grove
+/// it refuses pages that hold another number of nodes.
+#[test]
+fn pages_that_are_given_are_measured_from_the_entry_of_their_root_merk() {
+    let version = GroveVersion::latest();
+    let (_dir, db) = empty();
+    let under = vec![b"tree".to_vec()];
+    put(&db, &[], b"tree", Element::empty_tree());
+    for at in 0u8..20 {
+        put(&db, &under, &[b'k', at], Element::new_item(vec![at; 40]));
+    }
+    let (store, fed) = fed_whole(&db);
+    let source = Some((&db, version));
+    let by_the_feed = measure(&store, &fed, source).expect("the pages are the grove");
+
+    let base = base_of(&store, fed.flat_root).expect("the entry of the root Merk");
+    let placed = Placed {
+        root: base.root,
+        own_value_pages: base.own_value_pages,
+    };
+    assert_eq!(placed, fed.root);
+    let nodes = walk_only(&db, version).expect("the grove is walked").nodes;
+    let given = measure_at(&store, placed, fed.flat_root, Some(nodes), source);
+    assert_eq!(given.expect("the pages are the grove"), by_the_feed);
+    // Where their reader knows no count, none is held.
+    let uncounted = measure_at(&store, placed, fed.flat_root, None, None);
+    assert_eq!(uncounted.expect("the pages are sound").records, 21);
+    let found = measure_at(&store, placed, fed.flat_root, Some(nodes + 1), None);
+    let found = found.expect_err("another count");
+    assert!(
+        matches!(found, Mismatch::Nodes { pages: 21, fed: 22 }),
+        "{found}"
+    );
 }
 
 #[test]

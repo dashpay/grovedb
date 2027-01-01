@@ -16,8 +16,11 @@ use lignin_format::v2::{
     rows::{NamespaceEntry, Row},
     spine::Hosting,
 };
-use lignin_store::v2::Pages;
-use lignin_tree::maker::check::{top, CheckError, Seen, Walk};
+use lignin_store::v2::{PageNumber, Pages};
+use lignin_tree::maker::{
+    check::{top, CheckError, Seen, Walk},
+    Placed,
+};
 
 use super::feed::{Fed, ROOT};
 
@@ -244,6 +247,23 @@ pub fn measure<P: Pages>(
     fed: &Fed,
     db: Option<(&GroveDb<RocksDbEngine>, &GroveVersion)>,
 ) -> Result<Measured, Mismatch> {
+    measure_at(pages, fed.root, fed.flat_root, Some(fed.counts.nodes), db)
+}
+
+/// As [`measure`], of pages that no feed of this process built: `base`
+/// is where the root of the root Merk lies, as the entry of the root
+/// Merk among the namespaces says
+/// ([`run::base_of`](super::run::base_of)), and `flat_root` the root of
+/// the flat tree. `nodes` is how many nodes the pages have to hold,
+/// where their reader knows it: a walk of the grove counts them
+/// ([`walk_only`](super::feed::walk_only)).
+pub fn measure_at<P: Pages>(
+    pages: &P,
+    base: Placed,
+    flat_root: Option<PageNumber>,
+    nodes: Option<u64>,
+    db: Option<(&GroveDb<RocksDbEngine>, &GroveVersion)>,
+) -> Result<Measured, Mismatch> {
     let mut measured = Measured::default();
     let mut walk = Walk::new(pages);
     let mut source = db.map(|(db, _)| Source {
@@ -254,8 +274,8 @@ pub fn measure<P: Pages>(
     });
     let mut mismatch = None;
     let mut root_record: Option<(Vec<u8>, Vec<u8>)> = None;
-    if let Some(root) = fed.root.root {
-        walk.merk(root, fed.root.own_value_pages, &mut |seen| {
+    if let Some(root) = base.root {
+        walk.merk(root, base.own_value_pages, &mut |seen| {
             measured.records += 1;
             *measured.ways_of_all.entry(seen.pages).or_default() += 1;
             if seen.node.hosting == Hosting::Nothing {
@@ -280,7 +300,7 @@ pub fn measure<P: Pages>(
     if let Some(mismatch) = mismatch {
         return Err(mismatch);
     }
-    if let Some(flat_root) = fed.flat_root {
+    if let Some(flat_root) = flat_root {
         let mut bad = None;
         walk.flat(flat_root, &mut |key, value| {
             measured.rows += 1;
@@ -297,7 +317,7 @@ pub fn measure<P: Pages>(
                 let stated = NamespaceEntry::read(value)
                     .ok()
                     .and_then(|entry| entry.unhosted);
-                if stated.map(|merk| merk.root) != Some(fed.root.root) {
+                if stated.map(|merk| merk.root) != Some(base.root) {
                     bad = Some(key.to_vec());
                 }
             }
@@ -314,15 +334,17 @@ pub fn measure<P: Pages>(
     for kind in walk.reached().values() {
         *measured.pages.entry(kind.to_string()).or_default() += 1;
     }
-    if let Some(root) = fed.root.root {
+    if let Some(root) = base.root {
         for (_, level) in top(pages, root, 3)? {
             measured.top[usize::from(level) - 1] += 1;
         }
     }
-    if measured.records != fed.counts.nodes {
+    if let Some(nodes) = nodes
+        && measured.records != nodes
+    {
         return Err(Mismatch::Nodes {
             pages: measured.records,
-            fed: fed.counts.nodes,
+            fed: nodes,
         });
     }
     if let Some((db, version)) = db {
