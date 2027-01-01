@@ -677,12 +677,28 @@ impl Said {
 #[cfg(any(test, feature = "planted"))]
 thread_local! {
     static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    static MET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `fault` is planted in this thread.
 #[cfg(any(test, feature = "planted"))]
 pub(super) fn planted(fault: Fault) -> bool {
-    PLANTED.with(|planted| planted.get() == Some(fault))
+    let planted = PLANTED.with(|planted| planted.get() == Some(fault));
+    if planted {
+        MET.with(|met| met.set(met.get() + 1));
+    }
+    planted
+}
+
+/// How often the writer asked on this thread whether a fault is planted
+/// and was answered that it is, since a fault was last planted or taken
+/// out ([`plant`]). It is the most the fault can have done: a place of
+/// the writer can ask and then go on as its rule says. Zero says that
+/// nothing on this thread came to a place of the fault.
+#[cfg(any(test, feature = "planted"))]
+#[cfg_attr(not(feature = "planted"), allow(dead_code))]
+pub fn met() -> u64 {
+    MET.with(std::cell::Cell::get)
 }
 
 /// The fault that is planted on this thread, for a probe that prints.
@@ -719,6 +735,7 @@ pub(super) const fn fail_where_planted(_fault: Fault) {}
 #[cfg(any(test, feature = "planted"))]
 pub fn plant(fault: Option<Fault>) {
     PLANTED.with(|planted| planted.set(fault));
+    MET.with(|met| met.set(0));
 }
 
 #[cfg(test)]
