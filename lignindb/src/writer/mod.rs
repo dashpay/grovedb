@@ -128,6 +128,18 @@
 //! not a read behind it. A checkpoint that is opened with groups in
 //! its log writes into files of its own alone.
 //!
+//! **What an open gives back otherwise than it was written: the tree
+//! type of a subtree that a commit of the log stated anew.** The log
+//! says the tree type of a Merk in the record of its host, and leaves
+//! it unsaid of a Merk that the pages hold. So a subtree that a commit
+//! stated anew with another tree type, and that no hand-over made
+//! pages of before the store was closed or cut off, comes back from
+//! the open with the tree type that it had before. Its nodes and its
+//! records come back as they were written, and a hand-over of the
+//! session that took the commit names the new type. This is a known
+//! defect. Only tests reach it: nothing but a test opens a store on a
+//! file. The next change to the writer states the type in the log.
+//!
 //! **What an open refuses, and what it does not tell.** The replay of
 //! the groups refuses by name, laying nothing: a group that clears a
 //! subtree; one that moves a Merk; one that states a node, a rooted

@@ -1417,6 +1417,13 @@ impl Session {
     /// replay and the hand-over finds no Merk by its prefix. The
     /// identities go on behind the counter of the last group.
     ///
+    /// One thing comes back otherwise than it was committed: a subtree
+    /// that a commit of the log stated anew with another tree type has
+    /// the tree type that it had before (the documentation of the
+    /// module, "What an open gives back otherwise than it was
+    /// written"). Only tests reach this, and the next change to the
+    /// writer mends it.
+    ///
     /// Where this fails ([`WriterError::Recover`]) the session is to be
     /// dropped: its layer may hold the commits, and nothing reads it
     /// rightly. Nothing is lost by it: the groups are in the log, the
