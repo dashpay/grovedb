@@ -30,6 +30,13 @@ serde = { workspace = true }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = { workspace = true }
 
+[features]
+# A check, and no API: lets the differential fuzzer take one rule of
+# LigninDB's writer out (`lignindb::writer::Fault`), so that it can be shown
+# to find a store whose writer does not keep it
+# (`lignin-diff seeded --over-a-store --plant`). Off by default.
+planted = ["lignindb/planted"]
+
 # The LigninDB engine behind GroveDB (`grovedb::engine::lignin`), which the
 # engine crash campaign drives (`crash::engine`), and Merk's hash rules for
 # the physical checker. The engine the golden corpus is pinned to has

@@ -42,8 +42,9 @@ use std::fmt;
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 
 use super::{
+    engines::OFTEN_REFUSED_ON_A_FILE,
     flat_scene,
-    scenes::{Placing, Scene},
+    scenes::{writes_under, Placing, Scene, INDEXED_KEY, INDEXED_ROOT},
 };
 use crate::workload::{
     scopes::scoped, BatchOp, Features, Op, Path, Rng, StreamDigest, TransactionOp, Workload, Write,
@@ -57,6 +58,234 @@ pub const MAX_DEPTH: usize = 65_535;
 const CASE: u64 = 0x6361_7365;
 const STREAM: u64 = 0x7374_7265_616d;
 const SCOPES: u64 = 0x7363_6f70_6573;
+const BEHIND: u64 = 0x6265_6869_6e64;
+
+/// An open that a case draws behind a commit is drawn behind a
+/// hand-over one time in this many ([`Behind::HandedOverAndOpened`]).
+/// The commit of a block of the scene of an indexed tree can get one
+/// more often ([`drawn_behind`]).
+pub const HANDED_OVER_OUT_OF: u64 = 4;
+
+/// An operation of an open block that can draw a hand-over behind it
+/// ([`drawn_behind`]) draws one one time in this many, where an
+/// operation that GroveDB commits by itself stands in the block up to
+/// there ([`met_beside`]), the case draws hand-overs inside blocks and
+/// has drawn none in that block yet.
+pub const BEHIND_A_COMMIT_BESIDE_OUT_OF: u64 = 2;
+
+/// Such an operation, of a kind behind which the case has drawn no
+/// hand-over yet ([`KINDS`]), draws one behind it one time in this
+/// many, where the case draws hand-overs inside blocks, has drawn none
+/// in that block yet, and no operation that GroveDB commits by itself
+/// stands in the block up to there.
+pub const BEHIND_A_NEW_KIND_OUT_OF: u64 = 2;
+
+/// Of this many hand-overs that a case draws inside a block, one is
+/// followed by a second behind the next such operation of the block,
+/// where the block has one before its commit: a transaction over two
+/// hand-overs, where both make pages.
+pub const TWICE_OUT_OF: u64 = 16;
+
+/// The kinds of write behind which a hand-over inside a block is
+/// counted, by the names of their operations ([`kind_of`]).
+pub const KINDS: [&str; 6] = [
+    "Write",
+    "Batch",
+    "PartialBatch",
+    "FlagsBatch",
+    "FlagsPartialBatch",
+    "FlagsHandoverBatch",
+];
+
+/// The kind of `op` among [`KINDS`]: `None` for what is no direct
+/// write and no batch.
+pub fn kind_of(op: &Op) -> Option<usize> {
+    match op {
+        Op::Write(_) => Some(0),
+        Op::Batch(_) => Some(1),
+        Op::PartialBatch(_) => Some(2),
+        Op::FlagsBatch(_) => Some(3),
+        Op::FlagsPartialBatch(_) => Some(4),
+        Op::FlagsHandoverBatch(_) => Some(5),
+        Op::Read(_) | Op::Commit | Op::FlushPendingDrops | Op::Transaction(_) => None,
+    }
+}
+
+/// How often a case does something behind its operations
+/// ([`drawn_behind`]). Each rate is one time in so many, and 0 for
+/// never.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rates {
+    /// Of the commits: a close and an open of the candidate's
+    /// database. 1 for every commit.
+    pub opens: u64,
+    /// Of the commits to which that draw gave no open: a hand-over of
+    /// the candidate's commits.
+    pub hand_overs: u64,
+    /// Of the operations of an open block that can draw one: a
+    /// hand-over of the candidate's commits behind the operation.
+    pub inside: u64,
+}
+
+impl Rates {
+    /// Whether nothing is drawn.
+    pub fn none(&self) -> bool {
+        *self == Rates::default()
+    }
+}
+
+/// Whether an operation that GroveDB commits by itself
+/// ([`Op::commits_by_itself`]) stands in the block that is open behind
+/// the operation at `step`: between the commit before and that one, or
+/// at that one. Whether the engines took it is the run's to see.
+/// Behind a commit no block is open that holds a write.
+pub fn met_beside(ops: &[Op], step: usize) -> bool {
+    let block = ops[..=step].iter().rev();
+    let mut block = block.take_while(|op| !matches!(op, Op::Commit));
+    block.any(Op::commits_by_itself)
+}
+
+/// What a run does to the candidate's database behind one operation of
+/// a case, where the candidate is one that takes it
+/// ([`Side::opened_again`](super::pair::Side::opened_again)). The
+/// reference is left as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Behind {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// The commits that are outstanding are handed over.
+    HandOver,
+    /// The database is closed and opened again in its directory.
+    Opened,
+    /// The commits that are outstanding are handed over, and the
+    /// database is closed and opened again.
+    HandedOverAndOpened,
+}
+
+impl Behind {
+    /// Whether the database is closed and opened again.
+    pub fn opens(self) -> bool {
+        matches!(self, Behind::Opened | Behind::HandedOverAndOpened)
+    }
+
+    /// Whether the commits that are outstanding are handed over.
+    pub fn hands_over(self) -> bool {
+        matches!(self, Behind::HandOver | Behind::HandedOverAndOpened)
+    }
+
+    /// What is done, as a line under the operation in a stream that is
+    /// written out. Nothing where nothing is done.
+    pub fn said(self) -> Option<&'static str> {
+        match self {
+            Behind::Nothing => None,
+            Behind::HandOver => Some("behind it the candidate's commits are handed over"),
+            Behind::Opened => Some("behind it the candidate's database is closed and opened again"),
+            Behind::HandedOverAndOpened => Some(
+                "behind it the candidate's commits are handed over, and its database is closed \
+                 and opened again",
+            ),
+        }
+    }
+}
+
+/// What a case of `ops` does behind each of them, drawn for `seed`
+/// apart from everything else of the case: one [`Behind`] for each
+/// operation.
+///
+/// Behind a commit, which is between two blocks, an open is drawn at
+/// the rate of the opens, one in [`HANDED_OVER_OUT_OF`] of them behind
+/// a hand-over; where none is drawn, a hand-over is drawn at the rate
+/// of the hand-overs. Where opens are drawn at all, the commit of a
+/// block that holds a write under the root key of the scene of an
+/// indexed tree ([`writes_under`] with [`INDEXED_ROOT`]) gets an open
+/// whatever was drawn, behind the hand-over where one was drawn.
+///
+/// Inside an open block a hand-over is drawn behind an operation that
+/// is a write or a batch ([`kind_of`]) and changes the transaction of
+/// the block, where the block has drawn none yet: one time in
+/// [`BEHIND_A_COMMIT_BESIDE_OUT_OF`] where an operation that GroveDB
+/// commits by itself stands in the block up to there
+/// ([`met_beside`]), else one time in
+/// [`BEHIND_A_NEW_KIND_OUT_OF`] where the case has drawn none behind a
+/// write of that kind yet ([`KINDS`]), else at the rate of those
+/// inside. Where that rate is 0, none is drawn inside a block. One in
+/// [`TWICE_OUT_OF`] of those inside is followed by a second, behind the
+/// next such operation of the block where there is one.
+///
+/// A hand-over that is drawn behind a commit counts as the one of the
+/// block that follows, whose transaction begins before it is made; an
+/// open that is drawn ends every transaction, and the block behind it
+/// can draw one. All this is what a case says. Whether the engines
+/// took a write, whether a hand-over found a commit to make, and that
+/// an open is not made while a snapshot is open, is the run's to see
+/// ([`DoneBehind`](super::pair::DoneBehind)).
+pub fn drawn_behind(ops: &[Op], seed: u64, rates: Rates) -> Vec<Behind> {
+    let mut rng = Rng::derive(seed, BEHIND, 0);
+    // Whether an operation that GroveDB commits by itself stands in
+    // the open block, how many hand-overs were drawn since its
+    // transaction began, and whether the next operation of it that can
+    // draw one draws a second.
+    let (mut met, mut handed, mut twice) = (false, 0, false);
+    // The kinds of write that a hand-over was drawn behind.
+    let mut covered = [false; KINDS.len()];
+    // Whether the open block writes under the root key of the scene of
+    // an indexed tree.
+    let mut of_the_scene = false;
+    let mut behind = Vec::with_capacity(ops.len());
+    for op in ops {
+        of_the_scene |= writes_under(op, INDEXED_ROOT);
+        let drawn = if matches!(op, Op::Commit) {
+            let opens = rates.opens > 0 && rng.chance(1, rates.opens);
+            let drawn = match opens {
+                true if rng.chance(1, HANDED_OVER_OUT_OF) => Behind::HandedOverAndOpened,
+                true => Behind::Opened,
+                false if rates.hand_overs > 0 && rng.chance(1, rates.hand_overs) => {
+                    Behind::HandOver
+                }
+                false => Behind::Nothing,
+            };
+            let drawn = match (of_the_scene && rates.opens > 0, drawn) {
+                (true, Behind::Nothing) => Behind::Opened,
+                (true, Behind::HandOver) => Behind::HandedOverAndOpened,
+                (_, drawn) => drawn,
+            };
+            of_the_scene = false;
+            (met, handed, twice) = (false, u8::from(drawn == Behind::HandOver), false);
+            drawn
+        } else if op.ends_transaction() || rates.inside == 0 {
+            Behind::Nothing
+        } else {
+            met |= op.commits_by_itself();
+            let kind = kind_of(op).filter(|_| !op.keeps_transaction());
+            let drawn = match (kind, handed) {
+                (None, _) => false,
+                (Some(_), 1) if twice => true,
+                (Some(kind), 0) => {
+                    let out_of = match (met, covered[kind]) {
+                        (true, _) => BEHIND_A_COMMIT_BESIDE_OUT_OF,
+                        (false, false) => BEHIND_A_NEW_KIND_OUT_OF,
+                        (false, true) => rates.inside,
+                    };
+                    let drawn = rng.chance(1, out_of);
+                    if drawn {
+                        covered[kind] = true;
+                        twice = rng.chance(1, TWICE_OUT_OF);
+                    }
+                    drawn
+                }
+                (Some(_), _) => false,
+            };
+            handed += u8::from(drawn);
+            match drawn {
+                true => Behind::HandOver,
+                false => Behind::Nothing,
+            }
+        };
+        behind.push(drawn);
+    }
+    behind
+}
 
 /// How cases are generated.
 #[derive(Clone, Debug)]
@@ -120,6 +349,11 @@ pub struct Shape {
     /// could be named. A scene is no workload, and is drawn as without
     /// it.
     pub workloads: Vec<&'static str>,
+    /// How often a case does something behind its operations
+    /// ([`drawn_behind`]). Never by default: a case then does nothing
+    /// there ([`Case::behind`]), and is the case that the rest of its
+    /// shape gives its seed.
+    pub behind: Rates,
 }
 
 impl Default for Shape {
@@ -136,6 +370,7 @@ impl Default for Shape {
             scenes_out_of: 4,
             scenes: 1,
             scene_kinds: Scene::ALL.to_vec(),
+            behind: Rates::default(),
             scoped_out_of: 2,
             scoped: 1,
             flat_scenes_out_of: 4,
@@ -174,6 +409,26 @@ impl Shape {
             return Err("no workload is named".to_string());
         }
         Ok(self)
+    }
+
+    /// The shape whose cases seldom come to a refusal by name of the
+    /// writer over a store on a file: they take their streams from
+    /// every workload of the suite but those that come to one often
+    /// ([`OFTEN_REFUSED_ON_A_FILE`]), and none takes the scene of trees
+    /// that keep flat records and have keyed children
+    /// ([`flat_scene`]), which moves such trees and ends most of its
+    /// cases at one.
+    pub fn seldom_refused(mut self) -> Self {
+        let often = |name: &str| {
+            OFTEN_REFUSED_ON_A_FILE
+                .iter()
+                .any(|(often, _)| *often == name)
+        };
+        let suite = Workload::suite(Features::ALL);
+        let names = suite.iter().map(|workload| workload.name());
+        self.workloads = names.filter(|name| !often(name)).collect();
+        self.flat_scenes = 0;
+        self
     }
 }
 
@@ -267,6 +522,53 @@ pub fn keeping_the_drop_contract(ops: Vec<Op>) -> Vec<Op> {
         kept.push(op);
     }
     kept
+}
+
+/// `ops`, with the flat drop of the scene of an indexed tree
+/// ([`Scene::IndexedBehindOpens`]) whole or not among them. The scene
+/// drops its tree flat, commits, drains the drop and only then makes a
+/// tree again under the key: it keeps the word of a flat drop's caller
+/// ([`keeping_the_drop_contract`]). A case that damages its stream can
+/// leave one of those out or put an operation between them, and would
+/// then make an element again at the path of the tree before the drain
+/// of its drop. Where the operations do that, as the rule of that
+/// function tells it, or where they end with the tree dropped and not
+/// drained, the tree is not dropped at all: its flat drops go, and
+/// with them every operation behind the first of them that makes an
+/// element at the path of the tree.
+fn the_scenes_drop_whole(ops: Vec<Op>) -> Vec<Op> {
+    let tree = vec![INDEXED_ROOT.to_vec(), INDEXED_KEY.to_vec()];
+    let drops = |op: &Op| dropped_flat(op).contains(&tree);
+    let makes = |op: &Op| made(op).contains(&tree);
+    // Whether the tree is dropped and not drained, with whether a
+    // commit followed the drop.
+    let mut dropped: Option<bool> = None;
+    let mut broken = false;
+    for op in &ops {
+        if dropped.is_some() && makes(op) {
+            broken = true;
+            break;
+        }
+        if drops(op) {
+            dropped = Some(false);
+        }
+        match (op, dropped) {
+            (Op::Commit, Some(_)) => dropped = Some(true),
+            (Op::FlushPendingDrops, Some(true)) => dropped = None,
+            _ => {}
+        }
+    }
+    if !broken && dropped.is_none() {
+        return ops;
+    }
+    let mut behind_a_drop = false;
+    ops.into_iter()
+        .filter(|op| {
+            let goes = drops(op) || (behind_a_drop && makes(op));
+            behind_a_drop |= drops(op);
+            !goes
+        })
+        .collect()
 }
 
 /// How the streams of a case are put together.
@@ -411,6 +713,10 @@ pub struct Case {
     /// and leaves out of the case, on both engines, an operation that
     /// would break it ([`Tally::left_out`](super::pair::Tally::left_out)).
     pub keeps_the_put_contract: bool,
+    /// What a run does to the candidate's database behind each
+    /// operation ([`Behind`]): one for each of [`Case::ops`], or none
+    /// at all for a case that does nothing there.
+    pub behind: Vec<Behind>,
 }
 
 impl Case {
@@ -442,7 +748,7 @@ impl Case {
         let (mut first, mut last) = (Vec::new(), Vec::new());
         let mut arrangement = arrangement;
         if let Some((scene, placing, scene_seed)) = scene {
-            let ops = scene.stream(scene_seed);
+            let ops = scene.stream_on(scene_seed, grove_version);
             sources.push(Source {
                 workload: scene.name(),
                 seed: scene_seed,
@@ -501,9 +807,22 @@ impl Case {
         if takes_scopes.chance(shape.scoped, shape.scoped_out_of.max(1)) {
             (ops, scopes) = scoped(ops, &mut Rng::derive(seed, SCOPES, 1));
         }
+        // The scene of an indexed tree keeps the word of a flat drop's
+        // caller, and a case that takes it does not break that word by
+        // what it did to the stream above.
+        if matches!(scene, Some((Scene::IndexedBehindOpens, ..))) {
+            ops = the_scenes_drop_whole(ops);
+        }
         if shape.keeps_the_drop_contract {
             ops = keeping_the_drop_contract(ops);
         }
+        // Drawn apart from everything above, and of the operations as
+        // they stand: a case that does nothing behind them is the case
+        // its seed gave before.
+        let behind = match shape.behind.none() {
+            true => Vec::new(),
+            false => drawn_behind(&ops, seed, shape.behind),
+        };
         Case {
             seed,
             grove_version,
@@ -516,6 +835,7 @@ impl Case {
             flat_under_record_keys: flat.is_some() && shape.flat_under_record_keys,
             scopes,
             keeps_the_put_contract: shape.keeps_the_put_contract,
+            behind,
         }
     }
 
@@ -535,6 +855,7 @@ impl Case {
             flat_under_record_keys: false,
             scopes: 0,
             keeps_the_put_contract: false,
+            behind: Vec::new(),
         }
     }
 
@@ -544,7 +865,22 @@ impl Case {
         self
     }
 
-    /// This case with other operations: what a shrinking step tries.
+    /// This case, doing `behind` behind its operations: one for each
+    /// of them, or none at all.
+    pub fn doing(mut self, behind: Vec<Behind>) -> Case {
+        assert!(behind.is_empty() || behind.len() == self.ops.len());
+        self.behind = behind;
+        self
+    }
+
+    /// What the case does behind the operation at `step`.
+    pub fn behind(&self, step: usize) -> Behind {
+        self.behind.get(step).copied().unwrap_or_default()
+    }
+
+    /// This case with other operations, behind which it does nothing:
+    /// what a shrinking step tries, which then says what the case does
+    /// behind them ([`Case::doing`]).
     pub fn with_ops(&self, ops: Vec<Op>) -> Case {
         Case {
             seed: self.seed,
@@ -558,6 +894,7 @@ impl Case {
             flat_under_record_keys: self.flat_under_record_keys,
             scopes: self.scopes,
             keeps_the_put_contract: self.keeps_the_put_contract,
+            behind: Vec::new(),
         }
     }
 
@@ -627,6 +964,28 @@ impl Case {
         lines.extend(self.mutations.iter().map(Mutation::to_string));
         if self.scopes > 0 {
             lines.push(format!("{} undo scopes put into the stream", self.scopes));
+        }
+        if !self.behind.is_empty() {
+            let at = |wanted: fn(Behind, &Op) -> bool| {
+                let both = self.behind.iter().zip(&self.ops);
+                both.filter(|(behind, op)| wanted(**behind, op)).count()
+            };
+            let inside =
+                |behind: &Behind, op: &Op| *behind == Behind::HandOver && !matches!(op, Op::Commit);
+            let met = (0..self.ops.len())
+                .filter(|at| inside(&self.behind[*at], &self.ops[*at]))
+                .filter(|at| met_beside(&self.ops, *at))
+                .count();
+            lines.push(format!(
+                "the case says an open of the candidate's database behind {} operations, \
+                 behind {} of them with a hand-over before it; a hand-over behind {} commits \
+                 more and behind {} writes inside an open block, {met} of them in a block with \
+                 an operation up to there that GroveDB commits by itself",
+                at(|behind, _| behind.opens()),
+                at(|behind, _| behind == Behind::HandedOverAndOpened),
+                at(|behind, op| behind == Behind::HandOver && matches!(op, Op::Commit)),
+                at(|behind, op| behind == Behind::HandOver && !matches!(op, Op::Commit)),
+            ));
         }
         lines
     }
@@ -1186,6 +1545,82 @@ mod tests {
         assert_eq!(interleaved + sequential, SEEDS);
         assert!((1800..2200).contains(&mutated), "{mutated}");
         assert_eq!(mutated + plain, SEEDS);
+    }
+
+    /// The flat drop of the scene of an indexed tree, with its commit
+    /// and its drain, is in a stream whole or not at all.
+    #[test]
+    fn the_flat_drop_of_the_scene_of_an_indexed_tree_is_whole_or_not_there() {
+        let tree = vec![INDEXED_ROOT.to_vec(), INDEXED_KEY.to_vec()];
+        let drops = |op: &Op| dropped_flat(op).contains(&tree);
+        let makes = |op: &Op| made(op).contains(&tree);
+        let made_at = |ops: &[Op]| ops.iter().filter(|op| makes(op)).count();
+        let scene = Scene::IndexedBehindOpens.stream_on(3, GroveVersion::latest());
+        let drop = scene.iter().position(drops).expect("a flat drop");
+        let drain = scene.iter().position(|op| *op == Op::FlushPendingDrops);
+        let drain = drain.expect("a drain");
+        assert_eq!(scene[drop + 1], Op::Commit);
+        assert!(drop + 1 < drain && makes(&scene[drain + 1]));
+        // The stream of the scene as it is: nothing goes.
+        assert_eq!(the_scenes_drop_whole(scene.clone()), scene);
+        // Without its drain, without the commit between, and with the
+        // tree made again before the drain: the drop goes, and the
+        // tree that was made again behind it. With nothing behind the
+        // drop but its commit, the drop goes as well.
+        let mut undrained = scene.clone();
+        undrained.remove(drain);
+        let mut uncommitted = scene.clone();
+        uncommitted.remove(drop + 1);
+        let mut early = scene.clone();
+        early.insert(drop + 1, scene[drain + 1].clone());
+        let stranded = scene[..drop + 2].to_vec();
+        assert_eq!(keeping_the_drop_contract(stranded.clone()), stranded);
+        for damaged in [&undrained, &uncommitted, &early] {
+            assert_ne!(keeping_the_drop_contract(damaged.clone()), *damaged);
+        }
+        for (damaged, gone) in [(undrained, 2), (uncommitted, 2), (early, 3), (stranded, 1)] {
+            let whole = the_scenes_drop_whole(damaged.clone());
+            assert_eq!(whole.len(), damaged.len() - gone);
+            assert!(!whole.iter().any(drops));
+            // Nothing behind where the drop was makes the tree.
+            assert_eq!(made_at(&whole[drop..]), 0);
+            assert_eq!(made_at(&whole[..drop]), made_at(&scene[..drop]));
+            // What is left breaks no word of a flat drop's caller.
+            assert_eq!(keeping_the_drop_contract(whole.clone()), whole);
+            assert_eq!(the_scenes_drop_whole(whole.clone()), whole);
+        }
+        // The cases that take the scene and damage their streams: none
+        // makes the tree again before the drain of its drop.
+        let shape = Shape {
+            grove_versions: vec![GroveVersion::latest()],
+            max_ops_per_stream: 6,
+            mutated: 1,
+            mutated_out_of: 1,
+            scenes: 1,
+            scenes_out_of: 1,
+            scene_kinds: vec![Scene::IndexedBehindOpens],
+            ..Shape::default()
+        };
+        let (mut dropped, mut undropped) = (0, 0);
+        for seed in 0..400 {
+            let case = Case::generate(seed, &shape);
+            assert_eq!(
+                case.scene.map(|(scene, _)| scene),
+                Some(Scene::IndexedBehindOpens)
+            );
+            let kept = keeping_the_drop_contract(case.ops.clone());
+            assert_eq!(made_at(&kept), made_at(&case.ops), "seed {seed}");
+            assert_eq!(
+                the_scenes_drop_whole(case.ops.clone()),
+                case.ops,
+                "seed {seed}"
+            );
+            match case.ops.iter().any(drops) {
+                true => dropped += 1,
+                false => undropped += 1,
+            }
+        }
+        assert!(dropped > 0 && undropped > 0, "{dropped} and {undropped}");
     }
 
     /// A case takes the stream of a scene by its seed, as its last
@@ -1838,5 +2273,160 @@ mod contract_tests {
             left_out += as_it_is.ops.len() - kept.ops.len();
         }
         assert!(left_out > 0);
+    }
+
+    /// A case says what is done behind its operations only where its
+    /// shape draws it, and is the same stream with it and without.
+    #[test]
+    fn a_case_does_nothing_behind_its_operations_unless_its_shape_says_so() {
+        let plain = Shape::default();
+        let rates = Rates {
+            opens: 8,
+            hand_overs: 8,
+            inside: 32,
+        };
+        let drawing = Shape {
+            behind: rates,
+            ..Shape::default()
+        };
+        for seed in 0..8 {
+            let (was, is) = (Case::generate(seed, &plain), Case::generate(seed, &drawing));
+            assert!(was.behind.is_empty(), "seed {seed}");
+            assert_eq!(was.behind(0), Behind::Nothing);
+            assert_eq!(was.ops, is.ops, "seed {seed}");
+            assert_eq!(is.behind.len(), is.ops.len(), "seed {seed}");
+            assert_eq!(is.behind, drawn_behind(&is.ops, seed, rates), "seed {seed}");
+            let says = "the case says an open of the candidate's database behind";
+            assert!(!was.recipe().iter().any(|line| line.starts_with(says)));
+            assert!(is.recipe().iter().any(|line| line.starts_with(says)));
+            // The stream with what it does behind its operations comes
+            // with another stream the same way.
+            let moved = is.with_ops(is.ops.clone());
+            assert!(moved.behind.is_empty());
+            assert_eq!(moved.doing(is.behind.clone()).behind, is.behind);
+        }
+    }
+
+    /// An open is drawn behind a commit and nowhere else, a hand-over
+    /// inside a block only behind an operation that is a write or a
+    /// batch and changes the block's transaction, and a block draws at
+    /// most two. A kind of write that a case holds many of has a
+    /// hand-over drawn behind it.
+    #[test]
+    fn what_is_drawn_behind_the_operations_keeps_its_rules() {
+        let drawing = Shape {
+            behind: Rates {
+                opens: 4,
+                hand_overs: 4,
+                inside: 16,
+            },
+            ..Shape::default()
+        };
+        let (mut opens, mut handed_before, mut between, mut inside) = (0, 0, 0, 0);
+        let mut second = 0;
+        for seed in 0..16 {
+            let case = Case::generate(seed, &drawing);
+            let mut handed = 0;
+            let mut kinds = [(false, false); KINDS.len()];
+            for (op, behind) in case.ops.iter().zip(&case.behind) {
+                let commit = matches!(op, Op::Commit);
+                assert!(
+                    !behind.opens() || commit,
+                    "seed {seed}: an open inside a block"
+                );
+                if commit {
+                    handed = 0;
+                }
+                let written = kind_of(op).filter(|_| !commit && !op.keeps_transaction());
+                if let Some(kind) = written {
+                    kinds[kind].0 = true;
+                }
+                opens += usize::from(behind.opens());
+                handed_before += usize::from(*behind == Behind::HandedOverAndOpened);
+                if *behind == Behind::HandOver {
+                    handed += 1;
+                    assert!(handed <= 2, "seed {seed}: three hand-overs in a block");
+                    assert!(commit || written.is_some(), "seed {seed}: behind no write");
+                    if let Some(kind) = written {
+                        kinds[kind].1 = true;
+                    }
+                    between += usize::from(commit);
+                    inside += usize::from(!commit);
+                    second += usize::from(handed == 2);
+                }
+            }
+            for (kind, (held, covered)) in kinds.into_iter().enumerate() {
+                // A kind with one write alone may have lost its draw.
+                let writes = case.ops.iter().filter(|op| kind_of(op) == Some(kind));
+                assert!(
+                    covered || !held || writes.count() < 24,
+                    "seed {seed}: {}",
+                    KINDS[kind]
+                );
+            }
+        }
+        assert!(opens > 0 && handed_before > 0 && handed_before < opens);
+        assert!(between > 0 && inside > 0 && second > 0 && second < inside);
+    }
+
+    /// The rates say how often: every commit with 1, none with 0, and
+    /// a block in which an operation stands that GroveDB commits by
+    /// itself draws its hand-over far more often than another.
+    #[test]
+    fn the_rates_of_what_is_drawn_are_kept() {
+        let convert = Op::Write(Write::ConvertToBigSumTree {
+            path: Vec::new(),
+            key: b"sum".to_vec(),
+            own_transaction: true,
+        });
+        assert!(convert.commits_by_itself());
+        let write = || insert(&[b"tree"], b"key");
+        // Forty blocks of four writes, every second of them behind a
+        // conversion that GroveDB commits by itself.
+        let mut ops = Vec::new();
+        for block in 0..40 {
+            if block % 2 == 1 {
+                ops.push(convert.clone());
+            }
+            ops.extend([write(), write(), write(), write(), Op::Commit]);
+        }
+        let commits = 40;
+        let only = |opens, hand_overs, inside| Rates {
+            opens,
+            hand_overs,
+            inside,
+        };
+        let every = drawn_behind(&ops, 7, only(1, 0, 0));
+        let opened = every.iter().filter(|behind| behind.opens()).count();
+        assert_eq!(opened, commits);
+        assert!(every.iter().all(|behind| *behind != Behind::HandOver));
+        let none = drawn_behind(&ops, 7, Rates::default());
+        assert!(none.iter().all(|behind| *behind == Behind::Nothing));
+        // Hand-overs behind commits alone: none inside a block.
+        let behind_commits = drawn_behind(&ops, 7, only(0, 2, 0));
+        for (op, behind) in ops.iter().zip(&behind_commits) {
+            assert!(*behind == Behind::Nothing || matches!(op, Op::Commit));
+        }
+        assert!(behind_commits.contains(&Behind::HandOver));
+        // Hand-overs inside blocks alone: no open, none behind a
+        // commit, and the blocks behind a conversion have most of them.
+        let (mut met, mut unmet) = (0, 0);
+        for seed in 0..32 {
+            let handed = drawn_behind(&ops, seed, only(0, 0, 32));
+            assert!(handed.iter().all(|behind| !behind.opens()));
+            for (op, behind) in ops.iter().zip(&handed) {
+                assert!(*behind == Behind::Nothing || !matches!(op, Op::Commit));
+            }
+            for (at, behind) in handed.iter().enumerate() {
+                if *behind == Behind::HandOver && !matches!(ops[at], Op::Commit) {
+                    match met_beside(&ops, at) {
+                        true => met += 1,
+                        false => unmet += 1,
+                    }
+                }
+            }
+        }
+        assert!(met > 4 * unmet && unmet > 0, "{met} and {unmet}");
+        assert!(!met_beside(&ops, 4), "a commit is of no block");
     }
 }

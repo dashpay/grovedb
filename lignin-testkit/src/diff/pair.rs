@@ -29,8 +29,9 @@ use grovedb::GroveDb;
 
 use super::flat_scene::{self, Touch, Watch};
 use super::{
-    case::Case,
+    case::{kind_of, met_beside, Behind, Case, KINDS},
     close::{self, Closes},
+    engines::{NOT_YET_ON_A_FILE, REFUSED_ON_A_FILE},
     families::{breaks_the_put_contract, Answer, ClearedOfRecords, Counts, Family, Known},
     leaves::{self, Left, Rule},
     state::{
@@ -76,6 +77,9 @@ pub struct Side<E: StreamEngine> {
     planted: Option<Box<Planted<E>>>,
     copied_with: Option<leaves::Fault>,
     held_to_a_copy: bool,
+    opens_again: bool,
+    on_a_file: bool,
+    tries_the_open: bool,
 }
 
 impl<E: StreamEngine> Side<E> {
@@ -99,7 +103,47 @@ impl<E: StreamEngine> Side<E> {
             planted: None,
             copied_with: None,
             held_to_a_copy: E::drops_with_the_element(),
+            opens_again: false,
+            on_a_file: false,
+            tries_the_open: false,
         }
+    }
+
+    /// This side, as a candidate to whose database a run does what the
+    /// case says behind an operation ([`Behind`]): it asks for a
+    /// hand-over of the commits of LigninDB's writer, which an engine
+    /// without that writer passes by, and it closes the database and
+    /// opens it again in its directory, as the side opens one, unless a
+    /// snapshot is open on it. What a case says there is done to the
+    /// candidate of no other side.
+    #[must_use]
+    pub fn opened_again(mut self) -> Self {
+        self.opens_again = true;
+        self
+    }
+
+    /// Whether a run does to this side's database what a case says
+    /// behind its operations ([`Side::opened_again`]).
+    pub fn opens_again(&self) -> bool {
+        self.opens_again
+    }
+
+    /// This side, as LigninDB written through the writer over a store
+    /// on a file. A commit that the writer refuses by a name of
+    /// [`REFUSED_ON_A_FILE`], and that the reference takes, ends a case
+    /// of such a candidate and is counted under its name
+    /// ([`DoneBehind::refused`]): for any other candidate such an
+    /// answer ends the run.
+    #[must_use]
+    pub fn on_a_file(mut self) -> Self {
+        self.on_a_file = true;
+        self
+    }
+
+    /// Whether this side is the writer over a store on a file
+    /// ([`Side::on_a_file`]).
+    pub fn is_on_a_file(&self) -> bool {
+        self.on_a_file
     }
 
     /// This side, as LigninDB written through the writer that keeps
@@ -158,6 +202,8 @@ impl<E: StreamEngine> Side<E> {
     /// The side, with `seen` shown its database when a run in which it is
     /// the candidate has compared its last step, before the store is
     /// checked and closed: a caller reads there what the engine counted.
+    /// It is shown as well each database that the run closes to open it
+    /// again ([`Side::opened_again`]), before the close.
     #[must_use]
     pub fn seen_at_the_end_by(
         mut self,
@@ -205,6 +251,22 @@ impl<E: StreamEngine> Side<E> {
     pub fn copied_with(mut self, fault: leaves::Fault) -> Self {
         self.copied_with = Some(fault);
         self
+    }
+
+    /// The side, as an engine whose writer tries the open of its store
+    /// behind its commits, or with `false` as one that does not: the
+    /// tool fails a run of it that counted no such trial
+    /// ([`Tally::ran_no_trial`]).
+    #[must_use]
+    pub fn trying_the_open(mut self, tried: bool) -> Self {
+        self.tries_the_open = tried;
+        self
+    }
+
+    /// Whether the writer of this side tries the open of its store
+    /// behind its commits ([`Side::trying_the_open`]).
+    pub fn tries_the_open(&self) -> bool {
+        self.tries_the_open
     }
 
     /// The name of the engine in a report.
@@ -263,6 +325,16 @@ pub enum Part {
     /// What the candidate's own check of its store found once the case
     /// had ended ([`super::close`]).
     Check,
+    /// The candidate's database was to be closed and opened again
+    /// behind the operation ([`Behind`]), and the close, the open or
+    /// the transaction that is begun behind it failed, or what the
+    /// database holds behind the open is not what the reference holds:
+    /// the root hash of what is committed, or, with [`Part::Stored`], a
+    /// record.
+    Opened,
+    /// The candidate's commits were to be handed over behind the
+    /// operation ([`Behind`]), and the hand-over failed.
+    HandedOver,
 }
 
 impl Part {
@@ -279,6 +351,8 @@ impl Part {
             Part::Panic => "panic",
             Part::Observation => "observation",
             Part::Check => "close check",
+            Part::Opened => "the store opened again",
+            Part::HandedOver => "hand-over",
         }
     }
 }
@@ -330,9 +404,17 @@ fn ended(lines: &[String]) -> Option<&'static str> {
 impl Divergence {
     /// Whether `other`, found on another stream, is this divergence again:
     /// it differs in no part this one does not differ in, and where an
-    /// engine panicked or could not be observed, the same engine did.
+    /// engine panicked or could not be observed, the same engine did. A
+    /// divergence behind an open or behind a hand-over
+    /// ([`Part::Opened`], [`Part::HandedOver`]) shows again only as one
+    /// behind the same: what a walk over the stored records finds before
+    /// the open is another finding.
     pub fn shows_again_as(&self, other: &Divergence) -> bool {
+        let behind = |divergence: &Divergence| {
+            [Part::Opened, Part::HandedOver].map(|part| divergence.parts.contains(&part))
+        };
         other.parts.iter().all(|part| self.parts.contains(part))
+            && behind(self) == behind(other)
             && ended(&self.reference) == ended(&other.reference)
             && ended(&self.candidate) == ended(&other.candidate)
     }
@@ -355,8 +437,10 @@ impl Divergence {
         )];
         // A finding of the close check is of no operation's answer: its
         // step names the last operation that both engines were given.
+        let behind = |part: &Part| matches!(part, Part::Opened | Part::HandedOver);
         let label = match self.parts.contains(&Part::Check) {
             true => "the last operation given to both engines",
+            false if self.parts.iter().any(behind) => "behind the operation",
             false => "operation",
         };
         let op = case.ops.get(self.step).filter(|_| !self.at_no_operation);
@@ -505,6 +589,78 @@ pub struct Tally {
     /// commit that let it go is handed over; a node written into such
     /// a Merk behind its hand-over. Open differences of that writer.
     pub with_no_host: [u64; 3],
+    /// What was done to the candidate's database behind the operations
+    /// of the cases, and what the writer over a store on a file
+    /// answered.
+    pub behind: DoneBehind,
+}
+
+/// What a run did to the candidate's database behind the operations of
+/// its cases ([`Behind`]), and what the writer over a store on a file
+/// counted and refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoneBehind {
+    /// The times the database was closed and opened again.
+    pub opens: u64,
+    /// Those of them at which the log of the store held a commit, which
+    /// the open made into pages.
+    pub opens_with_commits: u64,
+    /// The commits that the opens made into pages.
+    pub commits_made: u64,
+    /// The opens that a case drew and the run did not make, because a
+    /// snapshot was open on the database.
+    pub opens_passed_over: u64,
+    /// The hand-overs that were asked for behind a commit: between two
+    /// blocks.
+    pub hand_overs: u64,
+    /// The hand-overs that were asked for inside an open block, by the
+    /// kind of the write that they came behind ([`KINDS`]).
+    pub hand_overs_inside: [u64; KINDS.len()],
+    /// Those of them in a block with an operation up to there that
+    /// GroveDB commits by itself ([`met_beside`]).
+    pub hand_overs_met_beside: u64,
+    /// The hand-overs that made pages and were the second to do so
+    /// since the transaction of their block began.
+    pub second_hand_overs: u64,
+    /// The hand-overs, of all those above, that found no commit to
+    /// make.
+    pub hand_overs_of_nothing: u64,
+    /// How often the writer tried the open of its store behind a
+    /// commit (`LigninEngine::unkept_dry_runs`), over every database
+    /// of the cases.
+    pub dry_runs: u64,
+    /// The commits that the writer refused for its log, by the reason
+    /// in the order of `lignindb::writer::Unlogged::ALL`, as the writer
+    /// counted them over every database of the cases.
+    pub unlogged: [u64; 6],
+    /// The cases that ended at an operation which the reference took
+    /// and the writer over a store on a file refused by a name of
+    /// [`REFUSED_ON_A_FILE`], in the order of that list.
+    pub refused: [u64; REFUSED_ON_A_FILE.len()],
+}
+
+impl DoneBehind {
+    fn add(&mut self, other: &DoneBehind) {
+        self.opens += other.opens;
+        self.opens_with_commits += other.opens_with_commits;
+        self.commits_made += other.commits_made;
+        self.opens_passed_over += other.opens_passed_over;
+        self.hand_overs += other.hand_overs;
+        let inside = self.hand_overs_inside.iter_mut();
+        for (sum, more) in inside.zip(other.hand_overs_inside) {
+            *sum += more;
+        }
+        self.hand_overs_met_beside += other.hand_overs_met_beside;
+        self.second_hand_overs += other.second_hand_overs;
+        self.hand_overs_of_nothing += other.hand_overs_of_nothing;
+        self.dry_runs += other.dry_runs;
+        for (sum, more) in self.unlogged.iter_mut().zip(other.unlogged) {
+            *sum += more;
+        }
+        for (sum, more) in self.refused.iter_mut().zip(other.refused) {
+            *sum += more;
+        }
+    }
 }
 
 /// By what the steps of a run were judged: the answer that the
@@ -559,6 +715,28 @@ impl Tally {
         for (sum, more) in self.with_no_host.iter_mut().zip(other.with_no_host) {
             *sum += more;
         }
+        self.behind.add(&other.behind);
+    }
+
+    /// Whether the case of this tally ended at a refusal of LigninDB's
+    /// writer that is an open difference of the candidate: of a commit
+    /// whose transaction read before the last two hand-overs, for a
+    /// Merk that no element hosts, or by a name of
+    /// [`REFUSED_ON_A_FILE`].
+    pub fn ended_at_a_refusal(&self) -> bool {
+        self.read_before_two_hand_overs > 0
+            || self.with_no_host != [0; 3]
+            || self.behind.refused != [0; REFUSED_ON_A_FILE.len()]
+    }
+
+    /// Whether this is the tally of a run in which the writer of
+    /// `candidate` was to try the open of its store behind its commits
+    /// ([`Side::trying_the_open`]) and no such trial ran. `lignin-diff`
+    /// fails such a run of `fuzz` and of `case`: the trial is what can
+    /// show a store that an open would make otherwise than the database
+    /// that ran where no answer of GroveDB shows it.
+    pub fn ran_no_trial<E: StreamEngine>(&self, candidate: &Side<E>) -> bool {
+        candidate.tries_the_open() && self.behind.dry_runs == 0
     }
 }
 
@@ -643,6 +821,48 @@ impl ReferenceCheck {
             ReferenceCheck::Nothing => "found nothing",
             ReferenceCheck::Places => "reported places",
             ReferenceCheck::Failed => "failed",
+        }
+    }
+}
+
+impl Run {
+    /// This run, whose divergence, where it has one, was found right
+    /// behind an open of the candidate's database.
+    fn behind_an_open(mut self) -> Run {
+        if let Some(divergence) = &mut self.divergence {
+            divergence.parts.insert(0, Part::Opened);
+        }
+        self
+    }
+}
+
+/// Has the commits of LigninDB's writer that are outstanding handed
+/// over, and says whether there was one to make: `None` for a database
+/// that is not written through that writer.
+fn handed_over<E: StreamEngine>(db: &GroveDb<E>) -> Option<Result<bool, String>> {
+    let handed = close::on_lignindb(db)?.engine().unkept_hand_over()?;
+    Some(handed.map_err(|error| error.to_string()))
+}
+
+/// How many commits the open of `db` made into pages: `None` for a
+/// database that is not LigninDB's over a store on a file which was
+/// opened again.
+fn made_by_the_open<E: StreamEngine>(db: &GroveDb<E>) -> Option<u64> {
+    let recovered = close::on_lignindb(db)?.engine().unkept_recovered()?;
+    Some(recovered.commits)
+}
+
+/// Adds to `done` what the writer of `db` counted: for a database that
+/// is about to be closed.
+fn counted<E: StreamEngine>(db: &GroveDb<E>, done: &mut DoneBehind) {
+    let Some(db) = close::on_lignindb(db) else {
+        return;
+    };
+    let engine = db.engine();
+    done.dry_runs += engine.unkept_dry_runs().unwrap_or(0);
+    if let Some(counts) = engine.unkept_counts() {
+        for (sum, count) in done.unlogged.iter_mut().zip(&counts.unlogged) {
+            *sum += count.load(std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -833,6 +1053,20 @@ fn walk<'db, E: StreamEngine>(
     }
 }
 
+/// What a candidate stores, listed for a comparison: the places that
+/// the comparison before handed on, which are taken out of `places`
+/// and by which it is listed, and the listing.
+fn listed<'db, E: StreamEngine>(
+    (db, runner): (&'db GroveDb<E>, &Runner<'db, E>),
+    case: &Case,
+    places: &mut BTreeSet<Place>,
+    by_both_cursors: bool,
+) -> (BTreeSet<Place>, Seen<Listing>) {
+    let before = std::mem::take(places);
+    let listing = walk(db, runner, case, &before, by_both_cursors);
+    (before, listing)
+}
+
 /// The parts in which two steps differ.
 pub fn differences(reference: &Step, candidate: &Step) -> Vec<Part> {
     // Every field by name, so that a field a step gains is compared or
@@ -913,9 +1147,14 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
         .tempdir_in(scratch)
         .map_err(|error| Error::io(scratch, &error))?;
     let reference_db = reference.open(&dir.path().join("reference"))?;
-    let candidate_db = candidate.open(&dir.path().join("candidate"))?;
+    let candidate_dir = dir.path().join("candidate");
+    // The candidate's database: the run closes it and opens it again
+    // where the case says so, and leaves here the one it ended with.
+    let mut candidate_db = Some(candidate.open(&candidate_dir)?);
     let grove_version = case.grove_version;
-    close::opened(&candidate_db, grove_version);
+    if let Some(candidate_db) = &candidate_db {
+        close::opened(candidate_db, grove_version);
+    }
     let fresh = || -> Result<(tempfile::TempDir, GroveDb<A>), String> {
         let at = tempfile::Builder::new()
             .prefix("copy-")
@@ -932,16 +1171,17 @@ pub fn run<A: StreamEngine, B: StreamEngine>(
     let mut run = compared(
         case,
         (&reference_db, &fresh, reference.planted.as_deref()),
-        (
-            &candidate_db,
-            candidate.planted.as_deref(),
-            candidate.sets_the_size(),
-        ),
-        (&copy, rule, candidate.held_to_a_copy),
+        (&mut candidate_db, candidate, &candidate_dir),
+        (&copy, rule),
         stored_check,
         interrupted,
-        (candidate.keeps_nothing, candidate.both_cursors),
     )?;
+    // A database that did not open again left none: the run has the
+    // divergence of that open.
+    let Some(candidate_db) = candidate_db else {
+        return Ok(run);
+    };
+    counted(&candidate_db, &mut run.tally.behind);
     if let Some(seen) = &candidate.seen {
         seen(&candidate_db);
     }
@@ -1060,20 +1300,48 @@ fn refused_with_no_host(
     WITH_NO_HOST.iter().position(named)
 }
 
+/// Which refusal of the writer over a store on a file
+/// ([`REFUSED_ON_A_FILE`]) the candidate answered an operation with,
+/// where the reference took the operation: by the words of the refusal
+/// among the candidate's remarks `said`. Only with `on_a_file`: the
+/// candidate is that writer.
+fn refused_on_a_file(
+    on_a_file: bool,
+    reference: &Step,
+    candidate: &Step,
+    said: &[String],
+) -> Option<usize> {
+    if !on_a_file || reference.failed() || !candidate.failed() {
+        return None;
+    }
+    REFUSED_ON_A_FILE.iter().position(|reason| {
+        let words = format!("{NOT_YET_ON_A_FILE}{reason}");
+        said.iter().any(|remark| remark.contains(&words))
+    })
+}
+
 /// The steps of [`run`], on the two databases it opened.
 fn compared<'db, A: StreamEngine, B: StreamEngine>(
     case: &Case,
     reference: (&'db GroveDb<A>, &Fresh<'_, A>, Option<&Planted<A>>),
-    candidate: (&'db GroveDb<B>, Option<&Planted<B>>, bool),
-    copy: (&'db OnceCell<(tempfile::TempDir, GroveDb<A>)>, Rule, bool),
+    candidate: (&mut Option<GroveDb<B>>, &Side<B>, &Path),
+    copy: (&'db OnceCell<(tempfile::TempDir, GroveDb<A>)>, Rule),
     stored_check: Stored,
     interrupted: &dyn Fn() -> bool,
-    (keeps_nothing, by_both_cursors): (bool, bool),
 ) -> Result<Run, Error> {
     let (mut reference_db, fresh, planted_in_the_reference) = reference;
-    let (candidate_db, planted, sets_the_size) = candidate;
-    let (copy, mut rule, held_to_a_copy) = copy;
+    // The candidate's database is in a slot of the caller's. Where the
+    // case says so behind an operation, the run closes it and opens
+    // another in its place, and the caller has the one the run left.
+    // Nothing that outlasts a step holds the database or its runner but
+    // the two variables below, which an open gives anew.
+    let (slot, side, candidate_dir) = candidate;
+    let (planted, sets_the_size) = (side.planted.as_deref(), side.sets_the_size());
+    let (keeps_nothing, by_both_cursors) = (side.keeps_nothing, side.both_cursors);
+    let (copy, mut rule) = copy;
+    let held_to_a_copy = side.held_to_a_copy;
     let mut reference_runner = Runner::new(reference_db, case.grove_version)?;
+    let mut candidate_db: &GroveDb<B> = slot.as_ref().expect("the candidate's database is open");
     let mut candidate_runner = Runner::new(candidate_db, case.grove_version)?;
     // The copy of the reference that has lost what leaves with an
     // element (`super::leaves`), from the first step that made a place
@@ -1180,16 +1448,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     };
     // Walks what both engines store at `step` and compares it, but for
     // the records of a named open difference: what ends the run there,
-    // if anything does.
+    // if anything does. The candidate's records are given, as they
+    // were listed by the places that are given with them ([`listed`]).
     let walked = |tally: &mut Tally,
                   known: &mut Known,
                   places: &mut BTreeSet<Place>,
                   step: usize,
                   (reference_db, reference_runner): (&'db GroveDb<A>, &Runner<'db, A>),
-                  candidate_runner: &Runner<'db, B>,
+                  (before, is): (BTreeSet<Place>, Seen<Listing>),
                   (copy, alone, under_record_keys): OfTheCopy<'_, 'db, A>|
      -> Option<Result<Run, Error>> {
-        let before = std::mem::take(places);
         // A candidate that writes through the writer that keeps nothing
         // has to show every record of a tree that keeps flat records
         // through the cursor of flat records, as the reference does: the
@@ -1198,13 +1466,6 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         let was = walk(
             reference_db,
             reference_runner,
-            case,
-            &before,
-            by_both_cursors,
-        );
-        let is = walk(
-            candidate_db,
-            candidate_runner,
             case,
             &before,
             by_both_cursors,
@@ -1272,11 +1533,177 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     // of the case that were not left out, and the dumps that the run
     // made of its own. A copy of the reference is given the same.
     let mut given: Vec<Cow<'_, Op>> = Vec::new();
-    for (step, op) in case.ops.iter().enumerate() {
+    // How many hand-overs the run made since the transaction of the
+    // candidate's block began.
+    let mut handed = 0u32;
+    for step in 0..=case.ops.len() {
+        // What the case does to the candidate's database behind the
+        // operation before this one, where the candidate is one that
+        // takes it.
+        let before = step.checked_sub(1);
+        let done = before.map_or(Behind::Nothing, |before| case.behind(before));
+        let done = match side.opens_again {
+            true => done,
+            false => Behind::Nothing,
+        };
+        if step == case.ops.len() && done == Behind::Nothing {
+            break;
+        }
         tally.families = known.counts();
         if interrupted() {
             return ended(tally, None, None, true);
         }
+        // A commit and an abandoned block are followed by the
+        // transaction of the next block: what is done behind them is
+        // of that transaction.
+        let begins = |op: &Op| matches!(op, Op::Commit | Op::Transaction(TransactionOp::Abandon));
+        if before.is_some_and(|before| begins(&case.ops[before])) {
+            handed = 0;
+        }
+        if let (Some(before), true) = (before, done.hands_over()) {
+            let failed = match catching(|| handed_over(candidate_db)) {
+                // The engine of another candidate hands nothing over.
+                Ok(None) => None,
+                Ok(Some(Ok(made))) => {
+                    let done = &mut tally.behind;
+                    // A hand-over that finds no commit to make leaves the
+                    // writer where it was: it is none that a transaction
+                    // can be over.
+                    handed += u32::from(made);
+                    match kind_of(&case.ops[before]) {
+                        Some(kind) => {
+                            done.hand_overs_inside[kind] += 1;
+                            done.hand_overs_met_beside += u64::from(met_beside(&case.ops, before));
+                        }
+                        None => done.hand_overs += 1,
+                    }
+                    done.second_hand_overs += u64::from(made && handed == 2);
+                    done.hand_overs_of_nothing += u64::from(!made);
+                    None
+                }
+                Ok(Some(Err(why))) => Some(why),
+                Err(panic) => Some(format!("{PANICKED}{panic}")),
+            };
+            if let Some(why) = failed {
+                let expected = "a hand-over of the commits that are outstanding".to_string();
+                let parts = vec![Part::HandedOver];
+                return diverged(tally, before, parts, vec![expected], vec![why], None);
+            }
+        }
+        // A snapshot is a transaction of the database, which a close
+        // would end for the candidate alone: the open is not made.
+        let snapshot = candidate_runner.transactions().snapshot().is_some();
+        if done.opens() && snapshot {
+            tally.behind.opens_passed_over += 1;
+        } else if let (Some(before), true) = (before, done.opens()) {
+            let version = case.grove_version;
+            counted(candidate_db, &mut tally.behind);
+            if let Some(seen) = &side.seen {
+                seen(candidate_db);
+            }
+            // The transaction of the block that follows holds nothing:
+            // it goes with the runner. The close of a debug build checks
+            // the store, and panics on what it finds: a panic of either
+            // end is the candidate's answer to the close. The database
+            // leaves its slot whatever the runner's end did, so nothing
+            // of it is counted or shown a second time.
+            let ended = catching(move || drop(candidate_runner));
+            let closed = catching(|| drop(slot.take()));
+            let closed = ended.and(closed);
+            let opened = closed.and_then(|()| catching(|| (side.open)(candidate_dir)));
+            let opened = match opened {
+                Ok(Ok(db)) => Ok(db),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(panic) => Err(format!("{PANICKED}{panic}")),
+            };
+            let expected = || vec!["a database that is opened again".to_string()];
+            match opened {
+                Ok(db) => *slot = Some(db),
+                Err(why) => {
+                    return diverged(
+                        tally,
+                        before,
+                        vec![Part::Opened],
+                        expected(),
+                        vec![why],
+                        None,
+                    );
+                }
+            }
+            candidate_db = slot.as_ref().expect("the database that was opened");
+            // The database is open, whatever comes of the transaction
+            // that is begun in it.
+            handed = 0;
+            tally.behind.opens += 1;
+            let made = made_by_the_open(candidate_db).unwrap_or(0);
+            tally.behind.opens_with_commits += u64::from(made > 0);
+            tally.behind.commits_made += made;
+            // The transaction of the block is one of the database that
+            // was opened.
+            let began = catching(|| {
+                close::opened(candidate_db, version);
+                Runner::new(candidate_db, version).map_err(|error| error.to_string())
+            });
+            candidate_runner = match began {
+                Ok(Ok(runner)) => runner,
+                Ok(Err(why)) => {
+                    let why = vec![why];
+                    return diverged(tally, before, vec![Part::Opened], expected(), why, None);
+                }
+                Err(panic) => {
+                    let why = vec![format!("{PANICKED}{panic}")];
+                    return diverged(tally, before, vec![Part::Opened], expected(), why, None);
+                }
+            };
+            // The root hash of what is committed: the reference's is
+            // that of a database which was never closed.
+            let root = |hash: grovedb_costs::CostResult<[u8; 32], grovedb::Error>| {
+                hash.unwrap().map_err(|error| error.to_string())
+            };
+            let was = catching(|| root(reference_db.root_hash(None, version)));
+            let is = catching(|| root(candidate_db.root_hash(None, version)));
+            if was != is {
+                let line = |hash: Result<Result<[u8; 32], String>, String>| match hash {
+                    Ok(Ok(hash)) => vec![format!("root hash {}", hex::encode(hash))],
+                    Ok(Err(why)) => vec![why],
+                    Err(panic) => vec![format!("{PANICKED}{panic}")],
+                };
+                let parts = vec![Part::Opened, Part::RootHash];
+                return diverged(tally, before, parts, line(was), line(is), None);
+            }
+            // What is stored, where the run compares it as it goes, and
+            // behind the last operation where it compares it at the end.
+            let due = match stored_check {
+                Stored::Never => false,
+                Stored::AtTheEnd => step == case.ops.len(),
+                Stored::Every(_) => true,
+            };
+            if due {
+                let reference = (reference_db, &reference_runner);
+                let beside = match (copy_runner.as_ref(), copy.get()) {
+                    (Some(runner), Some((_, db))) => Some((db, runner)),
+                    _ => None,
+                };
+                let named = names_record_keys.then_some(under_record_keys.as_slice());
+                let of_the_candidate = (candidate_db, &candidate_runner);
+                let listing = listed(of_the_candidate, case, &mut places, by_both_cursors);
+                let behind_the_open = walked(
+                    &mut tally,
+                    &mut known,
+                    &mut places,
+                    before,
+                    reference,
+                    listing,
+                    (beside, by_the_copy_alone, named),
+                );
+                if let Some(ended) = behind_the_open {
+                    return ended.map(Run::behind_an_open);
+                }
+            }
+        }
+        let Some(op) = case.ops.get(step) else {
+            break;
+        };
         if let Some(planted) = planted_in_the_reference {
             planted(reference_db, reference_runner.transactions().block(), step);
         }
@@ -1302,13 +1729,15 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         _ => None,
                     };
                     let named = names_record_keys.then_some(under_record_keys.as_slice());
+                    let of_the_candidate = (candidate_db, &candidate_runner);
+                    let listing = listed(of_the_candidate, case, &mut places, by_both_cursors);
                     let at_the_end = walked(
                         &mut tally,
                         &mut known,
                         &mut places,
                         step,
                         reference,
-                        &candidate_runner,
+                        listing,
                         (beside, by_the_copy_alone, named),
                     );
                     if let Some(ended) = at_the_end {
@@ -1424,13 +1853,15 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 _ => None,
             };
             let named = names_record_keys.then_some(under_record_keys.as_slice());
+            let of_the_candidate = (candidate_db, &candidate_runner);
+            let listing = listed(of_the_candidate, case, &mut places, by_both_cursors);
             let before = walked(
                 &mut tally,
                 &mut known,
                 &mut places,
                 step,
                 reference,
-                &candidate_runner,
+                listing,
                 (beside, by_the_copy_alone, named),
             );
             if let Some(ended) = before {
@@ -1760,8 +2191,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             // read before the last two hand-overs, in a run that sets
             // the size of a hand-over: the case ends here, counted.
             let said = is.remarks.as_slice();
+            // So it is too where the run itself made two hand-overs
+            // since the transaction of the block began.
+            let over_two = sets_the_size || handed >= 2;
             if family.is_none()
-                && refused_over_two_hand_overs(sets_the_size, op, &was.step, &is.step, said)
+                && refused_over_two_hand_overs(over_two, op, &was.step, &is.step, said)
             {
                 tally.read_before_two_hand_overs = 1;
                 return ended(tally, None, None, false);
@@ -1774,6 +2208,15 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 && let Some(name) = refused_with_no_host(keeps_nothing, &was.step, &is.step, said)
             {
                 tally.with_no_host[name] = 1;
+                return ended(tally, None, None, false);
+            }
+            // An operation that the reference took and the writer over
+            // a store on a file refused by a name of its list: the case
+            // ends here, counted by the name.
+            if family.is_none()
+                && let Some(name) = refused_on_a_file(side.on_a_file, &was.step, &is.step, said)
+            {
+                tally.behind.refused[name] = 1;
                 return ended(tally, None, None, false);
             }
             // A read whose cursor stepped back from past the last key of
@@ -2143,13 +2586,15 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             _ => None,
         };
         let named = names_record_keys.then_some(under_record_keys.as_slice());
+        let of_the_candidate = (candidate_db, &candidate_runner);
+        let listing = listed(of_the_candidate, case, &mut places, by_both_cursors);
         if let Some(ended) = walked(
             &mut tally,
             &mut known,
             &mut places,
             step,
             reference,
-            &candidate_runner,
+            listing,
             (beside, by_the_copy_alone, named),
         ) {
             return ended;
@@ -2888,6 +3333,17 @@ mod tests {
         assert!(cost.shows_again_as(&divergence(&[Part::Cost], "cost 3", "cost 4")));
         assert!(!cost.shows_again_as(&divergence(&[Part::Cost, Part::Error], "a", "b")));
         assert!(!cost.shows_again_as(&divergence(&[Part::Stored], "a", "b")));
+        // What was found behind an open shows again only behind an open.
+        let opened = divergence(&[Part::Opened, Part::Stored], "a", "b");
+        assert!(opened.shows_again_as(&opened));
+        assert!(!opened.shows_again_as(&divergence(&[Part::Stored], "a", "b")));
+        assert!(opened.shows_again_as(&divergence(&[Part::Opened], "a", "b")));
+        let handed = divergence(&[Part::HandedOver], "a", "b");
+        assert!(handed.shows_again_as(&handed) && !handed.shows_again_as(&opened));
+        let handed = divergence(&[Part::HandedOver, Part::Error], "a", "b");
+        assert!(!handed.shows_again_as(&divergence(&[Part::Error], "a", "b")));
+        assert!(handed.shows_again_as(&divergence(&[Part::HandedOver], "a", "b")));
+        assert!(!divergence(&[Part::Stored], "a", "b").shows_again_as(&opened));
         let panic = divergence(&[Part::Panic], "cost 1", "panicked: at a");
         assert!(panic.shows_again_as(&divergence(&[Part::Panic], "cost 9", "panicked: at b")));
         assert!(!panic.shows_again_as(&divergence(&[Part::Panic], "panicked: at a", "cost 1")));
@@ -3063,6 +3519,20 @@ mod tests {
             computed_alike: 22,
             read_before_two_hand_overs: 23,
             with_no_host: [24, 25, 26],
+            behind: DoneBehind {
+                opens: 27,
+                opens_with_commits: 28,
+                commits_made: 29,
+                opens_passed_over: 30,
+                hand_overs: 31,
+                hand_overs_inside: [1, 2, 3, 4, 5, 6],
+                hand_overs_met_beside: 32,
+                second_hand_overs: 33,
+                hand_overs_of_nothing: 34,
+                dry_runs: 35,
+                unlogged: [36, 37, 38, 39, 40, 41],
+                refused: [42, 43, 44, 45],
+            },
         };
         tally.add(&tally.clone());
         assert_eq!(
@@ -3095,6 +3565,20 @@ mod tests {
                 computed_alike: 44,
                 read_before_two_hand_overs: 46,
                 with_no_host: [48, 50, 52],
+                behind: DoneBehind {
+                    opens: 54,
+                    opens_with_commits: 56,
+                    commits_made: 58,
+                    opens_passed_over: 60,
+                    hand_overs: 62,
+                    hand_overs_inside: [2, 4, 6, 8, 10, 12],
+                    hand_overs_met_beside: 64,
+                    second_hand_overs: 66,
+                    hand_overs_of_nothing: 68,
+                    dry_runs: 70,
+                    unlogged: [72, 74, 76, 78, 80, 82],
+                    refused: [84, 86, 88, 90],
+                },
             }
         );
     }
@@ -3291,5 +3775,232 @@ mod tests {
             let the_writers = the_writer_refuses_a_child_beside(grove_version);
             assert_eq!(the_writers, (1..=3).contains(&number), "{number}");
         }
+    }
+
+    /// A stand-in that a run opens again, and that comes back from
+    /// every open behind its first as `again` makes it: what a test
+    /// plants in an open.
+    fn stand_in_opened_again(
+        again: impl Fn(&Path) -> Result<GroveDb<StandIn>, grovedb::Error> + Send + Sync + 'static,
+    ) -> Side<StandIn> {
+        let opened = std::sync::atomic::AtomicU64::new(0);
+        let side = Side::opened_by("opened again", move |dir| {
+            match opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => GroveDb::open_with_engine(dir),
+                _ => again(dir),
+            }
+        });
+        side.opened_again()
+    }
+
+    /// A stand-in that a run opens again as it is.
+    fn stand_in_as_it_is() -> Side<StandIn> {
+        stand_in_opened_again(|dir| GroveDb::open_with_engine(dir))
+    }
+
+    /// Two blocks with an insert each, behind the first of which the
+    /// candidate's database is closed and opened again.
+    fn opened_between_two_blocks() -> Case {
+        let ops = vec![
+            insert(b"a", vec![1]),
+            Op::Commit,
+            insert(b"b", vec![2]),
+            Op::Commit,
+        ];
+        let mut behind = vec![Behind::Nothing; ops.len()];
+        behind[1] = Behind::Opened;
+        case(ops).doing(behind)
+    }
+
+    #[test]
+    fn a_database_that_is_opened_again_between_two_blocks_answers_as_the_one_that_ran_on() {
+        let case = opened_between_two_blocks();
+        for stored_check in [Stored::Every(1), Stored::AtTheEnd, Stored::Never] {
+            let run = compared(&case, &rocksdb(), &stand_in_as_it_is(), stored_check);
+            assert_eq!(run.divergence, None, "{stored_check:?}");
+            assert_eq!(run.tally.steps, 4);
+            let opened = DoneBehind {
+                opens: 1,
+                ..DoneBehind::default()
+            };
+            // The stand-in is no engine of LigninDB: nothing is counted
+            // of a log, a hand-over or a refusal.
+            assert_eq!(run.tally.behind, opened, "{stored_check:?}");
+            // What is stored is compared once more behind the open
+            // where the run compares as it goes, and not where it
+            // compares at the end.
+            let never_closed = compared(&case, &rocksdb(), &stand_in(), stored_check);
+            let more = u64::from(matches!(stored_check, Stored::Every(_)));
+            assert_eq!(run.tally.walks, never_closed.tally.walks + more);
+        }
+    }
+
+    /// A run of a side whose writer tries the open of its store fails
+    /// where no trial ran.
+    #[test]
+    fn a_run_without_a_trial_of_the_open_is_told_apart() {
+        let tried = stand_in().trying_the_open(true);
+        let none = Tally::default();
+        assert!(none.ran_no_trial(&tried));
+        assert!(!none.ran_no_trial(&stand_in()));
+        assert!(!none.ran_no_trial(&stand_in().trying_the_open(false)));
+        let one = Tally {
+            behind: DoneBehind {
+                dry_runs: 1,
+                ..DoneBehind::default()
+            },
+            ..Tally::default()
+        };
+        assert!(!one.ran_no_trial(&tried));
+    }
+
+    /// What a case says behind its operations is done to the database
+    /// of a side that takes it, and of no other.
+    #[test]
+    fn a_side_that_is_not_opened_again_is_left_as_it_is() {
+        let case = opened_between_two_blocks();
+        let run = compared(&case, &rocksdb(), &stand_in(), Stored::Every(1));
+        assert_eq!(run.divergence, None);
+        assert_eq!(run.tally.behind, DoneBehind::default());
+    }
+
+    #[test]
+    fn a_database_that_does_not_open_again_is_a_divergence_behind_its_commit() {
+        let case = opened_between_two_blocks();
+        let worn_out = stand_in_that_opens(1, Fault::None).opened_again();
+        let run = compared(&case, &rocksdb(), &worn_out, Stored::Every(1));
+        let divergence = run.divergence.expect("the open");
+        assert_eq!(
+            (divergence.step, &divergence.parts),
+            (1, &vec![Part::Opened])
+        );
+        assert_eq!(divergence.reference, ["a database that is opened again"]);
+        let said = &divergence.candidate[0];
+        assert!(said.contains("no database any more"), "{said}");
+        assert_eq!(run.tally.behind.opens, 0);
+        let report = divergence.report(&case, "rocksdb", "worn out");
+        assert!(report[0].ends_with("the engines differ in the store opened again"));
+        assert_eq!(report[1], "  behind the operation: Commit");
+    }
+
+    #[test]
+    fn a_database_that_comes_back_without_its_commits_differs_in_its_root_hash() {
+        let case = opened_between_two_blocks();
+        for stored_check in [Stored::Every(1), Stored::Never] {
+            // The open behind the first gives another database, which
+            // holds nothing.
+            let forgetful = stand_in_opened_again(|dir| {
+                let anew = dir.join("anew");
+                std::fs::create_dir_all(&anew).expect("a directory");
+                GroveDb::open_with_engine(anew)
+            });
+            let run = compared(&case, &rocksdb(), &forgetful, stored_check);
+            let divergence = run.divergence.expect("the root hash");
+            assert_eq!(
+                (divergence.step, &divergence.parts),
+                (1, &vec![Part::Opened, Part::RootHash])
+            );
+            assert!(divergence.reference[0].starts_with("root hash "));
+            assert!(divergence.candidate[0].starts_with("root hash "));
+            assert_ne!(divergence.reference, divergence.candidate);
+        }
+    }
+
+    #[test]
+    fn a_record_that_an_open_leaves_is_a_divergence_where_what_is_stored_is_compared() {
+        let case = opened_between_two_blocks();
+        // The open behind the first leaves a record that no hash covers.
+        let leaving = || {
+            stand_in_opened_again(|dir| {
+                let db = GroveDb::<StandIn>::open_with_engine(dir)?;
+                db.put_aux(b"left", b"behind", None, None).unwrap()?;
+                Ok(db)
+            })
+        };
+        let run = compared(&case, &rocksdb(), &leaving(), Stored::Every(1));
+        let divergence = run.divergence.expect("the record");
+        assert_eq!(
+            (divergence.step, &divergence.parts),
+            (1, &vec![Part::Opened, Part::Stored])
+        );
+        assert_eq!(
+            divergence.candidate,
+            ["aux / key 6c656674 = 6 bytes 626568696e64"]
+        );
+        // Compared at the end, the record shows behind the last
+        // operation, as a record of no open.
+        let run = compared(&case, &rocksdb(), &leaving(), Stored::AtTheEnd);
+        let divergence = run.divergence.expect("the record");
+        assert_eq!(
+            (divergence.step, &divergence.parts),
+            (3, &vec![Part::Stored])
+        );
+        let unseen = compared(&case, &rocksdb(), &leaving(), Stored::Never);
+        assert_eq!(unseen.divergence, None);
+    }
+
+    /// A snapshot is a transaction of the database, which a close would
+    /// end for the candidate alone: an open that a case draws while
+    /// one is open is not made, and counted. An open behind the last
+    /// operation is followed by the comparison of what is stored where
+    /// the run compares it at the end.
+    #[test]
+    fn an_open_is_not_made_while_a_snapshot_is_open() {
+        let ops = vec![
+            insert(b"a", vec![1]),
+            Op::Commit,
+            Op::Transaction(TransactionOp::OpenSnapshot),
+            insert(b"b", vec![2]),
+            Op::Commit,
+            Op::Transaction(TransactionOp::CloseSnapshot),
+            insert(b"c", vec![3]),
+            Op::Commit,
+        ];
+        let mut behind = vec![Behind::Nothing; ops.len()];
+        behind[4] = Behind::Opened;
+        behind[7] = Behind::HandedOverAndOpened;
+        let case = case(ops).doing(behind);
+        let run = compared(&case, &rocksdb(), &stand_in_as_it_is(), Stored::AtTheEnd);
+        assert_eq!(run.divergence, None);
+        let done = run.tally.behind;
+        assert_eq!((done.opens, done.opens_passed_over), (1, 1));
+        assert_eq!(run.tally.walks, 2);
+        let never_closed = compared(&case, &rocksdb(), &stand_in(), Stored::AtTheEnd);
+        assert_eq!(never_closed.tally.walks, 1);
+    }
+
+    /// A refusal by a name of the list is told of the writer over a
+    /// store on a file alone, of an operation that the reference took,
+    /// and by the words of the refusal.
+    #[test]
+    fn a_refusal_by_a_name_of_the_list_is_the_writers_over_a_file_alone() {
+        use lignindb::writer::Unlogged;
+
+        let step_of = |outcome: Outcome| Step {
+            cost: Default::default(),
+            outcome,
+            root_hash: Some([1; 32]),
+            proof: None,
+        };
+        let taken = || step_of(Outcome::Returned(Value::Nothing));
+        let refused = || step_of(Outcome::Failed("StorageError".to_string()));
+        let said = |reason: Unlogged| vec![format!("commit failed: {NOT_YET_ON_A_FILE}{reason}")];
+        let is_it = refused_on_a_file;
+        for (at, reason) in REFUSED_ON_A_FILE.into_iter().enumerate() {
+            assert_eq!(is_it(true, &taken(), &refused(), &said(reason)), Some(at));
+            assert_eq!(is_it(false, &taken(), &refused(), &said(reason)), None);
+            assert_eq!(is_it(true, &refused(), &refused(), &said(reason)), None);
+            assert_eq!(is_it(true, &taken(), &taken(), &said(reason)), None);
+        }
+        // A reason that is not in the list is no named refusal, nor
+        // is one of its reasons in other words.
+        for reason in Unlogged::ALL {
+            let listed = REFUSED_ON_A_FILE.contains(&reason);
+            let named = is_it(true, &taken(), &refused(), &said(reason));
+            assert_eq!(named.is_some(), listed, "{reason:?}");
+        }
+        let other = vec![format!("commit failed: {}", Unlogged::Rows)];
+        assert_eq!(is_it(true, &taken(), &refused(), &other), None);
+        assert_eq!(is_it(true, &taken(), &refused(), &[]), None);
     }
 }

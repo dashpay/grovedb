@@ -424,14 +424,14 @@ const FAMILIES: usize = Family::ALL.len();
 
 /// What two engines hold where a batch looks, each as its block sees
 /// it, for [`Known::looked_through`].
-struct BothHold<'a, 'db, A: StreamEngine, B: StreamEngine> {
+struct BothHold<'a, 'db, 'c, A: StreamEngine, B: StreamEngine> {
     known: &'a Known,
     reference: (&'db Db<A>, &'a Tx<'db, A>),
-    candidate: (&'db Db<B>, &'a Tx<'db, B>),
+    candidate: (&'c Db<B>, &'a Tx<'c, B>),
     grove_version: &'a GroveVersion,
 }
 
-impl<A: StreamEngine, B: StreamEngine> Held for BothHold<'_, '_, A, B> {
+impl<A: StreamEngine, B: StreamEngine> Held for BothHold<'_, '_, '_, A, B> {
     /// By the record of the element that hosts the subtree, as each
     /// engine stores it, whether or not an element leads to it: GroveDB
     /// opens the Merk of a batch's path by that record and by nothing
@@ -1802,10 +1802,10 @@ impl Known {
     /// grove version 4 or 5 in a case with a place where the reference
     /// kept records (of [`Family::BelowPlainDelete`] or
     /// [`Family::WrittenOver`]).
-    pub fn looked_through<'db, A: StreamEngine, B: StreamEngine>(
+    pub fn looked_through<'db, 'c, A: StreamEngine, B: StreamEngine>(
         &self,
         reference: (&'db Db<A>, &Tx<'db, A>),
-        candidate: (&'db Db<B>, &Tx<'db, B>),
+        candidate: (&'c Db<B>, &Tx<'c, B>),
         op: &Op,
         grove_version: &GroveVersion,
     ) -> Option<Looked> {
@@ -2362,9 +2362,9 @@ impl Known {
     /// holds elements. Asked before the operation is applied. None for
     /// any other operation, and where either engine reads there no
     /// tree, an empty one, or cannot read.
-    pub fn tree_under_a_dedicated_insert<'db, A: StreamEngine, B: StreamEngine>(
+    pub fn tree_under_a_dedicated_insert<'db, 'c, A: StreamEngine, B: StreamEngine>(
         reference: (&'db Db<A>, &Tx<'db, A>),
-        candidate: (&'db Db<B>, &Tx<'db, B>),
+        candidate: (&'c Db<B>, &Tx<'c, B>),
         op: &Op,
         grove_version: &GroveVersion,
     ) -> Option<Path> {
@@ -2389,9 +2389,9 @@ impl Known {
     ///
     /// The case ends at such an insert, counted
     /// ([`Family::SweptByARefusedInsert`]).
-    pub fn swept_by_a_refused_insert<'db, A: StreamEngine, B: StreamEngine>(
+    pub fn swept_by_a_refused_insert<'db, 'c, A: StreamEngine, B: StreamEngine>(
         reference: (&'db Db<A>, &Tx<'db, A>),
-        candidate: (&'db Db<B>, &Tx<'db, B>),
+        candidate: (&'c Db<B>, &Tx<'c, B>),
         child: &Path,
         grove_version: &GroveVersion,
     ) -> bool {

@@ -100,7 +100,7 @@ pub(super) struct Wanting {
 }
 
 /// The database as one on LigninDB's engine, where it is one.
-fn on_lignindb<E: Engine>(db: &GroveDb<E>) -> Option<&GroveDb<LigninEngine>> {
+pub(super) fn on_lignindb<E: Engine>(db: &GroveDb<E>) -> Option<&GroveDb<LigninEngine>> {
     (db as &dyn Any).downcast_ref()
 }
 
