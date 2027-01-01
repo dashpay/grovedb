@@ -2228,10 +2228,30 @@ impl Session {
         // The hand-over goes over the Merks that the commits of the
         // group touched, as they stand, and over no other Merk of the
         // session: what it costs is by the group.
+        //
+        // A view holds what stands under a prefix once a commit of the
+        // session said something of it there. Of a Merk of the pages
+        // that no commit said anything of so, the session has what
+        // the pages of the view answered for its prefix, where a
+        // commit asked them and they hold a Merk there: so, at first,
+        // of every Merk for a session over pages that it did not
+        // make, as one that an open made. A touched prefix that no
+        // view holds and of which the pages answered nothing is not
+        // gone over.
+        let of_pages: Vec<(Subtree, Arc<Standing>)> = (touched.iter())
+            .filter(|prefix| view.subtrees.stands.get(prefix.as_bytes()).is_none())
+            .filter_map(|prefix| Some((*prefix, self.cached(*prefix, view.epoch)??)))
+            .collect();
+        // They come in the order of the touched prefixes.
+        let mut from_pages = of_pages.iter().peekable();
         let under_touched: Touched<'_> = (touched.iter())
             .filter_map(|prefix| match view.subtrees.stands.get(prefix.as_bytes()) {
                 Some(Some(merk)) => Some((*prefix, merk)),
-                Some(None) | None => None,
+                Some(None) => None,
+                None => {
+                    let known = from_pages.next_if(|(known, _)| known == prefix);
+                    known.map(|(_, merk)| (*prefix, merk))
+                }
             })
             .collect();
         // A Merk that is owed its host is owed it under the prefix
@@ -2403,8 +2423,12 @@ impl Session {
                 }
             }
         }
+        // A Merk that is owed its host and that no view holds is
+        // among those as the pages answered for it, where a commit
+        // touched its prefix: it is made whole once.
         for prefix in owed {
             if view.subtrees.stands.get(prefix.as_bytes()).is_none()
+                && !whole.iter().any(|(known, ..)| known == prefix)
                 && let Some(Some(merk)) = self.cached(*prefix, view.epoch)
             {
                 whole.push((*prefix, merk, true));

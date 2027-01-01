@@ -400,8 +400,14 @@ impl OnDisk {
     /// or of a child of that root is all that an open has of it. The
     /// root lies in the page of the node that hosts its Merk, and so
     /// does its right child; its left child lies in another page, with
-    /// another node of the Merk in the slot behind it.
-    fn of_many_pages(dir: &Path, many: &Many, written: Written, said: Option<Said>) -> Self {
+    /// another node of the Merk in the slot behind it. The commit finds
+    /// the store as `how` says.
+    fn of_many_pages(
+        dir: &Path,
+        many: &Many,
+        (written, how): (Written, Last),
+        said: Option<Said>,
+    ) -> Self {
         let store = Self::made(dir);
         let top = store.with_a_hosted_merk_of_many(many);
         store.hand_over();
@@ -484,6 +490,7 @@ impl OnDisk {
             }
         };
         let part = merk(subtree, std::slice::from_ref(&node), &[], RootPut::Keep);
+        let store = store.for_the_last_step(dir, how);
         plant(said.map(Planted::SaidOtherwiseToTheLog));
         let committed = store.commit(&[part], &[]);
         plant(None);
@@ -2109,6 +2116,10 @@ impl OnDisk {
 /// by name with nothing appended.
 #[test]
 fn a_commit_that_states_a_node_and_not_the_record_over_it_brings_the_way_to_the_node() {
+    Last::both(a_commit_brings_the_way_to_a_node);
+}
+
+fn a_commit_brings_the_way_to_a_node(last: Last) {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
@@ -2131,12 +2142,22 @@ fn a_commit_that_states_a_node_and_not_the_record_over_it_brings_the_way_to_the_
         assert!(session.outstanding_bytes() > before.1);
         let tried = store.pages.would_recover(session);
         tried.expect("the open would make of the log what the hand-over makes");
-        store.flat_alone(&ONE).expect("the way is in the log");
+        // With the session kept the way is in the log. An open makes
+        // pages of the log, and the way is in no group behind them:
+        // the session that is opened brings it again, and counts it
+        // as its first.
+        let store = store.for_the_last_step(dir.path(), last);
+        let session = &store.session;
+        store.flat_alone(&ONE).expect("the commit is taken");
         assert_eq!(store.ways(), [1, 1]);
         let tried = store.pages.would_recover(session);
         tried.expect("the open would make of the log what the hand-over makes");
     }
-    for (open, commits) in [2, 0].into_iter().enumerate() {
+    let in_the_log = match last {
+        Last::Kept => 2,
+        Last::Opened => 1,
+    };
+    for (open, commits) in [in_the_log, 0].into_iter().enumerate() {
         let store = OnDisk::again(dir.path());
         assert_eq!(store.recovered.commits, commits, "the open {open}");
         let (_, flat) = store.in_pages(ROOT, b"f").expect("the node under the root");
@@ -2786,8 +2807,12 @@ const NO_WAY: Result<(), WriterError> = Err(WriterError::Unlogged(Unlogged::NoWa
 /// brings none it is refused by name, with nothing appended.
 #[test]
 fn a_commit_that_brings_a_host_brings_the_record_over_it_where_the_log_holds_none() {
+    Last::both(a_commit_that_brings_a_host_brings_the_record_over_it);
+}
+
+fn a_commit_that_brings_a_host_brings_the_record_over_it(last: Last) {
     let dir = tempfile::tempdir().expect("a directory");
-    {
+    let in_the_log = {
         let store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.with_a_merk_under_a_node_below_the_root();
@@ -2813,14 +2838,25 @@ fn a_commit_that_brings_a_host_brings_the_record_over_it_where_the_log_holds_non
         // brought it, and by one that states it.
         store.lower_alone(&ONE).expect("the way is in the log");
         store.way_to_g(&ONE).expect("the root over the host");
-        store.lower_alone(&TWO).expect("the way is in the log");
+        // With the session kept the way is in the log still. Behind
+        // an open the pages hold it and no group does: the session
+        // that is opened brings it again, as its first, and has
+        // refused nothing.
+        let store = store.for_the_last_step(dir.path(), last);
+        let session = &store.session;
+        let (expected, in_the_log) = match last {
+            Last::Kept => (expected, 4),
+            Last::Opened => ([0; 6], 1),
+        };
+        store.lower_alone(&TWO).expect("the commit is taken");
         assert_eq!(store.ways(), [1, 1]);
         assert_eq!(store.refused(), expected);
         let tried = store.pages.would_recover(session);
         tried.expect("the open would make of the log what the hand-over makes");
-    }
+        in_the_log
+    };
     let store = OnDisk::again(dir.path());
-    assert_eq!(store.recovered.commits, 4);
+    assert_eq!(store.recovered.commits, in_the_log);
     let lower = |store: &OnDisk| {
         let view = store.session.view();
         let pages = view.under().pages().expect("a view over pages");
@@ -3615,7 +3651,8 @@ fn a_place_that_the_log_states_of_a_node_otherwise_is_refused_by_each_open_by_na
         let named = format!("{said:?} in {written:?}");
         let dir = tempfile::tempdir().expect("a directory");
         {
-            let store = OnDisk::of_many_pages(dir.path(), &many, written, Some(said));
+            let kept = (written, Last::Kept);
+            let store = OnDisk::of_many_pages(dir.path(), &many, kept, Some(said));
             let tried = store.pages.would_recover(&store.session);
             let (Err(WriterError::Recover(why)) | Err(WriterError::HandOver(why))) = &tried else {
                 panic!("{named}: the dry run of the open: {tried:?}");
@@ -3644,7 +3681,8 @@ fn a_place_that_the_log_states_of_a_node_otherwise_fails_the_hand_over_by_name()
         let named = format!("{said:?} in {written:?}");
         let dir = tempfile::tempdir().expect("a directory");
         {
-            let store = OnDisk::of_many_pages(dir.path(), &many, written, Some(said));
+            let kept = (written, Last::Kept);
+            let store = OnDisk::of_many_pages(dir.path(), &many, kept, Some(said));
             let handed = store.pages.hand_over(&store.session);
             let Err(WriterError::HandOver(why)) = &handed else {
                 panic!("{named}: the hand-over: {handed:?}");
@@ -3673,6 +3711,10 @@ fn a_place_that_the_log_states_of_a_node_otherwise_fails_the_hand_over_by_name()
 /// the commit opens with every node.
 #[test]
 fn a_group_that_states_the_places_as_the_pages_have_them_has_no_page_read_for_a_place() {
+    Last::both(a_group_that_states_the_places_as_they_are_is_taken);
+}
+
+fn a_group_that_states_the_places_as_they_are_is_taken(last: Last) {
     let many = Many::new();
     let cases = [
         Written::RootWithAValue,
@@ -3680,9 +3722,10 @@ fn a_group_that_states_the_places_as_the_pages_have_them_has_no_page_read_for_a_
         Written::Host,
     ];
     for written in cases {
+        let written_so = (written, last);
         let dir = tempfile::tempdir().expect("a directory");
         {
-            let store = OnDisk::of_many_pages(dir.path(), &many, written, None);
+            let store = OnDisk::of_many_pages(dir.path(), &many, written_so, None);
             // The dry run makes no pages, and counts nothing.
             let before = store.pages.places_held();
             let tried = store.pages.would_recover(&store.session);
@@ -3701,7 +3744,7 @@ fn a_group_that_states_the_places_as_the_pages_have_them_has_no_page_read_for_a_
             many.is_held_by(&store, Some(written));
         }
         let dir = tempfile::tempdir().expect("a directory");
-        drop(OnDisk::of_many_pages(dir.path(), &many, written, None));
+        drop(OnDisk::of_many_pages(dir.path(), &many, written_so, None));
         let store = OnDisk::again(dir.path());
         assert_eq!(store.recovered.commits, 1, "{written:?}");
         assert_eq!(store.pages.places_held()[1], 0, "{written:?}");
