@@ -1021,7 +1021,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// ([`Session::stopped`]).
     pub fn hand_over(&self, session: &Session) -> Result<bool, WriterError> {
         let make = &mut |given: &Given<'_>| self.write_back(given);
-        session.hand_over_as_opened(self.epoch(), make)
+        session.hand_over_as_opened(&|| self.epoch(), make)
     }
 
     /// Whether the commits of `session` since its last hand-over can be
@@ -1039,7 +1039,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             lay_out(&view, flat_root, given).map_err(|error| not_made(&error))?;
             Err(NotMade::Store(TRIED.to_owned()))
         };
-        let tried = session.would_hand_over_as_opened(self.epoch(), make);
+        let tried = session.would_hand_over_as_opened(&|| self.epoch(), make);
         match tried {
             Ok(_) => Ok(()),
             Err(WriterError::HandOver(why)) if why == TRIED => Ok(()),
@@ -1089,9 +1089,14 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// the other takes the node's Merk: under a drop the views let go
     /// of what their walk does not come to, and an open lays every
     /// record of the log ([`Self::spared_under_a_drop`]).
+    ///
+    /// No commit and no hand-over of the session runs beside the dry
+    /// run, which holds the lock that both hold: the views, the groups
+    /// and the pages that it asks are of one state.
     pub fn would_recover(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the groups were laid out over the pages, and nothing was written";
         self.dry_runs.fetch_add(1, Ordering::Relaxed);
+        let held = session.held();
         let below = self.epoch();
         let page = |node: Identity, at: Option<Place>| Makes::page(&*below, node, at);
         let hashed = |value: &[u8]| self.made.value_hash(value);
@@ -1103,7 +1108,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             Makes::of(given, &under)
         };
         let mut handed = None;
-        let tried = session.would_hand_over(&mut |given: &Given<'_>| {
+        let tried = held.would_hand_over(&mut |given: &Given<'_>| {
             handed = Some(lay(given).map_err(NotMade::Group)?);
             Err(NotMade::Store(TRIED.to_owned()))
         });
@@ -1113,7 +1118,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             Err(refused) => return Err(refused),
         }
         let mut opened = None;
-        let tried = session.would_recover(self.epoch(), &mut |given: &Given<'_>| {
+        let tried = held.would_recover(self.epoch(), &mut |given: &Given<'_>| {
             opened = Some(lay(given).map_err(NotMade::Group)?);
             Err(NotMade::Store(TRIED.to_owned()))
         });

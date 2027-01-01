@@ -2136,6 +2136,45 @@ fn a_removal_is_refused_where_a_stated_record_links_the_node_on_the_other_side()
     assert_eq!(store.refused(), [0; 6]);
 }
 
+/// The pages that a hand-over as an open lays its groups over are
+/// asked for under the lock that a commit holds, and so are those of
+/// its try and of the try of an open: a hand-over that ran before has
+/// made its pages by then, and no commit adds a group between the
+/// pages and the groups that are taken. The two tries are asked with
+/// a source of pages that looks at the lock; of the dry run of an
+/// open the test shows that the lock is let go.
+#[test]
+fn the_pages_of_a_hand_over_as_an_open_are_asked_for_under_the_lock_of_a_commit() {
+    const TRIED: &str = "nothing was written";
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    let session = &store.session;
+    let asked = std::cell::Cell::new(0);
+    let pages = || {
+        asked.set(asked.get() + 1);
+        assert!(session.commit.try_lock().is_err(), "a commit may run");
+        store.pages.epoch()
+    };
+    let not_made = || Err(crate::writer::NotMade::Store(TRIED.to_owned()));
+    let tried = session.would_hand_over_as_opened(&pages, &mut |_| not_made());
+    assert_eq!(tried, Err(WriterError::HandOver(TRIED.to_owned())));
+    let tried = session.would_recover(&pages, &mut |_| not_made());
+    assert_eq!(
+        tried.map(|_| ()),
+        Err(WriterError::Recover(TRIED.to_owned()))
+    );
+    assert_eq!(asked.get(), 2);
+    assert!(session.commit.try_lock().is_ok(), "the lock is let go");
+    // The dry run of an open holds the lock from its first question to
+    // its last, and lets it go.
+    let tried = store.pages.would_recover(session);
+    tried.expect("the open would make of the log what the hand-over makes");
+    assert!(session.commit.try_lock().is_ok(), "the lock is let go");
+    store.hand_over();
+    assert_eq!(session.outstanding_bytes(), 0);
+}
+
 /// The group of such a batch, in a log: with the refusal of the commit
 /// taken out, the commit is taken and no pages are made of its group.
 /// The dry run of the open names the commit by what the hand-over is
