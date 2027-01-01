@@ -4699,12 +4699,14 @@ impl Session {
         at.ok().map(|at| known.pages[at].1.clone())
     }
 
-    /// [`Self::cached`], and what the session can say of the epoch
+    /// [`Self::asked`], and what the session can say of the epoch
     /// `epoch` with no read where that was not asked: pages that hold
     /// only what the session handed over hold nothing that a view does
-    /// not say, whichever epoch they are of. A transaction that goes
-    /// onto the pages of another epoch at its commit has asked those
-    /// pages nothing.
+    /// not say, whichever epoch they are of. Those are not asked
+    /// again: no read of them can fail here, and no answer of theirs
+    /// stands before what the views say. A transaction that goes onto
+    /// the pages of another epoch at its commit has asked those pages
+    /// nothing.
     pub(super) fn held_by_pages(
         &self,
         subtree: Subtree,
@@ -4713,7 +4715,10 @@ impl Session {
         let views_say = self.made_every_page
             && !planted(Fault::PagesSayWhatIsEntered)
             && !planted(Fault::PagesOfAnotherEpochUnasked);
-        self.asked(subtree, epoch).or(views_say.then_some(None))
+        match views_say {
+            true => self.cached(subtree, epoch).or(Some(None)),
+            false => self.asked(subtree, epoch),
+        }
     }
 
     /// [`Self::cached`], and for a prefix that the pages of another
@@ -4725,11 +4730,19 @@ impl Session {
     /// no view is read over the pages of `epoch`.
     ///
     /// Where those pages cannot be read there is no answer, and the
-    /// session takes no commit from there on ([`Self::unread`]): the
-    /// reader that asked is told at once where it can be
-    /// ([`Self::answered`]), and every commit before it appends
-    /// anything. So no caller is answered from a prefix that was taken
-    /// for one with nothing under it.
+    /// session stops ([`Self::unread`]). The reader that asked is told
+    /// at once where it can be ([`Self::answered`]). A reader that has
+    /// no error to give is one of an operation that holds itself to
+    /// [`Self::asks_read`] before it answers its caller: an operation
+    /// of a transaction where it begins, which is behind what its
+    /// begin asked, a batch before anything of it is taken, and a
+    /// commit before it appends anything. So no caller is answered
+    /// from a prefix that was taken for one with nothing under it. A
+    /// commit that is appended stays: an ask that fails where it is
+    /// held against the other open transactions afterwards stops what
+    /// comes behind it. What a transaction answers of itself alone is
+    /// held to nothing here: its stamp, its version, its own entries
+    /// and the places that it keeps.
     pub(super) fn asked(&self, subtree: Subtree, epoch: u64) -> Option<Option<Arc<Standing>>> {
         if let Some(pages) = self.cached(subtree, epoch) {
             return Some(pages);
@@ -4747,7 +4760,10 @@ impl Session {
             read.and_then(|(_, pages)| pages.upgrade())
         }?;
         let base: &dyn Base = &*pages;
-        let answer = match planted(Fault::AskOfTheFirstUseUnread) {
+        // Pages that hold only what the session handed over are not
+        // read for the answer: nothing fails there.
+        let read = !self.made_every_page || planted(Fault::PagesSayWhatIsEntered);
+        let answer = match read && planted(Fault::AskOfTheFirstUseUnread) {
             true => Err(WriterError::Base("a page was not read".to_owned())),
             false => self.of_pages::<WriterError>(subtree, &OfBase(base, Asker::Entry)),
         };
@@ -4783,11 +4799,23 @@ impl Session {
 
     /// Why an ask of the pages at a first use failed, where one did
     /// ([`Self::asked`]): the pages could not be read. The session
-    /// takes no commit from there on, and makes no pages of its
-    /// commits: what was read beside the failed ask may have taken a
-    /// prefix for one with nothing under it.
+    /// takes no commit from there on, makes no pages of its commits,
+    /// and no operation of a transaction that answers its caller or
+    /// takes a write begins ([`Self::asks_read`]): what was read
+    /// beside the failed ask may have taken a prefix for one with
+    /// nothing under it.
     pub(super) fn unread(&self) -> Option<&str> {
         self.unread.get().map(String::as_str)
+    }
+
+    /// An error where an ask of the pages at a first use failed
+    /// ([`Self::unread`]): what an operation is refused with that
+    /// would answer its caller behind such an ask.
+    pub(super) fn asks_read(&self) -> Result<(), WriterError> {
+        match self.unread() {
+            Some(why) => Err(WriterError::Base(why.to_owned())),
+            None => Ok(()),
+        }
     }
 
     /// What a reader is refused with that finds no answer for a

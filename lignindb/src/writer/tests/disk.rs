@@ -35,8 +35,8 @@ use lignin_tree::{
 use super::{link, put};
 use crate::{
     txn::{
-        Batch, HostName, HostPut, Hosted, MerkWrite, NodePut, RootPut, Subtree, SubtreeWrite,
-        ValuePut,
+        Batch, Column, HostName, HostPut, Hosted, MerkWrite, NodePut, RecordWrite, RootPut,
+        Subtree, SubtreeWrite, Unit, ValuePut,
     },
     writer::{
         fault::{plant, Fault as Planted, Said},
@@ -2099,8 +2099,7 @@ impl OnDisk {
             merks: &[above],
             ..Batch::default()
         };
-        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
-        applied.expect("the batch is applied");
+        txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)?;
         txn.commit().map(|_| ())
     }
 
@@ -4439,9 +4438,11 @@ fn a_host_is_stated_again_behind_a_hand_over(last: Last) {
 /// The caller has the error, and no answer: at the batch that states
 /// the host again, and at the commit of a transaction that did
 /// nothing behind the hand-over, whose commit is the first to ask.
-/// Nothing of the transaction is appended, the session takes no commit
-/// from there on, and the store that is opened again holds what was
-/// committed before the transaction, whole, and nothing of it.
+/// Nothing of the transaction is appended. From there on the session
+/// takes no batch and no commit and answers no read of a transaction:
+/// each is refused where it begins. The store that is opened again
+/// holds what was committed before the transaction, whole, and
+/// nothing of it.
 ///
 /// The read is failed where the ask is made
 /// ([`Planted::AskOfTheFirstUseUnread`]): behind a hand-over the pages
@@ -4450,8 +4451,11 @@ fn a_host_is_stated_again_behind_a_hand_over(last: Last) {
 #[test]
 fn pages_that_are_not_read_at_an_ask_of_the_first_use_fail_the_operation_and_the_commit() {
     let unread = "were asked what they hold under";
+    // Each refusal has the words of the first failure: the epoch and
+    // the prefix that were asked, and what the pages said of the read.
+    let first = "a page was not read";
     let refused = |what: &str, answer: Result<(), WriterError>| match answer {
-        Err(WriterError::Base(why)) if why.contains(unread) => why,
+        Err(WriterError::Base(why)) if why.contains(unread) && why.contains(first) => why,
         other => panic!("{what}: {other:?}"),
     };
     for at_the_commit in [false, true] {
@@ -4503,19 +4507,28 @@ fn pages_that_are_not_read_at_an_ask_of_the_first_use_fail_the_operation_and_the
                     merks: &[above],
                     ..Batch::default()
                 };
-                let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+                let stamp = txn.stamp();
+                let applied = txn.apply(&batch, &Staged::at(stamp), &**pages);
                 refused("the batch behind the hand-over", applied.map(|_| ()));
+                // A batch that is refused is not counted.
+                assert_eq!(txn.stamp(), stamp);
             }
             refused("the commit", txn.commit().map(|_| ()));
             plant(None);
         }
-        // The session takes no commit more, with the cause gone too.
+        // The session takes no batch more, with the cause gone too,
+        // and answers no read.
         assert!(store
             .session
             .unread()
             .is_some_and(|why| why.contains(unread)));
         let again = store.flat_alone(&TWO);
-        refused("a commit behind the failed ask", again);
+        refused("a batch behind the failed ask", again);
+        {
+            let reader = store.session.begin();
+            let read = reader.hosted_root(ROOT, b"h", UNDER);
+            refused("a read behind the failed ask", read.map(|_| ()));
+        }
         // The store opens whole.
         drop(store);
         let store = OnDisk::again(dir.path());
@@ -4531,6 +4544,61 @@ fn pages_that_are_not_read_at_an_ask_of_the_first_use_fail_the_operation_and_the
             store.in_pages(ROOT, b"n").is_none(),
             "at the commit: {at_the_commit}"
         );
+    }
+}
+
+/// A commit is held against the open transactions where it is
+/// published, and a read of a node answers by what that comparison
+/// met. A transaction writes under a Merk of the pages and goes onto
+/// the pages of a hand-over, and a commit beside it takes a range of
+/// flat records out: the comparison asks what the Merk that the
+/// transaction wrote under is below, of pages that were not asked
+/// under that prefix yet. Where that ask fails the commit stays, which
+/// is appended, and the read of a node by the transaction gives the
+/// error of the ask and no node.
+#[test]
+fn a_read_of_a_node_gives_the_error_of_an_ask_that_failed_where_a_commit_was_held_against_it() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let store = store.for_the_last_step(dir.path(), Last::Opened);
+    store.with_a_flat_tree();
+    let (txn, pages) = store.begin();
+    let child = store.read(UNDER, b"c").identity;
+    store
+        .root_alone(&txn, &pages)
+        .expect("a batch under the Merk");
+    store.hand_over();
+    let _onto = txn.pin();
+    // A commit beside the transaction that takes a range out.
+    {
+        let (beside, pages) = store.begin();
+        beside.tell_host(FLATS, || Some(flat_host()));
+        let range = [RecordWrite::DeleteRange {
+            unit: Unit {
+                subtree: FLATS,
+                column: Column::Aux,
+            },
+            start: b"a",
+            end: None,
+        }];
+        let batch = Batch {
+            records: &range,
+            ..Batch::default()
+        };
+        let applied = beside.apply(&batch, &Staged::at(beside.stamp()), &*pages);
+        applied.expect("the range is taken out");
+        plant(Some(Planted::AskOfTheFirstUseUnread));
+        let committed = beside.commit();
+        plant(None);
+        committed.expect("the commit beside the transaction");
+    }
+    assert!(store.session.unread().is_some(), "the comparison asked");
+    let read = txn.committed_node(child);
+    match read {
+        Err(WriterError::Base(why)) if why.contains("were asked what they hold under") => {}
+        other => panic!("the read: {other:?}"),
     }
 }
 

@@ -1893,7 +1893,7 @@ fn a_host_that_is_brought_is_no_write_of_its_commit() {
         );
         let later = session.begin();
         let host = later.noted(X, b"h").unwrap().flatten();
-        let host = host.and_then(|host| later.committed_node(host));
+        let host = host.and_then(|host| later.committed_node(host).expect("a read"));
         let Some(Entry::Record(record)) = host else {
             panic!("first {first}: the host is held as {host:?}");
         };

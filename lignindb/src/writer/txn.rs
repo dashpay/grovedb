@@ -318,9 +318,12 @@ pub(super) struct Reading {
     /// The version the read is made at.
     pub(super) version: u64,
     /// For a transaction that a commit has met, its own newest write of
-    /// the key: the identity of its node, or `Some(None)` where it
-    /// removed the key.
-    pub(super) wrote: Option<Option<Identity>>,
+    /// the key: the identity of its node with what the transaction
+    /// reads of that node outside the pages, or `Some(None)` where it
+    /// removed the key. The entry is taken where the read begins: the
+    /// transaction is not held against the commits a second time for
+    /// it.
+    pub(super) wrote: Option<Option<(Identity, Option<Entry>)>>,
     /// Whether a subtree is entered under the prefix for the
     /// transaction.
     pub(super) entered: bool,
@@ -783,10 +786,17 @@ impl State {
     /// planted fault keeps it over a change.
     #[cfg(test)]
     fn hold_standing(&self, session: &Session, subtree: Subtree, kept: &Stood) {
-        if Fault::OF_STANDING.into_iter().any(planted) {
+        // Behind an ask that failed nothing is worked out afresh: the
+        // operation is refused.
+        if Fault::OF_STANDING.into_iter().any(planted) || session.unread().is_some() {
             return;
         }
-        let afresh = (self.stood_afresh(session, subtree)).expect("what stands is worked out");
+        let afresh = match self.stood_afresh(session, subtree) {
+            Ok(afresh) => afresh,
+            // An ask of this working out failed.
+            Err(_) if session.unread().is_some() => return,
+            Err(error) => panic!("what stands is worked out: {error}"),
+        };
         assert!(
             kept.own == afresh.own && kept.committed == afresh.committed,
             "what stands under {subtree:?} is kept as {kept:?} and is {afresh:?}"
@@ -833,6 +843,9 @@ impl State {
             }),
             own => own.cloned(),
         };
+        // What is committed under the prefix of a Merk that was
+        // cleared was asked for that.
+        session.asks_read()?;
         let of_pages = || {
             let asked = session.held_by_pages(subtree, self.view.epoch);
             asked.ok_or_else(|| session.not_asked())
@@ -1328,7 +1341,11 @@ impl State {
         if self.met == 0 && !behind {
             return Ok(());
         }
-        if !self.at_view(at, |state| state.decided_by_a_move(session, subtree)) {
+        let decided = self.at_view(at, |state| state.decided_by_a_move(session, subtree));
+        // What the committed state has above the prefix was asked for
+        // that: the cursor is answered only where the ask was read.
+        session.asks_read()?;
+        if !decided {
             return Ok(());
         }
         Err(WriterError::Batch(match self.met {
@@ -1520,11 +1537,13 @@ impl State {
 
     /// Whether no subtree was ever entered under `subtree`: the pages
     /// hold none, no commit of the view left anything there, and the
-    /// transaction holds nothing of the prefix. The pages were asked.
-    fn never_entered(&self, session: &Session, subtree: Subtree) -> bool {
-        (session.asked(subtree, self.view.epoch)).is_some_and(|pages| pages.is_none())
+    /// transaction holds nothing of the prefix. The pages were asked,
+    /// and an ask of them that fails here is the caller's error.
+    fn never_entered(&self, session: &Session, subtree: Subtree) -> Result<bool, WriterError> {
+        let pages = session.answered(subtree, self.view.epoch)?;
+        Ok(pages.is_some_and(|pages| pages.is_none())
             && self.view.subtrees.stands.get(subtree.as_bytes()).is_none()
-            && !self.subtrees.stands.contains_key(&subtree)
+            && !self.subtrees.stands.contains_key(&subtree))
     }
 
     /// Whether the transaction holds a move.
@@ -4539,8 +4558,16 @@ impl<'s> Txn<'s> {
     /// and at its commit, which reads no page of the caller's. A
     /// rollback of the whole transaction ([`Self::rollback`]) sets it
     /// on the newest view, with nothing held of any pages.
-    fn begin(&self, state: &mut State) {
+    ///
+    /// An operation that answers its caller or takes a write is
+    /// refused here where an ask of the pages at a first use failed
+    /// ([`Session::asks_read`]), whichever transaction asked, and the
+    /// ask that its own begin made among them: what was read beside
+    /// such an ask may have taken a prefix for one with nothing under
+    /// it.
+    fn begin(&self, state: &mut State) -> Result<(), WriterError> {
         self.begin_over(state, false);
+        self.session.asks_read()
     }
 
     /// [`Self::begin`], and with `over` also onto a view that is read
@@ -4731,7 +4758,7 @@ impl<'s> Txn<'s> {
         back: bool,
     ) -> Result<Option<Vec<u8>>, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, subtree)?;
@@ -4804,7 +4831,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<bool, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, subtree)?;
@@ -4840,7 +4867,7 @@ impl<'s> Txn<'s> {
         with_value: bool,
     ) -> Result<Read<P::Node>, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         session.of_pages(subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, subtree)?;
@@ -4913,7 +4940,7 @@ impl<'s> Txn<'s> {
         with_value: bool,
     ) -> Result<Read<P::Node>, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         self.claim_read(&mut state, Unit::data(subtree), |of| {
             session.of_pages(of, &OfPages(pages, Asker::Read))
@@ -4943,7 +4970,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Flat, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         self.claim_read(&mut state, unit, |of| {
             session.of_pages(of, &OfPages(pages, Asker::Read))
@@ -4977,7 +5004,7 @@ impl<'s> Txn<'s> {
         back: bool,
     ) -> Result<Option<Vec<u8>>, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         session.of_pages(unit.subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, unit.subtree)?;
@@ -5044,7 +5071,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Flat, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         session.of_pages(unit.subtree, &OfPages(pages, Asker::Cursor))?;
         state.cursor_beside_a_move(session, at, unit.subtree)?;
@@ -5083,7 +5110,7 @@ impl<'s> Txn<'s> {
             return Ok(false);
         }
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         Counts::add(&session.counts().nodes_asked);
         let (count, version) = (state.count, state.view.version);
@@ -5111,7 +5138,7 @@ impl<'s> Txn<'s> {
             return Ok(false);
         }
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         Counts::add(&session.counts().nodes_asked);
         Counts::add(&session.counts().nodes_worked_out);
@@ -5132,7 +5159,7 @@ impl<'s> Txn<'s> {
             return Ok(false);
         }
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         Counts::add(&session.counts().nodes_asked);
         Counts::add(&session.counts().nodes_worked_out);
@@ -5261,7 +5288,7 @@ impl<'s> Txn<'s> {
         while found < limit {
             let held = {
                 let mut state = self.lock();
-                self.begin(&mut state);
+                self.begin(&mut state)?;
                 state.at_view(at, |state| state.held_beside(column, from, back))
             };
             let known = match planted(Fault::BesideAsksThePagesAlone) {
@@ -5363,7 +5390,7 @@ impl<'s> Txn<'s> {
     /// transaction took last, the last one over its own.
     pub fn version(&self) -> u64 {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin_over(&mut state, false);
         state.view.version
     }
 
@@ -5382,7 +5409,7 @@ impl<'s> Txn<'s> {
     /// pages: its own newest entry, else the newest of the view.
     pub fn node(&self, identity: Identity) -> Option<Entry> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin_over(&mut state, false);
         let own = state.own.get(identity);
         own.or_else(|| state.view.nodes.get(identity)).cloned()
     }
@@ -5395,14 +5422,19 @@ impl<'s> Txn<'s> {
     /// WT7b): an identity names the committed side only, which can have
     /// the node under another prefix than the transaction wrote it
     /// under, once a commit moved its Merk.
-    pub(super) fn committed_node(&self, identity: Identity) -> Option<Entry> {
+    ///
+    /// The commits that were published since the operation before are
+    /// compared with the transaction here, and the answer is by what
+    /// that comparison met: an ask of the pages that failed in it is
+    /// the error of this read.
+    pub(super) fn committed_node(&self, identity: Identity) -> Result<Option<Entry>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let own = match state.met {
             0 => state.own.get(identity),
             _ => None,
         };
-        own.or_else(|| state.view.nodes.get(identity)).cloned()
+        Ok(own.or_else(|| state.view.nodes.get(identity)).cloned())
     }
 
     /// What the transaction reads of `key` in the Merk of `subtree`
@@ -5418,7 +5450,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Option<Option<Identity>>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let epoch = state.view.epoch;
         let asked = |at| Ok(self.session.answered(at, epoch)?.flatten());
         self.claim_read::<WriterError>(&mut state, Unit::data(subtree), asked)?;
@@ -5450,7 +5482,7 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
     ) -> Result<Option<Subtree>, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         let asker = match at {
             Some(_) => Asker::Cursor,
@@ -5646,7 +5678,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Option<Option<Identity>>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         Ok(match state.under(self.session, subtree)? {
             Some(under) => Self::noted_in(&state, &under, key),
             None => Some(None),
@@ -5688,7 +5720,7 @@ impl<'s> Txn<'s> {
         key: &[u8],
     ) -> Result<Reading, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         let unit = Unit::data(subtree);
         self.claim_read(&mut state, unit, |at| {
@@ -5734,12 +5766,18 @@ impl<'s> Txn<'s> {
         let wrote = match state.met == 0 || planted(Fault::MetReadsByIdentity) {
             true => None,
             false => match state.newest(Unit::data(subtree), key) {
-                Some(Held::Node { identity, .. }) => Some(Some(identity)),
+                Some(Held::Node { identity, .. }) => {
+                    let own = state.own.get(identity);
+                    let held = own.or_else(|| state.view.nodes.get(identity)).cloned();
+                    Some(Some((identity, held)))
+                }
                 Some(Held::Removed) => Some(None),
                 Some(Held::Flat | Held::Before) | None => None,
             },
         };
         let moved = state.met > 0 && state.decided_by_a_move(self.session, subtree);
+        // The same for what that asked of the pages.
+        self.session.asks_read()?;
         Ok(Reading {
             version,
             wrote,
@@ -5773,7 +5811,7 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
     ) -> Result<Option<HostedRoot>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         Self::hosted_root_in(&state, self.session, host, host_key, subtree)
     }
 
@@ -5789,7 +5827,7 @@ impl<'s> Txn<'s> {
         subtree: Subtree,
     ) -> Result<Option<bool>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let named = Self::hosted_in(&state, self.session, host, host_key, subtree)?;
         Ok(named.map(|merk| state.holds_unreached(merk.generation)))
     }
@@ -5820,7 +5858,7 @@ impl<'s> Txn<'s> {
     #[cfg(test)]
     pub(super) fn root_stated(&self, subtree: Subtree) -> Option<Option<Vec<u8>>> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state).ok()?;
         let under = state.under(self.session, subtree).ok().flatten()?;
         let bytes = |root: &Option<Key>| root.as_ref().map(|key| key.to_vec());
         if let Some(own) = state.subtrees.roots.get(&under.own) {
@@ -5843,7 +5881,7 @@ impl<'s> Txn<'s> {
         host: Option<(Subtree, &[u8])>,
     ) -> Result<Option<RootSaid>, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let Some(under) = state.under(self.session, subtree)? else {
             return Ok(None);
         };
@@ -5984,7 +6022,7 @@ impl<'s> Txn<'s> {
     /// in this view, if it was.
     pub fn placed(&self, subtree: Subtree, key: &[u8]) -> Option<Handle> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin_over(&mut state, false);
         state.places.get(&(subtree, Key::new(key))).copied()
     }
 
@@ -5998,7 +6036,7 @@ impl<'s> Txn<'s> {
     /// the commits wrote into the Merk that stands under the prefix.
     pub fn flat<P: Pages>(&self, pages: &P, unit: Unit, key: &[u8]) -> Result<Flat, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         self.claim_read(&mut state, unit, |at| {
             session.of_pages(at, &OfPages(pages, Asker::Read))
@@ -6063,7 +6101,7 @@ impl<'s> Txn<'s> {
         base: &dyn Base,
     ) -> Result<Applied, WriterError> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         if state.reads_one_version {
             return Err(WriterError::ReadOnly);
         }
@@ -6075,7 +6113,14 @@ impl<'s> Txn<'s> {
         if let Some(id) = alone {
             state.scopes.close(id);
         }
-        applied
+        // A batch that is refused beside an ask of the pages which
+        // failed is refused for that ask, whatever else its readers
+        // made of the answer that they did not have. Nothing of it was
+        // taken ([`Self::apply_rest`]).
+        match (applied, self.session.asks_read()) {
+            (Err(_), Err(unread)) => Err(unread),
+            (applied, _) => applied,
+        }
     }
 
     /// Applies `batch`, whose claims are taken ([`Self::apply`]).
@@ -6429,7 +6474,7 @@ impl<'s> Txn<'s> {
                 if_absent,
                 cleared: false,
                 host_in_pages,
-                first: state.never_entered(self.session, subtree),
+                first: state.never_entered(self.session, subtree)?,
                 marked_in_pages: false,
             };
             // An enter of a prefix that has a committed subtree, which
@@ -6886,7 +6931,7 @@ impl<'s> Txn<'s> {
     /// the pages' and nothing is asked.
     pub fn entry<P: Pages>(&self, pages: &P, subtree: Subtree) -> Result<Entered, P::Error> {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         let unit = Unit::data(subtree);
         self.claim_read(&mut state, unit, |at| {
@@ -7279,6 +7324,12 @@ impl<'s> Txn<'s> {
         {
             return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
         }
+        // An ask of the pages that failed while the batch was read may
+        // have left a reader with a prefix that it took for one with
+        // nothing under it. The batch is refused while nothing of it
+        // is taken, and what its subtrees did is unwound as for any
+        // other refusal (`transactions.md` WT10).
+        self.session.asks_read()?;
         // Everything was read: from here nothing fails.
         if let Some(subtree) = planned.left_host {
             state.leaves_host(subtree);
@@ -7459,7 +7510,7 @@ impl<'s> Txn<'s> {
     ) -> Result<bool, P::Error> {
         let kinds = self.session.flat_kinds;
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         if kinds.is_none() && !state.marks_any() {
             return Ok(false);
         }
@@ -7489,7 +7540,7 @@ impl<'s> Txn<'s> {
     ) -> Result<bool, P::Error> {
         let kinds = self.session.flat_kinds;
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let session = self.session;
         let flat = |merk: &Standing| kinds.is_some_and(|kinds| kinds(merk.tree_type.as_slice()));
         state.at_view(at, |state| -> Result<bool, P::Error> {
@@ -7520,7 +7571,7 @@ impl<'s> Txn<'s> {
     ) -> Result<bool, P::Error> {
         let kinds = self.session.flat_kinds;
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin(&mut state)?;
         let committed = State::fresh(Arc::clone(&state.view), 0);
         if kinds.is_none() && !committed.marks_any() {
             return Ok(false);
@@ -11814,7 +11865,7 @@ impl<'s> Txn<'s> {
     /// a batch that waits is held to where it is applied.
     pub fn stamp(&self) -> (u64, u64) {
         let mut state = self.lock();
-        self.begin(&mut state);
+        self.begin_over(&mut state, false);
         (state.count, state.view.version)
     }
 
