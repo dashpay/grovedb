@@ -44,6 +44,10 @@ use grovedb_storage::{
     Error as StorageError,
 };
 
+use lignindb::writer::Unlogged;
+
+#[cfg(doc)]
+use super::pair::DoneBehind;
 use super::pair::Side;
 use crate::workload::StreamEngine;
 
@@ -118,6 +122,188 @@ pub fn keeping_nothing_handing_over(at: Option<usize>, tried: bool) -> Side<Cand
     });
     side.keeping_nothing()
         .handing_over_at_a_set_size(at.is_some())
+}
+
+/// How the writer over a store on a file begins the refusal of a
+/// commit that its log does not take yet
+/// (`lignindb::writer::WriterError`): the reason follows.
+pub const NOT_YET_ON_A_FILE: &str = "the commit is none that a store on a file takes yet: ";
+
+/// The commits that the writer over a store on a file refuses by name
+/// and RocksDB takes, by the reason of the refusal
+/// (`lignindb::writer::Unlogged`): one that moves or clears a subtree,
+/// one that leaves a record in a Merk which no node links, one that
+/// states something of a Merk which no element hosts, and one that
+/// states the root of a hosted Merk which no record of its group names.
+///
+/// This is the one list of those reasons. Where the reference took an
+/// operation, such a candidate refused it for a reason of the list and
+/// the answers are of no named open difference, the case ends there
+/// and is counted under the reason ([`DoneBehind::refused`]); a
+/// refusal for another reason of `Unlogged` is compared as any other
+/// answer. A reason goes out of the list when the writer takes such a
+/// commit. What a run counts of the writer that
+/// keeps nothing, a commit over two hand-overs and a Merk that no
+/// element hosts, is apart from this list.
+pub const REFUSED_ON_A_FILE: [Unlogged; 4] = [
+    Unlogged::Rows,
+    Unlogged::Unlinked,
+    Unlogged::Unhosted,
+    Unlogged::Host,
+];
+
+/// The workloads of the suite whose cases come to a refusal of
+/// [`REFUSED_ON_A_FILE`] often, each with the reason that it comes to:
+/// `index-rekey` and `moves` move a tree with what it holds, and a
+/// block of `index-aggregates`, of `wide-ranks` or of
+/// `conditional-writes` can leave a record that no node links. A run
+/// that is told so takes no stream from them, and not the scene of
+/// trees that keep flat records and have keyed children, whose cases
+/// come to both reasons
+/// ([`Shape::seldom_refused`](super::case::Shape::seldom_refused)), so
+/// that most of its cases go to their end: what still comes to a
+/// refusal is counted by its name. A workload goes out of this list
+/// with its reason.
+pub const OFTEN_REFUSED_ON_A_FILE: [(&str, Unlogged); 5] = [
+    ("index-rekey", Unlogged::Rows),
+    ("moves", Unlogged::Rows),
+    ("index-aggregates", Unlogged::Unlinked),
+    ("wide-ranks", Unlogged::Unlinked),
+    ("conditional-writes", Unlogged::Unlinked),
+];
+
+/// The candidate written through the writer over a page store on a
+/// file (`LigninEngine::open_over_a_store`), as one of the two engines
+/// of a comparison: every database of a case is opened so, and where
+/// the case says it the database is closed and opened so again in its
+/// directory, which holds the store, unless a snapshot is open on it
+/// ([`Side::opened_again`]).
+///
+/// Its commits are handed over where the case says so and nowhere
+/// else, unless the environment sets a size ([`HAND_OVER_AT`]). The
+/// open of its store is tried behind every commit that the writer
+/// takes, in any build and whatever the environment says: how often is
+/// counted ([`DoneBehind::dry_runs`]), and `fuzz` and `case` fail a
+/// run in which no trial ran ([`Side::trying_the_open`]). That trial
+/// is what can show a store which an open would make otherwise than
+/// the database that ran where no answer of GroveDB shows it.
+pub fn over_a_store() -> Side<Candidate> {
+    let (at, _) = hand_overs();
+    over_a_store_handing_over(at, true)
+}
+
+/// [`over_a_store`], handing over at `at` bytes of groups beside what
+/// a case says, or with `None` only where a case says so, and with the
+/// open tried behind every commit between where `tried` says so.
+pub fn over_a_store_handing_over(at: Option<usize>, tried: bool) -> Side<Candidate> {
+    let name = "LigninEngine over a store on a file";
+    let side = Side::opened_by(name, move |dir| {
+        // This candidate is the writer as it is, whatever rule a run
+        // on the thread took out of it before
+        // ([`over_a_store_planting`]).
+        #[cfg(feature = "planted")]
+        lignindb::writer::plant(None);
+        opened_over_a_store(dir, at, tried)
+    });
+    side.keeping_nothing()
+        .handing_over_at_a_set_size(at.is_some())
+        .on_a_file()
+        .opened_again()
+        .trying_the_open(tried)
+}
+
+/// A database of the writer over the page store in `dir`, made or
+/// opened again, as [`over_a_store_handing_over`] opens one: its
+/// commits are handed over at `at` bytes of groups, or with `None`
+/// only where the caller asks the engine to, and with `tried` the
+/// writer tries the hand-over and the open behind its commits. A rule
+/// that a run took out of the writer on this thread stays out
+/// ([`over_a_store_planting`]): the sides of this module set that
+/// before they open.
+pub fn opened_over_a_store(
+    dir: &Path,
+    at: Option<usize>,
+    tried: bool,
+) -> Result<GroveDb<Candidate>, grovedb::Error> {
+    let options = lignindb::Options::default();
+    let opened = LigninEngine::open_over_a_store(dir, &options)?;
+    opened.unkept_hand_over_at(at.unwrap_or(usize::MAX));
+    if tried {
+        opened.unkept_try_every_commit();
+    }
+    Ok(GroveDb::from_engine(opened))
+}
+
+/// The rules of the writer that a run can take out, as
+/// [`over_a_store_planting`] is told them: the names that
+/// `lignindb::writer::Fault` has for the rules of what a commit states
+/// to the log of a store. For the rule that states one thing of a group
+/// otherwise, the
+/// thing follows a colon, by its name in `lignindb::writer::Said`.
+pub const PLANTS: &str = "EntryLeftOut, DropRecordLeftOut, UnlinkedToTheLog, \
+                          HostInPartToTheLog, NoWayToTheLog, AnewUnsaidToTheLog or \
+                          SaidOtherwiseToTheLog:THING";
+
+/// The rule of the writer that `name` names among [`PLANTS`].
+#[cfg(feature = "planted")]
+fn plant_named(name: &str) -> Option<lignindb::writer::Fault> {
+    use lignindb::writer::{Fault, Said};
+
+    let alone = [
+        Fault::EntryLeftOut,
+        Fault::DropRecordLeftOut,
+        Fault::UnlinkedToTheLog,
+        Fault::HostInPartToTheLog,
+        Fault::NoWayToTheLog,
+        Fault::AnewUnsaidToTheLog,
+    ];
+    let named = |fault: &Fault| format!("{fault:?}") == name;
+    if let Some(fault) = alone.into_iter().find(named) {
+        return Some(fault);
+    }
+    let thing = name.strip_prefix("SaidOtherwiseToTheLog:")?;
+    let mut said = Said::ALL.into_iter();
+    let said = said.find(|said| format!("{said:?}") == thing);
+    said.map(Fault::SaidOtherwiseToTheLog)
+}
+
+/// [`over_a_store`] with the rule `plant` of the writer taken out
+/// ([`PLANTS`]): the candidate of a run that is to show it missing. The
+/// rule is out for the thread that opens a database of the side, which
+/// is the thread of the run, and stays out on it.
+///
+/// Only a build of the test kit with its feature `planted` takes a
+/// rule out: any other answers that it plants nothing. Such a run
+/// alone reads the switch of the environment that leaves the trial of
+/// the open out ([`HAND_OVERS_ALONE`]; a debug build of the engine
+/// tries all the same), to show what the database that is opened
+/// again shows by itself.
+pub fn over_a_store_planting(plant: &str) -> Result<Side<Candidate>, String> {
+    #[cfg(feature = "planted")]
+    {
+        let Some(fault) = plant_named(plant) else {
+            return Err(format!(
+                "`{plant}` is no rule of the writer that a run takes out: {PLANTS} are"
+            ));
+        };
+        let (at, tried) = hand_overs();
+        let name = format!("LigninEngine over a store on a file, without {plant}");
+        let side = Side::opened_by(&name, move |dir| {
+            lignindb::writer::plant(Some(fault));
+            opened_over_a_store(dir, at, tried)
+        });
+        Ok(side
+            .keeping_nothing()
+            .handing_over_at_a_set_size(at.is_some())
+            .on_a_file()
+            .opened_again()
+            .trying_the_open(tried))
+    }
+    #[cfg(not(feature = "planted"))]
+    Err(format!(
+        "this build takes no rule out of the writer: `--plant {plant}` needs the test kit built \
+         with its feature `planted`"
+    ))
 }
 
 /// A defect planted in a [`StandIn`].

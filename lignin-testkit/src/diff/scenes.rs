@@ -26,11 +26,26 @@
 //!   leaves the root-key record of the root Merk behind where it changes
 //!   that Merk's root, which depends on the keys the case has at the
 //!   root. Those versions alone.
+//!
+//! A third history is of no open difference, and no case takes it unless
+//! its shape names it:
+//!
+//! - [`Scene::IndexedBehindOpens`]: an indexed tree is made, takes its
+//!   first entry, loses an entry, is put again with an axis fewer and
+//!   then with more, and is dropped flat, with the reclaim of the drop
+//!   in the block behind. Its calls come in blocks under the root key
+//!   [`INDEXED_ROOT`], and where a case draws opens of the candidate's
+//!   database, the commit of a block that holds a write below that key
+//!   gets one ([`drawn_behind`](super::case::drawn_behind)).
+//!   Every grove version; the flat drop where the version has one.
 
 use grovedb::Element;
 use grovedb_version::version::GroveVersion;
 
-use crate::workload::{BatchOp, Fetch, Op, Path, Query, QueryItem, Read, Rng, Write};
+use crate::workload::{
+    zoo::TreeKind, BatchOp, Features, Fetch, IndexedTree, Op, Path, Query, QueryItem, Read, Rng,
+    Write,
+};
 
 const SCENE: u64 = 0x0073_6365_6e65;
 
@@ -43,10 +58,21 @@ pub enum Scene {
     /// Trees that hold an element, deleted at the root path by
     /// `GroveDb::delete`.
     RootDelete,
+    /// An indexed tree, the calls on which come in blocks under
+    /// [`INDEXED_ROOT`]. Not among [`Scene::ALL`]: a shape names it.
+    IndexedBehindOpens,
 }
 
+/// The root key of the scene of an indexed tree
+/// ([`Scene::IndexedBehindOpens`]).
+pub const INDEXED_ROOT: &[u8] = b"indexed-behind-opens";
+
+/// The key of the indexed tree of that scene, under its root key.
+pub const INDEXED_KEY: &[u8] = b"ranked";
+
 impl Scene {
-    /// Every scene.
+    /// Every scene that a case takes unless its shape says otherwise:
+    /// the histories of the named open differences.
     pub const ALL: [Scene; 2] = [Scene::PlainDelete, Scene::RootDelete];
 
     /// What a recipe calls the stream of the scene.
@@ -54,6 +80,7 @@ impl Scene {
         match self {
             Scene::PlainDelete => "scene-plain-delete",
             Scene::RootDelete => "scene-root-delete",
+            Scene::IndexedBehindOpens => "scene-indexed-behind-opens",
         }
     }
 
@@ -62,6 +89,7 @@ impl Scene {
         match self {
             Scene::PlainDelete => true,
             Scene::RootDelete => grove_version.protocol_version <= 3,
+            Scene::IndexedBehindOpens => true,
         }
     }
 
@@ -77,8 +105,8 @@ impl Scene {
         among: &[Scene],
     ) -> Option<(Scene, Placing, u64)> {
         let mut rng = Rng::derive(seed, SCENE, 0);
-        let scenes: Vec<Scene> = Scene::ALL
-            .into_iter()
+        let every = Scene::ALL.into_iter().chain([Scene::IndexedBehindOpens]);
+        let scenes: Vec<Scene> = every
             .filter(|scene| among.contains(scene) && scene.is_for(grove_version))
             .collect();
         if scenes.is_empty() || !rng.chance(taken, out_of.max(1)) {
@@ -89,12 +117,22 @@ impl Scene {
         Some((scene, placing, rng.next_u64()))
     }
 
-    /// The stream of the scene for `seed`.
+    /// The stream of the scene for `seed`, on the latest grove version.
     pub fn stream(self, seed: u64) -> Vec<Op> {
+        self.stream_on(seed, GroveVersion::latest())
+    }
+
+    /// The stream of the scene for `seed` on `grove_version`: the scene
+    /// of an indexed tree has the calls that the version has.
+    pub fn stream_on(self, seed: u64, grove_version: &GroveVersion) -> Vec<Op> {
         let mut rng = Rng::derive(seed, SCENE, 1);
         match self {
             Scene::PlainDelete => plain_delete(&mut rng),
             Scene::RootDelete => root_delete(&mut rng),
+            Scene::IndexedBehindOpens => {
+                let features = Features::for_grove_version(grove_version);
+                indexed_behind_opens(&mut rng, features.flat_drop)
+            }
         }
     }
 }
@@ -165,6 +203,128 @@ fn range(path: &[Vec<u8>], below: bool) -> Op {
         left_to_right: true,
         raw: true,
     }))
+}
+
+/// Whether `op` is an insert, an indexed insert, an indexed delete or
+/// a flat drop at a path that begins with the root key `root`, or a
+/// batch with an operation at such a path: the writes of the scene of
+/// an indexed tree, but for the insert of its root key itself.
+pub fn writes_under(op: &Op, root: &[u8]) -> bool {
+    let under = |path: &Path| path.first().is_some_and(|first| first == root);
+    match op {
+        Op::Write(
+            Write::Insert { path, .. }
+            | Write::IndexedInsert { path, .. }
+            | Write::IndexedDelete { path, .. }
+            | Write::DropFlat { path, .. },
+        ) => under(path),
+        Op::Batch(_)
+        | Op::PartialBatch(_)
+        | Op::FlagsBatch(_)
+        | Op::FlagsPartialBatch(_)
+        | Op::FlagsHandoverBatch(_) => op.batch_ops().any(|op| under(op.path())),
+        _ => false,
+    }
+}
+
+/// The scene of an indexed tree ([`Scene::IndexedBehindOpens`]): a
+/// tree under [`INDEXED_ROOT`] holds the indexed tree under the key
+/// `ranked`. The calls below come in blocks, each of which ends with
+/// its commit and a read of everything under the root key: a block for
+/// each call, but that the two trees are made in one and the tree is
+/// made again in the block of the reclaim.
+///
+/// 1. the two trees are made, the indexed one ranking by count and sum;
+/// 2. its first entry is inserted, and then one or two more;
+/// 3. an entry is deleted, and then every other;
+/// 4. the empty tree is put again ranking by count alone, an axis
+///    fewer, and takes an entry and loses it;
+/// 5. it is put again ranking by count and sum, an axis more, and
+///    takes entries;
+/// 6. where the grove version has flat drops (`flat_drop`), the tree is
+///    dropped flat with its entries, the drops are reclaimed in the
+///    block behind, and a tree is made again under the key and takes
+///    an entry.
+fn indexed_behind_opens(rng: &mut Rng, flat_drop: bool) -> Vec<Op> {
+    let root = vec![INDEXED_ROOT.to_vec()];
+    let key = INDEXED_KEY;
+    let tree = joined(&root, key);
+    let entry = |rng: &mut Rng, ranked: IndexedTree, at: u8| {
+        let length = rng.between(1, 40) as u32;
+        let value = rng.bytes(length);
+        let element = match ranked {
+            IndexedTree::Count => Element::new_item(value),
+            _ => Element::new_item_with_sum_item(value, rng.between(0, 1_000) as i64 - 500),
+        };
+        Op::Write(Write::IndexedInsert {
+            path: tree.clone(),
+            key: vec![b'e', at],
+            element,
+            tree: ranked,
+        })
+    };
+    let delete = |ranked: IndexedTree, at: u8| {
+        Op::Write(Write::IndexedDelete {
+            path: tree.clone(),
+            key: vec![b'e', at],
+            tree: ranked,
+        })
+    };
+    let both = IndexedTree::CountSum;
+    let wide = || TreeKind::CountSumIndexed.element();
+    let mut ops = Vec::new();
+    // What a block ends with: its commit, and a read of all that is
+    // under the root key, which is of committed state.
+    let end = |ops: &mut Vec<Op>| {
+        ops.push(Op::Commit);
+        ops.push(range(&root, true));
+    };
+    ops.push(insert(&[], INDEXED_ROOT, Element::empty_tree()));
+    ops.push(insert(&root, key, wide()));
+    end(&mut ops);
+    // The first entry, and more.
+    let more = rng.between(1, 2) as u8;
+    for at in 0..=more {
+        ops.push(entry(rng, both, at));
+        end(&mut ops);
+    }
+    // A delete, and the others.
+    for at in 0..=more {
+        ops.push(delete(both, at));
+        end(&mut ops);
+    }
+    // An axis fewer.
+    ops.push(Op::Batch(vec![put(
+        &root,
+        key,
+        TreeKind::CountIndexed.element(),
+    )]));
+    end(&mut ops);
+    ops.push(entry(rng, IndexedTree::Count, 0));
+    end(&mut ops);
+    ops.push(delete(IndexedTree::Count, 0));
+    end(&mut ops);
+    // An axis more.
+    ops.push(Op::Batch(vec![put(&root, key, wide())]));
+    end(&mut ops);
+    for at in 0..=more {
+        ops.push(entry(rng, both, at));
+        end(&mut ops);
+    }
+    if flat_drop {
+        // A flat drop, and its reclaim in the block behind.
+        ops.push(Op::Write(Write::DropFlat {
+            path: root.clone(),
+            key: key.to_vec(),
+        }));
+        end(&mut ops);
+        ops.push(Op::FlushPendingDrops);
+        ops.push(insert(&root, key, wide()));
+        end(&mut ops);
+        ops.push(entry(rng, both, 0));
+        end(&mut ops);
+    }
+    ops
 }
 
 /// The key under which a tree of [`plain_delete`] holds its element.
@@ -644,5 +804,72 @@ mod tests {
             "a write into a tree that stands",
         ];
         assert_eq!(kinds.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// The scene of an indexed tree is drawn only where a shape names
+    /// it, on every grove version, and its stream is a function of its
+    /// seed whose every block holds a write under its root key: a case
+    /// that draws opens draws one behind the commit of each of them.
+    #[test]
+    fn every_block_of_the_scene_of_an_indexed_tree_is_followed_by_an_open() {
+        use crate::diff::case::{drawn_behind, Rates};
+
+        let named = [
+            Scene::PlainDelete,
+            Scene::RootDelete,
+            Scene::IndexedBehindOpens,
+        ];
+        for grove_version in GROVE_VERSIONS.iter() {
+            let number = grove_version.protocol_version;
+            let mut taken = 0;
+            for seed in 0..400 {
+                let unnamed = Scene::draw(seed, grove_version, 1, 4, &Scene::ALL);
+                assert!(unnamed.is_none_or(|(scene, ..)| scene != Scene::IndexedBehindOpens));
+                let drawn = Scene::draw(seed, grove_version, 1, 4, &named);
+                assert_eq!(
+                    drawn.is_some(),
+                    unnamed.is_some(),
+                    "seed {seed} on {number}"
+                );
+                taken +=
+                    u32::from(drawn.is_some_and(|(scene, ..)| scene == Scene::IndexedBehindOpens));
+            }
+            assert!(taken > 10, "{taken} on {number}");
+            for seed in 0..8 {
+                let scene = Scene::IndexedBehindOpens;
+                let ops = scene.stream_on(seed, grove_version);
+                assert_eq!(ops, scene.stream_on(seed, grove_version));
+                let flat = Features::for_grove_version(grove_version).flat_drop;
+                let dropped = |op: &Op| matches!(op, Op::Write(Write::DropFlat { .. }));
+                assert_eq!(ops.iter().any(dropped), flat, "seed {seed} on {number}");
+                assert_eq!(ops.contains(&Op::FlushPendingDrops), flat);
+                // The reclaim is in the block behind the drop's.
+                if let Some(at) = ops.iter().position(dropped) {
+                    assert_eq!(ops[at + 1], Op::Commit);
+                    let mut behind = ops[at + 1..].iter();
+                    let reclaim = behind.position(|op| *op == Op::FlushPendingDrops);
+                    assert!(reclaim.is_some_and(|reclaim| reclaim <= 2), "{reclaim:?}");
+                }
+                let rates = Rates {
+                    opens: 1_000_000,
+                    hand_overs: 0,
+                    inside: 0,
+                };
+                let behind = drawn_behind(&ops, seed, rates);
+                let mut writes = false;
+                for (op, behind) in ops.iter().zip(&behind) {
+                    writes |= writes_under(op, INDEXED_ROOT);
+                    if matches!(op, Op::Commit) {
+                        assert!(writes && behind.opens(), "seed {seed} on {number}");
+                        writes = false;
+                    } else {
+                        assert!(!behind.opens());
+                    }
+                }
+                // With no opens drawn at all, the scene has none either.
+                let never = drawn_behind(&ops, seed, Rates::default());
+                assert!(never.iter().all(|behind| !behind.opens()));
+            }
+        }
     }
 }

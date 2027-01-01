@@ -1,7 +1,7 @@
 name: LigninDB nightly
 
 # The LigninDB runs that take longer than a pull request should wait for.
-# Each job is one command of .github/scripts/lignin-ci.sh, which runs them by
+# Each job runs commands of .github/scripts/lignin-ci.sh, which runs them by
 # hand too; docs/lignindb/ci.md lists them.
 #
 # GitHub runs a scheduled workflow from the default branch only, so the
@@ -65,6 +65,21 @@ jobs:
         run: >
           .github/scripts/lignin-ci.sh diff-fuzz
           ${{ github.event_name == 'pull_request' && '120' || format('3600 --seed {0}', github.run_id) }}
+      # What the run over a store has to find first: three rules of what a
+      # commit states to the log, each taken out of the writer.
+      - name: Rules taken out of the writer over a store
+        run: .github/scripts/lignin-ci.sh diff-planted 120
+      # The same fuzzer against LigninDB over a store on a file, which is
+      # closed and opened again between blocks, with the writer's trial of
+      # the open behind every commit; in the shape that seldom comes to a
+      # commit such a store refuses yet. `--no-indexed-scene` leaves the
+      # scene of an indexed tree out of this step for now: the switch goes
+      # from here with the repair of the writer that the scene waits for.
+      - name: Fuzz over a store that is opened again
+        run: >
+          .github/scripts/lignin-ci.sh diff-fuzz
+          ${{ github.event_name == 'pull_request' && '60' || format('600 --seed {0}', github.run_id) }}
+          --over-a-store --seldom-refused --no-indexed-scene
 
   # The page store crashed at every write boundary of random workloads on the
   # simulated file layer (VER-03): first the planted defects the campaign has

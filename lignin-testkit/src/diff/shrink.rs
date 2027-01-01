@@ -6,11 +6,9 @@
 //! the divergence again ([`Divergence::shows_again_as`]): the engines
 //! differ in no part they did not differ in before.
 //!
-//! 1. Everything after the diverging step goes, where that step is an
-//!    operation's. The check at the end of a case that did not end at a
-//!    named difference gives its finding, for a step, the count of the
-//!    operations that were compared less one, or 0 where none was: that
-//!    stream is left whole.
+//! 1. Everything after the diverging step goes. The stream of a finding
+//!    of the check at the end of a case that did not end at a named
+//!    difference is left whole: the check is of all that was run.
 //! 2. Runs of operations are taken out, first half the stream at a time,
 //!    then a quarter, down to single operations, until no single operation
 //!    can be taken out.
@@ -49,7 +47,7 @@ use std::{
 };
 
 use super::{
-    case::{batch_segments, Case},
+    case::{batch_segments, Behind, Case},
     pair::{run, Divergence, Part, Side, Stored},
 };
 use crate::{
@@ -114,6 +112,44 @@ pub struct Shrunk {
     pub minimal: bool,
 }
 
+/// The stream that is shrunk: the operations of a case, and what the
+/// case does behind each of them, which goes where its operation goes.
+#[derive(Clone)]
+struct Stream {
+    ops: Vec<Op>,
+    /// One for each operation, or none at all ([`Case::behind`]).
+    behind: Vec<Behind>,
+}
+
+impl Stream {
+    fn of(case: &Case) -> Self {
+        Stream {
+            ops: case.ops.clone(),
+            behind: case.behind.clone(),
+        }
+    }
+
+    /// The stream without its operations from `start` up to `end`.
+    fn without(&self, start: usize, end: usize) -> Stream {
+        let mut shorter = self.clone();
+        shorter.ops.drain(start..end);
+        if !shorter.behind.is_empty() {
+            shorter.behind.drain(start..end);
+        }
+        shorter
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.ops.truncate(len);
+        self.behind.truncate(len);
+    }
+
+    /// The case of `template` with this stream.
+    fn case(self, template: &Case) -> Case {
+        template.with_ops(self.ops).doing(self.behind)
+    }
+}
+
 struct Shrinker<'a, A: StreamEngine, B: StreamEngine> {
     template: &'a Case,
     target: &'a Divergence,
@@ -132,16 +168,16 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     }
 
     /// Runs `shorter` in place of `ops`. If it shows the divergence again,
-    /// it takes their place, cut after the step the engines differ at
-    /// where that is the step of an operation.
+    /// it takes their place, cut after the step of the divergence where
+    /// that is the step of an operation.
     fn keep_if_it_diverges(
         &mut self,
-        shorter: Vec<Op>,
-        ops: &mut Vec<Op>,
+        shorter: Stream,
+        ops: &mut Stream,
         divergence: &mut Divergence,
     ) -> Result<bool, Error> {
         self.runs += 1;
-        let case = self.template.with_ops(shorter);
+        let case = shorter.clone().case(self.template);
         let ran = run(
             &case,
             self.reference,
@@ -157,17 +193,47 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
         else {
             return Ok(false);
         };
-        *ops = case.ops;
-        // The check at the end of a case that ended at a named
-        // difference gives its finding the step at which the case ended.
-        // Of any other case it gives the count of the operations that
-        // were compared less one, or 0 where none was. That can be below
-        // the number of the last operation that ran, as where the
-        // contract of a put left some out: cut there, the stream could
-        // lose an operation that ran, so it stays whole.
+        let (mut kept, mut found) = (shorter, found);
+        // A finding of the check at the end of a case that ended at a
+        // named difference is at the step of that ending, behind which
+        // nothing was run, and the stream is cut there. Of any other
+        // case the check is of all that was run, and its step is that of
+        // the last operation that both engines were given: what came
+        // behind that, an operation that was left out or that one engine
+        // alone was given, was part of the run that showed the finding.
+        // So the stream stays whole.
         if ended || !found.parts.contains(&Part::Check) {
-            ops.truncate(found.step + 1);
+            let mut cut = kept.clone();
+            cut.truncate(found.step + 1);
+            // A finding behind an open or a hand-over is at the step
+            // that the open or the hand-over follows. Cutting the stream
+            // there makes that step its last, and where the run walks
+            // over the stored records, a walk can come due behind it
+            // that the longer stream need not have made there. So while
+            // the budget has a run left the cut stream is run again, and
+            // is kept only where it shows the divergence; else the
+            // stream stays as long as the run that showed it.
+            let behind = |part: &Part| matches!(part, Part::Opened | Part::HandedOver);
+            if cut.ops.len() == kept.ops.len() || !found.parts.iter().any(behind) {
+                kept = cut;
+            } else if !self.spent() {
+                self.runs += 1;
+                let case = cut.clone().case(self.template);
+                let again = run(
+                    &case,
+                    self.reference,
+                    self.candidate,
+                    self.scratch,
+                    self.stored,
+                    &|| false,
+                )?;
+                let again = again.divergence;
+                if let Some(again) = again.filter(|again| self.target.shows_again_as(again)) {
+                    (kept, found) = (cut, again);
+                }
+            }
         }
+        *ops = kept;
         *divergence = found;
         Ok(true)
     }
@@ -177,17 +243,16 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     /// budget is spent.
     fn take_out_operations(
         &mut self,
-        ops: &mut Vec<Op>,
+        ops: &mut Stream,
         divergence: &mut Divergence,
     ) -> Result<(), Error> {
-        let mut run_len = (ops.len() / 2).max(1);
+        let mut run_len = (ops.ops.len() / 2).max(1);
         loop {
             let mut taken_out = false;
             let mut start = 0;
-            while start < ops.len() && !self.spent() {
-                let end = (start + run_len).min(ops.len());
-                let mut shorter = ops[..start].to_vec();
-                shorter.extend_from_slice(&ops[end..]);
+            while start < ops.ops.len() && !self.spent() {
+                let end = (start + run_len).min(ops.ops.len());
+                let shorter = ops.without(start, end);
                 if self.keep_if_it_diverges(shorter, ops, divergence)? {
                     taken_out = true;
                 } else {
@@ -205,23 +270,23 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
     /// got shorter.
     fn take_out_of_batches(
         &mut self,
-        ops: &mut Vec<Op>,
+        ops: &mut Stream,
         divergence: &mut Divergence,
     ) -> Result<bool, Error> {
         let mut shortened = false;
         let mut at = 0;
-        while at < ops.len() {
-            for segment in 0..batch_segments(&mut ops[at]).len() {
-                for op in (0..batch_segments(&mut ops[at])[segment].len()).rev() {
+        while at < ops.ops.len() {
+            for segment in 0..batch_segments(&mut ops.ops[at]).len() {
+                for op in (0..batch_segments(&mut ops.ops[at])[segment].len()).rev() {
                     if self.spent() {
                         return Ok(shortened);
                     }
                     let mut shorter = ops.clone();
-                    batch_segments(&mut shorter[at])[segment].remove(op);
+                    batch_segments(&mut shorter.ops[at])[segment].remove(op);
                     shortened |= self.keep_if_it_diverges(shorter, ops, divergence)?;
                     // The stream is cut after the step the engines differ
                     // at, which may now be before this batch.
-                    if at >= ops.len() {
+                    if at >= ops.ops.len() {
                         return Ok(shortened);
                     }
                 }
@@ -266,7 +331,7 @@ pub fn shrink<A: StreamEngine, B: StreamEngine>(
         runs: 0,
     };
     // The case once more, as the run ran it.
-    let mut ops = case.ops.clone();
+    let mut ops = Stream::of(case);
     let mut found = divergence.clone();
     let reproduced = shrinker.keep_if_it_diverges(ops.clone(), &mut ops, &mut found)?;
     let mut not_at = None;
@@ -291,7 +356,7 @@ pub fn shrink<A: StreamEngine, B: StreamEngine>(
     }
     Ok(Shrunk {
         case: if reproduced {
-            case.with_ops(ops)
+            ops.case(case)
         } else {
             case.clone()
         },
@@ -378,7 +443,55 @@ mod tests {
         })
     }
 
-    /// A stream of sixty operations of which two are needed, the tree and
+    /// What a case does behind an operation goes where the operation
+    /// goes, through every cut of the stream.
+    #[test]
+    fn what_is_done_behind_an_operation_stays_with_it() {
+        let ops: Vec<Op> = (0..6)
+            .map(|at| match at % 2 {
+                0 => insert(at, item(1)),
+                _ => Op::Commit,
+            })
+            .collect();
+        let done = [
+            Behind::Nothing,
+            Behind::Opened,
+            Behind::HandOver,
+            Behind::HandedOverAndOpened,
+            Behind::Nothing,
+            Behind::HandOver,
+        ];
+        let template = Case::of(7, GroveVersion::latest(), ops.clone()).doing(done.to_vec());
+        let stream = Stream::of(&template);
+        let paired = |stream: &Stream| -> Vec<(Op, Behind)> {
+            let ops = stream.ops.iter().cloned();
+            ops.zip(stream.behind.iter().copied()).collect()
+        };
+        let whole = paired(&stream);
+        for start in 0..ops.len() {
+            for end in start..=ops.len() {
+                let mut left: Vec<(Op, Behind)> = whole.clone();
+                left.drain(start..end);
+                let shorter = stream.without(start, end);
+                assert_eq!(shorter.ops.len(), shorter.behind.len());
+                assert_eq!(paired(&shorter), left, "{start} to {end}");
+            }
+            let mut cut = stream.clone();
+            cut.truncate(start);
+            assert_eq!(paired(&cut), whole[..start], "cut at {start}");
+            let case = cut.case(&template);
+            assert_eq!(case.ops, ops[..start]);
+            assert_eq!(case.behind, done[..start]);
+        }
+        // A case that does nothing behind its operations has a stream
+        // that does nothing behind them.
+        let plain = Case::of(7, GroveVersion::latest(), ops.clone());
+        let shorter = Stream::of(&plain).without(1, 3);
+        assert!(shorter.behind.is_empty() && shorter.ops.len() == 4);
+        assert!(shorter.case(&plain).behind.is_empty());
+    }
+
+    /// A stream of 58 operations of which two are needed, the tree and
     /// the batch that writes into it, and of that batch one operation of
     /// three. The other two write what is stored already, so they add no
     /// byte and the batch is charged wrongly with them and without.
@@ -486,6 +599,7 @@ mod tests {
             reference: Vec::new(),
             candidate: Vec::new(),
             family: None,
+            at_no_operation: false,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {
@@ -641,6 +755,7 @@ mod tests {
             reference: Vec::new(),
             candidate: Vec::new(),
             family: None,
+            at_no_operation: false,
         };
         let scratch = scratch();
         let shrunk = on_a_deep_stack(|| {

@@ -4,12 +4,15 @@
 use std::{io::Write, path::PathBuf, time::Duration};
 
 use super::{
-    case::{Case, Shape},
-    engines::{keeping_nothing, Candidate, Fault, Reference, StandIn},
+    case::{Case, Rates, Shape, KINDS},
+    engines::{
+        hand_overs, keeping_nothing, over_a_store, over_a_store_handing_over,
+        over_a_store_planting, Candidate, Fault, Reference, StandIn, REFUSED_ON_A_FILE,
+    },
     families::Family,
     flat_scene,
     fuzz::{fuzz, CutShort, Finding, Progress, Settings},
-    pair::{quoted, run, Side, Stored, Tally},
+    pair::{quoted, run, Run, Side, Stored, Tally},
     scenes::Scene,
     shrink::{shrink, Shrunk},
 };
@@ -34,8 +37,9 @@ options:
   --seed N            the seed of the run, or for case the seed of the case,
                       as a run reports it (default: 1)
   --duration SECONDS  how long the run lasts (default: 60)
-  --cases N           fuzz: how many cases the run has, in place of a
-                      duration
+  --cases N           fuzz: the most cases the run has. A run that is given
+                      them has no duration unless it is given one; given
+                      both, it ends at the first of the two
   --first-case N      fuzz: the number of the run's first case (default: 0).
                       The cases of the seed before it are not run. A run
                       that reports a divergence numbers the case it is in:
@@ -72,6 +76,8 @@ options:
                       no case takes the scene of a plain delete of a tree
                       that holds elements; the scene of a delete at the
                       root path is still taken
+  --no-indexed-scene  with --over-a-store: no case takes the scene of an
+                      indexed tree
   --no-undo-scopes    no case has undo scopes put around its writes: the
                       cases as their seeds gave them before there were
                       undo scopes
@@ -92,15 +98,65 @@ options:
                       engine, which is then the candidate: added-byte:N,
                       loaded-byte:N, panic:N or unreclaimed (seeded:
                       added-byte:71 unless one is given)
+  --plant RULE        seeded, case, with --over-a-store: the rule of
+                      LigninDB's writer that is taken out of the candidate.
+                      seeded runs until the engines differ and then runs
+                      that case with the rule in: EntryLeftOut,
+                      DropRecordLeftOut, UnlinkedToTheLog,
+                      HostInPartToTheLog, NoWayToTheLog, AnewUnsaidToTheLog
+                      or SaidOtherwiseToTheLog:THING. Only in a build of the
+                      test kit with its feature `planted`
   --keeps-nothing     fuzz, case: the candidate is LigninDB written through
                       the writer that keeps nothing. Its answers are
                       compared as any candidate's. The check at the end of
                       a run reads its store, which holds none of what the
                       case wrote: it says nothing of those writes
+  --over-a-store      fuzz, case, and seeded with --plant: the candidate is
+                      LigninDB written through the writer over a page store
+                      on a file. A case says behind which of its commits
+                      the database is closed and opened again and behind
+                      which operations a hand-over is asked for; an open is
+                      not made while a snapshot is open, and RocksDB is not
+                      closed. Where RocksDB takes an operation, the writer
+                      refuses it by a name of its list and the answers are
+                      of no named open difference, the case ends there and
+                      is counted. Without --plant the writer tries the open
+                      of its store behind the commits it takes, and a run
+                      in which it tried none fails
+  --opens-every N     with --over-a-store: a commit of a case draws a close
+                      and an open behind it one time in N (default: 8; 1
+                      for every commit, 0 for none). Unless N is 0, the
+                      commit of a block that holds a write below the tree
+                      of the scene of an indexed tree gets one whatever
+                      was drawn
+  --hand-overs-every N
+                      with --over-a-store: a commit to which that draw gave
+                      no open draws a hand-over behind it one time in N
+                      (default: 8; 0 for none)
+  --hand-overs-inside N
+                      with --over-a-store: a write or a batch that changes
+                      the transaction of an open block which has drawn no
+                      hand-over yet draws one behind it: one time in two
+                      where the case has none behind a write of its kind
+                      yet or an operation that GroveDB commits by itself
+                      stands in the block up to there, else one time in N;
+                      one in sixteen of them draws a second behind the
+                      next such operation of the block, where there is one
+                      (default: 0, none)
+  --seldom-refused    with --over-a-store: a case takes no stream from the
+                      workloads whose commits that writer refuses by name
+                      most often (index-rekey, moves, index-aggregates,
+                      wide-ranks, conditional-writes), and not the scene of
+                      trees that keep flat records unless --flat-records
+                      asks for it, so that most cases go to their end. Not
+                      with --workloads
   --shrink-seconds N  how long the shrinking of a stream the engines differ
                       on may take (default: 300)
   --no-shrink         leave a stream the engines differ on as it is
 
+With --over-a-store a case is a function as well of --opens-every,
+--hand-overs-every, --hand-overs-inside, --seldom-refused and
+--no-indexed-scene.
 A case is a function of its seed and of --grove-version, --workloads,
 --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes,
 --no-plain-delete-scene and --no-undo-scopes, and, where it took the scene
@@ -115,9 +171,15 @@ difference, and with 0 when the run was made and found no such difference:
 also where a case ended at an answer of a named open difference, which the
 last line then says. fuzz exits with 1 as well, after all its cases, when a
 case ended where the copy of the reference could not be told what left with
-an element: the last line names the first such case. seeded exits with 0
+an element: the last line names the first such case. With --over-a-store
+fuzz and case exit with 1 as well when the writer tried the open of its
+store behind no commit of the run, unless a rule is taken out of it with
+that trial left out. seeded exits with 0
 when the defect was found in time
-and with 1 when it was not. A command that could not be run exits with 2.
+and with 1 when it was not. With --plant, seeded exits with 0 only when the
+engines differed within the duration and the comparison of that case with
+the rule in finds no divergence, is not cut short and goes past the step at
+which they differed. A command that could not be run exits with 2.
 ";
 
 /// The defect `seeded` plants unless another is named: one byte too many
@@ -141,6 +203,11 @@ struct Invocation {
     /// Whether the candidate is LigninDB written through the writer that
     /// keeps nothing.
     keeps_nothing: bool,
+    /// Whether the candidate is LigninDB written through the writer
+    /// over a page store on a file.
+    over_a_store: bool,
+    /// The rule of that writer which is taken out of the candidate.
+    plant: Option<String>,
 }
 
 fn parse(arguments: &[String]) -> Result<Invocation, String> {
@@ -155,6 +222,13 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut settings = Settings::default();
     let mut fault = None;
     let mut keeps_nothing = false;
+    let mut over_a_store = false;
+    let mut opens_every = None;
+    let mut hand_overs_every = None;
+    let mut hand_overs_inside = None;
+    let mut seldom_refused = false;
+    let mut indexed_scene = true;
+    let mut plant = None;
     let mut flat_records = None;
     let mut under_record_keys = false;
     let mut grove_version = None;
@@ -189,6 +263,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--no-put-contract" => settings.shape.keeps_the_put_contract = false,
             "--no-scenes" => settings.shape.scenes = 0,
             "--no-undo-scopes" => settings.shape.scoped = 0,
+            "--no-indexed-scene" => indexed_scene = false,
             "--flat-records" => flat_records = Some(true),
             "--no-flat-records" => flat_records = Some(false),
             "--under-record-keys" => under_record_keys = true,
@@ -204,6 +279,12 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             }
             "--fault" => fault = Some(value()?.parse::<Fault>()?),
             "--keeps-nothing" => keeps_nothing = true,
+            "--over-a-store" => over_a_store = true,
+            "--opens-every" => opens_every = Some(number(value()?)?),
+            "--hand-overs-every" => hand_overs_every = Some(number(value()?)?),
+            "--hand-overs-inside" => hand_overs_inside = Some(number(value()?)?),
+            "--seldom-refused" => seldom_refused = true,
+            "--plant" => plant = Some(value()?),
             "--shrink-seconds" => shrink_time = Some(Duration::from_secs(number(value()?)?)),
             "--no-shrink" => settings.shrink = None,
             other => return Err(format!("`{other}` is not an option")),
@@ -219,6 +300,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     settings.shape.flat_scenes = match (flat_records, command) {
         (Some(true), _) => settings.shape.flat_scenes_out_of,
         (Some(false), _) => 0,
+        (None, Command::Fuzz) if seldom_refused => 0,
         (None, Command::Fuzz) => 1,
         (None, Command::Seeded | Command::Case) => 0,
     };
@@ -227,11 +309,82 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             u32::try_from(number).map_err(|_| format!("`{number}` is no grove version"))?;
         settings.shape = settings.shape.for_grove_version(number)?;
     }
+    if seldom_refused && !over_a_store {
+        return Err("`--seldom-refused` is an option with `--over-a-store`".to_string());
+    }
+    if !indexed_scene && !over_a_store {
+        return Err("`--no-indexed-scene` is an option with `--over-a-store`".to_string());
+    }
+    if seldom_refused && workloads.is_some() {
+        return Err(
+            "`--seldom-refused` and `--workloads` both name the workloads: give one of \
+                    them"
+                .to_string(),
+        );
+    }
+    if seldom_refused {
+        // The scene of trees that keep flat records is as it was asked
+        // for above.
+        let flat_scenes = settings.shape.flat_scenes;
+        settings.shape = settings.shape.seldom_refused();
+        settings.shape.flat_scenes = flat_scenes;
+    }
     if let Some(names) = workloads {
         let names: Vec<&str> = names.split(',').collect();
         settings.shape = settings.shape.of_workloads(&names)?;
     }
+    if over_a_store {
+        // Every call on an indexed tree behind an open: a scene that
+        // the cases of this candidate can take.
+        if indexed_scene {
+            settings.shape.scene_kinds.push(Scene::IndexedBehindOpens);
+        }
+        settings.shape.behind = Rates {
+            opens: opens_every.unwrap_or(OPENS_EVERY),
+            hand_overs: hand_overs_every.unwrap_or(HAND_OVERS_EVERY),
+            inside: hand_overs_inside.unwrap_or(HAND_OVERS_INSIDE),
+        };
+    }
+    let behind = [opens_every, hand_overs_every, hand_overs_inside];
     match command {
+        _ if !over_a_store && behind.iter().any(Option::is_some) => {
+            return Err(
+                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options \
+                 with `--over-a-store`"
+                    .to_string(),
+            );
+        }
+        Command::Fuzz if plant.is_some() => {
+            return Err(
+                "`--plant` is an option of seeded and case: fuzz compares the engines as they are"
+                    .to_string(),
+            );
+        }
+        _ if plant.is_some() && !over_a_store => {
+            return Err("`--plant` is an option with `--over-a-store`".to_string());
+        }
+        _ if plant.is_some() && fault.is_some() => {
+            return Err(
+                "`--plant` and `--fault` name two candidates: give one of them".to_string(),
+            );
+        }
+        Command::Seeded if over_a_store && plant.is_none() => {
+            return Err(
+                "`--over-a-store` is an option of fuzz and case, and of seeded with `--plant`"
+                    .to_string(),
+            );
+        }
+        _ if over_a_store && keeps_nothing => {
+            return Err(
+                "`--over-a-store` and `--keeps-nothing` name two candidates: give one of them"
+                    .to_string(),
+            );
+        }
+        Command::Case if over_a_store && fault.is_some() => {
+            return Err(
+                "`--over-a-store` and `--fault` name two candidates: give one of them".to_string(),
+            );
+        }
         Command::Fuzz if fault.is_some() => {
             return Err(
                 "`--fault` is an option of seeded and case: fuzz compares the engines as they are"
@@ -269,12 +422,91 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         _ => {}
     }
     settings.first = first_case.unwrap_or(0);
+    // A rule that this build cannot take out, or that is none, is
+    // refused here.
+    if let Some(plant) = &plant {
+        over_a_store_planting(plant)?;
+    }
     Ok(Invocation {
         command,
         settings,
         fault,
         keeps_nothing,
+        over_a_store,
+        plant,
     })
+}
+
+/// Of how many commits of a case one draws a close and an open of the
+/// candidate over a store on a file, unless `--opens-every` says
+/// otherwise.
+const OPENS_EVERY: u64 = 8;
+
+/// Of how many commits to which that draw gave no open one draws a
+/// hand-over of that candidate's commits, unless `--hand-overs-every`
+/// says otherwise.
+const HAND_OVERS_EVERY: u64 = 8;
+
+/// The rate at which an operation of an open block draws a hand-over
+/// of that candidate's commits behind it
+/// ([`drawn_behind`](super::case::drawn_behind)), unless
+/// `--hand-overs-inside` says otherwise: none.
+const HAND_OVERS_INSIDE: u64 = 0;
+
+/// What a report says of a candidate over a store on a file: what the
+/// run did to its database behind the operations, what its writer
+/// tried and refused, and how many cases ended at a refusal by a name
+/// of the list.
+fn behind_lines(tally: &Tally) -> Vec<String> {
+    let done = &tally.behind;
+    let inside: Vec<String> = (KINDS.iter().zip(done.hand_overs_inside))
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    let names = |counts: &[u64], reasons: &[lignindb::writer::Unlogged]| {
+        let named = reasons.iter().zip(counts);
+        let named: Vec<String> = named
+            .map(|(reason, count)| format!("{reason:?} {count}"))
+            .collect();
+        named.join(", ")
+    };
+    vec![
+        format!(
+            "the candidate's database was closed and opened again {} times, {} of them with \
+             commits in the log of its store, {} commits in all, which the opens made into \
+             pages; {} opens that the cases drew were not made, a snapshot being open. RocksDB \
+             was not closed: the candidate is held to a database that ran on",
+            done.opens, done.opens_with_commits, done.commits_made, done.opens_passed_over
+        ),
+        format!(
+            "a hand-over of the candidate's commits was asked for behind {} commits; inside an \
+             open block, by the kind of the write before: {}; {} of those in a block with an \
+             operation up to there that GroveDB commits by itself; {} hand-overs were the second \
+             of their block to make pages; {} of all of them found no commit to make",
+            done.hand_overs,
+            inside.join(", "),
+            done.hand_overs_met_beside,
+            done.second_hand_overs,
+            done.hand_overs_of_nothing
+        ),
+        format!(
+            "cases that ended at the commit of a transaction over two hand-overs, which \
+             RocksDB takes and the writer refuses by name: {}",
+            tally.read_before_two_hand_overs
+        ),
+        format!(
+            "the writer tried the open of its store behind {} commits",
+            done.dry_runs
+        ),
+        format!(
+            "the writer refused for its log, as it counted: {}",
+            names(&done.unlogged, &lignindb::writer::Unlogged::ALL)
+        ),
+        format!(
+            "cases that ended at an operation which RocksDB takes and the writer over a store \
+             on a file refuses by a name of its list: {}",
+            names(&done.refused, &REFUSED_ON_A_FILE)
+        ),
+    ]
 }
 
 /// The name of an engine in a report: the name of its type.
@@ -434,13 +666,21 @@ fn write_shrunk(out: &mut dyn Write, shrunk: &Shrunk, reference: &str, candidate
     );
     for (index, op) in shrunk.case.ops.iter().enumerate() {
         let _ = writeln!(out, "  {index}: {}", quoted(op));
+        if let Some(said) = shrunk.case.behind(index).said() {
+            let _ = writeln!(out, "     {said}");
+        }
     }
     for line in shrunk.divergence.report(&shrunk.case, reference, candidate) {
         let _ = writeln!(out, "{line}");
     }
 }
 
-fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candidate: &str) {
+fn write_finding(
+    out: &mut dyn Write,
+    finding: &Finding,
+    (reference, candidate): (&str, &str),
+    over_a_store: bool,
+) {
     let _ = writeln!(
         out,
         "DIVERGENCE after {}, in case {} of the run:",
@@ -462,11 +702,12 @@ fn write_finding(out: &mut dyn Write, finding: &Finding, reference: &str, candid
     if let Some(why) = &finding.not_shrunk {
         let _ = writeln!(out, "the stream was not shrunk: {why}");
     }
-    write_again(out, &finding.case);
+    write_again(out, &finding.case, over_a_store);
 }
 
-/// How to run `case` again.
-fn write_again(out: &mut dyn Write, case: &Case) {
+/// How to run `case` again: with `over_a_store`, as a case of the
+/// candidate over a store on a file.
+fn write_again(out: &mut dyn Write, case: &Case, over_a_store: bool) {
     let _ = writeln!(
         out,
         "to run the case again: lignin-diff case --seed {:#x} (with the --grove-version, \
@@ -475,6 +716,14 @@ fn write_again(out: &mut dyn Write, case: &Case) {
          --keeps-nothing of this run)",
         case.seed
     );
+    if over_a_store {
+        let _ = writeln!(
+            out,
+            "the case is one of the candidate over a store on a file: with --over-a-store and \
+             the --opens-every, --hand-overs-every, --hand-overs-inside, --seldom-refused, \
+             --no-indexed-scene and --plant of this run"
+        );
+    }
     if case.flat_scene.is_some() {
         let under = match case.flat_under_record_keys {
             true => " --under-record-keys",
@@ -494,7 +743,7 @@ const OPERATION_CHARS: usize = 400;
 /// A case that was cut short, written as a stop is: its number in the
 /// run, how it was put together, the operation it ended at, and how to
 /// run it again.
-fn write_cut_short(out: &mut dyn Write, cut: &CutShort) {
+fn write_cut_short(out: &mut dyn Write, cut: &CutShort, over_a_store: bool) {
     let _ = writeln!(
         out,
         "CUT SHORT in case {} of the run, {}:",
@@ -507,7 +756,7 @@ fn write_cut_short(out: &mut dyn Write, cut: &CutShort) {
         let text: String = format!("{op:?}").chars().take(OPERATION_CHARS).collect();
         let _ = writeln!(out, "  operation: {text}");
     }
-    write_again(out, &cut.case);
+    write_again(out, &cut.case, over_a_store);
 }
 
 /// What a report says at the end of a run in which a case ended where
@@ -533,6 +782,12 @@ fn untold_line<T>(apart: &[(Family, u64, usize, T)]) -> Option<String> {
 struct Fuzzed {
     /// After how long the engines differed, where they did.
     differed: Option<Duration>,
+    /// The case that the engines differed on, where they did, and the
+    /// step of it at which they did.
+    case: Option<(Case, usize)>,
+    /// Whether the writer of the candidate was to try the open of its
+    /// store behind its commits and no trial ran ([`untried_line`]).
+    untried: bool,
     /// Whether a case ended where the rule of what leaves with an
     /// element could not tell what left ([`untold_line`]).
     untold: bool,
@@ -645,6 +900,11 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
              behind its hand-over, each of which RocksDB takes"
         );
     }
+    if candidate.is_on_a_file() {
+        for line in behind_lines(tally) {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
     let [nothing, places, failed] = tally.reference_checks;
     if nothing + places + failed > 0 {
         let _ = writeln!(
@@ -663,7 +923,7 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         let _ = writeln!(out, "  the first case cut short: {why}");
     }
     for cut in &summary.cut_short {
-        write_cut_short(out, cut);
+        write_cut_short(out, cut, candidate.is_on_a_file());
     }
     let _ = writeln!(
         out,
@@ -676,7 +936,8 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     );
     let differed = match &summary.finding {
         Some(finding) => {
-            write_finding(out, finding, reference.name(), candidate.name());
+            let names = (reference.name(), candidate.name());
+            write_finding(out, finding, names, candidate.is_on_a_file());
             Some(finding.after)
         }
         None if summary.progress.tally.families.answer_differences() == 0 => {
@@ -696,9 +957,46 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     if let Some(line) = &untold {
         let _ = writeln!(out, "{line}");
     }
+    let untried = untried_line(tally, candidate);
+    if let Some(line) = &untried {
+        let _ = writeln!(out, "{line}");
+    }
     Ok(Fuzzed {
         differed,
+        case: (summary.finding.as_ref())
+            .map(|finding| (finding.case.clone(), finding.divergence.step)),
+        untried: untried.is_some(),
         untold: untold.is_some(),
+    })
+}
+
+/// Whether `run`, the comparison of a case on the writer as it is,
+/// shows that a rule taken out of the writer made the engines differ at
+/// `step` of that case: it found no divergence, was not cut short or
+/// interrupted, and went past that step ([`went_past`]). What the
+/// comparison passes over in any run, it passes over here.
+fn compared_past(run: &Run, step: usize) -> bool {
+    let clean = run.divergence.is_none() && run.cut_short.is_none() && !run.interrupted;
+    let ended = run.ended_at.is_some() || run.tally.ended_at_a_refusal();
+    clean && went_past(run.last_ran, ended, step)
+}
+
+/// Whether a run went past `step`: the last operation that both engines
+/// were given is behind it, or is the one at it where the case did not
+/// end there (`ended`: at a named open difference or at a refusal by
+/// name).
+fn went_past(last_ran: Option<usize>, ended: bool, step: usize) -> bool {
+    last_ran.is_some_and(|last| last > step || (last == step && !ended))
+}
+
+/// The line of a run in which the writer of the candidate was to try
+/// the open of its store behind its commits and no trial ran: the run
+/// fails for it.
+fn untried_line<E: StreamEngine>(tally: &Tally, candidate: &Side<E>) -> Option<String> {
+    tally.ran_no_trial(candidate).then(|| {
+        "the writer tried the open of its store behind no commit of this run, which is what \
+         shows a store that an open would make otherwise: the run fails"
+            .to_string()
     })
 }
 
@@ -795,6 +1093,11 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
             tally.steps.saturating_sub(1)
         );
     }
+    if candidate.is_on_a_file() {
+        for line in behind_lines(&tally) {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
     if let Some(check) = ran.reference_check {
         let _ = writeln!(
             out,
@@ -843,8 +1146,19 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
         || !ran.passed_refusals.is_empty()
         || !ran.passed_past_the_last_key.is_empty()
         || !ran.passed_dumps.is_empty();
+    let refused = (REFUSED_ON_A_FILE.iter().zip(tally.behind.refused))
+        .find(|(_, cases)| *cases > 0)
+        .map(|(reason, _)| reason);
+    if let Some(reason) = refused {
+        let _ = writeln!(
+            out,
+            "  the case ended at step {}, at an operation that RocksDB takes and the writer \
+             over a store on a file refuses by a name of its list ({reason:?})",
+            ran.last_ran.unwrap_or(0)
+        );
+    }
     let Some(divergence) = ran.divergence else {
-        let _ = match (ran.ended_at.is_some() || over, passed) {
+        let _ = match (ran.ended_at.is_some() || over || refused.is_some(), passed) {
             (false, true) => writeln!(
                 out,
                 "the engines answered the same but for the answers that were passed over"
@@ -860,7 +1174,11 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
                 "the engines answered the same up to that answer, and the case was not run further"
             ),
         };
-        return Ok(false);
+        let untried = untried_line(&tally, candidate);
+        if let Some(line) = &untried {
+            let _ = writeln!(out, "{line}");
+        }
+        return Ok(untried.is_some());
     };
     for line in divergence.report(&case, reference.name(), candidate.name()) {
         let _ = writeln!(out, "{line}");
@@ -881,14 +1199,16 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         settings,
         fault,
         keeps_nothing,
+        over_a_store: on_a_file,
+        plant,
     } = invocation;
     let reference = Side::<Reference>::of(engine_name::<Reference>());
     // How many values that a batch stated over a node which hosts a Merk
     // the writer took to be met by a commit since the read of the batch,
     // over the cases of the run.
     let met = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let candidate = match keeps_nothing {
-        true => {
+    let candidate = match (keeps_nothing, on_a_file) {
+        (true, _) => {
             let met = std::sync::Arc::clone(&met);
             keeping_nothing().seen_at_the_end_by(move |db| {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -897,7 +1217,11 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
                 }
             })
         }
-        false => Side::<Candidate>::of(engine_name::<Candidate>()),
+        (false, true) => match plant {
+            Some(plant) => over_a_store_planting(plant).map_err(Error::Refused)?,
+            None => over_a_store(),
+        },
+        (false, false) => Side::<Candidate>::of(engine_name::<Candidate>()),
     };
     match command {
         Command::Fuzz => {
@@ -925,7 +1249,9 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
                      by a commit since the read of their batch"
                 );
             }
-            Ok(u8::from(fuzzed.differed.is_some() || fuzzed.untold))
+            Ok(u8::from(
+                fuzzed.differed.is_some() || fuzzed.untold || fuzzed.untried,
+            ))
         }
         Command::Case => {
             let differed = match fault {
@@ -933,6 +1259,54 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
                 None => case_and_report(&reference, &candidate, settings, out)?,
             };
             Ok(u8::from(differed))
+        }
+        Command::Seeded if plant.is_some() => {
+            let plant = plant.as_deref().unwrap_or_default();
+            let found = fuzz_and_report(&reference, &candidate, settings, out)?;
+            let within = settings.duration.map_or(String::new(), |duration| {
+                format!(" within {}", seconds(duration))
+            });
+            let in_time = |after: Duration| settings.duration.is_none_or(|limit| after <= limit);
+            let found = (found.differed.filter(|after| in_time(*after))).zip(found.case);
+            let Some((after, (case, step))) = found else {
+                let _ = writeln!(
+                    out,
+                    "the rule {plant} that was taken out of the writer was NOT found \
+                     missing{within}"
+                );
+                return Ok(1);
+            };
+            // The same case on the writer as it is, with the writer's
+            // settings of this run: a case whose comparison with every
+            // rule in does not go past that step, finds a divergence or
+            // is cut short shows nothing of the rule that was taken out.
+            let (at, tried) = hand_overs();
+            let as_it_is = over_a_store_handing_over(at, tried);
+            let with_the_rule = on_a_deep_stack(|| {
+                let (scratch, stored) = (&settings.scratch, settings.stored);
+                run(&case, &reference, &as_it_is, scratch, stored, &|| false)
+            })?;
+            Ok(match compared_past(&with_the_rule, step) {
+                true => {
+                    let _ = writeln!(
+                        out,
+                        "the rule {plant} that was taken out of the writer was found missing \
+                         after {}: with the rule in, the comparison of that case goes past \
+                         step {step} and finds no divergence",
+                        seconds(after)
+                    );
+                    0
+                }
+                false => {
+                    let _ = writeln!(
+                        out,
+                        "the rule {plant} that was taken out of the writer was NOT found \
+                         missing: with the rule in, the comparison of that case finds a \
+                         divergence, is cut short or does not go past step {step}"
+                    );
+                    1
+                }
+            })
         }
         Command::Seeded => {
             let fault = fault.unwrap_or(SEEDED_FAULT);
@@ -985,6 +1359,7 @@ mod tests {
     use super::*;
     use crate::{
         diff::{
+            engines::OFTEN_REFUSED_ON_A_FILE,
             fuzz::STORED_EVERY,
             pair::testing::{rocksdb, scratch, stand_in_that_opens},
             shrink::Budget,
@@ -1121,6 +1496,164 @@ mod tests {
         assert_eq!(with.ops, without.ops);
     }
 
+    /// The candidate over a store on a file comes with what a case does
+    /// behind its operations, at rates that the command line can set.
+    /// A case that cannot take the scene of an indexed tree has the
+    /// operations that its seed gives without the switch, in a shape
+    /// that is the same otherwise.
+    #[test]
+    fn the_candidate_over_a_store_draws_what_is_done_behind_the_operations() {
+        let plain = parse(&arguments("fuzz")).expect("an invocation");
+        assert!(!plain.over_a_store && plain.settings.shape.behind.none());
+        let over = parse(&arguments("fuzz --over-a-store")).expect("an invocation");
+        assert!(over.over_a_store && !over.keeps_nothing);
+        let rates = over.settings.shape.behind;
+        assert_eq!(
+            (rates.opens, rates.hand_overs),
+            (OPENS_EVERY, HAND_OVERS_EVERY)
+        );
+        assert_eq!(rates.inside, HAND_OVERS_INSIDE);
+        let told = "case --seed 9 --over-a-store --opens-every 1 --hand-overs-every 0 \
+                    --hand-overs-inside 4";
+        let told = parse(&arguments(told)).expect("an invocation");
+        let rates = told.settings.shape.behind;
+        assert_eq!((rates.opens, rates.hand_overs, rates.inside), (1, 0, 4));
+        let case = Case::generate(told.settings.seed, &told.settings.shape);
+        let commits = case.ops.iter().filter(|op| matches!(op, Op::Commit));
+        let opens = case.behind.iter().filter(|behind| behind.opens());
+        let (commits, opens) = (commits.count(), opens.count());
+        assert!(commits > 0);
+        assert_eq!(opens, commits);
+        let without = parse(&arguments("case --seed 9")).expect("an invocation");
+        let as_it_was = Case::generate(without.settings.seed, &without.settings.shape);
+        assert!(as_it_was.behind.is_empty());
+        for seed in 0..32 {
+            let over = format!("case --seed {seed} --over-a-store --no-indexed-scene");
+            let over = parse(&arguments(&over)).expect("an invocation");
+            let plain = parse(&arguments(&format!("case --seed {seed}"))).expect("an invocation");
+            let over = Case::generate(seed, &over.settings.shape);
+            let plain = Case::generate(seed, &plain.settings.shape);
+            assert_eq!(over.ops, plain.ops, "seed {seed}");
+            assert_eq!(over.behind.len(), over.ops.len(), "seed {seed}");
+        }
+        // The shape that seldom comes to a refusal by name has every
+        // workload but those of the list.
+        let seldom =
+            parse(&arguments("fuzz --over-a-store --seldom-refused")).expect("an invocation");
+        let names = &seldom.settings.shape.workloads;
+        let suite = crate::workload::Workload::suite(crate::workload::Features::ALL);
+        assert_eq!(names.len() + OFTEN_REFUSED_ON_A_FILE.len(), suite.len());
+        for (often, _) in OFTEN_REFUSED_ON_A_FILE {
+            assert!(!names.contains(&often), "{often}");
+            assert!(
+                suite.iter().any(|workload| workload.name() == often),
+                "{often}"
+            );
+        }
+        assert!(over.settings.shape.workloads.is_empty());
+        // No case of that shape takes the scene of trees that keep flat
+        // records, unless the scene is asked for.
+        assert_eq!(seldom.settings.shape.flat_scenes, 0);
+        assert_eq!(over.settings.shape.flat_scenes, 1);
+        // The scene of an indexed tree is one that the cases over a
+        // store can take, unless the run leaves it out.
+        let indexed = |shape: &Shape| shape.scene_kinds.contains(&Scene::IndexedBehindOpens);
+        assert!(indexed(&over.settings.shape) && indexed(&seldom.settings.shape));
+        let without = "fuzz --over-a-store --seldom-refused --no-indexed-scene";
+        let without = parse(&arguments(without)).expect("an invocation");
+        assert!(!indexed(&without.settings.shape));
+        assert_eq!(without.settings.shape.scene_kinds, Scene::ALL);
+        let alone = parse(&arguments("fuzz --no-indexed-scene"));
+        let alone = alone
+            .map(|_| ())
+            .expect_err("an option of another candidate");
+        assert_eq!(
+            alone,
+            "`--no-indexed-scene` is an option with `--over-a-store`"
+        );
+        let asked = "fuzz --over-a-store --seldom-refused --flat-records";
+        let asked = parse(&arguments(asked)).expect("an invocation");
+        let shape = &asked.settings.shape;
+        assert_eq!(shape.flat_scenes, shape.flat_scenes_out_of);
+        assert_eq!(Shape::default().seldom_refused().flat_scenes, 0);
+    }
+
+    /// A rule is taken out of the writer only in a build of the test kit
+    /// with its feature `planted`, and only a rule of the list.
+    #[test]
+    fn a_rule_is_taken_out_of_the_writer_only_where_the_build_can() {
+        let named = |rule: &str| {
+            let line = format!("seeded --over-a-store --plant {rule}");
+            parse(&arguments(&line)).map(|invocation| invocation.plant)
+        };
+        if cfg!(feature = "planted") {
+            for rule in ["EntryLeftOut", "SaidOtherwiseToTheLog:Removal"] {
+                assert_eq!(named(rule), Ok(Some(rule.to_string())));
+            }
+            for rule in [
+                "NoSuchRule",
+                "SaidOtherwiseToTheLog:Nothing",
+                "StampIgnored",
+            ] {
+                let refused = named(rule).unwrap_err();
+                let begins = format!("`{rule}` is no rule of the writer that a run takes out: ");
+                assert!(refused.starts_with(&begins), "{refused}");
+            }
+        } else {
+            assert_eq!(
+                named("EntryLeftOut").unwrap_err(),
+                "this build takes no rule out of the writer: `--plant EntryLeftOut` needs the \
+                 test kit built with its feature `planted`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_of_the_candidate_over_a_store_says_every_count() {
+        let mut tally = Tally {
+            read_before_two_hand_overs: 2,
+            ..Tally::default()
+        };
+        let done = &mut tally.behind;
+        (done.opens, done.opens_with_commits, done.commits_made) = (3, 2, 7);
+        done.opens_passed_over = 1;
+        done.hand_overs = 4;
+        done.hand_overs_inside = [1, 0, 0, 2, 0, 0];
+        (done.hand_overs_met_beside, done.second_hand_overs) = (1, 2);
+        done.hand_overs_of_nothing = 5;
+        done.dry_runs = 11;
+        done.unlogged = [6, 0, 1, 0, 0, 0];
+        done.refused = [1, 0, 0, 0];
+        let lines = behind_lines(&tally);
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with(
+            "the candidate's database was closed and opened again 3 times, 2 of them with \
+             commits in the log of its store, 7 commits in all"
+        ));
+        assert!(lines[0].contains("1 opens that the cases drew were not made"));
+        assert!(lines[0].ends_with("the candidate is held to a database that ran on"));
+        let made = "a hand-over of the candidate's commits was asked for behind 4 commits";
+        assert!(lines[1].starts_with(made));
+        assert!(lines[1].contains(
+            "Write 1, Batch 0, PartialBatch 0, FlagsBatch 2, FlagsPartialBatch 0, \
+             FlagsHandoverBatch 0"
+        ));
+        assert!(lines[1].contains(
+            "; 1 of those in a block with an operation up to there that GroveDB commits by itself; "
+        ));
+        assert!(lines[1].contains("2 hand-overs were the second of their block to make pages"));
+        assert!(lines[1].ends_with("5 of all of them found no commit to make"));
+        assert!(lines[2].ends_with("the writer refuses by name: 2"));
+        assert_eq!(
+            lines[3],
+            "the writer tried the open of its store behind 11 commits"
+        );
+        assert!(
+            lines[4].ends_with("Rows 6, Host 0, Unlinked 1, UnderNoTree 0, Unhosted 0, NoWay 0")
+        );
+        assert!(lines[5].ends_with("Rows 1, Unlinked 0, Unhosted 0, Host 0"));
+    }
+
     #[test]
     fn a_command_line_that_makes_no_sense_is_refused() {
         for (line, error) in [
@@ -1150,6 +1683,48 @@ mod tests {
             (
                 "seeded --under-record-keys",
                 "`--under-record-keys` is an option of fuzz and case with `--keeps-nothing`",
+            ),
+            (
+                "fuzz --opens-every 2",
+                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options with \
+                 `--over-a-store`",
+            ),
+            (
+                "case --keeps-nothing --hand-overs-inside 4",
+                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options with \
+                 `--over-a-store`",
+            ),
+            (
+                "seeded --over-a-store",
+                "`--over-a-store` is an option of fuzz and case, and of seeded with `--plant`",
+            ),
+            (
+                "fuzz --over-a-store --plant EntryLeftOut",
+                "`--plant` is an option of seeded and case: fuzz compares the engines as they are",
+            ),
+            (
+                "seeded --plant EntryLeftOut",
+                "`--plant` is an option with `--over-a-store`",
+            ),
+            (
+                "case --over-a-store --plant EntryLeftOut --fault panic:1",
+                "`--plant` and `--fault` name two candidates: give one of them",
+            ),
+            (
+                "fuzz --seldom-refused",
+                "`--seldom-refused` is an option with `--over-a-store`",
+            ),
+            (
+                "fuzz --over-a-store --seldom-refused --workloads moves",
+                "`--seldom-refused` and `--workloads` both name the workloads: give one of them",
+            ),
+            (
+                "fuzz --over-a-store --keeps-nothing",
+                "`--over-a-store` and `--keeps-nothing` name two candidates: give one of them",
+            ),
+            (
+                "case --over-a-store --fault panic:1",
+                "`--over-a-store` and `--fault` name two candidates: give one of them",
             ),
             ("seeded --cases 3", "`--cases` is an option of fuzz"),
             ("case --cases 3", "`--cases` is an option of fuzz"),
@@ -1276,6 +1851,18 @@ mod tests {
         );
     }
 
+    /// A rule taken out of the writer is shown missing by a case only
+    /// where the writer as it is goes past the step of the finding: a
+    /// case that ends at that step or before it says nothing of what
+    /// the rule holds behind it.
+    #[test]
+    fn a_case_on_the_writer_as_it_is_has_to_go_past_the_step_of_the_finding() {
+        assert!(went_past(Some(5), false, 4) && went_past(Some(5), true, 4));
+        assert!(went_past(Some(4), false, 4) && !went_past(Some(4), true, 4));
+        assert!(!went_past(Some(3), false, 4) && !went_past(Some(3), true, 4));
+        assert!(!went_past(None, false, 0));
+    }
+
     #[test]
     fn a_run_that_cannot_start_exits_with_two() {
         let scratch = scratch();
@@ -1309,6 +1896,7 @@ mod tests {
             reference: vec!["cost 1".to_string()],
             candidate: vec!["cost 2".to_string()],
             family: None,
+            at_no_operation: false,
         }
     }
 
@@ -1376,7 +1964,15 @@ mod tests {
             not_shrunk: Some("no database any more".to_string()),
         };
         let mut out = Vec::new();
-        write_finding(&mut out, &finding, "one", "two");
+        write_finding(&mut out, &finding, ("one", "two"), true);
+        let text = String::from_utf8(out).expect("text");
+        assert!(text.ends_with(
+            "--keeps-nothing of this run)\nthe case is one of the candidate over a store on a \
+             file: with --over-a-store and the --opens-every, --hand-overs-every, \
+             --hand-overs-inside, --seldom-refused, --no-indexed-scene and --plant of this run\n"
+        ));
+        let mut out = Vec::new();
+        write_finding(&mut out, &finding, ("one", "two"), false);
         let text = String::from_utf8(out).expect("text");
         assert!(text.starts_with("DIVERGENCE after 2.0 s, in case 4 of the run:\n  seed 0x9, "));
         assert!(text.contains("\nthe stream was not shrunk: no database any more\n"));

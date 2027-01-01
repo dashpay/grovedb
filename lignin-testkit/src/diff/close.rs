@@ -100,7 +100,7 @@ pub(super) struct Wanting {
 }
 
 /// The database as one on LigninDB's engine, where it is one.
-fn on_lignindb<E: Engine>(db: &GroveDb<E>) -> Option<&GroveDb<LigninEngine>> {
+pub(super) fn on_lignindb<E: Engine>(db: &GroveDb<E>) -> Option<&GroveDb<LigninEngine>> {
     (db as &dyn Any).downcast_ref()
 }
 
@@ -467,12 +467,28 @@ mod tests {
         assert!(lines[1].contains("Hash(Value)"), "{lines:?}");
         assert_eq!(ran.tally.closes, Closes::default());
         assert_eq!(ran.tally.steps, 1);
+        // The report names the one operation as the last that both
+        // engines were given.
+        assert!(!divergence.at_no_operation);
+        let report = divergence.report(&case, "reference", "candidate");
+        assert_eq!(report[0], "step 0 of 1: the engines differ in close check");
+        assert!(
+            report[1].starts_with("  the last operation given to both engines: Write(Insert {"),
+            "{report:?}"
+        );
 
         // A case of no operation, and a run that is interrupted before
-        // its first: the store is checked all the same, at step 0.
+        // its first: the store is checked all the same, at step 0, which
+        // is then of no operation, and the report names none.
         let found = |ran: Run| {
             let divergence = ran.divergence.expect("a divergence");
             assert_eq!(divergence.parts, [Part::Check]);
+            assert!(divergence.at_no_operation);
+            let report = divergence.report(&case, "reference", "candidate");
+            let names_one = |line: &String| {
+                line.starts_with("  operation:") || line.contains("operation given to")
+            };
+            assert!(!report.iter().any(names_one), "{report:?}");
             assert!(divergence.candidate[1].contains("Hash(Value)"));
             assert_eq!(ran.tally.steps, 0);
             divergence.step
@@ -489,24 +505,23 @@ mod tests {
         assert_eq!(found(interrupted), 0);
     }
 
-    /// A finding of the close check of a case that did not end at a named
-    /// difference has no operation's step: its step is the count of the
-    /// operations that were compared less one, or 0 where none was. Where
-    /// the contract of a put left an operation out, that can be below the
-    /// number of the last operation that ran, and a stream cut after it
-    /// then loses that operation. The shrinker leaves such a stream
-    /// whole before it takes operations out. Both engines open here with
-    /// a history that the check finds wanting, whatever the case writes.
-    /// The third of the case's four operations is left out, so three are
-    /// compared and the finding's step is 2, and the budget has room for
-    /// the runs that show the finding again and for no other: the four
-    /// operations stay.
+    /// A finding of the close check is at the last operation that both
+    /// engines were given, also where the contract of a put left an
+    /// operation out before it, and the report names that operation. The
+    /// shrinker leaves the stream of such a finding whole before it takes
+    /// operations out: the check is of all that was run, what came behind
+    /// that operation included. Both engines open here with a history
+    /// that the check finds wanting, whatever the case writes. The third
+    /// and the fifth of the case's five operations are left out, so three
+    /// are compared and the finding is at the fourth, and the budget has
+    /// room for the runs that show the finding again and for no other:
+    /// the five operations stay.
     #[test]
     #[expect(
         clippy::result_large_err,
         reason = "a database is opened with GroveDB's own error, whatever its size"
     )]
-    fn a_finding_of_the_close_check_is_shrunk_from_the_whole_stream() {
+    fn a_finding_of_the_close_check_is_at_the_last_operation_given_to_both_engines() {
         fn with_the_history<E: StreamEngine>(name: &str) -> Side<E> {
             Side::opened_by(name, |dir| {
                 let db = GroveDb::<E>::open_with_engine(dir)?;
@@ -530,17 +545,27 @@ mod tests {
             // Left out: an element over a tree that holds an element.
             put(&[], tree, item()),
             put(&[], after, item()),
+            // Left out as well, behind the last that both are given.
+            put(&[], tree, item()),
         ];
         let case = Case::of(0, later, ops).keeping_the_put_contract(true);
         let reference = with_the_history::<Reference>("reference");
         let candidate = with_the_history::<Candidate>("candidate");
         let ran = compared_on(&case, &reference, &candidate);
-        assert_eq!((ran.tally.steps, ran.tally.left_out), (3, 1));
+        assert_eq!((ran.tally.steps, ran.tally.left_out), (3, 2));
+        assert_eq!(ran.last_ran, Some(3));
         let divergence = ran.divergence.expect("a divergence");
         assert_eq!(
             (divergence.step, &divergence.parts[..]),
-            (2, &[Part::Check][..])
+            (3, &[Part::Check][..])
         );
+        assert!(!divergence.at_no_operation);
+        let report = divergence.report(&case, "reference", "candidate");
+        assert_eq!(report[0], "step 3 of 5: the engines differ in close check");
+        let named =
+            "  the last operation given to both engines: Write(Insert { path: [], key: [97, 102, \
+                     116, 101, 114]";
+        assert!(report[1].starts_with(named), "{report:?}");
 
         let scratch = scratch();
         let budget = Budget {
@@ -563,7 +588,7 @@ mod tests {
         assert!(shrunk.reproduced && !shrunk.minimal);
         // One run as the run compared and one with no comparison of what
         // is stored, which is the shrinker's own for such a finding.
-        assert_eq!((shrunk.runs, shrunk.case.ops.len()), (2, 4));
+        assert_eq!((shrunk.runs, shrunk.case.ops.len()), (2, 5));
         assert_eq!(shrunk.divergence.parts, [Part::Check]);
         assert_eq!((shrunk.stored, shrunk.not_at), (Stored::Never, None));
     }
