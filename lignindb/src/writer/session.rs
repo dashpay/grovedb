@@ -1214,14 +1214,47 @@ impl Session {
     /// The session has to be over pages ([`Self::over_pages`]) and to
     /// know the prefix of the base Merk ([`Self::with_base`]).
     pub fn hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, None, false)
+        self.handed_over(make, None, false, None)
     }
 
     /// [`Self::hand_over`] as a try: `make` is to write nothing and to
     /// answer that it made no pages, and the session holds its commits
     /// as before. A try stops no session, whatever it is refused for.
     pub fn would_hand_over(&self, make: &mut Make<'_>) -> Result<bool, WriterError> {
-        self.handed_over(make, None, true)
+        self.handed_over(make, None, true, None)
+    }
+
+    /// [`Self::hand_over`] of a session whose commits go to a log: the
+    /// group that `make` is given is the one that an open of the store
+    /// makes of that log. A session as an open makes it, over `pages`
+    /// and told what this one was told, takes the groups that this
+    /// session holds as an open takes them, and hands them over
+    /// ([`Self::recover`]). `pages` are the pages under this session
+    /// as an open finds them, with nothing that this session asked of
+    /// them.
+    ///
+    /// So the pages are made of the groups and of the pages under
+    /// them, and of nothing that this session's views hold beside: a
+    /// store that is cut off before the hand-over opens with the pages
+    /// that the hand-over would have made, under a tree that a commit
+    /// of the group deleted too. This session then reads over them as
+    /// behind any hand-over, and the other one is let go.
+    pub fn hand_over_as_opened(
+        &self,
+        pages: Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<bool, WriterError> {
+        self.handed_over(make, None, false, Some(pages))
+    }
+
+    /// [`Self::hand_over_as_opened`] as a try
+    /// ([`Self::would_hand_over`]).
+    pub fn would_hand_over_as_opened(
+        &self,
+        pages: Arc<dyn Epoch>,
+        make: &mut Make<'_>,
+    ) -> Result<bool, WriterError> {
+        self.handed_over(make, None, true, Some(pages))
     }
 
     /// Why the session takes no commit, where it takes none
@@ -1250,11 +1283,15 @@ impl Session {
     /// in a debug build, the nodes that the group states of Merks
     /// which stand behind it, and holds each to its page
     /// ([`Self::recovered_as_stated`]).
+    ///
+    /// With `as_opened` the group is made by a session as an open
+    /// makes it, over those pages ([`Self::hand_over_as_opened`]).
     fn handed_over(
         &self,
         make: &mut Make<'_>,
         replayed: Option<&mut Vec<Identity>>,
         tried: bool,
+        as_opened: Option<Arc<dyn Epoch>>,
     ) -> Result<bool, WriterError> {
         let _one_at_a_time = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = |why: String| WriterError::HandOver(why);
@@ -1303,7 +1340,12 @@ impl Session {
                     }
                 })
             };
-            self.made_of(&view, &under, base, &outstanding, told, &mut make)
+            match as_opened {
+                None => self.made_of(&view, &under, base, &outstanding, told, &mut make),
+                Some(pages) => {
+                    self.made_as_opened(&view, pages, base, &outstanding, told, &mut make)
+                }
+            }
         };
         let next = match made {
             Ok(next) => next,
@@ -1504,7 +1546,7 @@ impl Session {
             }
         };
         let mut standing = Vec::new();
-        let handed = self.handed_over(make, Some(&mut standing), false);
+        let handed = self.handed_over(make, Some(&mut standing), false, None);
         handed.map_err(|error| match error {
             WriterError::HandOver(why) => refused(why),
             other => other,
@@ -1541,7 +1583,16 @@ impl Session {
             return Ok(Recovered::default());
         }
         let covered = first - 1;
-        let opened = Self::after(self.view().covered).beginning_at(covered);
+        let opened = self.as_opened(self.view().covered, covered, pages);
+        opened.recover(covered, &groups, make)
+    }
+
+    /// A session as an open of the store makes it: over `pages`, which
+    /// cover the commit `covered` and the identities up to `given`,
+    /// and told what this one was told. Nothing of this session's
+    /// views, of its layer or of what it asked of its pages is in it.
+    fn as_opened(&self, given: Counter, covered: u64, pages: Arc<dyn Epoch>) -> Self {
+        let opened = Self::after(given).beginning_at(covered);
         let opened = opened.over_pages(pages);
         let mut opened = opened.with_namespaces(Namespaces::these(std::iter::empty()));
         opened.base = self.base;
@@ -1550,7 +1601,60 @@ impl Session {
         opened.merk_trees = self.merk_trees;
         opened.no_tree_type = self.no_tree_type;
         opened.types.clone_from(&self.types);
-        opened.recover(covered, &groups, make)
+        opened
+    }
+
+    /// The epoch that `make` makes of the outstanding groups as an
+    /// open of the store makes pages of them, with the identity
+    /// counter that those groups end with
+    /// ([`Self::hand_over_as_opened`]): a session as an open makes it,
+    /// over `pages`, recovers the groups. What it answers of the group
+    /// is answered here by the reason alone.
+    ///
+    /// A debug build notes what the group names over `view`, for the
+    /// check that a reader has behind the hand-over what it had
+    /// before.
+    fn made_as_opened(
+        &self,
+        view: &View,
+        pages: Arc<dyn Epoch>,
+        base: Subtree,
+        outstanding: &Outstanding,
+        (_, touched, looked): OfTheGroup<'_>,
+        make: &mut Sealed<'_>,
+    ) -> Result<(Arc<dyn Epoch>, Counter), String> {
+        let covered = (outstanding.first.checked_sub(1)).ok_or("a group of no commit")?;
+        let opened = self.as_opened(view.covered, covered, pages);
+        let mut make = |given: &Given<'_>| make(given).map_err(NotMade::Group);
+        match opened.recover(covered, &outstanding.bytes, &mut make) {
+            Ok(_) => {}
+            Err(WriterError::Recover(why) | WriterError::HandOver(why)) => return Err(why),
+            Err(other) => return Err(other.to_string()),
+        }
+        let made = opened.view();
+        let Some(next) = made.under.0.clone() else {
+            return Err("the session that made the pages is over none".to_owned());
+        };
+        if cfg!(debug_assertions) {
+            let fault =
+                |error: lignin_format::v2::Error| format!("the groups of the commits: {error}");
+            let start = LogStart {
+                base: 0,
+                after: CommitVersion::new(covered).ok_or("a group of no commit")?,
+            };
+            let header = FileHeader::new(FileKind::Log, 1).map_err(fault)?;
+            let mut file = Vec::with_capacity(outstanding.bytes.len() + 64);
+            write_file_start(&header, &start, &mut file).map_err(fault)?;
+            file.extend_from_slice(&outstanding.bytes);
+            let (_, _, mut groups) = scan(&file).map_err(fault)?;
+            let mut stated = Stated::default();
+            for (_, group) in groups.by_ref() {
+                let read = stated.read(&group, base.as_bytes());
+                read.map_err(|error| format!("a group of the commits: {error}"))?;
+            }
+            looked.take(view, &stated, touched);
+        }
+        Ok((next, made.covered))
     }
 
     /// In a debug build, behind the hand-over of a recovery: holds what

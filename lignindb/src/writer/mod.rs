@@ -164,16 +164,27 @@
 //! flat row afterwards. The commit appends no such group. A caller
 //! may have each commit tried as an open would take it
 //! ([`DiskPages::would_recover`]), as the engine does in a build with
-//! debug assertions: the open is held to what the hand-over makes of
-//! the same commits, and the commit that left the log otherwise
-//! answers with the difference.
+//! debug assertions: the open is held to what the views of the session
+//! make of the same commits ([`Session::would_hand_over`]), and the
+//! commit that left the log otherwise answers with the difference.
 //!
-//! **Under a drop the two are not held to each other.** What a commit
-//! stated of a Merk that lies below one which a later commit of the
-//! same log drops is written by an open, which lays every record of
-//! the log. A hand-over lets go of it where the walk from the dropped
-//! root does not come to it through the entries of its group, and
-//! leaves the pages there as they were; so it withholds the drop
+//! **What a hand-over makes of a log.** A session whose commits go to
+//! the log of a store hands over as an open of that store would: a
+//! session as an open makes it takes the groups since the last
+//! hand-over, lays them over the pages and makes pages of them
+//! ([`Session::hand_over_as_opened`], [`DiskPages::hand_over`]).
+//! Nothing that the views of the live session hold beside the groups
+//! goes into the pages. So a store that is cut off before a hand-over
+//! opens with the pages that the hand-over would have made, under a
+//! tree that a commit of the group deleted too. A session over pages
+//! in memory hands over from its views ([`Session::hand_over`]).
+//!
+//! **Under a drop the dry run holds the open to nothing.** What a
+//! commit stated of a Merk that lies below one which a later commit
+//! of the same log drops is written by an open, and by the hand-over
+//! of a log: they lay every record of the log. The views of a session
+//! let go of it where their walk from the dropped root does not come
+//! to it through the entries of the group; so they withhold the drop
 //! record of a tree that was deleted below, which an open keeps. No
 //! reader comes below a drop, and the drop takes either. The dry run
 //! leaves out a node that a drop record takes for both, each by its

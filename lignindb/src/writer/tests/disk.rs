@@ -2730,11 +2730,13 @@ impl OnDisk {
 
 /// The two stores of one history behind a hand-over: one that makes
 /// pages of its commits by a hand-over, and one that is cut off with
-/// them in its log and opened. The dry run of the open holds behind
-/// the history, with `spared` left out as lying under a drop. Both
-/// read the same of the trees that stand, and the pages of both are
-/// walked ([`OnDisk::walked`]): what each has from the base Merk and
-/// from each drop record.
+/// them in its log and opened. A hand-over makes its pages as an open
+/// makes them, so both read the same of the trees that stand, and the
+/// pages of both are walked ([`OnDisk::walked`]): what each has from
+/// the base Merk and from each drop record. The dry run of the open,
+/// which holds the log to what the views of the session make of the
+/// commits, passes behind the history with `spared` left out as lying
+/// under a drop.
 fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walked, Walked) {
     let dir = tempfile::tempdir().expect("a directory");
     let store = OnDisk::with_commits_over_two_merks(dir.path(), &history);
@@ -2754,17 +2756,16 @@ fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walke
 
 /// A commit writes into two Merks that lie one below the other under
 /// a tree, and states the element that hosts the lower one with its
-/// new root; the commit behind it deletes the tree. The hand-over
-/// walks from the dropped root through the entries of its group, and
-/// ends at the element that hosts the upper Merk, whose record keeps
-/// what its page hosts: what the first commit stated of the two Merks
-/// leaves the group, and their pages stay as they were. An open lays
-/// the records of the log, which state that element whole with its
-/// Merk, so its walk goes on and it writes what the first commit
-/// stated. Both lie under the drop, where no reader comes: the dry run
-/// leaves the difference out and counts it, both stores read the same,
-/// and the pages of each are whole under the drop, as they were for
-/// the one and as the commit left them for the other.
+/// new root; the commit behind it deletes the tree. The views of the
+/// session walk from the dropped root through the entries of the
+/// group, and end at the element that hosts the upper Merk, whose
+/// record keeps what its page hosts: by them what the first commit
+/// stated of the two Merks leaves the group. The log states that
+/// element whole with its Merk, so the walk of an open goes on. Both
+/// lie under the drop, where no reader comes: the dry run leaves the
+/// difference out and counts it. The hand-over makes its pages as the
+/// open does: both stores read the same, and both hold under the drop
+/// what the first commit left there.
 #[test]
 fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_drop_for_both() {
     let history = |store: &OnDisk| {
@@ -2780,36 +2781,28 @@ fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_dro
     // The base Merk has `h`, and under it the Merk with `m` and `c`.
     // Under the drop: `x`, `y`, `w`, `v` and `p` as the pages had
     // them, and with them the root `q` that the commit made.
-    let stands = 3;
-    assert_eq!(
-        handed,
-        Walked {
-            live: stands,
-            dropped: vec![5]
-        }
-    );
-    assert_eq!(
-        opened,
-        Walked {
-            live: stands,
-            dropped: vec![6]
-        }
-    );
+    let under_the_drop = Walked {
+        live: 3,
+        dropped: vec![6],
+    };
+    assert_eq!(opened, under_the_drop);
+    assert_eq!(handed, under_the_drop);
 }
 
 /// A commit deletes a tree inside the Merk below, with a drop record
 /// of its own, and the commit behind it deletes the tree above both.
-/// The hand-over lets the removal of the inner tree's element leave
-/// with the Merk it lies in, and withholds the inner drop record: the
-/// pages name the inner Merk under that element still, and the outer
-/// drop takes it there. An open comes to the removal through the
-/// element that the log states whole, and keeps the inner drop record.
-/// The dry run leaves both out and counts them: the drop record, since
-/// the hand-over comes to its Merk from the outer drop, and the
-/// element, which the outer drop takes as its page has it for the one
-/// and which is gone from a Merk that the drop takes for the other.
-/// The pages of each store hold every node under one drop record, and
-/// none twice.
+/// The views of the session let the removal of the inner tree's
+/// element leave with the Merk it lies in, and withhold the inner drop
+/// record: by them the pages name the inner Merk under that element
+/// still, and the outer drop takes it there. An open comes to the
+/// removal through the element that the log states whole, and keeps
+/// the inner drop record. The dry run leaves both out and counts them:
+/// the drop record, since the views come to its Merk from the outer
+/// drop, and the element, which the outer drop takes as its page has
+/// it for the one and which is gone from a Merk that the drop takes
+/// for the other. The hand-over makes its pages as the open does: each
+/// store holds every node under one of the two drop records, and none
+/// twice.
 #[test]
 fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once_for_both() {
     let history = |store: &OnDisk| {
@@ -2822,26 +2815,18 @@ fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once
             .expect("the delete of the tree");
     };
     let (handed, opened) = handed_over_and_opened(history, [1, 2]);
-    let stands = 3;
-    // By the hand-over the outer drop takes `x`, `y`, `w`, `v` and `p`
-    // as the pages had them. By the open it takes `x`, `y` and `p`,
-    // and the inner one takes `v`: `w` is gone.
-    assert_eq!(
-        handed,
-        Walked {
-            live: stands,
-            dropped: vec![5]
-        }
-    );
+    // The outer drop takes `x`, `y` and `p`, and the inner one takes
+    // `v`: `w` is gone.
+    assert_eq!(handed, opened);
     let mut dropped = opened.dropped.clone();
     dropped.sort_unstable();
-    assert_eq!((opened.live, dropped), (stands, vec![1, 3]));
+    assert_eq!((opened.live, dropped), (3, vec![1, 3]));
 }
 
 /// The dry run leaves a node out only where a drop record takes it
-/// for the hand-over and for the open. With the hand-over's walk left
-/// out, the element whose Merk has another root in the log lies under
-/// a drop for the open alone, and is named as before. And a drop
+/// for the views of the session and for the open. With the walk of
+/// the views left out, the element whose Merk has another root in the
+/// log lies under a drop for the open alone, and is named. And a drop
 /// record that the open is made to leave out is named: the drop
 /// records stay compared.
 #[test]

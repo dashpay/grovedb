@@ -553,8 +553,11 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     }
 
     /// Makes the commits of `session` since its last hand-over into
-    /// pages of this store by one write-back ([`Session::hand_over`]),
-    /// cuts the log behind it, and says whether there was one to make.
+    /// pages of this store by one write-back, cuts the log behind it,
+    /// and says whether there was one to make. The pages are made as
+    /// an open of this store would make them of the log
+    /// ([`Session::hand_over_as_opened`]): of the groups and the pages
+    /// alone.
     ///
     /// A write-back that the store was not ready to carry out took
     /// nothing, and is made anew. One that fails before the store hands
@@ -563,24 +566,26 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// session whose commits go to a log takes no commit from then on
     /// ([`Session::stopped`]).
     pub fn hand_over(&self, session: &Session) -> Result<bool, WriterError> {
-        session.hand_over(&mut |given: &Given<'_>| self.write_back(given))
+        let make = &mut |given: &Given<'_>| self.write_back(given);
+        session.hand_over_as_opened(self.epoch(), make)
     }
 
     /// Whether the commits of `session` since its last hand-over can be
-    /// laid out as pages of this store: the group is sealed over the
-    /// newest view and laid out, nothing is written, and the session is
-    /// answered as by a hand-over that was refused, so it holds its
-    /// commits as before ([`Session::hand_over`]). Asked after every
-    /// commit, this names the commit that left a group which no
+    /// laid out as pages of this store: the group is made as the
+    /// hand-over makes it ([`Self::hand_over`]) and laid out, nothing
+    /// is written, and the session is answered as by a hand-over that
+    /// was refused, so it holds its commits as before. Asked after
+    /// every commit, this names the commit that left a group which no
     /// hand-over takes.
     pub fn would_hand_over(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the group was laid out over the pages, and nothing was written";
-        let tried = session.would_hand_over(&mut |given: &Given<'_>| {
+        let make = &mut |given: &Given<'_>| {
             let view = self.store.view();
             let flat_root = view.table().head().flat_root;
             lay_out(&view, flat_root, given).map_err(|error| not_made(&error))?;
             Err(NotMade::Store(TRIED.to_owned()))
-        });
+        };
+        let tried = session.would_hand_over_as_opened(self.epoch(), make);
         match tried {
             Ok(_) => Ok(()),
             Err(WriterError::HandOver(why)) if why == TRIED => Ok(()),
@@ -596,19 +601,20 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// written. Asked after every commit, this names the commit that
     /// left a log which no open takes.
     ///
-    /// The open is held to the hand-over as well, which is tried first
-    /// ([`Self::would_hand_over`]) and answers as there: what the open
-    /// would make of the log has to be what the hand-over would make
-    /// of the same commits, in the flat rows, in the roots that a row
-    /// names, and in what each node hosts that either of them states.
+    /// The open is held to the views of the session as well, which are
+    /// tried first ([`Session::would_hand_over`]) and answer as there:
+    /// what the open would make of the log has to be what the views
+    /// make of the same commits, in the flat rows, in the roots that a
+    /// row names, and in what each node hosts that either of them
+    /// states.
     /// A commit that leaves a record which no node links, and one that
     /// moves a root under a host which its group states by a change
     /// alone, leave a group that an open takes for a whole one: it is
     /// here that they are named.
     ///
     /// What a drop record of the group takes for both is held to
-    /// nothing: under a drop the pages are as they were behind a
-    /// hand-over, and as the commits left them behind an open
+    /// nothing: under a drop the views let go of what their walk does
+    /// not come to, and an open lays every record of the log
     /// ([`Self::spared_under_a_drop`]).
     pub fn would_recover(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the groups were laid out over the pages, and nothing was written";
