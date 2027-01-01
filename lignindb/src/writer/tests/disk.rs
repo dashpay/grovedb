@@ -143,6 +143,31 @@ fn merk<'a>(
     }
 }
 
+/// How the last step of a history finds the store: with the session
+/// that made the history, or closed and opened again before it. A
+/// session that an open made has what the pages and the log hold, and
+/// nothing that the session before it kept of the steps that it took.
+/// What a history leaves must not depend on which of the two takes
+/// its last step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Kept,
+    Opened,
+}
+
+impl Last {
+    /// Runs `history` both ways.
+    fn both(history: impl Fn(Last)) {
+        for last in [Last::Kept, Last::Opened] {
+            println!("the last step finds the session: {last:?}");
+            history(last);
+        }
+    }
+}
+
+/// One step of a history: what it does with the store.
+type Step<'a> = &'a dyn Fn(&OnDisk);
+
 /// A session over a page store in a directory, whose commits go to the
 /// store's log.
 struct OnDisk {
@@ -193,6 +218,18 @@ impl OnDisk {
     /// covers are made into pages before the session is read.
     fn again(dir: &Path) -> Self {
         Self::opened_on(Arc::new(StdVfs), dir, || ()).expect("the store is opened again")
+    }
+
+    /// The store in `dir` as the last step of a history finds it
+    /// ([`Last`]).
+    fn for_the_last_step(self, dir: &Path, last: Last) -> Self {
+        match last {
+            Last::Kept => self,
+            Last::Opened => {
+                drop(self);
+                Self::again(dir)
+            }
+        }
     }
 
     /// [`Self::again`], through the file layer `vfs`, with `before` run
@@ -774,6 +811,10 @@ impl OnDisk {
 /// holds the commits that were taken and no other.
 #[test]
 fn a_commit_that_a_log_does_not_take_is_refused_with_nothing_appended_and_the_store_is_used_on() {
+    Last::both(a_commit_that_a_log_does_not_take_is_refused);
+}
+
+fn a_commit_that_a_log_does_not_take_is_refused(last: Last) {
     let cases = [
         (NotTaken::Clear, Unlogged::Rows),
         (NotTaken::Move, Unlogged::Rows),
@@ -784,29 +825,60 @@ fn a_commit_that_a_log_does_not_take_is_refused_with_nothing_appended_and_the_st
         (NotTaken::Alone, Unlogged::Unhosted),
     ];
     for (which, why) in cases {
+        // A commit that takes the host of a Merk away with no drop is
+        // refused both ways, and named by what the transaction has of
+        // the Merk. The session that entered the Merk has it in its
+        // views, and the Merk stands on as one that no element hosts.
+        // Behind an open the transaction has it as the pages host it,
+        // and no whole record of the group names it.
+        let why = match (which, last) {
+            (NotTaken::HostGone, Last::Opened) => Unlogged::Host,
+            _ => why,
+        };
         let dir = tempfile::tempdir().expect("a directory");
         {
             let store = OnDisk::made(dir.path());
             store.with_a_hosted_merk();
             store.with_a_flat_tree();
             store.hand_over();
+            let store = store.for_the_last_step(dir.path(), last);
             let session = &store.session;
             let before = (session.view().version(), session.outstanding_bytes());
             let (txn, pages) = store.begin();
             let applied = store.apply_what_is_not_taken(&txn, &pages, which);
-            applied.unwrap_or_else(|error| panic!("{which:?}: the batch is applied: {error}"));
-            if which == NotTaken::RootAlone {
-                plant(Some(Planted::NoTie));
-            }
-            let refused = txn.commit();
-            plant(None);
-            let refused = refused.expect_err("the commit is refused");
-            assert_eq!(refused, WriterError::Unlogged(why), "{which:?}");
+            // A move asks what is entered below the subtree. The views
+            // of the session that entered it say so; the pages of a
+            // store on a file list nothing below a subtree, so behind
+            // an open the move is refused where its batch is applied,
+            // by the pages, and no commit counts it.
+            let at_the_batch = (which, last) == (NotTaken::Move, Last::Opened);
+            let expected = match at_the_batch {
+                true => {
+                    let refused = applied.expect_err("the move is refused");
+                    let refused = refused.to_string();
+                    assert!(
+                        refused.contains("a move is not taken over them"),
+                        "{refused}"
+                    );
+                    [0; 6]
+                }
+                false => {
+                    applied
+                        .unwrap_or_else(|error| panic!("{which:?}: the batch is applied: {error}"));
+                    if which == NotTaken::RootAlone {
+                        plant(Some(Planted::NoTie));
+                    }
+                    let refused = txn.commit();
+                    plant(None);
+                    let refused = refused.expect_err("the commit is refused");
+                    assert_eq!(refused, WriterError::Unlogged(why), "{which:?}");
+                    Unlogged::ALL.map(|known| u64::from(known == why))
+                }
+            };
             let after = (session.view().version(), session.outstanding_bytes());
             assert_eq!(after, before, "{which:?}: nothing is kept or published");
             let counted = session.counts().unlogged.each_ref();
             let counted = counted.map(|count| count.load(Relaxed));
-            let expected = Unlogged::ALL.map(|known| u64::from(known == why));
             assert_eq!(counted, expected, "{which:?}");
             // The transaction is as one that wrote nothing.
             txn.rollback().expect("a rollback");
@@ -890,11 +962,16 @@ fn a_group_that_a_log_does_not_take_is_refused_by_the_open_that_meets_it() {
 /// its log has the Merk with its new root.
 #[test]
 fn a_root_that_is_stated_with_nothing_written_of_its_host_is_taken_and_the_open_has_it() {
+    Last::both(a_root_alone_brings_its_host);
+}
+
+fn a_root_alone_brings_its_host(last: Last) {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.hand_over();
+        let store = store.for_the_last_step(dir.path(), last);
         let (txn, pages) = store.begin();
         store.root_alone(&txn, &pages).expect("a batch");
         txn.commit().expect("a commit");
@@ -933,12 +1010,17 @@ fn a_root_that_is_stated_with_nothing_written_of_its_host_is_taken_and_the_open_
 /// the log in part.
 #[test]
 fn a_host_that_keeps_what_its_cell_hosts_is_stated_whole_where_a_root_under_it_moves() {
+    Last::both(a_host_that_keeps_its_cell_over_a_root_that_moves);
+}
+
+fn a_host_that_keeps_its_cell_over_a_root_that_moves(last: Last) {
     let through = |fault: Option<Planted>| {
         let dir = tempfile::tempdir().expect("a directory");
         let committed = {
             let store = OnDisk::made(dir.path());
             store.with_a_hosted_merk();
             store.hand_over();
+            let store = store.for_the_last_step(dir.path(), last);
             let (txn, pages) = store.begin();
             txn.tell_host(UNDER, || Some(host()));
             let kept = put(b"h", &TWO, ValuePut::Keep, Some(store.read(ROOT, b"h")));
@@ -995,11 +1077,16 @@ fn a_host_that_keeps_what_its_cell_hosts_is_stated_whole_where_a_root_under_it_m
 /// rule taken out the root is named with no place.
 #[test]
 fn a_root_whose_entry_is_not_stated_is_named_with_the_place_of_its_record() {
+    Last::both(a_root_that_is_not_stated_is_named_with_its_place);
+}
+
+fn a_root_that_is_not_stated_is_named_with_its_place(last: Last) {
     let through = |fault: Option<Planted>| {
         let dir = tempfile::tempdir().expect("a directory");
         let store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.hand_over();
+        let store = store.for_the_last_step(dir.path(), last);
         let covered = store.session.view().version();
         let (root, at_root) = store.in_pages(UNDER, b"c").expect("the child");
         let mut host = put(b"h", &TWO, ValuePut::Value(b"a tree, again"), None);
@@ -1046,12 +1133,17 @@ fn a_root_whose_entry_is_not_stated_is_named_with_the_place_of_its_record() {
 /// before the drop left there with no node over it.
 #[test]
 fn a_merk_that_is_dropped_with_a_record_that_no_node_links_is_taken() {
+    Last::both(a_marked_merk_is_dropped_with_what_it_holds);
+}
+
+fn a_marked_merk_is_dropped_with_what_it_holds(last: Last) {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.with_a_flat_tree();
         store.hand_over();
+        let store = store.for_the_last_step(dir.path(), last);
         let (txn, pages) = store.begin();
         store
             .apply_what_is_not_taken(&txn, &pages, NotTaken::Unlinked)
@@ -2099,11 +2191,16 @@ fn a_group_that_states_a_node_and_not_the_record_over_it_is_refused_by_an_open()
 #[test]
 fn a_node_that_is_made_under_the_key_of_one_that_is_removed_is_linked_by_no_record_that_is_not_stated(
 ) {
+    Last::both(a_node_is_made_under_the_key_of_one_that_is_removed);
+}
+
+fn a_node_is_made_under_the_key_of_one_that_is_removed(last: Last) {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
         store.with_a_hosted_merk();
         store.hand_over();
+        let store = store.for_the_last_step(dir.path(), last);
         let session = &store.session;
         let before = (session.view().version(), session.outstanding_bytes());
         let (txn, pages) = store.begin();
@@ -3174,9 +3271,25 @@ impl OnDisk {
 /// which holds the log to what the views of the session make of the
 /// commits, passes behind the history with `spared` left out as lying
 /// under a drop.
-fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walked, Walked) {
+///
+/// The history is `before` and then `last_step`, which finds the store
+/// as `last` says. Where the store is opened before the last step the
+/// commits before it are pages by then: the session that takes the
+/// last step has no view of them, and the log behind it holds the
+/// last commit alone.
+fn handed_over_and_opened(
+    last: Last,
+    (before, last_step): (Step<'_>, Step<'_>),
+    spared: [u64; 2],
+) -> (Walked, Walked) {
+    let made = |dir: &Path| {
+        let store = OnDisk::with_commits_over_two_merks(dir, before);
+        let store = store.for_the_last_step(dir, last);
+        last_step(&store);
+        store
+    };
     let dir = tempfile::tempdir().expect("a directory");
-    let store = OnDisk::with_commits_over_two_merks(dir.path(), &history);
+    let store = made(dir.path());
     let tried = store.pages.would_recover(&store.session);
     tried.expect("the open would make of the log what the hand-over makes");
     assert_eq!(store.pages.spared_under_a_drop(), spared);
@@ -3184,9 +3297,13 @@ fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walke
     store.hand_over();
     let (read, handed) = (store.standing(), store.walked());
     let dir = tempfile::tempdir().expect("a directory");
-    drop(OnDisk::with_commits_over_two_merks(dir.path(), &history));
+    drop(made(dir.path()));
     let store = OnDisk::again(dir.path());
-    assert_eq!(store.recovered.commits, 2);
+    let commits = match last {
+        Last::Kept => 2,
+        Last::Opened => 1,
+    };
+    assert_eq!(store.recovered.commits, commits);
     assert_eq!(store.standing(), read);
     (handed, store.walked())
 }
@@ -3341,7 +3458,7 @@ fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open(
     // assertions, and else by what the log states.
     for said in [Said::RowTreeType, Said::RowMark] {
         plant(Some(Planted::SaidOtherwiseToTheLog(said)));
-        let read = catch_unwind(AssertUnwindSafe(drop_records_as_made));
+        let read = catch_unwind(AssertUnwindSafe(|| drop_records_as_made(Last::Kept)));
         plant(None);
         let asserts = cfg!(debug_assertions);
         match read {
@@ -3603,8 +3720,9 @@ fn a_group_that_states_the_places_as_the_pages_have_them_has_no_page_read_for_a_
 /// stated anew as a tree of another type by the commit before its
 /// drop, or by a batch before the drop in the commit that drops it,
 /// or not at all. Then its tree is deleted, and the drop record is
-/// read from the bytes of the group.
-fn drop_records_as_made() -> Result<(), String> {
+/// read from the bytes of the group. The delete finds the store as
+/// `last` says.
+fn drop_records_as_made(last: Last) -> Result<(), String> {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Marked {
         No,
@@ -3638,7 +3756,7 @@ fn drop_records_as_made() -> Result<(), String> {
     for (entered, in_pages, marked, anew) in cases {
         let named = format!(
             "entered as {entered:?}, in the pages: {in_pages}, marked: {marked:?}, stated anew: \
-             {anew:?}"
+             {anew:?}, the session of the drop: {last:?}"
         );
         let said = |done: Result<(), WriterError>, what: &str| {
             done.map_err(|error| format!("{named}: {what}: {error}"))
@@ -3682,6 +3800,7 @@ fn drop_records_as_made() -> Result<(), String> {
             }
             Anew::With(kind) => (vec![convert(kind)], kind),
         };
+        let store = store.for_the_last_step(dir.path(), last);
         said(store.lower_is_dropped(&with), "the drop")?;
         let stated = store.dropped_by_the_last_commit();
         let made = vec![(kind[0], marked != Marked::No)];
@@ -3704,7 +3823,7 @@ fn drop_records_as_made() -> Result<(), String> {
 /// no more.
 #[test]
 fn the_drop_record_of_a_merk_states_the_tree_type_and_the_mark_that_the_merk_was_made_with() {
-    assert_eq!(drop_records_as_made(), Ok(()));
+    Last::both(|last| assert_eq!(drop_records_as_made(last), Ok(())));
 }
 
 /// A Merk whose mark the pages alone hold, behind an open: no view of
@@ -3941,18 +4060,36 @@ fn a_node_under_a_record_that_the_log_states_by_its_hashes_alone_is_led_to_by_th
 /// drop takes for the open. The hand-over makes its pages as the open
 /// does: both stores read the same, and both hold under the drop what
 /// the first commit left there.
+///
+/// That is the session which made both commits. One that is opened
+/// between them has the first commit in its pages: its views and the
+/// log say the same of what lies under the drop, and the dry run
+/// leaves nothing out.
 #[test]
 fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_drop_for_both() {
-    let history = |store: &OnDisk| {
+    Last::both(a_root_moves_below_a_tree_that_is_deleted_behind_it);
+}
+
+fn a_root_moves_below_a_tree_that_is_deleted_behind_it(last: Last) {
+    let before = |store: &OnDisk| {
         store.root_of_the_deepest_moves().expect("a commit");
         let tried = store.pages.would_recover(&store.session);
         tried.expect("the two make the same of the first commit");
         assert_eq!(store.pages.spared_under_a_drop(), [0, 0]);
+    };
+    let last_step = |store: &OnDisk| {
         store
             .tree_above_is_deleted()
             .expect("the delete of the tree");
     };
-    let (handed, opened) = handed_over_and_opened(history, [1, 2]);
+    // A session that is opened before the delete has no view of the
+    // first commit, whose nodes are pages by then: its views and the
+    // log say the same of what lies under the drop.
+    let spared = match last {
+        Last::Kept => [1, 2],
+        Last::Opened => [0, 0],
+    };
+    let (handed, opened) = handed_over_and_opened(last, (&before, &last_step), spared);
     // The base Merk has `h`, and under it the Merk with `m` and `c`.
     // Under the drop: `x`, `y`, `w`, `v` and `p` as the pages had
     // them, and with them the root `q` that the commit made.
@@ -3980,18 +4117,35 @@ fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_dro
 /// for both. The hand-over makes its pages as the open does: each
 /// store holds every node under one of the two drop records, and none
 /// twice.
+///
+/// That is the session which made both commits. One that is opened
+/// between them has the inner drop record in its pages and no view
+/// that withholds it, and the dry run leaves nothing out.
 #[test]
 fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once_for_both() {
-    let history = |store: &OnDisk| {
+    Last::both(a_tree_is_deleted_below_a_tree_that_is_deleted_behind_it);
+}
+
+fn a_tree_is_deleted_below_a_tree_that_is_deleted_behind_it(last: Last) {
+    let before = |store: &OnDisk| {
         store.tree_below_is_deleted().expect("a commit");
         let tried = store.pages.would_recover(&store.session);
         tried.expect("the two make the same of the first commit");
         assert_eq!(store.pages.spared_under_a_drop(), [0, 0]);
+    };
+    let last_step = |store: &OnDisk| {
         store
             .tree_above_is_deleted()
             .expect("the delete of the tree");
     };
-    let (handed, opened) = handed_over_and_opened(history, [1, 3]);
+    // A session that is opened before the outer delete has the inner
+    // drop record in its pages, and no view that withholds it: its
+    // views and the log say the same of what lies under the drop.
+    let spared = match last {
+        Last::Kept => [1, 3],
+        Last::Opened => [0, 0],
+    };
+    let (handed, opened) = handed_over_and_opened(last, (&before, &last_step), spared);
     // The outer drop takes `x`, `y` and `p`, and the inner one takes
     // `v`: `w` is gone.
     assert_eq!(handed, opened);
@@ -4022,6 +4176,10 @@ fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once
 /// names the commit, by what the host hosts.
 #[test]
 fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an_open() {
+    Last::both(a_merk_that_is_stated_anew_has_its_tree_type);
+}
+
+fn a_merk_that_is_stated_anew_has_its_tree_type(last: Last) {
     let kind = OnDisk::tree_type_under;
     let nodes = |store: &OnDisk| {
         let held = [b"m", b"c"].map(|key| store.in_pages(UNDER, key));
@@ -4043,34 +4201,27 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
         let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
         store.commit_told(&[above], &[]).expect("a commit");
     };
-    // Each history with how many commits it makes.
-    type History<'a> = (&'a str, u64, &'a dyn Fn(&OnDisk));
+    // Each history by its commits, one behind the other.
+    type History<'a> = (&'a str, &'a [Step<'a>]);
+    let with_the_host: Step<'_> = &|store| host_written(store, &TWO, &anew);
+    let alone: Step<'_> = &|store| store.commit_told(&[], &anew).expect("a commit");
+    let host_again: Step<'_> = &|store| host_written(store, &ONE, &[]);
+    let host_behind: Step<'_> = &|store| host_written(store, &TWO, &[]);
+    let host_keeps: Step<'_> = &|store| host_kept(store, &TWO);
     let histories: [History<'_>; 5] = [
-        ("the host is written with it", 1, &|store| {
-            host_written(store, &TWO, &anew);
-        }),
-        ("nothing else is written", 1, &|store| {
-            store.commit_told(&[], &anew).expect("a commit");
-        }),
-        ("the host is written again behind it", 2, &|store| {
-            host_written(store, &TWO, &anew);
-            host_written(store, &ONE, &[]);
-        }),
+        ("the host is written with it", &[with_the_host]),
+        ("nothing else is written", &[alone]),
+        (
+            "the host is written again behind it",
+            &[with_the_host, host_again],
+        ),
         (
             "nothing else is written, and the host behind it",
-            2,
-            &|store| {
-                store.commit_told(&[], &anew).expect("a commit");
-                host_written(store, &TWO, &[]);
-            },
+            &[alone, host_behind],
         ),
         (
             "the host is written behind it and keeps what it hosts",
-            2,
-            &|store| {
-                store.commit_told(&[], &anew).expect("a commit");
-                host_kept(store, &TWO);
-            },
+            &[alone, host_keeps],
         ),
     ];
     // The Merk lies in the pages when it is stated anew, or the log
@@ -4082,13 +4233,18 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
             .into_iter()
             .flat_map(move |entered| [(true, entered, history), (false, entered, history)])
     });
-    for (in_pages, entered, (named, commits, history)) in cases {
-        let named = &format!("{named}, in the pages: {in_pages}, entered as {entered:?}");
-        let commits = match in_pages {
-            true => commits,
-            // The commit that enters the base Merk, and the one that
-            // enters the hosted Merk.
-            false => commits + 2,
+    for (in_pages, entered, (named, steps)) in cases {
+        let named = &format!("{named}, in the pages: {in_pages}, entered as {entered:?}, {last:?}");
+        let (before, last_step) = steps.split_at(steps.len() - 1);
+        // The commits that the open of the store which is cut off
+        // finds in its log: those of the history, and before them the
+        // commit that enters the base Merk and the one that enters the
+        // hosted Merk where no hand-over made pages of those; or the
+        // last commit alone, where the store was opened before it.
+        let commits = match (last, in_pages) {
+            (Last::Opened, _) => 1,
+            (Last::Kept, true) => steps.len() as u64,
+            (Last::Kept, false) => steps.len() as u64 + 2,
         };
         let made = |dir: &Path| {
             let store = OnDisk::made(dir);
@@ -4097,7 +4253,9 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
                 store.hand_over();
                 assert_eq!(kind(&store), entered, "{named}");
             }
-            history(&store);
+            before.iter().for_each(|step| step(&store));
+            let store = store.for_the_last_step(dir, last);
+            last_step.iter().for_each(|step| step(&store));
             assert_eq!(store.refused(), [0; 6], "{named}");
             let tried = store.pages.would_recover(&store.session);
             tried.unwrap_or_else(|error| panic!("{named}: the dry run of the open: {error}"));
@@ -4114,6 +4272,12 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
         assert_eq!(store.recovered.commits, commits, "{named}");
         assert_eq!(kind(&store), [4], "{named}: behind the open");
         assert_eq!(nodes(&store), [Some(ONE), Some(ONE)], "{named}");
+        // What the dry run names is a difference between the log and
+        // the views of the session that made the commits: it is asked
+        // of the session that is kept.
+        if last == Last::Opened {
+            continue;
+        }
         let unsaid = tempfile::tempdir().expect("a directory");
         let store = OnDisk::made(unsaid.path());
         store.with_a_hosted_merk_of(entered);
@@ -4121,7 +4285,7 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
             store.hand_over();
         }
         plant(Some(Planted::AnewUnsaidToTheLog));
-        history(&store);
+        steps.iter().for_each(|step| step(&store));
         plant(None);
         let why = match store.pages.would_recover(&store.session) {
             Err(WriterError::Recover(why)) => why,
@@ -4141,6 +4305,10 @@ fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an
 /// stated anew with it as any other.
 #[test]
 fn a_merk_that_is_stated_anew_with_the_type_that_the_log_leaves_unsaid_is_refused_at_the_commit() {
+    Last::both(a_statement_of_the_type_that_the_log_leaves_unsaid_is_refused);
+}
+
+fn a_statement_of_the_type_that_the_log_leaves_unsaid_is_refused(last: Last) {
     let anew = |tree_type: &'static [u8]| {
         [SubtreeWrite::Convert {
             subtree: UNDER,
@@ -4149,15 +4317,18 @@ fn a_merk_that_is_stated_anew_with_the_type_that_the_log_leaves_unsaid_is_refuse
         }]
     };
     let dir = tempfile::tempdir().expect("a directory");
-    let store = OnDisk::made(dir.path());
+    let mut store = OnDisk::made(dir.path());
     store.with_a_hosted_merk();
     store.commit_told(&[], &anew(&[0])).expect("a commit");
     store.commit_told(&[], &anew(&[4])).expect("a commit");
-    // The type is in the log alone, and then in the pages.
+    // With the session kept the type is in the log alone in the first
+    // round; with the store opened before the statement the pages have
+    // it. In the second round the pages have it both ways.
     for (in_pages, then) in [(false, &[5][..]), (true, &[6][..])] {
         if in_pages {
             store.hand_over();
         }
+        store = store.for_the_last_step(dir.path(), last);
         let (txn, pages) = store.begin();
         txn.tell_host(UNDER, || Some(host()));
         let apply = |subtrees: &[SubtreeWrite<'_>]| {
