@@ -89,10 +89,22 @@
 //!   place of its record, where the commit has it from the pages or an
 //!   entry of the root has one (`placed`). A place is of the pages
 //!   that the commit was made over: the pages that an open finds under
-//!   the groups which no write-back covers. It is a hint all the same:
-//!   an open lays a change, a kept value and a removal only where the
-//!   record at the place is the node's, and fails by name where it is
-//!   not.
+//!   the groups which no write-back covers. The place of a node's own
+//!   record is a hint all the same: an open lays a change, a kept
+//!   value and a removal only where the record at the place is the
+//!   node's, and fails by name where it is not. The place of a child
+//!   and of a root is more than one where the group does not state
+//!   that node and the last hand-over gave it no place: it is all that
+//!   an open has of the node then, and goes into the record that is
+//!   made. The maker of the pages holds the record at that place to
+//!   the node where its walk of the group reads the page, and an open
+//!   fails by name where the record is another's or none. It does not
+//!   read the page for a place that a record which the group states
+//!   again or removes named before by the same link, or as the root
+//!   of the same Merk: that place is the one that the pages linked
+//!   so, and one node is taken there, with the identity that the
+//!   group says of it held to nothing. For a second node that the
+//!   group says at that place the page is read.
 //! - **No adopted entry.** The hand-over gives the maker nodes of the
 //!   pages that no commit wrote, as their pages have them: those on the
 //!   way to a host that no commit stated, and to a node that a commit
@@ -320,14 +332,28 @@ fn placed(
 ) -> Option<(Identity, Option<Place>)> {
     let (identity, hint) = root?;
     if hint.is_some() || planted(Fault::RootOfPagesUnplaced) {
-        return Some((identity, hint));
+        return Some((identity, root_otherwise(hint)));
     }
     let entry = (commit.own.get(identity)).or_else(|| commit.before.get(identity));
     let cell = match entry {
         Some(Entry::Record(record) | Entry::Hashes(record)) => record.cell,
         Some(Entry::Removed(_)) | None => None,
     };
-    Some((identity, cell))
+    Some((identity, root_otherwise(cell)))
+}
+
+/// The place `at` of a root, or another where a test makes the commits
+/// state the place of a root otherwise.
+fn root_otherwise(at: Option<Place>) -> Option<Place> {
+    let place = at?;
+    let slot = match () {
+        () if otherwise(Said::RootPlaceOfNothing) => Some(lignin_format::v2::Slot::MAX),
+        () if otherwise(Said::RootPlaceOfAnother) => {
+            lignin_format::v2::Slot::new(place.slot().index() + 1)
+        }
+        () => return at,
+    };
+    slot.map(|slot| Place::new(place.page(), slot)).or(at)
 }
 
 /// Whether a test makes the commits state `said` otherwise than they
@@ -360,6 +386,26 @@ fn record_otherwise(record: &Record) -> Option<Record> {
             if other.left.take().is_none() {
                 other.right.take()?;
             }
+        }
+        Said::ChildPlaceOfNothing => {
+            let cell = other.cell;
+            for link in [&mut other.left, &mut other.right].into_iter().flatten() {
+                let page = link.hint.or(cell)?.page();
+                link.hint = Some(Place::new(page, lignin_format::v2::Slot::MAX));
+            }
+        }
+        Said::ChildPlaceOfTheSibling => match (&mut other.left, &mut other.right) {
+            (Some(left), Some(right)) => std::mem::swap(&mut left.hint, &mut right.hint),
+            _ => return None,
+        },
+        Said::ChildPlaceOfAnother => {
+            let link = [&mut other.left, &mut other.right]
+                .into_iter()
+                .flatten()
+                .next()?;
+            let at = link.hint?;
+            let behind = lignin_format::v2::Slot::new(at.slot().index() + 1)?;
+            link.hint = Some(Place::new(at.page(), behind));
         }
         Said::ChildPlace
         | Said::ChildKey

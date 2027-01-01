@@ -236,6 +236,10 @@ struct Held {
     /// drop: the dry runs, and the differences. A build without debug
     /// assertions asks for no dry run.
     spared: [u64; 2],
+    /// The nodes that a record of a group named and that the group did
+    /// not state, over its write-backs: those whose place was known,
+    /// and those whose page was read for it.
+    places: [u64; 2],
 }
 
 /// The engine over the page store in `dir`, which hands its commits
@@ -327,7 +331,12 @@ fn twin(named: &str, ops: &[Op], version: &GroveVersion, at: usize, between: Bet
     let mut dir = scratch.path().join("0");
     std::fs::create_dir(&dir).expect("a directory");
     let (mut refused, mut recovered, mut spared) = ([0; 6], 0, [0; 2]);
+    let mut places = [0; 2];
     let mut count = |db: &Grove| {
+        let held = db.engine().unkept_places_held();
+        for (sum, count) in places.iter_mut().zip(held.expect("the writer")) {
+            *sum += count;
+        }
         let counts = db.engine().unkept_counts().expect("the writer");
         for (sum, count) in refused.iter_mut().zip(&counts.unlogged) {
             *sum += count.load(Relaxed);
@@ -370,6 +379,7 @@ fn twin(named: &str, ops: &[Op], version: &GroveVersion, at: usize, between: Bet
         refused,
         recovered,
         spared,
+        places,
     }
 }
 
@@ -410,8 +420,12 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
     let mut refused = Vec::new();
     let mut recovered = [0; 3];
     let mut spared = [0; 2];
+    let mut places = [0; 2];
     let mut left_out = |twin: &Held| {
         for (sum, count) in spared.iter_mut().zip(twin.spared) {
+            *sum += count;
+        }
+        for (sum, count) in places.iter_mut().zip(twin.places) {
             *sum += count;
         }
     };
@@ -490,6 +504,11 @@ fn the_twins_of(version: &'static GroveVersion, most: usize) -> Vec<(&'static st
         "grove version {number}: the dry run of the open left out what lies under a drop in {} \
          dry runs, {} differences",
         spared[0], spared[1]
+    );
+    println!(
+        "grove version {number}: the write-backs knew the place of {} nodes that a record named \
+         and no commit stated, and read a page for {} more",
+        places[0], places[1]
     );
     refused
 }

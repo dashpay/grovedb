@@ -165,7 +165,20 @@
 //! entry or the removed entry of a Merk that no element hosts; one
 //! that names a Merk under an element which has no place for one. A
 //! group that states a node which no record of the log leads to from
-//! the root of its Merk is refused where its pages are laid out. A
+//! the root of its Merk is refused where its pages are laid out, and
+//! so is one whose record names a child, or the root of a Merk that
+//! it hosts, at a place of the pages that is not the node's: where
+//! the group does not state the node and the last hand-over gave it
+//! no place, that place is all that an open has. The maker of the
+//! pages reads the record at the place, and takes the place where
+//! that record is the node's, by the identity in it. One node is
+//! taken at a place unread: where a record that the group states
+//! again or removes named the place before by the same link, with the
+//! length of the key, the heights and the hash, or as the root of the
+//! same Merk. The pages have there the node that they linked so, and
+//! the identity that the group says of it is held to nothing; for a
+//! second node that the group says at that place the record is read.
+//! Every other place fails the open by name. A
 //! group that states a host by its change alone, where the root of a
 //! Merk under it moved, is refused where its pages are laid out, in
 //! the shapes that the tests make: the page of the host names the root

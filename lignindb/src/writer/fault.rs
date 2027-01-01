@@ -565,6 +565,23 @@ pub enum Said {
     Link,
     /// The place of a link's child in the pages: none.
     ChildPlace,
+    /// The place of a link's child in the pages: the last slot of the
+    /// page, which holds nothing.
+    ChildPlaceOfNothing,
+    /// The places of the children of a record that links two: each
+    /// has the place of the other.
+    ChildPlaceOfTheSibling,
+    /// The place of the child of a record's first link in the pages:
+    /// the slot behind the child's own on its page, where a page that
+    /// holds more records has the record of another node.
+    ChildPlaceOfAnother,
+    /// The place of a root in the pages, as the record that hosts its
+    /// Merk or a row names it: the last slot of the page, which holds
+    /// nothing.
+    RootPlaceOfNothing,
+    /// The place of a root in the pages: the slot behind the root's
+    /// own on its page.
+    RootPlaceOfAnother,
     /// The key of a link's child, of which a page keeps the length:
     /// one byte longer.
     ChildKey,
@@ -595,7 +612,7 @@ pub enum Said {
 impl Said {
     /// Every thing that a test makes a commit state otherwise.
     #[cfg(any(test, feature = "planted"))]
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 23] = [
         Self::Counter,
         Self::MerkOfNodes,
         Self::Removal,
@@ -603,6 +620,11 @@ impl Said {
         Self::Place,
         Self::Link,
         Self::ChildPlace,
+        Self::ChildPlaceOfNothing,
+        Self::ChildPlaceOfTheSibling,
+        Self::ChildPlaceOfAnother,
+        Self::RootPlaceOfNothing,
+        Self::RootPlaceOfAnother,
         Self::ChildKey,
         Self::ChildHeights,
         Self::ChildHash,

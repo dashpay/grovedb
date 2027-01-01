@@ -238,6 +238,17 @@ impl UnkeptPages {
         }
     }
 
+    /// The nodes that a record of a group named and that the group did
+    /// not state, over the write-backs of a store on a file: those
+    /// whose place was known, and those whose page was read for it.
+    /// None over a store in memory.
+    fn places_held(&self) -> [u64; 2] {
+        match self {
+            Self::Memory(_) => [0; 2],
+            Self::File(pages) => pages.places_held(),
+        }
+    }
+
     /// How many dry runs of an open were asked for, over a store on a
     /// file: none over one in memory.
     fn dry_runs(&self) -> u64 {
@@ -764,6 +775,18 @@ impl LigninEngine {
     #[doc(hidden)]
     pub fn unkept_spared_under_a_drop(&self) -> Option<[u64; 2]> {
         (self.pages.as_ref()).map(UnkeptPages::spared_under_a_drop)
+    }
+
+    /// The nodes that a record of a group named and that the group did
+    /// not state, over the write-backs of the store on a file: those
+    /// whose place was known by what was read for the group, and those
+    /// whose page was read for the node alone
+    /// (`lignindb::writer::DiskPages::places_held`). `None` for an
+    /// engine that does not write through the writer that keeps
+    /// nothing. No API of this crate ([`Self::open_over_a_store`]).
+    #[doc(hidden)]
+    pub fn unkept_places_held(&self) -> Option<[u64; 2]> {
+        (self.pages.as_ref()).map(UnkeptPages::places_held)
     }
 
     /// How many times the open of the store on a file was tried behind

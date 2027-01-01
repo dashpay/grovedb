@@ -836,6 +836,9 @@ pub struct DiskPages<M> {
     /// How many dry runs of an open were asked for
     /// ([`Self::dry_runs`]).
     dry_runs: AtomicU64,
+    /// The places of nodes that no commit stated, as the write-backs
+    /// held them ([`Self::places_held`]).
+    places: [AtomicU64; 2],
 }
 
 impl<M> std::fmt::Debug for DiskPages<M> {
@@ -920,6 +923,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             uncut: Mutex::default(),
             spared: [AtomicU64::new(0), AtomicU64::new(0)],
             dry_runs: AtomicU64::new(0),
+            places: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -1261,6 +1265,18 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
         self.dry_runs.load(Ordering::Relaxed)
     }
 
+    /// The nodes that a record of a group named and that the group did
+    /// not state, over the write-backs of this store: those for whose
+    /// place the maker read no page, and those whose page it read for
+    /// the node alone. No page is read for a place where one that was
+    /// read for the group holds the node's record there, or, for one
+    /// node at a place, where a record that the group states again or
+    /// removes named the place before by the same link or as the root
+    /// of the same Merk.
+    pub fn places_held(&self) -> [u64; 2] {
+        [&self.places[0], &self.places[1]].map(|count| count.load(Ordering::Relaxed))
+    }
+
     /// Makes the commits that the open of this store read from its log
     /// into pages, before `session` is read or written
     /// ([`Session::recover`]): `begun` is what the open gave. The log
@@ -1275,7 +1291,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     fn write_back(&self, given: &Given<'_>) -> Result<Arc<dyn Epoch>, NotMade> {
         let said = |error: StoreError| NotMade::Store(error.to_string());
         let mut tries = 0;
-        let view = loop {
+        let (view, counted) = loop {
             let view = self.store.view();
             let flat_root = view.table().head().flat_root;
             let mut back = ready(|| self.store.write_back()).map_err(said)?;
@@ -1288,9 +1304,14 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
                     tries += 1;
                     std::thread::yield_now();
                 }
-                carried => break carried.map_err(said)?.hand_over().map_err(said)?,
+                carried => {
+                    let view = carried.map_err(said)?.hand_over().map_err(said)?;
+                    break (view, made.report());
+                }
             }
         };
+        self.places[0].fetch_add(counted.places_known, Ordering::Relaxed);
+        self.places[1].fetch_add(counted.places_read, Ordering::Relaxed);
         // The pages are the store's from here on, whatever the cut
         // answers.
         let cut = ready(|| self.store.cut_log()).err();
