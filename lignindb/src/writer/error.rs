@@ -32,14 +32,14 @@ pub enum Unlogged {
     /// element hosts is entered and takes flat records: only its entry
     /// with no root is stated of it.
     Unhosted,
-    /// The commit states a node that is not the root of its Merk, and
-    /// no record links it that the log holds since the pages under the
-    /// session were made: none of this commit, and none of a commit
-    /// that no hand-over has made pages of. An open reaches a node
-    /// from the root of its Merk through the records of the log, and
-    /// through none that the pages alone hold. A commit states such a
-    /// node where it brings the host of a Merk whose element it did
-    /// not write: the record of the host, and no record over it.
+    /// The commit states a node that is not the root of its Merk, no
+    /// record links it that the log holds since the pages under the
+    /// session were made, and the commit found no way to bring: the
+    /// tree of its Merk does not hold the node under its key. An open
+    /// reaches a node from the root of its Merk through the records of
+    /// the log, and through none that the pages alone hold, so a
+    /// commit brings the records on the way to such a node
+    /// ([`Txn::commit`](super::Txn::commit)).
     NoWay,
 }
 

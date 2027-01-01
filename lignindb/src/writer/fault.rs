@@ -500,10 +500,15 @@ pub enum Fault {
     /// dry run of the open has to name it.
     HostInPartToTheLog,
     /// A commit that states a node which no record of the log leads
-    /// to is not asked whether it does, and its group is appended: how
-    /// a test puts such a group into a log, for the open that has to
-    /// refuse it and the dry run that has to name it.
+    /// to is not asked whether it does and brings no way to it, and
+    /// its group is appended: how a test puts such a group into a
+    /// log, for the open that has to refuse it and the dry run that
+    /// has to name it.
     NoWayToTheLog,
+    /// A commit brings no record on the way to a node that it states
+    /// and that no record of the log leads to: it is refused for that
+    /// node, as a commit is whose node is under no key of its tree.
+    WayNotBroughtToTheLog,
     /// The dry run of an open leaves out what the drop records take
     /// for the hand-over, as if every node that its walk comes to stood:
     /// a node that lies under a drop for the open alone has to be held

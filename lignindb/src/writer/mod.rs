@@ -103,17 +103,21 @@
 //!   hosts** and that is not the base Merk ([`Unlogged::Unhosted`]).
 //!   The entry of such a namespace with no root is taken, and so are
 //!   the flat records under it.
-//! - **A node that no record of the log leads to**
-//!   ([`Unlogged::NoWay`]). The commit states a node that is not the
-//!   root of its Merk, and no record links it that the log holds
-//!   since the pages under the session were made: none of this
-//!   commit, and none of a commit that no hand-over has made pages
-//!   of. A commit that states a node of a hosted Merk and writes
-//!   nothing of the element that hosts it brings the record of the
-//!   host into its group, and no record over the host: so does a
-//!   write that changes no hash above it. The hand-over lays such a
-//!   host with the way to it, which it finds through the views; an
-//!   open has the log and the pages. The session keeps what the
+//! - **A node that no record of the log leads to, and that its tree
+//!   does not hold under its key** ([`Unlogged::NoWay`]). An open has
+//!   the log and the pages, and reaches a node from the root of its
+//!   Merk through the records of the log. A commit may state a node
+//!   that is not the root of its Merk and that no record links which
+//!   the log holds since the pages under the session were made: one
+//!   that states a node of a hosted Merk and writes nothing of the
+//!   element that hosts it brings the record of the host into its
+//!   group, and a write that changes no hash above it states its node
+//!   alone. Such a commit brings the way: the record over the node,
+//!   as it is committed and with nothing of it changed, and the
+//!   record over that, up to a node that a record of the log links or
+//!   to the root of the Merk. It finds them by a walk of the tree
+//!   from its root to the key of the node, and is refused where that
+//!   walk does not come to the node. The session keeps what the
 //!   records of the log link ([`Session::hand_over`] lets it go where
 //!   it makes pages), and a link that a later record took back stays
 //!   with it: no change set of a Merk and no brought host uses one.

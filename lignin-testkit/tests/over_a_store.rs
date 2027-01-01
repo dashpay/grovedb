@@ -534,9 +534,9 @@ enum Asked {
     Taken,
     /// GroveDB refuses the call itself, before a commit.
     Refused,
-    /// The call changes no hash. It is taken, or the store refuses its
-    /// commit as one that states a node which no record of the log
-    /// leads to ([`Unlogged::NoWay`]).
+    /// The call changes no hash. It is taken: its commit brings each
+    /// host on its path, and the way to one that no record of the log
+    /// leads to.
     NoHash,
 }
 
@@ -547,22 +547,18 @@ struct Chains<'a> {
     dir: &'a Path,
     scratch: &'a Path,
     version: &'static GroveVersion,
-    /// How many calls wrote, how many of them were taken, how many
-    /// GroveDB refused itself, and how many the store refused as
-    /// [`Unlogged::NoWay`].
+    /// How many calls wrote, how many of them were taken, and how
+    /// many GroveDB refused itself.
     wrote: usize,
     taken: usize,
     refused_above: usize,
-    no_way: usize,
 }
 
 impl Chains<'_> {
     /// Holds a call that writes to what the history asks of it: it is
     /// taken; or GroveDB refuses it itself, with an error that is none
-    /// of the store's; or, where it changes no hash, the store may
-    /// refuse its commit by that reason and by no other. Whatever it
-    /// was, the store that is cut off behind it opens and holds every
-    /// record that this one holds.
+    /// of the store's. Whatever it was, the store that is cut off
+    /// behind it opens and holds every record that this one holds.
     fn wrote(&mut self, named: String, asked: Asked, error: Option<String>) {
         let reason = |error: &String| {
             let mut reasons = Unlogged::ALL.iter().copied();
@@ -570,9 +566,6 @@ impl Chains<'_> {
         };
         match (asked, &error) {
             (Asked::Taken | Asked::NoHash, None) => self.taken += 1,
-            (Asked::NoHash, Some(error)) if reason(error) == Some(Unlogged::NoWay) => {
-                self.no_way += 1;
-            }
             (Asked::Refused, Some(error))
                 if reason(error).is_none() && !error.contains("lignindb") =>
             {
@@ -713,20 +706,20 @@ impl Chains<'_> {
 
 /// A write that changes no hash above it leaves a commit that states
 /// a node of a hosted Merk and nothing of the elements over it: the
-/// commit brings each host, and no record on the way to it. An open
-/// has the log and the pages, and comes to a node through the records
-/// of the log alone. The calls of GroveDB's history of nested inserts,
-/// which writes an item twice with one value five trees deep, over
-/// chains of trees, of sum trees and of trees with a wide sum, with a
+/// commit brings each host. An open has the log and the pages, and
+/// comes to a node through the records of the log alone: where the
+/// log holds no record on the way to a host, the commit brings that
+/// way too. The calls of GroveDB's history of nested inserts, which
+/// writes an item twice with one value five trees deep, over chains
+/// of trees, of sum trees and of trees with a wide sum, with a
 /// hand-over at [`SMALL`] bytes: behind every call that writes, the
 /// store that is cut off there opens and holds every record that the
 /// open one holds. Each call is held to what the history asks of it.
 /// It is taken; or GroveDB refuses it itself: the delete of a key that
 /// is not there, the insert under a path that is not there, the sum
-/// item in a tree that takes no sums; or, the second write of the item
-/// alone, the store may refuse its commit by the reason above, and
-/// does so once at least. No dry run is asked: this holds in a build
-/// without debug assertions, where nothing else tells.
+/// item in a tree that takes no sums. The store refuses none, and one
+/// commit at least brings a way. No dry run is asked: this holds in a
+/// build without debug assertions, where nothing else tells.
 #[test]
 fn a_store_that_is_cut_off_behind_any_write_of_nested_chains_opens_with_every_record() {
     let version = GroveVersion::latest();
@@ -742,7 +735,6 @@ fn a_store_that_is_cut_off_behind_any_write_of_nested_chains_opens_with_every_re
         wrote: 0,
         taken: 0,
         refused_above: 0,
-        no_way: 0,
     };
     let kinds: [(fn() -> Element, bool); 3] = [
         (Element::empty_tree, false),
@@ -753,16 +745,16 @@ fn a_store_that_is_cut_off_behind_any_write_of_nested_chains_opens_with_every_re
         let top = format!("chain {first:02} 00").into_bytes();
         chains.chain(&top, make, sums);
     }
-    let (wrote, taken) = (chains.wrote, chains.taken);
-    let (above, no_way) = (chains.refused_above, chains.no_way);
+    let (wrote, taken, above) = (chains.wrote, chains.taken, chains.refused_above);
+    let counts = db.engine().unkept_counts().expect("the writer");
+    let (ways, brought) = (counts.ways.load(Relaxed), counts.ways_brought.load(Relaxed));
     println!(
-        "{wrote} calls wrote: {taken} were taken, GroveDB refused {above} itself, and the store \
-         refused {no_way} that change no hash"
+        "{wrote} calls wrote: {taken} were taken and GroveDB refused {above} itself; {ways} \
+         commits brought the way to a node, {brought} nodes on it"
     );
-    assert!(
-        no_way > 0,
-        "no commit brought a host with no record over it"
-    );
+    let refused = counts.unlogged.each_ref();
+    assert_eq!(refused.map(|count| count.load(Relaxed)), [0; 6]);
+    assert!(ways > 0, "no commit brought the way to a host");
     // Closed and opened again, it holds what it held.
     let (records, root) = held(&db, version);
     drop(db);

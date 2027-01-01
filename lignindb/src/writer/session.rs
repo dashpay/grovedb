@@ -298,6 +298,12 @@ pub struct Counts {
     /// Of those, the hosts that the pages alone held, which the commit
     /// read by their key.
     pub ties_read: AtomicU64,
+    /// Commits to a log that brought the way to a node: their group
+    /// stated a node that no record of the log led to, and states the
+    /// records from the root of its Merk down to it.
+    pub ways: AtomicU64,
+    /// The nodes that those commits brought on a way.
+    pub ways_brought: AtomicU64,
 }
 
 /// Who asks what the pages hold of a prefix.

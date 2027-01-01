@@ -1806,18 +1806,56 @@ fn a_session_that_was_read_before_its_recovery_is_refused_the_recovery() {
     assert!(store.in_pages(UNDER, b"m").is_some());
 }
 
+impl OnDisk {
+    /// The node `f`, which hangs under the root `h` of the base Merk,
+    /// written with the hash `hash` by a batch that states `f` alone.
+    fn flat_alone(&self, hash: &[u8; 32]) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(FLATS, || Some(flat_host()));
+        let mut flat = put(b"f", hash, ValuePut::Value(b"a tree"), None);
+        flat.hosted = Hosted::Set(&[FLATS]);
+        let above = merk(ROOT, std::slice::from_ref(&flat), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("the batch is applied");
+        txn.commit().map(|_| ())
+    }
+
+    /// How many commits brought the way to a node, and how many nodes
+    /// they brought on it.
+    fn ways(&self) -> [u64; 2] {
+        let counts = self.session.counts();
+        [&counts.ways, &counts.ways_brought].map(|count| count.load(Relaxed))
+    }
+
+    /// What `commit` answers where it brings no way.
+    fn without_the_way(
+        &self,
+        commit: impl FnOnce() -> Result<(), WriterError>,
+    ) -> Result<(), WriterError> {
+        plant(Some(Planted::WayNotBroughtToTheLog));
+        let answered = commit();
+        plant(None);
+        answered
+    }
+}
+
 /// A commit that states a node of a Merk and not the record over it
-/// is one that the hand-over makes pages of and an open does not: the
-/// lay-out of an open reaches an entry from the root of its Merk
-/// through the records that the log states, and through none that the
-/// pages alone hold. The commit is refused by name with nothing
-/// appended. With that rule taken out the group is in the log: the
-/// dry run of the open names the commit, and the open of the store
-/// refuses the group by the same name, each time.
+/// is one that the hand-over makes pages of. An open makes pages of
+/// it where the log states the way to the node: the lay-out of an
+/// open reaches an entry from the root of its Merk through the
+/// records that the log states, and through none that the pages alone
+/// hold. So the commit brings the record over the node into its
+/// group, as it is committed. The dry run of the open holds, and the
+/// store opens with the commit. Behind it the log holds the way, and
+/// the same write brings none. A commit that brings no way is refused
+/// by name with nothing appended.
 #[test]
-fn a_commit_that_states_a_node_and_not_the_record_over_it_is_refused_and_so_is_its_group_by_an_open(
-) {
-    const NAMED: &str = "is reached from no root";
+fn a_commit_that_states_a_node_and_not_the_record_over_it_brings_the_way_to_the_node() {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
@@ -1825,37 +1863,55 @@ fn a_commit_that_states_a_node_and_not_the_record_over_it_is_refused_and_so_is_i
         store.with_a_flat_tree();
         store.hand_over();
         let session = &store.session;
-        // The node `f` hangs under the root `h` of the base Merk, and
-        // the batch states `f` alone.
-        let alone = || {
-            let (txn, pages) = store.begin();
-            txn.tell_host(UNDER, || Some(host()));
-            txn.tell_host(FLATS, || Some(flat_host()));
-            let mut flat = put(b"f", &TWO, ValuePut::Value(b"a tree"), None);
-            flat.hosted = Hosted::Set(&[FLATS]);
-            let above = merk(ROOT, std::slice::from_ref(&flat), &[], RootPut::Keep);
-            let batch = Batch {
-                merks: &[above],
-                ..Batch::default()
-            };
-            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
-            applied.expect("the batch is applied");
-            txn.commit()
-        };
         let before = (session.view().version(), session.outstanding_bytes());
-        assert_eq!(alone(), Err(WriterError::Unlogged(Unlogged::NoWay)));
+        assert_eq!(store.without_the_way(|| store.flat_alone(&TWO)), NO_WAY);
         let after = (session.view().version(), session.outstanding_bytes());
         assert_eq!(after, before, "nothing is kept or published");
-        let counted = session.counts().unlogged.each_ref();
-        let counted = counted.map(|count| count.load(Relaxed));
         let expected = Unlogged::ALL.map(|known| u64::from(known == Unlogged::NoWay));
-        assert_eq!(counted, expected);
-        // With the rule out, the group is in the log.
+        assert_eq!(store.refused(), expected);
+        assert_eq!(store.ways(), [0, 0]);
+        // The node `f` hangs under the root `h` of the base Merk: the
+        // commit brings `h`.
+        store.flat_alone(&TWO).expect("the commit brings the way");
+        assert_eq!(store.ways(), [1, 1]);
+        assert_eq!(store.refused(), expected);
+        assert!(session.outstanding_bytes() > before.1);
+        let tried = store.pages.would_recover(session);
+        tried.expect("the open would make of the log what the hand-over makes");
+        store.flat_alone(&ONE).expect("the way is in the log");
+        assert_eq!(store.ways(), [1, 1]);
+        let tried = store.pages.would_recover(session);
+        tried.expect("the open would make of the log what the hand-over makes");
+    }
+    for (open, commits) in [2, 0].into_iter().enumerate() {
+        let store = OnDisk::again(dir.path());
+        assert_eq!(store.recovered.commits, commits, "the open {open}");
+        let (_, flat) = store.in_pages(ROOT, b"f").expect("the node under the root");
+        assert_eq!(flat.value_hash, ONE, "the open {open}");
+    }
+}
+
+/// A group that states a node of a Merk and not the record over it,
+/// in a log: the dry run of the open names the commit, and the open of
+/// the store refuses the group by the same name, each time.
+#[test]
+fn a_group_that_states_a_node_and_not_the_record_over_it_is_refused_by_an_open() {
+    const NAMED: &str = "is reached from no root";
+    let dir = tempfile::tempdir().expect("a directory");
+    {
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_flat_tree();
+        store.hand_over();
+        // With the rule out the commit brings nothing, and its group
+        // is in the log.
         plant(Some(Planted::NoWayToTheLog));
-        let committed = alone();
+        let committed = store.flat_alone(&TWO);
         plant(None);
         committed.expect("the commit is taken with the rule out");
-        let tried = store.pages.would_recover(session);
+        assert_eq!(store.ways(), [0, 0]);
+        assert_eq!(store.refused(), [0; 6]);
+        let tried = store.pages.would_recover(&store.session);
         let Err(WriterError::Recover(why)) = &tried else {
             panic!("the dry run of the open: {tried:?}");
         };
@@ -2187,7 +2243,8 @@ impl OnDisk {
 
     /// The root `x` of the Merk of `LOWER` with the hash `hash`, and
     /// nothing of the base Merk: the commit brings the host `g`, which
-    /// hangs under `h`, and no record over it.
+    /// hangs under `h`, and the record of `h` where the log has none
+    /// that links `g`.
     fn lower_alone(&self, hash: &[u8; 32]) -> Result<(), WriterError> {
         let low = put(b"x", hash, ValuePut::Value(b"low"), None);
         let below = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
@@ -2212,15 +2269,15 @@ const NO_WAY: Result<(), WriterError> = Err(WriterError::Unlogged(Unlogged::NoWa
 
 /// A commit that states a node of a hosted Merk and writes nothing of
 /// the element that hosts it brings the record of the host into its
-/// group, and no record over the host. Where the host is not the root
-/// of its Merk an open does not come to it, unless a record of the log
-/// links it: the commit is refused by name, with nothing appended.
-/// Behind a commit that states the record over the host the same
-/// commit is taken, the dry run of the open holds, and the open has
-/// both. A hand-over that makes pages lets the links of the log go:
-/// the same commit behind it is refused again.
+/// group. Where the host is not the root of its Merk an open does not
+/// come to it, unless a record of the log links it: the commit brings
+/// the record over the host too, and the open has the commit. While
+/// the log holds that record the same commit brings none. A hand-over
+/// that makes pages lets the links of the log go, and so does an
+/// open: the same commit behind it brings the way again. Where it
+/// brings none it is refused by name, with nothing appended.
 #[test]
-fn a_commit_that_brings_a_host_with_no_record_over_it_is_refused_until_the_log_holds_the_way() {
+fn a_commit_that_brings_a_host_brings_the_record_over_it_where_the_log_holds_none() {
     let dir = tempfile::tempdir().expect("a directory");
     {
         let store = OnDisk::made(dir.path());
@@ -2234,21 +2291,28 @@ fn a_commit_that_brings_a_host_with_no_record_over_it_is_refused_until_the_log_h
             session.outstanding_bytes(),
             ties(),
         );
-        assert_eq!(store.lower_alone(&TWO), NO_WAY);
+        assert_eq!(store.without_the_way(|| store.lower_alone(&TWO)), NO_WAY);
         let after = (session.view().version(), session.outstanding_bytes());
         assert_eq!(after, (before.0, before.1), "nothing is kept or published");
         assert_eq!(ties(), before.2 + 1, "the commit brought the host");
         let expected = Unlogged::ALL.map(|known| u64::from(known == Unlogged::NoWay));
         assert_eq!(store.refused(), expected);
-        // The record over the host, and then the same commit.
+        // The host `g` hangs under the root `h` of the base Merk: the
+        // commit brings `h`.
+        store.lower_alone(&TWO).expect("the commit brings the way");
+        assert_eq!(store.ways(), [1, 1]);
+        // The log holds the record over the host: by the commit that
+        // brought it, and by one that states it.
+        store.lower_alone(&ONE).expect("the way is in the log");
         store.way_to_g(&ONE).expect("the root over the host");
         store.lower_alone(&TWO).expect("the way is in the log");
+        assert_eq!(store.ways(), [1, 1]);
         assert_eq!(store.refused(), expected);
         let tried = store.pages.would_recover(session);
         tried.expect("the open would make of the log what the hand-over makes");
     }
     let store = OnDisk::again(dir.path());
-    assert_eq!(store.recovered.commits, 2);
+    assert_eq!(store.recovered.commits, 4);
     let lower = |store: &OnDisk| {
         let view = store.session.view();
         let pages = view.under().pages().expect("a view over pages");
@@ -2259,18 +2323,22 @@ fn a_commit_that_brings_a_host_with_no_record_over_it_is_refused_until_the_log_h
     assert_eq!(lower(&store), TWO);
     // The pages are what an open goes on from: the way is in no group
     // behind them.
-    assert_eq!(store.lower_alone(&ONE), NO_WAY);
-    store.way_to_g(&TWO).expect("the root over the host");
-    store.lower_alone(&ONE).expect("the way is in the log");
+    assert_eq!(store.without_the_way(|| store.lower_alone(&ONE)), NO_WAY);
+    store.lower_alone(&ONE).expect("the commit brings the way");
+    assert_eq!(store.ways(), [1, 1]);
     store.hand_over();
     assert_eq!(lower(&store), ONE);
-    assert_eq!(store.lower_alone(&TWO), NO_WAY);
+    assert_eq!(store.without_the_way(|| store.lower_alone(&TWO)), NO_WAY);
+    store.lower_alone(&TWO).expect("the commit brings the way");
+    assert_eq!(store.ways(), [2, 2]);
+    let tried = store.pages.would_recover(&store.session);
+    tried.expect("the open would make of the log what the hand-over makes");
 }
 
 /// The links of the log are those of the commits whose groups are in
 /// it. A commit that is refused and one whose group the log did not
-/// take leave none: the commit that needs the way behind them is
-/// refused as before them.
+/// take leave none: the commit that needs the way behind them finds
+/// none in the log, as before them.
 #[test]
 fn the_links_of_a_commit_are_taken_only_where_its_group_is_appended() {
     let sim = Arc::new(SimVfs::new(SimConfig::new(7)));
@@ -2292,7 +2360,7 @@ fn the_links_of_a_commit_are_taken_only_where_its_group_is_appended() {
     let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
     let refused = store.commit_told(&[above, cleared], &[SubtreeWrite::Clear { subtree: UNDER }]);
     assert_eq!(refused, Err(WriterError::Unlogged(Unlogged::Rows)));
-    assert_eq!(store.lower_alone(&TWO), NO_WAY);
+    assert_eq!(store.without_the_way(|| store.lower_alone(&TWO)), NO_WAY);
     // A commit that states the way, and whose group the log does not
     // take.
     let before = (session.view().version(), sim.stats().faults);
@@ -2302,10 +2370,11 @@ fn the_links_of_a_commit_are_taken_only_where_its_group_is_appended() {
     assert!(sim.stats().faults > before.1, "no call was failed");
     sim.clear_rules();
     assert_eq!(session.view().version(), before.0);
-    assert_eq!(store.lower_alone(&TWO), NO_WAY);
+    assert_eq!(store.without_the_way(|| store.lower_alone(&TWO)), NO_WAY);
     // The same commit appended: its links are of the log.
     store.way_to_g(&ONE).expect("the root over the host");
     store.lower_alone(&TWO).expect("the way is in the log");
+    assert_eq!(store.ways(), [0, 0]);
     let tried = store.pages.would_recover(session);
     tried.expect("the open would make of the log what the hand-over makes");
 }
@@ -2313,8 +2382,8 @@ fn the_links_of_a_commit_are_taken_only_where_its_group_is_appended() {
 /// The links of the log are let go where a hand-over makes pages, and
 /// not where one begins: a hand-over that the store did not carry out
 /// leaves the groups in the log and their links with the session, and
-/// the commit that needs the way behind it is taken. Behind the
-/// hand-over that makes pages it is refused.
+/// the commit that needs the way behind it brings none. Behind the
+/// hand-over that makes pages the log holds no way.
 #[test]
 fn the_links_of_the_log_are_let_go_where_a_hand_over_makes_pages_and_not_where_one_fails() {
     let sim = Arc::new(SimVfs::new(SimConfig::new(7)));
@@ -2337,10 +2406,11 @@ fn the_links_of_the_log_are_let_go_where_a_hand_over_makes_pages_and_not_where_o
         store
             .lower_alone(&TWO)
             .expect("the way is in the log still");
+        assert_eq!(store.ways(), [0, 0]);
         let tried = store.pages.would_recover(session);
         tried.expect("the open would make of the log what the hand-over makes");
         store.hand_over();
-        assert_eq!(store.lower_alone(&ONE), NO_WAY);
+        assert_eq!(store.without_the_way(|| store.lower_alone(&ONE)), NO_WAY);
     }
     let store = OnDisk::opened_on(sim, Path::new(STORE), || ()).expect("an open");
     assert_eq!(store.recovered.commits, 0);

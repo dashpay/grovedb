@@ -108,6 +108,7 @@
 //!   none.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -229,6 +230,13 @@ pub(super) struct Commit<'a> {
     /// The hosts that the transaction holds no entry of and whose
     /// record the group states all the same.
     pub(super) brought: &'a [Brought],
+    /// The nodes on the way to a node that the group states and that
+    /// no record of the log leads to, each as it is committed and with
+    /// nothing of it changed: the group states them behind the hosts
+    /// that it brings. They are found from a group that was stated
+    /// without them, so the commit fills them in and states its group
+    /// once more ([`Txn::commit`](super::Txn::commit), the way).
+    pub(super) way: &'a RefCell<Vec<Brought>>,
     /// How many places for a Merk the element of a node has whose
     /// record states this value (`Session::places_of`): `None` where
     /// the session is told nothing of it, and for a value that is the
@@ -377,7 +385,8 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             }
         }
     }
-    for host in commit.brought {
+    let way = commit.way.borrow();
+    for host in commit.brought.iter().chain(way.iter()) {
         // A node is stated once in a group. One of which the
         // transaction's own entry is stated above is brought by
         // nothing: the two would say two things of one node, and
