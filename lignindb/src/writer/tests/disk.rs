@@ -2544,6 +2544,11 @@ fn the_links_of_a_commit_are_taken_only_where_its_group_is_appended() {
     let failed = store.way_to_g(&ONE).expect_err("no room on the device");
     assert!(matches!(failed, WriterError::Log(_)), "{failed}");
     assert!(sim.stats().faults > before.1, "no call was failed");
+    // A commit that brings the way, and whose group the log does not
+    // take: it is counted as none that brought one.
+    let failed = store.lower_alone(&TWO).expect_err("no room on the device");
+    assert!(matches!(failed, WriterError::Log(_)), "{failed}");
+    assert_eq!(store.ways(), [0, 0]);
     sim.clear_rules();
     assert_eq!(session.view().version(), before.0);
     assert_eq!(store.without_the_way(|| store.lower_alone(&TWO)), NO_WAY);
@@ -3392,6 +3397,51 @@ fn a_mark_that_the_pages_alone_hold_is_stated_with_the_entry_of_a_merk_that_no_e
     let store = OnDisk::again(dir.path());
     assert!(marked(&store), "the store that is opened has the mark");
     assert!(store.in_pages(ROOT, b"a").is_some());
+}
+
+/// A commit states a record by its hashes alone, and a commit behind
+/// it states a child of that record alone. A record that is stated by
+/// a change names no child in the log. An open reads such a record
+/// with its page, which links the child: the second commit is taken
+/// with no way brought, the dry run holds, and the store that is cut
+/// off opens with the child as it was written.
+#[test]
+fn a_node_under_a_record_that_the_log_states_by_its_hashes_alone_is_led_to_by_the_page() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let (root, _) = store.in_pages(UNDER, b"m").expect("the root");
+    let mut top = put(b"m", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"m")));
+    top.left = link(b"c", &ONE);
+    let below = merk(UNDER, std::slice::from_ref(&top), &[], RootPut::Keep);
+    store.commit(&[below], &[]).expect("the hashes of the root");
+    // The bytes of the group state the root by a change, and by no
+    // record.
+    let stated = store.nodes_of_the_last_commit();
+    let of_the_root: Vec<bool> = (stated.iter())
+        .filter_map(|(node, whole)| (*node == root).then_some(*whole))
+        .collect();
+    assert_eq!(of_the_root, [false], "{stated:?}");
+    let tried = store.pages.would_recover(&store.session);
+    tried.expect("the dry run behind the hashes");
+    let child = put(b"c", &ONE, ValuePut::Value(b"child, written"), None);
+    let below = merk(UNDER, std::slice::from_ref(&child), &[], RootPut::Keep);
+    store.commit(&[below], &[]).expect("the child alone");
+    assert_eq!(store.refused(), [0; 6]);
+    // No way is brought: the group states nothing of the root.
+    let stated = store.nodes_of_the_last_commit();
+    assert!(stated.iter().all(|(node, _)| *node != root), "{stated:?}");
+    assert_eq!(store.ways(), [0, 0]);
+    let tried = store.pages.would_recover(&store.session);
+    tried.expect("the dry run behind the child");
+    drop(store);
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.recovered.commits, 2);
+    let (_, child) = store.in_pages(UNDER, b"c").expect("the child");
+    let (_, top) = store.in_pages(UNDER, b"m").expect("the root");
+    assert_eq!((child.value_hash, top.value_hash), (ONE, TWO));
+    assert_eq!(store.walked().live, 3);
 }
 
 /// A commit writes into two Merks that lie one below the other under

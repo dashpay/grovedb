@@ -10711,10 +10711,6 @@ impl<'s> Txn<'s> {
                         return Err(error);
                     }
                     if !found.is_empty() {
-                        let counts = self.session.counts();
-                        Counts::add(&counts.ways);
-                        (counts.ways_brought)
-                            .fetch_add(found.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         way.borrow_mut().extend(found);
                         stays.borrow_mut().clear();
                         links.borrow_mut().clear();
@@ -10903,6 +10899,15 @@ impl<'s> Txn<'s> {
             // pages.
             if self.session.log.is_some() {
                 self.session.linked().extend(links.take());
+                // A way is counted where its group is in the log: a
+                // commit that is refused behind it, or whose group the
+                // log did not take, brought none.
+                let brought = way.borrow().len() as u64;
+                if brought > 0 {
+                    let counts = self.session.counts();
+                    Counts::add(&counts.ways);
+                    (counts.ways_brought).fetch_add(brought, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             // The session keeps the group for the hand-over, with the
             // hosts that the hand-over owes and the Merks it goes over:

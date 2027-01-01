@@ -106,7 +106,12 @@
 //! - **A node that no record of the log leads to, and that its tree
 //!   does not hold under its key** ([`Unlogged::NoWay`]). An open has
 //!   the log and the pages, and reaches a node from the root of its
-//!   Merk through the records of the log. A commit may state a node
+//!   Merk through the records of the log. A record that the log
+//!   states by a change of its hashes alone names no child there: an
+//!   open lays the change over the record that an earlier group of
+//!   the log states of the node, or over the record of its page where
+//!   none does, and goes on through the children that this record
+//!   links. A commit may state a node
 //!   that is not the root of its Merk and that no record links which
 //!   the log holds since the pages under the session were made: one
 //!   that states a node of a hosted Merk and writes nothing of the

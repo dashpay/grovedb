@@ -1323,9 +1323,14 @@ impl Session {
         self.stopped.get().map(String::as_str)
     }
 
-    /// The nodes that a record of the log links: every child that a
-    /// record names which a commit stated since the pages under the
-    /// session were made. A commit adds the links of its group once
+    /// The nodes that a record of the log leads to: every child of a
+    /// record which a commit stated since the pages under the session
+    /// were made, whole or by a change of its hashes alone. A record
+    /// of the second kind names no child in the log: an open lays it
+    /// over the record that an earlier group states of the node, or
+    /// over the record of its page where none does, which links the
+    /// same children, and goes on through them. A commit adds the
+    /// links of its group once
     /// the group is appended, and a hand-over that made pages lets all
     /// of them go: the pages are what an open goes on from then, and
     /// the groups before them are laid over nothing. Both hold the
