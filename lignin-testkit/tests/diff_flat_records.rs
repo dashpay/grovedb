@@ -1783,20 +1783,24 @@ fn what_is_stored_under_a_key_that_a_record_took_is_counted_once_the_tree_is_gon
     }
 }
 
-/// A block writes over an item that the pages hold, the drain of a
-/// pending flat drop of a tree with an item makes two commits beside
-/// it, and the block
-/// commits. Where the writer that keeps nothing hands over behind every
-/// commit, the transaction of the block read before the last two
-/// hand-overs, and the writer refuses its commit in its own words where
-/// RocksDB takes it. In a run that sets the size of a hand-over the
-/// case ends there, counted, with no divergence. With the same size
-/// and a side that is not of such a run the refusal is a divergence, at
-/// that commit and in those words. At the kit's own size no
-/// hand-over comes between, and the commit is taken.
+/// A block writes over an item that the pages hold, the drain of
+/// pending flat drops makes commits beside it, two for each tree with
+/// an item, and the block commits. Where the writer that keeps nothing
+/// hands over behind every commit, the transaction of the block does
+/// nothing while those hand-overs are made. It is given the pages of
+/// each, up to eight: behind the two hand-overs of one drop its commit
+/// is taken as RocksDB takes it, whatever the run. Behind the ten of
+/// five drops it read before more hand-overs than it has the pages of,
+/// and the writer refuses its commit in its own words where RocksDB
+/// takes it. In a run that sets the size of a hand-over the case ends
+/// there, counted, with no divergence. With the same size and a side
+/// that is not of such a run the refusal is a divergence, at that
+/// commit and in those words. At the kit's own size no hand-over
+/// comes between, and the commit is taken.
 #[test]
-fn a_commit_that_the_writer_refuses_over_two_hand_overs_ends_a_case_where_the_run_sets_the_size() {
-    let words = "the transaction holds nodes that it read before the last two hand-overs";
+fn a_commit_that_the_writer_refuses_over_hand_overs_ends_a_case_where_the_run_sets_the_size() {
+    let words =
+        "the transaction holds nodes that it read before more hand-overs than it has the pages of";
     let tree = || vec![b"a".to_vec()];
     let item = |value: &[u8]| {
         Op::Write(Write::Insert {
@@ -1805,35 +1809,56 @@ fn a_commit_that_the_writer_refuses_over_two_hand_overs_ends_a_case_where_the_ru
             element: grovedb::Element::new_item(value.to_vec()),
         })
     };
-    let ops = vec![
-        Op::Write(Write::Insert {
+    // The case with `drops` trees that are dropped flat, each with an
+    // item, in its first block.
+    let case_of = |drops: u8| {
+        let mut ops = vec![Op::Write(Write::Insert {
             path: Vec::new(),
             key: b"a".to_vec(),
             element: grovedb::Element::empty_tree(),
-        }),
-        Op::Write(Write::Insert {
-            path: tree(),
-            key: b"d".to_vec(),
-            element: grovedb::Element::empty_tree(),
-        }),
-        Op::Write(Write::Insert {
-            path: vec![b"a".to_vec(), b"d".to_vec()],
-            key: b"y".to_vec(),
-            element: grovedb::Element::new_item(b"dropped with its tree".to_vec()),
-        }),
-        item(b"at first"),
-        Op::Write(Write::DropFlat {
-            path: tree(),
-            key: b"d".to_vec(),
-        }),
-        Op::Commit,
-        item(b"written over"),
-        Op::FlushPendingDrops,
-        Op::Commit,
-    ];
-    let last = ops.len() - 1;
-    let case = Case::of(SEED, GroveVersion::latest(), ops);
+        })];
+        for drop in 0..drops {
+            ops.push(Op::Write(Write::Insert {
+                path: tree(),
+                key: vec![b'd', drop],
+                element: grovedb::Element::empty_tree(),
+            }));
+            ops.push(Op::Write(Write::Insert {
+                path: vec![b"a".to_vec(), vec![b'd', drop]],
+                key: b"y".to_vec(),
+                element: grovedb::Element::new_item(b"dropped with its tree".to_vec()),
+            }));
+        }
+        ops.push(item(b"at first"));
+        for drop in 0..drops {
+            ops.push(Op::Write(Write::DropFlat {
+                path: tree(),
+                key: vec![b'd', drop],
+            }));
+        }
+        ops.extend([
+            Op::Commit,
+            item(b"written over"),
+            Op::FlushPendingDrops,
+            Op::Commit,
+        ]);
+        let last = ops.len() - 1;
+        (Case::of(SEED, GroveVersion::latest(), ops), last)
+    };
 
+    // One drop: two hand-overs beside the block, and its commit is
+    // taken.
+    let (case, last) = case_of(1);
+    for sets_the_size in [true, false] {
+        let side = keeping_nothing_handing_over(Some(1), true);
+        let side = side.handing_over_at_a_set_size(sets_the_size);
+        let run = sound(&case, &side, "two hand-overs beside the block");
+        assert_eq!(run.tally.read_before_two_hand_overs, 0);
+        assert_eq!(run.tally.steps as usize, last + 1);
+    }
+
+    // Five drops: ten hand-overs beside the block.
+    let (case, last) = case_of(5);
     let sized = keeping_nothing_handing_over(Some(1), true);
     let run = sound(&case, &sized, "a run that sets the size");
     assert_eq!(run.tally.read_before_two_hand_overs, 1);

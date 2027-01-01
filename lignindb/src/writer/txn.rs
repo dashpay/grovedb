@@ -4,7 +4,10 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound,
-    sync::{atomic::Ordering, Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use lignin_tree::layer::{
@@ -20,7 +23,10 @@ use super::{
     group, loose,
     over::Epoch,
     read::{Flat, Pages, Read},
-    session::{flat_key, Asker, Asks, Counts, FlatPart, OfBase, OfPages, Session, ToldHost, View},
+    session::{
+        flat_key, Asker, Asks, Counts, FlatPart, OfBase, OfPages, Passed, Session, ToldHost, View,
+        HAND_OVERS_KEPT,
+    },
     set::{self, Dated, Held, Keys, Wrote, WroteUnder},
     stands::{
         Dropped, Entered, First, Name, Own, OwnUnder, PagesEntry, PagesHosted, Standing, Stood,
@@ -340,11 +346,12 @@ pub(super) struct State {
     /// The view of the transaction's last operation.
     view: Arc<View>,
     /// The epoch of the pages that every place which the transaction
-    /// holds is of. It follows the view over each hand-over that the
-    /// transaction goes over by itself, which makes its places exact
-    /// ([`Self::onto_other_pages`]), and stays behind where the
-    /// transaction went over more than one at once while it held a
-    /// place.
+    /// holds is of. It follows the view over the hand-overs that the
+    /// transaction goes through with the pages of each, which makes
+    /// its places exact ([`Self::onto_other_pages`]), and over any
+    /// hand-over while the transaction holds no place. It stays behind
+    /// where the transaction went over a hand-over whose pages it did
+    /// not have while it held a place.
     from_epoch: u64,
     /// Whether the transaction reads one version: its view is the one
     /// it was made at, and it takes no write (`Txn::at_one_version`).
@@ -472,6 +479,18 @@ pub(super) struct State {
     /// The write scope that the call which holds the state is made
     /// through.
     within: Option<ScopeId>,
+    /// The pages of the hand-overs that were made since the
+    /// transaction last went onto the pages of one, the oldest first,
+    /// where it had written by then ([`Self::passed_by`]): each has
+    /// the list of the places that its hand-over gave. The transaction
+    /// goes through them in their order where it goes onto the newest
+    /// ([`Self::onto_other_pages`]), and lets them go there and where
+    /// it ends.
+    passed: Vec<Passed>,
+    /// Whether more hand-overs were made since then than a transaction
+    /// is given the pages of ([`HAND_OVERS_KEPT`]): it holds none of
+    /// them any more.
+    behind: bool,
 }
 
 impl State {
@@ -2323,11 +2342,15 @@ impl State {
     ///   epoch, at the first use, what it asked those before
     ///   ([`Session::asked`]).
     ///
-    /// The list of a hand-over is of that hand-over alone. Where more
-    /// than one lies between the pages that the places of the
-    /// transaction are of and those of `to`, the places are not exact,
-    /// and the commit of a transaction that holds one is refused
-    /// ([`Self::holds_places`]).
+    /// The list of a hand-over is of that hand-over alone. A
+    /// transaction that had written when a hand-over was made holds
+    /// the pages of each since its last operation ([`Self::passed`]),
+    /// and makes its places exact by them in their order. Where it
+    /// does not hold each (more were made than a transaction is given
+    /// the pages of, or it wrote over the pages before without going
+    /// onto those of a hand-over that it was not given), its places
+    /// are not exact, and the commit of a transaction that holds one
+    /// is refused ([`Self::holds_places`]).
     fn onto_other_pages(&mut self, to: &View) {
         let holds = self.holds_places();
         // Every field of the state, with what the crossing does to it.
@@ -2386,23 +2409,54 @@ impl State {
             took,
             undo,
             scoped,
+            // The pages of the hand-overs since the view, by which the
+            // places are made exact: let go here.
+            passed,
+            behind,
         } = self;
         *seen = IdMap::default();
         known.get_mut().clear();
         last.set(None);
         nodes_under.set(None);
         subtrees.page_roots.clear();
+        // The transaction goes through every hand-over between its
+        // view and `to` where it has the pages of each: those that the
+        // session gave it of each epoch between the two, and those of
+        // `to`, which the view has itself. So it lacks nothing where
+        // it comes here before the session has given it the pages of
+        // the newest hand-over. What it was given of an epoch that it
+        // does not go through here is let go of with the rest.
+        let given = std::mem::take(passed);
+        let between: Vec<&Arc<dyn Epoch>> = (given.iter())
+            .map(|passed| &passed.pages)
+            .filter(|pages| (view.epoch + 1..to.epoch).contains(&Base::epoch(&***pages)))
+            .collect();
+        let many = to.epoch.saturating_sub(view.epoch);
+        let kept = u64::try_from(HAND_OVERS_KEPT).unwrap_or(u64::MAX);
+        let each = !std::mem::take(behind)
+            && many <= kept
+            && u64::try_from(between.len()).is_ok_and(|held| held + 1 == many)
+            && (between.iter().zip(view.epoch + 1..))
+                .all(|(pages, epoch)| Base::epoch(&***pages) == epoch);
+        let newest = to.under.pages();
+        let over: Vec<&Arc<dyn Epoch>> = match each {
+            true => between.into_iter().chain(newest).collect(),
+            // The pages of `to` alone: the places that they do not
+            // make exact stay of the epoch that they were read in.
+            false => newest.into_iter().collect(),
+        };
         // The places are exact for `to` where they were for the view
-        // before and one hand-over lies between the two.
-        let one = *from_epoch == view.epoch && to.epoch == view.epoch + 1;
-        if let Some(pages) = to.under.pages() {
+        // before and the transaction goes through each hand-over
+        // between the two.
+        let one = *from_epoch == view.epoch && each;
+        for (at, pages) in over.into_iter().enumerate() {
             let below: &dyn Epoch = &**pages;
             // A node that a commit under the view before stated is
             // named with no place where the transaction read it in
             // the entry of that commit: the log held the entry. The
             // entry says where the record of the node lay, and a
             // hand-over that gave the node no place left it there.
-            let lay = |node: Identity| match view.nodes.get(node)? {
+            let lay = |node: Identity| match view.nodes.get(node).filter(|_| at == 0)? {
                 Entry::Record(record) | Entry::Hashes(record) => record.cell,
                 Entry::Removed(_) => None,
             };
@@ -2448,13 +2502,48 @@ impl State {
         }
     }
 
-    /// Whether the transaction holds a place that it read in the pages:
+    /// Whether the transaction has written nothing, whatever its
+    /// batches found: a drop if entered that took nothing, and what
+    /// was said a subtree is not under, are no writes.
+    fn wrote_nothing(&self) -> bool {
+        self.own.is_empty()
+            && self.flat.is_empty()
+            && self.keys.is_empty()
+            && self.subtrees.is_empty()
+            && self.subtrees.roots.is_empty()
+            && self.took.is_empty()
+    }
+
+    /// Takes the pages `pages` of a hand-over that was just made, for
+    /// the list of the places that it gave ([`Self::passed`]). A
+    /// transaction that has written nothing holds no place and takes
+    /// none, and neither does one that reads one version, which goes
+    /// onto no other pages. One that came to the view over these
+    /// pages before the session gave them has them with its view. One
+    /// that holds as many as a transaction is given lets them all go
+    /// where one more is made: it can follow its places no further.
+    pub(super) fn passed_by(&mut self, pages: &Arc<dyn Epoch>, held: &Arc<AtomicU64>) {
+        let reached = Base::epoch(&**pages) <= self.view.epoch;
+        if self.reads_one_version || self.behind || reached || self.wrote_nothing() {
+            return;
+        }
+        if self.passed.len() == HAND_OVERS_KEPT {
+            self.passed.clear();
+            self.behind = true;
+            return;
+        }
+        self.passed.push(Passed::new(pages, held));
+    }
+
+    /// Whether the transaction holds a place that it read in the pages,
+    /// or a node whose place the pages of a later epoch have to give:
     /// in an entry of a node, or with the root of a Merk that it took
-    /// out. Such a place is made exact where the transaction goes onto
-    /// other pages, by the list of the hand-over that made them
+    /// out, which it read in the pages or in an entry of the log. Such
+    /// a place is made exact where the transaction goes onto other
+    /// pages, by the list of the hand-over that made them
     /// ([`Self::onto_other_pages`]).
     fn holds_places(&self) -> bool {
-        let placed = |merk: &Dropped| matches!(merk.root, Some((_, Some(_))));
+        let placed = |merk: &Dropped| merk.root.is_some();
         !self.own.is_empty() || self.took.iter().any(|took| took.dropped.iter().any(placed))
     }
 
@@ -2490,6 +2579,8 @@ impl State {
             // Of no prefix.
             view: _,
             from_epoch: _,
+            passed: _,
+            behind: _,
             reads_one_version: _,
             through: _,
             since: _,
@@ -2990,6 +3081,8 @@ impl State {
             // marks and scopes.
             view: _,
             from_epoch: _,
+            passed: _,
+            behind: _,
             reads_one_version: _,
             through: _,
             since: _,
@@ -3187,6 +3280,22 @@ impl State {
             self.count += 1;
         }
         self.places.clear();
+        // What was taken back may have held every place that the
+        // transaction had of pages before its view. Where it holds
+        // none now, and no entry that a later rewind would put back,
+        // what it writes from here on has places of the pages of its
+        // view.
+        if self.from_epoch != self.view.epoch && !self.holds_places() && !self.puts_places_back() {
+            self.from_epoch = self.view.epoch;
+        }
+    }
+
+    /// Whether a rewind of the transaction would put back an entry of
+    /// a node: such an entry has the places that it was read with.
+    fn puts_places_back(&self) -> bool {
+        let scoped = self.scoped.iter().flat_map(|(_, undo)| undo);
+        let mut undo = self.undo.iter().chain(scoped);
+        undo.any(|undo| matches!(undo, Undo::Node(_, Some(_))))
     }
 
     /// Takes back every write since the undo list had the length `to`:
@@ -3890,6 +3999,12 @@ enum Wanted<'a> {
     /// Those that the record named before.
     AsBefore,
 }
+
+/// What the commit of a transaction is refused with that holds a node
+/// which it read before more hand-overs than it has the pages of
+/// ([`State::onto_other_pages`], [`HAND_OVERS_KEPT`]).
+const OVER_HAND_OVERS: &str =
+    "the transaction holds nodes that it read before more hand-overs than it has the pages of";
 
 /// The entry `entry` of the node `identity` as it is over other pages:
 /// with each place in it as `exact` gives it, the place of the node
@@ -9018,12 +9133,7 @@ impl<'s> Txn<'s> {
         // A transaction that wrote nothing commits nothing, whatever
         // its batches found: a drop if entered that took nothing, and
         // what was said a subtree is not under, are no writes.
-        let nothing = state.own.is_empty()
-            && state.flat.is_empty()
-            && state.keys.is_empty()
-            && state.subtrees.is_empty()
-            && state.subtrees.roots.is_empty()
-            && state.took.is_empty();
+        let nothing = state.wrote_nothing();
         // Behind a hand-over that failed for its group the log holds a
         // group that no open makes pages of, and what is appended
         // behind it is one that no open comes to. A transaction that
@@ -9062,16 +9172,15 @@ impl<'s> Txn<'s> {
         }
         // The group of the commit goes into a log that lies over the
         // pages of its view, and a place that it states is of those
-        // pages. The places of the transaction are made exact at each
-        // hand-over that it goes over, by the list of that hand-over;
-        // one that went over two at once has the list of the second
-        // alone.
+        // pages. The places of the transaction are made exact by the
+        // list of each hand-over that it goes over; one that did not
+        // have the pages of each cannot follow its places
+        // ([`State::onto_other_pages`]).
         if state.view.epoch != state.from_epoch && state.holds_places() {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
             (self.session.refused_over_hand_overs).fetch_add(1, Ordering::Relaxed);
-            let why = "the transaction holds nodes that it read before the last two hand-overs";
-            return Err(WriterError::Group(why.to_owned()));
+            return Err(WriterError::Group(OVER_HAND_OVERS.to_owned()));
         }
         if nothing {
             let before = Arc::clone(&state.view);

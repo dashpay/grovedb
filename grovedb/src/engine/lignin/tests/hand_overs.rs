@@ -839,7 +839,7 @@ fn run(at: usize, steps: u64, seed: u64, over: bool, (number, more): (usize, boo
     assert_eq!(
         refused,
         [0, 0, 0],
-        "refused over two hand-overs, and for a host"
+        "refused over hand-overs, and for a host"
     );
     // Where the writer says the root of the Merk under an element, it
     // is the root that the element names, and it names no Merk under
@@ -1786,10 +1786,12 @@ fn a_tree_deleted_with_a_child_tree_below_it_and_made_again_is_handed_over_as_on
 /// With `two` a pending flat drop is drained beside the transaction as
 /// well, before the record is put: two commits. A writer that hands
 /// each of them over by itself then makes two hand-overs beside the
-/// transaction, and refuses its commit by name where the transaction
-/// holds nodes that it read before them. That refusal is counted, the
-/// engine takes the commit, and the two groves are compared no
-/// further: the answer says whether it came.
+/// transaction, which is given the pages of each and makes the places
+/// of its nodes exact by both where it commits. The answer says
+/// whether the writer refused the commit by name all the same, for
+/// nodes that the transaction read before more hand-overs than it has
+/// the pages of: that refusal is counted, the engine takes the commit,
+/// and the two groves are compared no further.
 fn appended_behind_a_hand_over(number: usize, at: usize, bulk: bool, two: bool) -> bool {
     let version = &GROVE_VERSIONS[number - 1];
     let (_dir, kept, unkept) = two_groves(at);
@@ -1884,10 +1886,11 @@ fn appended_behind_a_hand_over(number: usize, at: usize, bulk: bool, two: bool) 
         text(kept.commit_transaction(of_kept).unwrap()),
         text(unkept.commit_transaction(of_unkept).unwrap()),
     ];
-    let over_two = "the transaction holds nodes that it read before the last two hand-overs";
+    let over_more = "the transaction holds nodes that it read before more hand-overs than it has \
+                     the pages of";
     if let [Ok(()), Err(refusal)] = &committed
         && two
-        && refusal.contains(over_two)
+        && refusal.contains(over_more)
     {
         let (_, refused) = unkept.engine().unkept_pages().expect("the writer");
         assert_eq!(refused, [1, 0, 0], "{said}: refused");
@@ -1921,30 +1924,21 @@ fn a_first_append_is_committed_behind_a_hand_over_of_a_commit_beside_it_as_on_th
 /// Two commits beside the transaction of a first append
 /// ([`appended_behind_a_hand_over`]): where the writer hands over at
 /// one byte of groups or at 300, each of them is handed over by
-/// itself. On the fourth and the fifth grove version the writer then
-/// refuses the commit of the transaction, which holds nodes that it
-/// read before the two hand-overs: by name and counted, where the
-/// engine takes it. On the first three grove versions, and at the
-/// larger sizes, where the two are handed over as one, the commit is
-/// taken as on the engine.
+/// itself. On the fourth and the fifth grove version the transaction
+/// holds nodes that it read before the two hand-overs, and does
+/// nothing between them. It is given the pages of both, and its
+/// commit is taken as on the engine: on every grove version and at
+/// every size.
 #[test]
-fn a_first_append_behind_two_hand_overs_beside_it_is_refused_by_name_where_it_holds_nodes() {
-    let mut refused = Vec::new();
+fn a_first_append_behind_two_hand_overs_beside_it_is_committed_as_on_the_engine() {
     for number in 1..=GROVE_VERSIONS.len() {
         for at in SIZES {
             for bulk in [false, true] {
-                if appended_behind_a_hand_over(number, at, bulk, true) {
-                    refused.push((number, at, bulk));
-                }
+                let refused = appended_behind_a_hand_over(number, at, bulk, true);
+                assert!(!refused, "grove version {number}, at {at}, bulk {bulk}");
             }
         }
     }
-    let expected: Vec<(usize, usize, bool)> = [4, 5]
-        .into_iter()
-        .flat_map(|number| [1, 300].map(|at| [(number, at, false), (number, at, true)]))
-        .flatten()
-        .collect();
-    assert_eq!(refused, expected);
 }
 
 /// An indexed tree with two children, whose element hosts three Merks,

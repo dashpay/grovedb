@@ -780,7 +780,7 @@ pub struct Session {
     /// The epoch of the pages under the newest view.
     pub(super) epoch: AtomicU64,
     /// How many transactions were refused at their commit because they
-    /// held nodes over two hand-overs.
+    /// held nodes over more hand-overs than they had the pages of.
     pub(super) refused_over_hand_overs: AtomicU64,
     /// How many hand-overs were refused because the node that hosts a
     /// Merk was stated by no commit of the group and its record in the
@@ -884,6 +884,9 @@ pub struct Session {
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
     open: Mutex<Vec<Weak<Mutex<State>>>>,
+    /// How many pages of hand-overs the open transactions hold
+    /// ([`Self::pages_held_for_transactions`]).
+    held_for_transactions: Arc<AtomicU64>,
     counts: Counts,
 }
 
@@ -1026,6 +1029,53 @@ pub struct Holds {
 /// snapshot that was opened before a hand-over.
 const KEPT_EPOCHS: usize = 4;
 
+/// How many groups of commits are to stand at once behind the pages
+/// of a session at most, each of which a hand-over of its own makes
+/// into pages: so many hand-overs can end between two operations of a
+/// transaction that does nothing wrong. Nothing lets more than one
+/// group stand yet, and nothing is held to this number but
+/// [`HAND_OVERS_KEPT`], which has to stay above it.
+pub(super) const GROUPS_AT_ONCE: usize = 4;
+
+/// How many hand-overs a transaction that has written goes through
+/// between two of its operations, and is given the pages of
+/// ([`Session::passes`]). Each has the list of the places that its
+/// hand-over gave, and the transaction makes its own exact by them, in
+/// their order, where it goes onto the newest. One that does nothing
+/// while more are made holds places that it cannot follow: its commit
+/// is refused by name where it holds such a place still and nothing
+/// refuses the commit before. The pages of a hand-over are held while
+/// a transaction holds them, so the number is small. It has to stay
+/// above [`GROUPS_AT_ONCE`].
+pub(super) const HAND_OVERS_KEPT: usize = 8;
+
+const _: () = assert!(HAND_OVERS_KEPT > GROUPS_AT_ONCE);
+
+/// The pages that a hand-over made, as an open transaction holds them
+/// until it goes onto them or ends: for the list of the places that
+/// the hand-over gave. They are counted while they are held
+/// ([`Session::pages_held_for_transactions`]).
+pub(super) struct Passed {
+    pub(super) pages: Arc<dyn Epoch>,
+    held: Arc<AtomicU64>,
+}
+
+impl Passed {
+    pub(super) fn new(pages: &Arc<dyn Epoch>, held: &Arc<AtomicU64>) -> Self {
+        held.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pages: Arc::clone(pages),
+            held: Arc::clone(held),
+        }
+    }
+}
+
+impl Drop for Passed {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// How many commits a session keeps the key sets of: what a write that
 /// keeps a value of the committed state is dated against
 /// (`transactions.md` CF2a, CF3). A read from further back is one that
@@ -1139,6 +1189,7 @@ impl Session {
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
             unread: OnceLock::new(),
+            held_for_transactions: Arc::default(),
             linked: Mutex::default(),
             marked_by_pages: Mutex::default(),
             made_every_page: false,
@@ -1558,6 +1609,7 @@ impl Session {
         after.epoch = Base::epoch(&*next);
         after.covered = covered;
         self.read_over(after.epoch, &next);
+        let made = Arc::clone(&next);
         after.under = Under(Some(next));
         let before = {
             let mut published = self.published();
@@ -1565,6 +1617,7 @@ impl Session {
             std::mem::replace(&mut published.view, Arc::new(after))
         };
         drop((before, view));
+        self.passes(&made);
         #[cfg(debug_assertions)]
         if let Some(stood) = stood {
             self.changed_no_stored_record(stood, &named);
@@ -3858,7 +3911,7 @@ impl Session {
     }
 
     /// How many transactions were refused at their commit because they
-    /// held nodes over two hand-overs.
+    /// held nodes over more hand-overs than they had the pages of.
     pub fn refused_over_hand_overs(&self) -> u64 {
         self.refused_over_hand_overs.load(Ordering::Relaxed)
     }
@@ -5173,6 +5226,37 @@ impl Session {
         known
             .get(&subtree)
             .is_some_and(|known| known.late.is_some())
+    }
+
+    /// Gives every open transaction that has written the pages
+    /// `pages`, which a hand-over has just made and the newest view is
+    /// read over ([`State::passed_by`]). The caller holds the commit
+    /// lock and the lock of no transaction, and the lock of the
+    /// published view is not held: a transaction that begins an
+    /// operation meanwhile, which takes its own lock and then that
+    /// one, waits for nothing this waits for. Such a transaction can
+    /// come to the view over `pages` before it is given them here: it
+    /// has them with that view, and takes none here.
+    pub(super) fn passes(&self, pages: &Arc<dyn Epoch>) {
+        if planted(Fault::PagesOfAHandOverGivenLate) {
+            return;
+        }
+        let open: Vec<Arc<Mutex<State>>> = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.retain(|state| state.strong_count() > 0);
+            open.iter().filter_map(Weak::upgrade).collect()
+        };
+        for state in &open {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.passed_by(pages, &self.held_for_transactions);
+        }
+    }
+
+    /// How many pages of hand-overs the open transactions of the
+    /// session hold, each until its transaction goes onto it or ends.
+    /// A transaction holds those of `HAND_OVERS_KEPT` hand-overs at most.
+    pub fn pages_held_for_transactions(&self) -> u64 {
+        self.held_for_transactions.load(Ordering::Relaxed)
     }
 
     /// Takes in that a transaction is open, by what it holds.

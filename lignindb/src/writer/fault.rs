@@ -348,6 +348,11 @@ pub enum Fault {
     /// at a first use what it asked the pages before: the ask fails as
     /// a page that cannot be read fails it.
     AskOfTheFirstUseUnread,
+    /// A hand-over gives its pages to no open transaction: how a test
+    /// has a transaction come to the new view before the session has
+    /// given it the pages of that view, as one does that begins an
+    /// operation between the two.
+    PagesOfAHandOverGivenLate,
     /// A Merk whose host's node a flat record of its transaction took
     /// is committed as one that the node hosts still: no node names
     /// it, and it has no entry among the namespaces.
