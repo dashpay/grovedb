@@ -8859,6 +8859,24 @@ impl<'s> Txn<'s> {
         if !state.found.is_empty() {
             self.lay_found(&mut state);
         }
+        // The commit is laid over the pages of its view, and says of
+        // each prefix what those pages hold there. A transaction that
+        // wrote a node before a hand-over is over pages that it asked
+        // nothing: each batch asked the pages that it was applied
+        // over. They are asked here for every prefix that the
+        // transaction wrote under. Pages that hold only what the
+        // session handed over are not asked: the views say what
+        // stands under every prefix of them.
+        if state.view.epoch != state.from_epoch && !self.session.made_every_page() {
+            let mut asked = None;
+            let flat = state.flat.keys().map(|(unit, _)| unit);
+            for unit in state.keys.keys().chain(flat) {
+                if asked != Some(unit.subtree) {
+                    state.generation(self.session, unit.subtree)?;
+                    asked = Some(unit.subtree);
+                }
+            }
+        }
         // A Merk whose host's node the transaction removed with no
         // drop of the Merk, or wrote with what the node hosts and
         // without the Merk, hangs under no node from this commit on,

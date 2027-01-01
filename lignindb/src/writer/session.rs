@@ -4595,6 +4595,12 @@ impl Session {
         near.copied()
     }
 
+    /// Whether the pages hold only what this session handed over to
+    /// them ([`Self::over_empty_pages`]).
+    pub(super) fn made_every_page(&self) -> bool {
+        self.made_every_page
+    }
+
     /// Whether the pages mark the Merk of the generation `generation`
     /// as one that may hold a record which no node links, where the
     /// session has read the entry of the Merk in them. Whatever states

@@ -3989,6 +3989,145 @@ fn a_mark_that_the_pages_alone_hold_is_stated_with_the_host_behind_an_open() {
     }
 }
 
+/// What a transaction writes before a hand-over that its commit comes
+/// behind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wrote {
+    ANode,
+    AnotherRoot,
+    TheHostAndTheRootAsItIs,
+    ADrop,
+    AnotherRootOfTheBase,
+}
+
+/// A hand-over between a batch of a transaction and its commit leaves
+/// the commit over pages that the transaction asked nothing: its
+/// batch was applied over the pages before them. The commit says of
+/// each prefix that it wrote under what the pages of its view hold
+/// there, also where no view of the session holds the Merk, as behind
+/// an open. A node that is written in a hosted Merk, a root of such a
+/// Merk that moves, a host that is written with the root of its Merk
+/// as it is, a Merk that is dropped and a root of the base Merk that
+/// moves are each taken: the dry run of an open holds, and the pages
+/// that are made of the commit, and the store that is opened behind
+/// them, hold what was written, and of the Merk the mark that the
+/// pages had.
+#[test]
+fn a_commit_behind_a_hand_over_that_fell_behind_its_batch_states_what_it_wrote() {
+    Last::both(a_commit_behind_a_hand_over_states_what_it_wrote);
+}
+
+fn a_commit_behind_a_hand_over_states_what_it_wrote(last: Last) {
+    let all = [
+        Wrote::ANode,
+        Wrote::AnotherRoot,
+        Wrote::TheHostAndTheRootAsItIs,
+        Wrote::ADrop,
+        Wrote::AnotherRootOfTheBase,
+    ];
+    for wrote in all {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_merk_of_the_type_below_the_root(&[3]);
+        let marked = store.lower_written_by_a_batch_that_is_not_tight();
+        marked.expect("the mark");
+        store.hand_over();
+        let mut store = store.for_the_last_step(dir.path(), last);
+        {
+            let (txn, pages) = store.begin();
+            txn.tell_host(UNDER, || Some(host()));
+            txn.tell_host(LOWER, || Some(lower_host()));
+            let apply = |merks: &[MerkWrite<'_>], subtrees: &[SubtreeWrite<'_>]| {
+                let batch = Batch {
+                    merks,
+                    subtrees,
+                    ..Batch::default()
+                };
+                let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+                applied.unwrap_or_else(|error| panic!("{wrote:?}: the batch: {error}"));
+            };
+            match wrote {
+                Wrote::ANode => {
+                    let low = put(b"x", &ONE, ValuePut::Value(b"low, written"), None);
+                    let below = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+                    apply(&[below], &[]);
+                }
+                Wrote::AnotherRoot => {
+                    let mut low = put(b"w", &ONE, ValuePut::Value(b"low, over x"), None);
+                    low.right = link(b"x", &TWO);
+                    let root = RootPut::Set(Some(b"w"));
+                    apply(&[merk(LOWER, std::slice::from_ref(&low), &[], root)], &[]);
+                }
+                Wrote::TheHostAndTheRootAsItIs => {
+                    let mut lower = put(b"g", &TWO, ValuePut::Value(b"a tree, again"), None);
+                    lower.hosted = Hosted::Set(&[LOWER]);
+                    let above = [lower, OnDisk::top_over_g(&ONE)];
+                    let above = merk(ROOT, &above, &[], RootPut::Keep);
+                    let as_it_is = merk(LOWER, &[], &[], RootPut::Set(Some(b"x")));
+                    apply(&[above, as_it_is], &[]);
+                }
+                Wrote::ADrop => {
+                    let top = OnDisk::host_again(&ONE, &[UNDER]);
+                    let above = merk(ROOT, std::slice::from_ref(&top), &[b"g"], RootPut::Keep);
+                    apply(&[above], &[SubtreeWrite::Drop { subtree: LOWER }]);
+                }
+                Wrote::AnotherRootOfTheBase => {
+                    let mut over = put(b"a", &ONE, ValuePut::Value(b"over the root"), None);
+                    over.right = link(b"h", &TWO);
+                    let root = RootPut::Set(Some(b"a"));
+                    apply(&[merk(ROOT, std::slice::from_ref(&over), &[], root)], &[]);
+                }
+            }
+            // A commit outside the transaction, which writes none of
+            // its keys, and the hand-over that makes pages of it.
+            let child = put(b"c", &ONE, ValuePut::Value(b"child, written"), None);
+            let below = merk(UNDER, std::slice::from_ref(&child), &[], RootPut::Keep);
+            store.commit(&[below], &[]).expect("a commit outside");
+            store.hand_over();
+            let committed = txn.commit();
+            committed.unwrap_or_else(|error| panic!("{wrote:?}: the commit: {error}"));
+        }
+        let tried = store.pages.would_recover(&store.session);
+        tried.unwrap_or_else(|error| panic!("{wrote:?}: the dry run: {error}"));
+        if wrote == Wrote::ADrop {
+            assert_eq!(store.dropped_by_the_last_commit(), [(3, true)]);
+        }
+        store.hand_over();
+        // The pages that are made, and then the store that is opened
+        // behind them.
+        for opened in [false, true] {
+            if opened {
+                drop(store);
+                store = OnDisk::again(dir.path());
+            }
+            let hash_of = |subtree: Subtree, key: &[u8]| {
+                let view = store.session.view();
+                let pages = view.under().pages().expect("a view over pages");
+                Base::told(&**pages, UNDER, &host());
+                Base::told(&**pages, LOWER, &lower_host());
+                let found = Base::find(&**pages, subtree, key).expect("a read of the pages");
+                found.map(|(_, record)| record.value_hash)
+            };
+            assert_eq!(hash_of(UNDER, b"c"), Some(ONE), "{wrote:?}");
+            match wrote {
+                Wrote::ANode => assert_eq!(hash_of(LOWER, b"x"), Some(ONE)),
+                Wrote::AnotherRoot => {
+                    assert_eq!(hash_of(LOWER, b"w"), Some(ONE));
+                    assert!(hash_of(LOWER, b"x").is_some());
+                }
+                Wrote::TheHostAndTheRootAsItIs => assert_eq!(hash_of(ROOT, b"g"), Some(TWO)),
+                Wrote::ADrop => assert_eq!(hash_of(ROOT, b"g"), None),
+                Wrote::AnotherRootOfTheBase => assert_eq!(hash_of(ROOT, b"a"), Some(ONE)),
+            }
+        }
+        if wrote != Wrote::ADrop {
+            store.lower_is_dropped(&[]).expect("the drop");
+            assert_eq!(store.dropped_by_the_last_commit(), [(3, true)], "{wrote:?}");
+        }
+    }
+}
+
 /// The base Merk, which no element hosts, is marked by a batch that
 /// is not tight, and a hand-over makes pages of the commit: its entry
 /// among the namespaces has the mark. Behind an open no view of the
