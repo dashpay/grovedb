@@ -65,8 +65,9 @@ fn not_made(error: &MakeError) -> NotMade {
 const TRIES: usize = 4_096;
 
 /// The Merks that a node hosts, by position: each by its generation,
-/// with the node that is its root.
-type HostedBy = Vec<(Generation, Option<Identity>)>;
+/// with its tree type as the one byte of it and the node that is its
+/// root.
+type HostedBy = Vec<(Generation, u8, Option<Identity>)>;
 
 /// What the record of a node hosts in the pages, where it lies at the
 /// place: nothing for a node that has no record there.
@@ -148,7 +149,8 @@ impl Makes {
                     ..
                 }) => {
                     let root = |merk: &lignin_tree::maker::group::MerkBy| {
-                        (merk.generation, merk.root.map(|root| root.identity))
+                        let root = merk.root.map(|root| root.identity);
+                        (merk.generation, merk.tree_type, root)
                     };
                     merks.iter().map(root).collect()
                 }
@@ -264,7 +266,8 @@ impl Makes {
         };
         let hosted = Below::hosted(below, node, at)?;
         let root = |merk: &lignin_tree::layer::HostedBelow| {
-            (merk.generation, merk.root.map(|root| root.identity))
+            let root = merk.root.map(|root| root.identity);
+            (merk.generation, merk.tree_type, root)
         };
         Ok(hosted.iter().map(root).collect())
     }
@@ -606,7 +609,7 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// what the open would make of the log has to be what the views
     /// make of the same commits, in the flat rows, in the roots that a
     /// row names, and in what each node hosts that either of them
-    /// states.
+    /// states: each Merk with its tree type and its root.
     /// A commit that leaves a record which no node links, and one that
     /// moves a root under a host which its group states by a change
     /// alone, leave a group that an open takes for a whole one: it is
@@ -760,15 +763,16 @@ mod makes {
     /// the pages, and no other node hosts one.
     fn kept(of: Identity, at: Option<Place>) -> Result<HostedBy, String> {
         Ok(match (of == node(7), at) {
-            (true, Some(_)) => vec![(generation(3), Some(node(8)))],
+            (true, Some(_)) => vec![(generation(3), 0, Some(node(8)))],
             _ => Vec::new(),
         })
     }
 
     /// What an open makes is held to what the hand-over makes in the
     /// flat rows, in the roots that a row names, and in what each node
-    /// hosts that either of them states: a node that one of them does
-    /// not state is as its page has it.
+    /// hosts that either of them states, each Merk with its tree type
+    /// and its root: a node that one of them does not state is as its
+    /// page has it.
     #[test]
     fn what_an_open_makes_is_held_to_the_hand_over_in_rows_roots_and_hosts() {
         let at = Place::new(PageNumber::new(9).expect("a page"), Slot::MIN);
@@ -778,7 +782,7 @@ mod makes {
             makes.roots.push((generation(1), 0, Some(node(2))));
             makes
                 .hosts
-                .insert(node(7), vec![(generation(3), Some(node(8)))]);
+                .insert(node(7), vec![(generation(3), 0, Some(node(8)))]);
             makes.at.insert(node(7), Some(at));
             makes
         };
@@ -802,16 +806,25 @@ mod makes {
         let mut hosts = handed();
         hosts
             .hosts
-            .insert(node(7), vec![(generation(3), Some(node(9)))]);
+            .insert(node(7), vec![(generation(3), 0, Some(node(9)))]);
         assert!(differs(&hosts).is_some_and(|why| why.contains("hosts")));
-        // A host that the hand-over states with another root than its
-        // page has, and that the open does not state.
-        let mut moved = handed();
-        moved
+        // The same Merk with the same root, as a tree of another type.
+        let mut typed = handed();
+        typed
             .hosts
-            .insert(node(7), vec![(generation(3), Some(node(9)))]);
-        let (differs, _) = moved.differs(&unstated, &kept).expect("no read fails");
-        assert!(differs.is_some_and(|why| why.contains("hosts")));
+            .insert(node(7), vec![(generation(3), 4, Some(node(8)))]);
+        assert!(differs(&typed).is_some_and(|why| why.contains("hosts")));
+        // A host that the hand-over states with another root than its
+        // page has, or with another tree type of its Merk, and that
+        // the open does not state.
+        for (kind, root) in [(0, 9), (4, 8)] {
+            let mut moved = handed();
+            moved
+                .hosts
+                .insert(node(7), vec![(generation(3), kind, Some(node(root)))]);
+            let (differs, _) = moved.differs(&unstated, &kept).expect("no read fails");
+            assert!(differs.is_some_and(|why| why.contains("hosts")));
+        }
     }
 
     /// What a drop record takes for the hand-over and for the open is
@@ -834,7 +847,7 @@ mod makes {
             let mut makes = handed(taken);
             makes
                 .hosts
-                .insert(node(7), vec![(generation(3), Some(node(9)))]);
+                .insert(node(7), vec![(generation(3), 0, Some(node(9)))]);
             makes.at.insert(node(7), Some(at));
             makes
         };

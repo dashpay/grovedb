@@ -409,13 +409,6 @@ impl LigninEngine {
     /// writes nothing: what no write-back covers is in the log, and the
     /// next open makes it pages.
     ///
-    /// One thing is opened otherwise than it was written: a subtree
-    /// that a commit stated anew with another tree type, with no
-    /// hand-over behind it, comes back with the tree type that it had
-    /// before (`lignindb::writer`, "What an open gives back otherwise
-    /// than it was written"). Only tests reach this, and the next
-    /// change to the writer mends it.
-    ///
     /// **No API of this crate**, as [`Self::open_keeping_nothing`] is
     /// none.
     #[doc(hidden)]

@@ -272,9 +272,15 @@ impl OnDisk {
     /// The base Merk with the node `h`, and under that node the Merk of
     /// `UNDER` with the root `m` and its left child `c`: one commit.
     fn with_a_hosted_merk(&self) {
+        self.with_a_hosted_merk_of(&[0]);
+    }
+
+    /// [`Self::with_a_hosted_merk`], the Merk of `UNDER` entered as a
+    /// tree of the type `tree_type`.
+    fn with_a_hosted_merk_of(&self, tree_type: &[u8]) {
         let enter = [SubtreeWrite::Enter {
             subtree: UNDER,
-            tree_type: &[0],
+            tree_type,
             host: Some(HOST),
         }];
         let mut host = put(b"h", &ONE, ValuePut::Value(b"a tree"), None);
@@ -2329,6 +2335,16 @@ impl OnDisk {
         let counted = self.session.counts().unlogged.each_ref();
         counted.map(|count| count.load(Relaxed))
     }
+
+    /// The tree type of the Merk of `UNDER`, as the pages under the
+    /// newest view have it.
+    fn tree_type_under(&self) -> Vec<u8> {
+        let view = self.session.view();
+        let pages = view.under().pages().expect("a view over pages");
+        Base::told(&**pages, UNDER, &host());
+        let entry = Base::entry(&**pages, UNDER).expect("a read of the pages");
+        entry.expect("the Merk is entered").tree_type.to_vec()
+    }
 }
 
 const NO_WAY: Result<(), WriterError> = Err(WriterError::Unlogged(Unlogged::NoWay));
@@ -2887,6 +2903,204 @@ fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once
     let mut dropped = opened.dropped.clone();
     dropped.sort_unstable();
     assert_eq!((opened.live, dropped), (3, vec![1, 3]));
+}
+
+/// The record of a host has the tree type of each Merk that it hosts.
+/// A commit states a Merk anew, as a tree of another type. An open has
+/// the log and the pages, so the commit says that type in the whole
+/// record of the host: where it writes the host, and where it writes
+/// nothing else and brings the host. A commit behind it that writes
+/// the host again, naming the Merk or keeping what the host hosts,
+/// says nothing of the type, whatever the record of the host named
+/// the Merk with before: the type that the log stated last stands.
+///
+/// So of a Merk that lies in the pages when it is stated anew and of
+/// one that the log alone holds, entered as a tree of the type whose
+/// byte says nothing and as one of another. The hand-over, which
+/// makes its pages as an open makes them, names the Merk with the new
+/// type; the dry run of the open holds; and a store that is cut off
+/// with the commits in its log opens with the same type and the same
+/// nodes.
+///
+/// With the statement left out of the group the views of the session
+/// have the new type and the log has none: the dry run of the open
+/// names the commit, by what the host hosts.
+#[test]
+fn a_merk_that_is_stated_anew_has_its_tree_type_behind_a_hand_over_and_behind_an_open() {
+    let kind = OnDisk::tree_type_under;
+    let nodes = |store: &OnDisk| {
+        let held = [b"m", b"c"].map(|key| store.in_pages(UNDER, key));
+        held.map(|held| held.map(|(_, record)| record.value_hash))
+    };
+    let anew = [SubtreeWrite::Convert {
+        subtree: UNDER,
+        tree_type: &[4],
+        position: Some(0),
+    }];
+    let host_written = |store: &OnDisk, hash: &'static [u8; 32], subtrees: &[SubtreeWrite<'_>]| {
+        let top = OnDisk::host_again(hash, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+        store.commit_told(&[above], subtrees).expect("a commit");
+    };
+    // The host stated again with another hash, keeping what it hosts.
+    let host_kept = |store: &OnDisk, hash: &'static [u8; 32]| {
+        let top = put(b"h", hash, ValuePut::Value(b"a tree"), None);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[], RootPut::Keep);
+        store.commit_told(&[above], &[]).expect("a commit");
+    };
+    // Each history with how many commits it makes.
+    type History<'a> = (&'a str, u64, &'a dyn Fn(&OnDisk));
+    let histories: [History<'_>; 5] = [
+        ("the host is written with it", 1, &|store| {
+            host_written(store, &TWO, &anew);
+        }),
+        ("nothing else is written", 1, &|store| {
+            store.commit_told(&[], &anew).expect("a commit");
+        }),
+        ("the host is written again behind it", 2, &|store| {
+            host_written(store, &TWO, &anew);
+            host_written(store, &ONE, &[]);
+        }),
+        (
+            "nothing else is written, and the host behind it",
+            2,
+            &|store| {
+                store.commit_told(&[], &anew).expect("a commit");
+                host_written(store, &TWO, &[]);
+            },
+        ),
+        (
+            "the host is written behind it and keeps what it hosts",
+            2,
+            &|store| {
+                store.commit_told(&[], &anew).expect("a commit");
+                host_kept(store, &TWO);
+            },
+        ),
+    ];
+    // The Merk lies in the pages when it is stated anew, or the log
+    // alone holds it: the record that entered it names its type, and a
+    // record of the host behind the statement says nothing of it.
+    let cases = histories.into_iter().flat_map(|history| {
+        let entered: [&'static [u8]; 2] = [&[0], &[3]];
+        entered
+            .into_iter()
+            .flat_map(move |entered| [(true, entered, history), (false, entered, history)])
+    });
+    for (in_pages, entered, (named, commits, history)) in cases {
+        let named = &format!("{named}, in the pages: {in_pages}, entered as {entered:?}");
+        let commits = match in_pages {
+            true => commits,
+            // The commit that enters the base Merk, and the one that
+            // enters the hosted Merk.
+            false => commits + 2,
+        };
+        let made = |dir: &Path| {
+            let store = OnDisk::made(dir);
+            store.with_a_hosted_merk_of(entered);
+            if in_pages {
+                store.hand_over();
+                assert_eq!(kind(&store), entered, "{named}");
+            }
+            history(&store);
+            assert_eq!(store.refused(), [0; 6], "{named}");
+            let tried = store.pages.would_recover(&store.session);
+            tried.unwrap_or_else(|error| panic!("{named}: the dry run of the open: {error}"));
+            store
+        };
+        let handed = tempfile::tempdir().expect("a directory");
+        let store = made(handed.path());
+        store.hand_over();
+        assert_eq!(kind(&store), [4], "{named}: behind the hand-over");
+        assert_eq!(nodes(&store), [Some(ONE), Some(ONE)], "{named}");
+        let cut_off = tempfile::tempdir().expect("a directory");
+        drop(made(cut_off.path()));
+        let store = OnDisk::again(cut_off.path());
+        assert_eq!(store.recovered.commits, commits, "{named}");
+        assert_eq!(kind(&store), [4], "{named}: behind the open");
+        assert_eq!(nodes(&store), [Some(ONE), Some(ONE)], "{named}");
+        let unsaid = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(unsaid.path());
+        store.with_a_hosted_merk_of(entered);
+        if in_pages {
+            store.hand_over();
+        }
+        plant(Some(Planted::AnewUnsaidToTheLog));
+        history(&store);
+        plant(None);
+        let why = match store.pages.would_recover(&store.session) {
+            Err(WriterError::Recover(why)) => why,
+            other => panic!("{named}: the dry run with the rule out: {other:?}"),
+        };
+        assert!(why.contains("hosts"), "{named}: {why}");
+    }
+}
+
+/// A record of the log names the tree type of a Merk by one byte, and
+/// zero says nothing of the type. A Merk that has another type, by the
+/// log or by the pages, is stated anew as a tree of the type whose
+/// byte is zero: the commit is refused before anything is appended,
+/// since an open would read the type that the Merk had. The
+/// transaction is as it was, and commits with a later statement of a
+/// type that the log can say. A Merk whose type has that byte is
+/// stated anew with it as any other.
+#[test]
+fn a_merk_that_is_stated_anew_with_the_type_that_the_log_leaves_unsaid_is_refused_at_the_commit() {
+    let anew = |tree_type: &'static [u8]| {
+        [SubtreeWrite::Convert {
+            subtree: UNDER,
+            tree_type,
+            position: Some(0),
+        }]
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.commit_told(&[], &anew(&[0])).expect("a commit");
+    store.commit_told(&[], &anew(&[4])).expect("a commit");
+    // The type is in the log alone, and then in the pages.
+    for (in_pages, then) in [(false, &[5][..]), (true, &[6][..])] {
+        if in_pages {
+            store.hand_over();
+        }
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let apply = |subtrees: &[SubtreeWrite<'_>]| {
+            let batch = Batch {
+                subtrees,
+                ..Batch::default()
+            };
+            txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)
+        };
+        apply(&anew(&[0])).expect("the statement is taken");
+        let before = (
+            store.session.outstanding_bytes(),
+            store.session.view().version(),
+        );
+        let refused = txn.commit();
+        assert!(
+            matches!(refused, Err(WriterError::TreeType(_))),
+            "{refused:?}"
+        );
+        let after = (
+            store.session.outstanding_bytes(),
+            store.session.view().version(),
+        );
+        assert_eq!(before, after, "nothing is appended and nothing published");
+        let later = [SubtreeWrite::Convert {
+            subtree: UNDER,
+            tree_type: then,
+            position: Some(0),
+        }];
+        apply(&later).expect("a later statement");
+        txn.commit().expect("a commit");
+        let tried = store.pages.would_recover(&store.session);
+        tried.expect("the dry run of the open");
+    }
+    assert_eq!(store.refused(), [0; 6]);
+    drop(store);
+    let store = OnDisk::again(dir.path());
+    assert_eq!(store.tree_type_under(), [6]);
 }
 
 /// The dry run leaves a node out only where a drop record takes it

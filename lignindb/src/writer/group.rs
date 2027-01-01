@@ -268,6 +268,16 @@ pub(super) struct Commit<'a> {
     /// that its node hosts, with that record: the record that is told
     /// last ([`Self::stays`]).
     pub(super) hosts: &'a dyn Fn(&Record, &HostedMerk),
+    /// The tree type that the group states of a Merk which a whole
+    /// record names, as its one byte, where the record or the cell of
+    /// the node says the byte that is given with the Merk's
+    /// generation: zero leaves the type unsaid. A session whose
+    /// commits go to a log states the type of a Merk that the commit
+    /// enters and of one that its transaction stated anew, and leaves
+    /// every other unsaid: what a record said of a Merk before is no
+    /// statement of this commit, and may be older than a statement
+    /// anew.
+    pub(super) kind: &'a dyn Fn(Generation, u8) -> u8,
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -555,6 +565,7 @@ fn node(
                     hosted[..known.len()].copy_from_slice(known);
                     for merk in &mut hosted[..known.len()] {
                         merk.root = placed(commit, merk.root);
+                        merk.tree_type = (commit.kind)(merk.generation, merk.tree_type);
                     }
                     known
                         .iter()
@@ -591,10 +602,9 @@ fn node(
                     None => {}
                 }
                 let tree_type = merk.tree_type.as_ref();
+                let tree_type = tree_type.and_then(|bytes| bytes.first().copied());
                 hosted[at] = LogMerk {
-                    tree_type: tree_type
-                        .and_then(|bytes| bytes.first().copied())
-                        .unwrap_or(0),
+                    tree_type: (commit.kind)(merk.generation, tree_type.unwrap_or(0)),
                     generation: merk.generation,
                     root: placed(commit, (commit.rooted)(merk)),
                     unlinked: (commit.marked)(merk.generation),

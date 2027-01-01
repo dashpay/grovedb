@@ -143,6 +143,12 @@ pub enum WriterError {
     Unlogged(Unlogged),
     /// A subtree is entered with a tree type that the pages under the
     /// layer cannot name: they keep one byte of it.
+    ///
+    /// A commit of a session whose commits go to a log is refused so
+    /// too, where its transaction stated a Merk that has another tree
+    /// type anew as a tree of the type whose byte is zero: a record of
+    /// the log says nothing of a tree type by that byte. Nothing was
+    /// appended, kept or published, and the transaction is as it was.
     TreeType(String),
     /// The commits since the last hand-over were not made into pages:
     /// they stay in the layer as they were, and the pages under it are

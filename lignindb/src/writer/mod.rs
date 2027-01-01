@@ -132,17 +132,22 @@
 //! not a read behind it. A checkpoint that is opened with groups in
 //! its log writes into files of its own alone.
 //!
-//! **What an open gives back otherwise than it was written: the tree
-//! type of a subtree that a commit of the log stated anew.** The log
-//! says the tree type of a Merk in the record of its host, and leaves
-//! it unsaid of a Merk that the pages hold. So a subtree that a commit
-//! stated anew with another tree type, and that no hand-over made
-//! pages of before the store was closed or cut off, comes back from
-//! the open with the tree type that it had before. Its nodes and its
-//! records come back as they were written, and a hand-over of the
-//! session that took the commit names the new type. This is a known
-//! defect. Only tests reach it: nothing but a test opens a store on a
-//! file. The next change to the writer states the type in the log.
+//! **The tree type of a hosted Merk in the log.** The log says the
+//! tree type of a Merk in the whole record of its host, by one byte,
+//! and zero says nothing of it: the Merk then has the type that an
+//! older record of the log stated of it last, or else the one that
+//! the pages have. A commit to a log states the type of a Merk that it
+//! enters and of one that its transaction stated anew, and of no
+//! other: the record of a host may name a Merk with the type that it
+//! was entered with, which a statement anew leaves as it is, and the
+//! pages may have a type that the log has stated anew since. For a
+//! Merk that was stated anew the record of the host is whole in the
+//! group with the new type, and the commit brings the host where the
+//! transaction did not write it. So an open gives a subtree the tree
+//! type that it was stated with last. A Merk that has another type
+//! cannot be stated anew as a tree of the type whose byte is zero:
+//! that commit is refused before anything is appended
+//! ([`WriterError::TreeType`]), and its transaction is as it was.
 //!
 //! **What an open refuses, and what it does not tell.** The replay of
 //! the groups refuses by name, laying nothing: a group that clears a

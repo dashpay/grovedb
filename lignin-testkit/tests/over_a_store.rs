@@ -8,9 +8,12 @@
 use std::{collections::BTreeSet, path::Path, sync::atomic::Ordering::Relaxed};
 
 use grovedb::{
-    engine::lignin::LigninEngine, reference_path::ReferencePathType, Element, GroveDb,
-    RocksDbEngine,
+    engine::{lignin::LigninEngine, Engine},
+    reference_path::ReferencePathType,
+    Element, GroveDb, PathQuery, Query, RocksDbEngine,
 };
+use grovedb_costs::OperationCost;
+use grovedb_merk::{element::tree_type::ElementTreeTypeExtensions, TreeType};
 use grovedb_version::version::{GroveVersion, GROVE_VERSIONS};
 use lignin_testkit::{
     diff::state::{first_difference, stored, Record},
@@ -762,4 +765,202 @@ fn a_store_that_is_cut_off_behind_any_write_of_nested_chains_opens_with_every_re
     let (again, root_again) = held(&db, version);
     assert!(first_difference(&records, &again).is_none());
     assert_eq!(root, root_again);
+}
+
+const UPPER: &[&[u8]] = &[b"upper"];
+const SUMS: &[u8] = b"sums";
+const CONVERTED: &[&[u8]] = &[b"upper", SUMS];
+
+/// One write of the history of a conversion.
+#[derive(Debug, Clone)]
+enum Step {
+    Insert(&'static [&'static [u8]], Vec<u8>, Element),
+    Convert,
+}
+
+/// Makes `step` on `db`: what it costs.
+fn step<E: StreamEngine>(db: &GroveDb<E>, version: &GroveVersion, step: &Step) -> OperationCost {
+    let made = match step {
+        Step::Insert(path, key, element) => {
+            db.insert(*path, key, element.clone(), None, None, version)
+        }
+        Step::Convert => db.convert_to_big_sum_tree(UPPER, SUMS, None, version),
+    };
+    made.value
+        .unwrap_or_else(|error| panic!("{step:?}: {error}"));
+    made.cost
+}
+
+/// What a store holds at one moment of the history: every record, the
+/// root hash, and the proof of a query for all that the converted tree
+/// holds.
+struct Moment {
+    records: Vec<Record>,
+    root: [u8; 32],
+    proof: Vec<u8>,
+}
+
+fn all_of_the_tree() -> PathQuery {
+    let mut all = Query::new();
+    all.insert_all();
+    let path = CONVERTED.iter().map(|segment| segment.to_vec()).collect();
+    PathQuery::new_unsized(path, all)
+}
+
+fn moment<E: StreamEngine>(db: &GroveDb<E>, version: &GroveVersion) -> Moment {
+    let (records, root) = held(db, version);
+    let proof = db.prove_query(&all_of_the_tree(), None, version).unwrap();
+    Moment {
+        records,
+        root,
+        proof: proof.expect("a proof"),
+    }
+}
+
+/// Holds the store `db` to what RocksDB held at the same moment: the
+/// tree type that the store has of the converted tree is that of its
+/// element, which is `wide`; the root hash, every record and the proof
+/// are RocksDB's; and the proof verifies to that root.
+fn held_as(named: &str, db: &Grove, version: &GroveVersion, wide: TreeType, theirs: &Moment) {
+    let element = db.get(UPPER, SUMS, None, version).unwrap();
+    let element = element.unwrap_or_else(|error| panic!("{named}: the tree: {error}"));
+    assert_eq!(element.tree_type(), Some(wide), "{named}: the element");
+    let engine = db.engine();
+    let transaction = engine.start_read_transaction();
+    let handle = engine
+        .subtree(CONVERTED.into(), None, &transaction)
+        .unwrap();
+    let entry = handle.entry().expect("the store answers");
+    let entry = entry.unwrap_or_else(|| panic!("{named}: the tree is entered"));
+    let entered = entry.tree_type().expect("a tree type");
+    assert_eq!(entered, wide, "{named}: the tree type that the store has");
+    drop(handle);
+    let ours = moment(db, version);
+    assert_eq!(ours.root, theirs.root, "{named}: the root hash");
+    if let Some((was, is)) = first_difference(&theirs.records, &ours.records) {
+        let text = |record: Option<&Record>| record.map_or("nothing".to_owned(), Record::text);
+        panic!(
+            "{named}: the records:\n  RocksDB: {}\n  the store: {}",
+            text(was),
+            text(is)
+        );
+    }
+    assert_eq!(ours.proof, theirs.proof, "{named}: the proof");
+    let verified = GroveDb::verify_query(&ours.proof, &all_of_the_tree(), version);
+    let (proved, rows) = verified.unwrap_or_else(|error| panic!("{named}: the proof: {error}"));
+    assert_eq!(
+        proved, theirs.root,
+        "{named}: the root that the proof proves"
+    );
+    assert!(!rows.is_empty(), "{named}: the proof proves the records");
+}
+
+/// A tree is converted in place, which states its subtree anew as a
+/// tree of another type, and the store is cut off or closed with that
+/// commit in its log. The store that is opened has the tree as a tree
+/// of the new type: the type that the store has of it is that of its
+/// element; the root hash, every record and the proof of a query for
+/// all the tree holds are what RocksDB has behind the same writes; and
+/// the writes behind the open cost what they cost on RocksDB, one of
+/// them a number that only a tree of the new type takes.
+///
+/// So with the tree in the pages before it is converted and with the
+/// tree in the log alone, on every grove version that converts, and
+/// for each tree type that is converted and hosts one subtree. The
+/// open is tried behind every commit, and the store refuses none.
+#[test]
+fn a_tree_that_is_converted_has_its_new_type_in_the_store_that_is_opened() {
+    let kinds: [fn() -> Element; 5] = [
+        Element::empty_sum_tree,
+        Element::empty_count_sum_tree,
+        Element::empty_provable_sum_tree,
+        Element::empty_provable_count_sum_tree,
+        Element::empty_provable_count_provable_sum_tree,
+    ];
+    let converts =
+        |version: &&GroveVersion| Features::for_grove_version(version).convert_to_big_sum_tree;
+    let versions: Vec<&GroveVersion> = GROVE_VERSIONS.iter().filter(converts).collect();
+    assert!(!versions.is_empty(), "no grove version converts");
+    let mut runs = 0;
+    for version in versions {
+        for (kind, make) in kinds.into_iter().enumerate() {
+            for in_pages in [false, true] {
+                let named = format!("the tree type {kind}, in the pages: {in_pages}");
+                let scratch = tempfile::tempdir().expect("a directory");
+                let dir = scratch.path().join("store");
+                std::fs::create_dir(&dir).expect("a directory");
+                let rocks_dir = tempfile::tempdir().expect("a directory");
+                let rocks = GroveDb::<RocksDbEngine>::open_with_engine(rocks_dir.path());
+                let rocks = rocks.expect("a store of RocksDB");
+                let db = open(&dir);
+                db.engine().unkept_try_every_commit();
+                // Each write on both: it costs the same.
+                let both =
+                    |db: &Grove, named: &str, made: &Step, theirs: Option<&OperationCost>| {
+                        let theirs =
+                            theirs.map_or_else(|| step(&rocks, version, made), Clone::clone);
+                        let ours = step(db, version, made);
+                        assert_eq!(ours, theirs, "{named}: the cost of {made:?}");
+                        theirs
+                    };
+                let mut before = vec![
+                    Step::Insert(NOWHERE, b"lower".to_vec(), item(1)),
+                    Step::Insert(NOWHERE, b"upper".to_vec(), Element::empty_tree()),
+                    Step::Insert(NOWHERE, b"zone".to_vec(), item(2)),
+                    Step::Insert(UPPER, b"beside".to_vec(), item(3)),
+                    Step::Insert(UPPER, SUMS.to_vec(), make()),
+                    Step::Insert(UPPER, b"under".to_vec(), item(4)),
+                ];
+                for n in 0..6_u8 {
+                    let number = Element::new_sum_item(1_000 * i64::from(n) + 1);
+                    before.push(Step::Insert(CONVERTED, vec![b'k', n], number));
+                }
+                for made in &before {
+                    both(&db, &named, made, None);
+                }
+                let narrow = db.get(UPPER, SUMS, None, version).unwrap();
+                let narrow = narrow.expect("the tree").tree_type().expect("a tree");
+                if in_pages {
+                    hand_over(&db);
+                }
+                both(&db, &named, &Step::Convert, None);
+                let wide = rocks.get(UPPER, SUMS, None, version).unwrap();
+                let wide = wide.expect("the tree").tree_type().expect("a tree");
+                assert_ne!(wide, narrow, "{named}: the conversion states another type");
+                let converted = moment(&rocks, version);
+                held_as(&named, &db, version, wide, &converted);
+
+                // Cut off behind the conversion: the copy opens with
+                // the new type, and takes a number that a tree of the
+                // type before does not.
+                let copy = scratch.path().join("cut off");
+                copy_of(&dir, &copy);
+                let more =
+                    Step::Insert(CONVERTED, b"wide".to_vec(), Element::new_sum_item(i64::MAX));
+                let cost = both(&db, &named, &more, None);
+                let widened = moment(&rocks, version);
+                let named_cut = format!("{named}, cut off");
+                let cut_off = open(&copy);
+                assert!(cut_off.engine().unkept_pages().is_some());
+                held_as(&named_cut, &cut_off, version, wide, &converted);
+                both(&cut_off, &named_cut, &more, Some(&cost));
+                held_as(&named_cut, &cut_off, version, wide, &widened);
+                drop(cut_off);
+
+                // Closed behind a write that states the host again.
+                let counts = db.engine().unkept_counts().expect("the writer");
+                let refused = counts.unlogged.each_ref();
+                assert_eq!(refused.map(|count| count.load(Relaxed)), [0; 6], "{named}");
+                drop(db);
+                let named_closed = format!("{named}, closed");
+                let db = open(&dir);
+                held_as(&named_closed, &db, version, wide, &widened);
+                let last = Step::Insert(CONVERTED, b"z".to_vec(), Element::new_sum_item(7));
+                both(&db, &named_closed, &last, None);
+                held_as(&named_closed, &db, version, wide, &moment(&rocks, version));
+                runs += 1;
+            }
+        }
+    }
+    println!("{runs} histories of a conversion were opened");
 }

@@ -9054,6 +9054,43 @@ impl<'s> Txn<'s> {
             };
             anew.push((*subtree, merk));
         }
+        // The group says the tree type of such a Merk where a log
+        // takes it: an open makes its pages of the log and the pages
+        // before it, and has no view to read the statement from.
+        let says_anew = self.session.log.is_some() && !planted(Fault::AnewUnsaidToTheLog);
+        // The Merks that this commit enters: those that the
+        // transaction entered itself and that stand as its own. The
+        // group states the tree type of these and of those that were
+        // stated anew, and of no other Merk.
+        let entered: BTreeSet<Generation> = match says_anew {
+            true => {
+                let own = state.subtrees.stands.values();
+                own.filter_map(|held| Some(held.merk.as_ref()?.generation))
+                    .collect()
+            }
+            false => BTreeSet::new(),
+        };
+        // The byte that a record of the log names a tree type by says
+        // nothing of the type where it is zero. So a Merk that has
+        // another type cannot be stated anew as a tree of the type
+        // whose byte is zero while the commits go to a log: an open
+        // would read the type that the Merk had. The transaction is as
+        // it was, and a later statement of its own may say another
+        // type.
+        if self.session.log.is_some() {
+            for (subtree, merk) in &anew {
+                let was = state.committed_under(self.session, *subtree);
+                let was = was.filter(|was| was.generation == merk.generation);
+                let other = was.is_some_and(|was| self.session.kind_of(&was.tree_type) != 0);
+                if other && self.session.kind_of(&merk.tree_type) == 0 {
+                    let subtree = *subtree;
+                    return Err(WriterError::TreeType(format!(
+                        "the subtree under {subtree:?} is stated anew as a tree of the type \
+                         whose byte says nothing of a type in a record of the log"
+                    )));
+                }
+            }
+        }
         let mut flat_under: BTreeMap<Unit, Option<Generation>> = BTreeMap::new();
         for (unit, _) in state.flat.keys() {
             if flat_under.contains_key(unit) {
@@ -9171,6 +9208,9 @@ impl<'s> Txn<'s> {
         // that are made of the commits the cell says what the node
         // hosts, and the group states the record whole.
         let mut whole_hosts: Vec<Identity> = Vec::new();
+        // The hosts of the Merks that the transaction stated anew, of
+        // which it holds an entry.
+        let mut anew_hosts: Vec<Identity> = Vec::new();
         if !planted(Fault::HostNotBrought) {
             // A Merk that the transaction is the first to mark as one
             // that may hold a record which its tree does not reach is
@@ -9184,9 +9224,29 @@ impl<'s> Txn<'s> {
                     && theirs.get(&merk.generation.get().to_be_bytes()).is_none()
             };
             let roots = |merk: &Standing| state.subtrees.roots.contains_key(&merk.generation);
-            for (subtree, merk) in &under_hosts {
+            // A Merk that the transaction stated anew is said with
+            // its tree type in the same way: by the whole record of
+            // its host. Those of which it wrote no node are gone over
+            // behind the others.
+            let anew_alone: Vec<(Subtree, Arc<Standing>)> = (anew.iter())
+                .filter(|(_, merk)| says_anew && merk.host.is_some() && !let_go_of(merk))
+                .filter(|(_, merk)| {
+                    let known =
+                        |(_, known): &(Subtree, Arc<Standing>)| known.generation == merk.generation;
+                    !under_hosts.iter().any(known)
+                })
+                .cloned()
+                .collect();
+            let is_anew = |merk: &Standing| {
+                says_anew
+                    && anew
+                        .iter()
+                        .any(|(_, known)| known.generation == merk.generation)
+            };
+            for (subtree, merk) in under_hosts.iter().chain(&anew_alone) {
                 let rooted = roots(merk);
-                if !rooted && !marks(merk) {
+                let anew_here = is_anew(merk);
+                if !rooted && !marks(merk) && !anew_here {
                     continue;
                 }
                 let subtree = *subtree;
@@ -9240,6 +9300,12 @@ impl<'s> Txn<'s> {
                 // that keeps the hosts of its cell names none.
                 match state.own.get(identity) {
                     Some(Entry::Record(record) | Entry::Hashes(record)) => {
+                        // The record of such a host is stated whole for
+                        // the Merk that was stated anew: the tie
+                        // brings none of it.
+                        if anew_here {
+                            anew_hosts.push(identity);
+                        }
                         hosts_left_out |= !names(record) && !passed && !unplaced(record);
                         if matches!(record.hosts, Hosts::Cell)
                             && record.cell.is_some()
@@ -9643,9 +9709,17 @@ impl<'s> Txn<'s> {
         // nothing. Such a record is an entry of a node of its Merk:
         // the tie holds that Merk to its host too, and so on up.
         if tied {
-            let stated = |identity: Identity| hosting.iter().any(|now| now.node == identity);
+            let stated = |identity: Identity| {
+                hosting.iter().any(|now| now.node == identity) || anew_hosts.contains(&identity)
+            };
             let mut ahead = hosted_in;
             ahead.extend(under_hosts.iter().map(|(_, merk)| Arc::clone(merk)));
+            // The host of a Merk that was stated anew is in the group
+            // too, also where the transaction wrote no node of the
+            // Merk.
+            if says_anew {
+                ahead.extend(anew.iter().map(|(_, merk)| Arc::clone(merk)));
+            }
             self.tie(&state, &mut brought, ahead, &let_go_of, &stated)?;
         }
         // A Merk that nothing hosts is stated by an entry of its own:
@@ -9817,6 +9891,37 @@ impl<'s> Txn<'s> {
             let merged = merged.iter().find(|(_, from, _)| *from == merk);
             merged.map_or(merk, |(.., to)| *to)
         };
+        // The tree type of a Merk that the transaction stated anew, as
+        // the one byte that a record of the log states. The log says
+        // the tree type of a Merk in the whole record of its host, and
+        // an open has the log and the pages: the record that names
+        // such a Merk is stated whole, with this type.
+        let stated_anew = |generation: Generation| -> Option<u8> {
+            if !says_anew {
+                return None;
+            }
+            let of = |(_, merk): &&(Subtree, Arc<Standing>)| now(merk.generation) == generation;
+            let merk = anew.iter().find(of);
+            merk.map(|(_, merk)| self.session.kind_of(&merk.tree_type))
+        };
+        // The byte that a whole record states of the tree type of a
+        // Merk that it names, where the record or its cell says
+        // `stated`. To a log a commit says the type of a Merk that it
+        // enters or that its transaction stated anew. Of any other it
+        // says nothing: the record of a host may name a Merk with the
+        // type that it was entered with, which a statement anew behind
+        // that left standing in the record, and an open reads the
+        // last type that the log states.
+        let kind = |generation: Generation, stated: u8| -> u8 {
+            if !says_anew {
+                return stated;
+            }
+            match stated_anew(generation) {
+                Some(kind) => kind,
+                None if entered.contains(&generation) && now(generation) == generation => stated,
+                None => 0,
+            }
+        };
         let unreached: Vec<Generation> = unreached.into_iter().map(now).collect();
         let mut page_roots: BTreeMap<Generation, _> = (subtrees.page_roots.into_iter())
             .map(|(merk, kept)| (now(merk), kept))
@@ -9862,6 +9967,7 @@ impl<'s> Txn<'s> {
         };
         let moved = |generation: Generation| {
             roots.contains_key(&generation)
+                || stated_anew(generation).is_some()
                 || (!planted(Fault::MarkLeavesTheHostInPart)
                     && unreached.contains(&generation)
                     && marks.get(&generation.get().to_be_bytes()).is_none())
@@ -10206,6 +10312,7 @@ impl<'s> Txn<'s> {
                 marked: &marked,
                 brought: &brought,
                 way: &way,
+                kind: &kind,
                 places: &|value| self.session.places_of(value),
                 under_no_tree: &|| {
                     under_no_tree.set(true);

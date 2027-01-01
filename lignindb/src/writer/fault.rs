@@ -516,6 +516,13 @@ pub enum Fault {
     /// into a log, for the hand-over and the open that make no pages
     /// of it.
     UnstagedToTheLog,
+    /// A commit to a log says of the tree type of a Merk what the
+    /// record of its host names it with, or what the page of the host
+    /// has: nothing of a statement anew of its transaction, and the
+    /// type that the Merk was entered with behind a statement anew of
+    /// an earlier commit. An open gives such a Merk the type it had
+    /// before: the dry run of the open has to name the commit.
+    AnewUnsaidToTheLog,
     /// The dry run of an open leaves out what the drop records take
     /// for the hand-over, as if every node that its walk comes to stood:
     /// a node that lies under a drop for the open alone has to be held

@@ -329,6 +329,40 @@ fn changed<B: Base + ?Sized>(
     Ok((record, fields))
 }
 
+/// The record `record`, with the tree type of each Merk that it names
+/// as the log stated it last: a record says the tree type of a Merk
+/// or leaves it unsaid, and one that leaves it unsaid says nothing of
+/// it. So a type that an older record of the log stated stands, also
+/// where a later record names the Merk again: a commit states the type
+/// of a Merk that it enters or that its transaction stated anew, and
+/// every record behind that leaves it unsaid. Of a Merk whose type no
+/// record of the log stated, the pages say it. The types that the
+/// record states are noted in `kinds`.
+fn typed(mut record: Record, kinds: &mut HashMap<Generation, Small>) -> Record {
+    let Hosts::These(named) = &record.hosts else {
+        return record;
+    };
+    let mut named: Vec<HostedMerk> = named.to_vec();
+    let mut kept = false;
+    for merk in &mut named {
+        match &merk.tree_type {
+            Some(kind) => {
+                kinds.insert(merk.generation, kind.clone());
+            }
+            None => {
+                if let Some(kind) = kinds.get(&merk.generation) {
+                    merk.tree_type = Some(kind.clone());
+                    kept = true;
+                }
+            }
+        }
+    }
+    if kept {
+        record.hosts = Hosts::these(named);
+    }
+    record
+}
+
 /// The record of the node `identity` that the pages have at `place`,
 /// or `None` where the record there is of another node or there is
 /// none: a place that a group names is a hint, and nothing is laid
@@ -372,6 +406,9 @@ pub(super) fn replay<B: Base + ?Sized>(
     // What each node hosts by the newest group that states it whole or
     // removes it.
     let mut hosted_by: HashMap<Identity, Vec<Generation>> = HashMap::new();
+    // The tree type that the log stated of a Merk last, by the Merk's
+    // generation.
+    let mut kinds: HashMap<Generation, Small> = HashMap::new();
     let data_alone = Columns::NONE.with(RowColumn::Data);
     for (_, group) in scanned.by_ref() {
         replayed.last = group.version().get();
@@ -466,7 +503,7 @@ pub(super) fn replay<B: Base + ?Sized>(
                             )
                         })?;
                     }
-                    let record = whole(pages, &stated, value)?;
+                    let record = typed(whole(pages, &stated, value)?, &mut kinds);
                     match rest {
                         Some(so_far) => coming = Some((merk, identity, record, so_far)),
                         None if under_no_tree(&record) => return Err(not_taken(no_tree)),
