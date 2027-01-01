@@ -970,6 +970,13 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
     })
 }
 
+/// When the engines differed, where that was within the duration of
+/// the run: what a run found behind its deadline, `seeded` did not find
+/// in time.
+fn in_time(differed: Option<Duration>, duration: Option<Duration>) -> Option<Duration> {
+    differed.filter(|after| duration.is_none_or(|limit| *after <= limit))
+}
+
 /// Whether `run`, the comparison of a case on the writer as it is,
 /// shows that a rule taken out of the writer made the engines differ at
 /// `step` of that case: it found no divergence, was not cut short or
@@ -1266,8 +1273,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
-            let in_time = |after: Duration| settings.duration.is_none_or(|limit| after <= limit);
-            let found = (found.differed.filter(|after| in_time(*after))).zip(found.case);
+            let found = in_time(found.differed, settings.duration).zip(found.case);
             let Some((after, (case, step))) = found else {
                 let _ = writeln!(
                     out,
@@ -1311,7 +1317,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Seeded => {
             let fault = fault.unwrap_or(SEEDED_FAULT);
             let found = fuzz_and_report(&reference, &StandIn::side(fault), settings, out)?;
-            let found = found.differed;
+            let found = in_time(found.differed, settings.duration);
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
@@ -1849,6 +1855,17 @@ mod tests {
         assert!(
             text.ends_with("the planted fault added-byte:4000000000 was NOT found within 1.0 s\n")
         );
+    }
+
+    /// What a run found behind its deadline, `seeded` did not find in
+    /// time, with a planted defect as with a rule taken out.
+    #[test]
+    fn a_finding_behind_the_deadline_is_not_one_in_time() {
+        let (limit, late) = (Duration::from_secs(60), Duration::from_millis(60_001));
+        assert_eq!(in_time(Some(limit), Some(limit)), Some(limit));
+        assert_eq!(in_time(Some(late), Some(limit)), None);
+        assert_eq!(in_time(Some(late), None), Some(late));
+        assert_eq!(in_time(None, Some(limit)), None);
     }
 
     /// A rule taken out of the writer is shown missing by a case only
