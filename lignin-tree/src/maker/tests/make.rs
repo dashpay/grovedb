@@ -2345,6 +2345,93 @@ fn a_node_that_a_record_names_and_no_entry_states_is_held_to_the_place_that_is_s
     assert_eq!(refused(&group), GroupFault::NoRecord { identity, place });
 }
 
+/// The place that a record says of a node which no entry states may
+/// lie in a page that the lay-out has not read where it comes to the
+/// name, and reads behind it for another record of the group. The name
+/// waits until every record that the group states was read, and the
+/// page shows by then what lies at the place: the record of another
+/// node there is refused by the rule's name (G2), as it is in a page
+/// that was read before the name. Two records that lie beside each
+/// other each say a place in the page of the other, at which a node
+/// lies that no entry states: whichever of the two the lay-out comes
+/// to first, its name is read before the page of the place that it
+/// says.
+#[test]
+fn a_place_in_a_page_that_is_read_behind_the_record_that_says_it_is_held_to_that_page() {
+    let key = |at: usize| vec![b'b', (at >> 8) as u8, at as u8];
+    let mut order = Vec::new();
+    middles(0, 240, &mut order);
+    let mut bench = Bench::new();
+    bench.group(|model| {
+        for &at in &order {
+            model.put(MerkAt::Base, &key(at), vec![at as u8; 100]);
+        }
+    });
+    let before = bench.model.clone();
+    let page = |node: u64| before.places[&node].page();
+    // The nodes from the root to a node, the node among them: a group
+    // that states the node states them and reads their pages.
+    let above = |node: u64| way(&before, &before.nodes[&node].key);
+    let read_for = |node: u64| -> Vec<PageNumber> { above(node).into_iter().map(page).collect() };
+    let base = before.nodes_of(MerkAt::Base);
+    let with_a_left: Vec<(u64, u64)> = (base.iter())
+        .filter_map(|&node| Some((node, before.nodes[&node].left?)))
+        .collect();
+    // Two nodes beside each other, the page of each off the way to the
+    // other, and in the page of each a node that is on neither way and
+    // is not the left child of the other.
+    let (one, other) = (with_a_left.iter())
+        .find_map(|&(one, one_left)| {
+            with_a_left.iter().find_map(|&(other, other_left)| {
+                let beside = !above(one).contains(&other) && !above(other).contains(&one);
+                let apart =
+                    !read_for(one).contains(&page(other)) && !read_for(other).contains(&page(one));
+                if !(beside && apart) {
+                    return None;
+                }
+                let stated = [above(one), above(other)].concat();
+                let beside_in = |of: u64, not: u64| {
+                    let mut nodes = base.iter().copied();
+                    nodes.find(|&node| {
+                        page(node) == page(of) && !stated.contains(&node) && node != not
+                    })
+                };
+                let in_other = beside_in(other, one_left)?;
+                let in_one = beside_in(one, other_left)?;
+                Some(((one, one_left, in_other), (other, other_left, in_one)))
+            })
+        })
+        .expect("two such nodes");
+    let mut after = before.clone();
+    for node in [one.0, other.0] {
+        after.put(MerkAt::Base, &before.nodes[&node].key, vec![0xee; 100]);
+    }
+    let mut rng = Rng::new(7);
+    let good = OwnedGroup::between(&before, &after, 2, &mut rng);
+    for node in [one.1, one.2, other.1, other.2] {
+        assert!(!good.entries.contains_key(&node), "the node {node}");
+    }
+    let layout = lay_out(&bench.store, bench.store.flat_root(), &good);
+    layout.expect("the group is laid out");
+    for (parent, left, there) in [one, other] {
+        let place = before.places[&there];
+        let mut group = good.clone();
+        match group.entries.get_mut(&parent) {
+            Some((_, OwnedChange::Record { left, .. })) => {
+                left.as_mut().unwrap().named.at = Some(place);
+            }
+            _ => unreachable!(),
+        }
+        let identity = id(left);
+        match lay_out(&bench.store, bench.store.flat_root(), &group) {
+            Err(MakeError::Group(fault)) => {
+                assert_eq!(fault, GroupFault::NoRecord { identity, place })
+            }
+            other => panic!("{:?}", other.map(|layout| layout.report())),
+        }
+    }
+}
+
 /// A store and the model of it, on which groups are carried out one
 /// after the other.
 struct Bench {
