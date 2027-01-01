@@ -114,9 +114,27 @@ fn keeps_flat(tree_type: &[u8]) -> bool {
 }
 
 /// How many Merks the element with the bytes `value` hosts: none for
-/// the one that is written as no tree, and one for every other.
+/// the one that is written as no tree, two for one that is written as
+/// a tree of two, and one for every other.
 fn places(value: &[u8]) -> usize {
-    usize::from(value != b"no tree")
+    match value {
+        b"no tree" => 0,
+        _ if value.starts_with(b"a tree of two") => 2,
+        _ => 1,
+    }
+}
+
+/// The subtrees that the node `t` of the base Merk hosts, an element
+/// of two Merks: one at its first place and one at its second.
+const FIRST: Subtree = Subtree::new([13; 32]);
+const SECOND: Subtree = Subtree::new([14; 32]);
+
+fn host_of_two(position: u8) -> HostName {
+    HostName {
+        subtree: ROOT,
+        key: b"t"[..].into(),
+        position,
+    }
 }
 
 fn host() -> HostName {
@@ -4185,6 +4203,214 @@ fn a_mark_that_the_pages_alone_hold_is_stated_with_the_entry_of_a_merk_that_no_e
     let store = OnDisk::again(dir.path());
     assert!(marked(&store), "the store that is opened has the mark");
     assert!(store.in_pages(ROOT, b"a").is_some());
+}
+
+/// A session keeps the marks of its pages by the generations of the
+/// Merks that it has read and found marked, and of no other Merk: none
+/// before it reads one, none for a Merk that the pages do not mark.
+/// A Merk that is dropped leaves what is kept once a hand-over has
+/// made pages of its drop and no view is read over pages from before
+/// them: here behind the hand-over after that one.
+#[test]
+fn a_session_keeps_the_marks_of_its_pages_for_the_marked_merks_that_it_read_and_that_stand() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.with_a_merk_of_the_type_below_the_root(&[3]);
+    let marked = store.lower_written_by_a_batch_that_is_not_tight();
+    marked.expect("the mark");
+    store.hand_over();
+    drop(store);
+    let store = OnDisk::again(dir.path());
+    let kept = || store.session.holds().marked_by_pages;
+    assert_eq!((store.session.holds().unreached, kept()), (0, 0));
+    // A commit into the Merk that nothing marks, with its host.
+    let child = put(b"c", &ONE, ValuePut::Value(b"child, written"), None);
+    let below = merk(UNDER, std::slice::from_ref(&child), &[], RootPut::Keep);
+    let above = OnDisk::top_over_g(&ONE);
+    let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+    store.commit_told(&[above, below], &[]).expect("a commit");
+    assert_eq!(kept(), 0, "the pages mark neither Merk that was read");
+    // A commit into the Merk that the pages mark.
+    let low = put(b"x", &ONE, ValuePut::Value(b"low, again"), None);
+    let below = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+    store.commit_told(&[below], &[]).expect("a commit");
+    assert_eq!(kept(), 1, "the Merk that the pages mark");
+    store.hand_over();
+    assert_eq!(kept(), 1, "the Merk stands");
+    store.lower_is_dropped(&[]).expect("the drop");
+    assert_eq!(store.dropped_by_the_last_commit(), [(3, true)]);
+    assert_eq!(kept(), 1, "no hand-over has made pages of the drop");
+    store.hand_over();
+    let above = OnDisk::host_again(&TWO, &[UNDER]);
+    let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+    store.commit_told(&[above], &[]).expect("a commit");
+    store.hand_over();
+    assert_eq!(kept(), 0, "the Merk is dropped in the pages of every view");
+}
+
+impl OnDisk {
+    /// The root `h` of the base Merk with the hash `hash`, as a change
+    /// set of that Merk states it: with its link to `t`.
+    fn top_over_t<'a>(hash: &'a [u8; 32]) -> NodePut<'a> {
+        let mut top = Self::host_again(hash, &[UNDER]);
+        top.right = link(b"t", &ONE);
+        top
+    }
+
+    /// One batch, committed by a transaction of its own that is told
+    /// the hosts of `UNDER` and of the two Merks under `t`.
+    fn commit_told_of_two(
+        &self,
+        merks: &[MerkWrite<'_>],
+        subtrees: &[SubtreeWrite<'_>],
+        tight: bool,
+    ) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(FIRST, || Some(host_of_two(0)));
+        txn.tell_host(SECOND, || Some(host_of_two(1)));
+        let batch = Batch {
+            merks,
+            subtrees,
+            ..Batch::default()
+        };
+        let staged = Staged {
+            tight,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, &*pages)?;
+        txn.commit().map(|_| ())
+    }
+
+    /// The node `t` under the root `h` of the base Merk, an element of
+    /// two Merks, and under it the Merk of `FIRST` with the root `p`
+    /// and the Merk of `SECOND` with the root `q`: one commit behind
+    /// [`Self::with_a_hosted_merk`]. Then the root of the first is
+    /// written by a batch that is not tight, which marks that Merk.
+    fn with_two_merks_under_one_node_and_the_first_marked(&self) {
+        let enter = |subtree: Subtree, position: u8| SubtreeWrite::Enter {
+            subtree,
+            tree_type: &[3],
+            host: Some(HostPut {
+                subtree: ROOT,
+                key: b"t",
+                position,
+            }),
+        };
+        let enter = [enter(FIRST, 0), enter(SECOND, 1)];
+        let mut two = put(b"t", &ONE, ValuePut::Value(b"a tree of two"), None);
+        two.hosted = Hosted::Set(&[FIRST, SECOND]);
+        let above = [Self::top_over_t(&TWO), two];
+        let above = merk(ROOT, &above, &[], RootPut::Keep);
+        let first = put(b"p", &ONE, ValuePut::Value(b"first"), None);
+        let root = RootPut::Set(Some(b"p"));
+        let first = merk(FIRST, std::slice::from_ref(&first), &[], root);
+        let second = put(b"q", &ONE, ValuePut::Value(b"second"), None);
+        let root = RootPut::Set(Some(b"q"));
+        let second = merk(SECOND, std::slice::from_ref(&second), &[], root);
+        let entered = self.commit_told_of_two(&[above, first, second], &enter, true);
+        entered.expect("a commit that enters two Merks under one node");
+        let first = put(b"p", &TWO, ValuePut::Value(b"first, written"), None);
+        let first = merk(FIRST, std::slice::from_ref(&first), &[], RootPut::Keep);
+        let marked = self.commit_told_of_two(&[first], &[], false);
+        marked.expect("a commit that marks the first Merk");
+    }
+}
+
+/// What a node hosts can change with no word of it in the put of the
+/// node: a drop takes the second of two Merks from under a node that
+/// its batch writes as it is. The commit makes the record of what the
+/// node hosts from then on, and states the Merk that stays with its
+/// mark, which the bytes of the group show: the mark that a commit of
+/// the session set, and behind an open the mark that the pages alone
+/// hold. Behind an open the record names the Merk that stays where a
+/// commit of the session stated the node with its Merks before, and
+/// the root of one of them with it. Where
+/// none did, the cell of the node names that Merk by its generation
+/// alone, the session holds no prefix of it, and the commit is refused
+/// by name with nothing appended: no mark is stated of a Merk that the
+/// session has not read. The pages that are made keep the mark, and
+/// behind another open the drop record of the Merk states it.
+#[test]
+fn a_mark_is_stated_where_a_commit_makes_the_record_of_what_a_node_of_two_merks_hosts() {
+    Last::both(|last| {
+        for named_before in [false, true] {
+            a_merk_is_dropped_beside_a_marked_one(last, named_before);
+        }
+    });
+}
+
+fn a_merk_is_dropped_beside_a_marked_one(last: Last, named_before: bool) {
+    let how = format!("{last:?}, the node stated with its Merks before: {named_before}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.with_two_merks_under_one_node_and_the_first_marked();
+    store.hand_over();
+    let mut store = store.for_the_last_step(dir.path(), last);
+    if last == Last::Opened {
+        assert_eq!(store.session.holds().unreached, 0, "{how}");
+    }
+    if named_before {
+        let mut two = put(b"t", &TWO, ValuePut::Value(b"a tree of two, again"), None);
+        two.hosted = Hosted::Set(&[FIRST, SECOND]);
+        let above = [OnDisk::top_over_t(&ONE), two];
+        let above = merk(ROOT, &above, &[], RootPut::Keep);
+        // The root of the first Merk as it is: the record of a node
+        // that is written with another value names its Merks where
+        // the batch speaks of one of them.
+        let as_it_is = merk(FIRST, &[], &[], RootPut::Set(Some(b"p")));
+        let named = store.commit_told_of_two(&[above, as_it_is], &[], true);
+        named.unwrap_or_else(|error| panic!("{how}: the node with its Merks: {error}"));
+    }
+    // The second Merk is dropped, and the node is written as it is.
+    let two = put(b"t", &ONE, ValuePut::Keep, Some(store.read(ROOT, b"t")));
+    let above = [OnDisk::top_over_t(&TWO), two];
+    let above = merk(ROOT, &above, &[], RootPut::Keep);
+    let before = (
+        store.session.view().version(),
+        store.session.outstanding_bytes(),
+    );
+    let drop_of_the_second = [SubtreeWrite::Drop { subtree: SECOND }];
+    let dropped = store.commit_told_of_two(&[above], &drop_of_the_second, true);
+    if last == Last::Opened && !named_before {
+        let Err(WriterError::Group(why)) = &dropped else {
+            panic!("{how}: the commit answers {dropped:?}");
+        };
+        assert!(why.contains("holds no prefix of a Merk"), "{how}: {why}");
+        let after = (
+            store.session.view().version(),
+            store.session.outstanding_bytes(),
+        );
+        assert_eq!(after, before, "{how}: nothing is kept or published");
+        return;
+    }
+    dropped.unwrap_or_else(|error| panic!("{how}: the drop: {error}"));
+    let marks = store.said_by_the_last_commit(|entry| match entry {
+        lignin_format::v2::log::Entry::Record(record) => match record.hosting {
+            lignin_format::v2::log::LogHosting::Merks(merks) => {
+                let marks = merks.iter().map(|merk| merk.unlinked).collect::<Vec<_>>();
+                Some((record.key.to_vec(), marks))
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let of_the_node = marks.iter().filter(|(key, _)| key == b"t");
+    let of_the_node: Vec<&Vec<bool>> = of_the_node.map(|(_, marks)| marks).collect();
+    assert_eq!(of_the_node, [&vec![true]], "{how}: {marks:?}");
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("{how}: the dry run: {error}"));
+    store.hand_over();
+    drop(store);
+    store = OnDisk::again(dir.path());
+    let top = OnDisk::host_again(&ONE, &[UNDER]);
+    let above = merk(ROOT, std::slice::from_ref(&top), &[b"t"], RootPut::Keep);
+    let drop_of_the_first = [SubtreeWrite::Drop { subtree: FIRST }];
+    let dropped = store.commit_told_of_two(&[above], &drop_of_the_first, true);
+    dropped.unwrap_or_else(|error| panic!("{how}: the drop of the first: {error}"));
+    assert_eq!(store.dropped_by_the_last_commit(), [(3, true)], "{how}");
 }
 
 /// A commit states a record by its hashes alone, and a commit behind
