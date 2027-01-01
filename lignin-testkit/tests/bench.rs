@@ -1223,6 +1223,86 @@ fn a_sitting_takes_both_engines_in_turns() {
     );
 }
 
+/// A sitting from nothing through the program itself. With
+/// `LIGNIN_BENCH_FROM_NOTHING=1` each engine loads its state in the
+/// process of its turn, over a directory that held nothing, and no kept
+/// database is asked for. LigninDB is written through the writer that
+/// keeps nothing (`LIGNIN_BENCH_KEEPS_NOTHING=1`), which hands its
+/// commits over at the size that `LIGNIN_BENCH_HAND_OVER_AT` names. The
+/// size is refused where it is no number, and where the writer is not
+/// the one that keeps nothing.
+#[cfg(grovedb_engine_seam)]
+#[test]
+fn a_sitting_from_nothing_loads_in_each_turn_and_hands_over_at_the_size_it_is_told() {
+    use lignin_testkit::bench::pair::Sitting;
+
+    const SWITCHES: [&str; 3] = [
+        "LIGNIN_BENCH_KEEPS_NOTHING",
+        "LIGNIN_BENCH_FROM_NOTHING",
+        "LIGNIN_BENCH_HAND_OVER_AT",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (scratch, out) = (dir.path().join("db"), dir.path().join("sitting.json"));
+    let sit = |switches: [Option<&str>; 3]| {
+        let line = format!(
+            "pair --seed 3 --documents 1000 --owners 5 --warmup-reads 3 --answer-within 600 \
+             --plan create:20:2 --every-ms 30 --scratch {} --out {}",
+            scratch.display(),
+            out.display()
+        );
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lignin-bench"));
+        command.args(line.split_whitespace());
+        for (name, value) in SWITCHES.into_iter().zip(switches) {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let ran = command.output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        (ran.status.success(), said)
+    };
+
+    let (ended, said) = sit([Some("1"), Some("1"), Some("65536")]);
+    assert!(ended, "{said}");
+    for engine in ["rocksdb", "lignindb"] {
+        let loaded = format!("lignin-bench: {engine} loaded from nothing: 1000 transitions");
+        assert!(said.contains(&loaded), "{engine}: {said}");
+    }
+    assert!(
+        said.contains("lignin-bench: a hand-over at 65536 bytes of groups"),
+        "{said}"
+    );
+    let sitting: Sitting = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert!(!sitting.turns.is_empty());
+    for turn in &sitting.turns {
+        assert_eq!(
+            (turn.phase.as_str(), turn.units, turn.blocks),
+            ("create", 20, 1)
+        );
+    }
+    for engine in ["rocksdb", "lignindb"] {
+        assert!(sitting.turns.iter().any(|turn| turn.engine == engine));
+        assert!(
+            !scratch.join(engine).exists(),
+            "no kept database of {engine}"
+        );
+    }
+
+    let (ended, said) = sit([Some("1"), Some("1"), Some("many")]);
+    assert!(!ended, "{said}");
+    assert!(
+        said.contains("LIGNIN_BENCH_HAND_OVER_AT takes a number of bytes"),
+        "{said}"
+    );
+    let (ended, said) = sit([None, Some("1"), Some("65536")]);
+    assert!(!ended, "{said}");
+    assert!(
+        said.contains("LIGNIN_BENCH_HAND_OVER_AT is of the writer that keeps nothing"),
+        "{said}"
+    );
+}
+
 /// Ages a small kept state with either index on both engines and sits reads
 /// over it that step through the files in RocksDB's level 0. The reads ask
 /// for what lives after the steps, which the check of the answers holds

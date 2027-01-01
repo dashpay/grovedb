@@ -145,6 +145,18 @@ fn written(db: &Lignin) -> Vec<Step> {
     steps
 }
 
+/// The ways in which a test has its groups laid out: as planned, and
+/// with the plans held to the looks. Only a build with debug
+/// assertions makes the looks beside a plan (`named::applies_plans`):
+/// in any other build a plan is applied whatever a test asks, and the
+/// second way would be the first again.
+fn ways() -> &'static [bool] {
+    match cfg!(debug_assertions) {
+        true => &[true, false],
+        false => &[true],
+    }
+}
+
 /// Every group of [`written`] is applied as planned, with no look made,
 /// where plans are applied: the removal of an item among them, under
 /// which nothing is entered. And the grove is written the same, cost
@@ -170,9 +182,11 @@ fn a_group_that_names_its_subtrees_is_applied_with_no_look() {
         assert_eq!(taken, &(1, vec![]), "step {at}");
     }
     // No look was made where plans are applied, and one for every group
-    // where they are held to the looks.
+    // where they are held to the looks, which a build with debug
+    // assertions does.
     assert_eq!(looks_with_plans, 0);
-    assert_eq!(looks_beside_plans, planned.len() as u64);
+    let held_to_the_looks = u64::from(cfg!(debug_assertions)) * planned.len() as u64;
+    assert_eq!(looks_beside_plans, held_to_the_looks);
     assert_eq!(with_plans.engine().names_taken().looked_for(), 0);
 
     // The directory holds the same subtrees, each as the other has it.
@@ -285,7 +299,7 @@ fn rewritten_as(
 /// anew and takes the looks.
 #[test]
 fn a_tree_put_again_as_another_type_over_its_written_merk_states_nothing() {
-    for trusted in [true, false] {
+    for &trusted in ways() {
         let (_dir, db) = two_trees();
         let own = prefix(&[b"t"]);
         let named = LigninSubtree {
@@ -316,7 +330,7 @@ fn a_tree_put_again_as_another_type_over_its_written_merk_states_nothing() {
 /// after it, which are counted under the commit.
 #[test]
 fn a_commit_while_a_group_is_planned_for_gives_the_plan_up() {
-    for trusted in [true, false] {
+    for &trusted in ways() {
         let (_dir, db) = grove();
         let db = std::sync::Arc::new(db);
         let (v, engine) = (version(), db.engine());
@@ -376,7 +390,7 @@ fn a_commit_while_a_group_is_planned_for_gives_the_plan_up() {
 #[test]
 fn a_commit_once_a_group_is_planned_for_is_met_as_a_look_meets_it() {
     let mut met = Vec::new();
-    for trusted in [true, false] {
+    for &trusted in ways() {
         let (_dir, db) = grove();
         let db = std::sync::Arc::new(db);
         let engine = db.engine();
@@ -434,13 +448,16 @@ fn a_commit_once_a_group_is_planned_for_is_met_as_a_look_meets_it() {
         let root = (db.root_hash(None, version()).unwrap()).expect("a root hash");
         met.push((committed, held, root));
     }
-    assert_eq!(met[0], met[1], "plans applied, and plans held to the looks");
+    let same = met.iter().all(|way| *way == met[0]);
+    assert!(same, "plans applied, and plans held to the looks: {met:?}");
 }
 
 /// A batch that names the Merk of the tree `u` as the one under the
 /// element of the tree `t`, which it puts again: its plan takes the
 /// tree for written on, and the directory has another Merk under that
-/// element. Where the looks are made beside the plan, the batch fails.
+/// element. Where the looks are made beside the plan, the batch fails:
+/// in a build with debug assertions, which alone makes them.
+#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "names its subtrees otherwise than the subtree directory holds them")]
 fn a_batch_that_names_a_subtree_wrongly_fails_the_check() {
@@ -465,7 +482,7 @@ fn a_batch_that_names_a_subtree_wrongly_fails_the_check() {
 /// while the batch writes that Merk. Nothing of it is applied.
 #[test]
 fn a_batch_that_does_not_name_a_subtree_is_looked_for_and_refused() {
-    for trusted in [true, false] {
+    for &trusted in ways() {
         let (_dir, db) = two_trees();
         let own = prefix(&[b"t"]);
         let named = LigninSubtree {

@@ -125,11 +125,11 @@ impl<E: StreamEngine> Side<E> {
 
     /// This side, as the writer that keeps nothing in a run that sets
     /// the size at which it hands its commits over, or with `false` at
-    /// the size that the engine has. Only where the run sets the size
+    /// the kit's own size. Only where the run sets the size
     /// is the refusal of a commit whose transaction read before the
     /// last two hand-overs an open difference of the side, at which a
     /// case ends and is counted
-    /// ([`Tally::read_before_two_hand_overs`]): at the engine's own
+    /// ([`Tally::read_before_two_hand_overs`]): at the kit's own
     /// size an answer of it ends the run.
     #[must_use]
     pub fn handing_over_at_a_set_size(mut self, set: bool) -> Self {
@@ -3226,7 +3226,7 @@ mod tests {
         let commit = Op::Commit;
         let is_it = refused_over_two_hand_overs;
         assert!(is_it(true, &commit, &taken(), &refused(), &said));
-        // Not at the size that the engine has.
+        // Not at the kit's own size.
         assert!(!is_it(false, &commit, &taken(), &refused(), &said));
         // Not for another refusal, nor where no word is said.
         assert!(!is_it(true, &commit, &taken(), &refused(), &other));

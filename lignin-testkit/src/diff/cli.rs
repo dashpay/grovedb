@@ -854,9 +854,12 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
             let fuzzed = fuzz_and_report(&reference, &candidate, settings, out)?;
             if *keeps_nothing {
                 let (at, tried) = super::engines::hand_overs();
-                let at = at.map_or("the engine's size".to_string(), |at| {
-                    format!("{at} bytes of groups ({})", super::engines::HAND_OVER_AT)
-                });
+                let at = match at {
+                    Some(at) => {
+                        format!("{at} bytes of groups ({})", super::engines::HAND_OVER_AT)
+                    }
+                    None => format!("{} bytes of groups", super::engines::HANDS_OVER_AT),
+                };
                 let tried = match tried {
                     true => "a hand-over was tried behind every commit between".to_string(),
                     false => format!(

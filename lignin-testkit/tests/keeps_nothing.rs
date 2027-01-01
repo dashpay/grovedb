@@ -36,11 +36,26 @@ fn next_block(stream: &mut Stream) -> Vec<Op> {
     block
 }
 
+/// At how many bytes of groups the writer of these tests hands its
+/// commits over, where a test sets no other size.
+const HAND_OVER_AT: usize = 4096;
+
+/// The engine on the writer that keeps nothing, as these tests open
+/// it: its commits are handed over at [`HAND_OVER_AT`] bytes of groups.
+fn open_keeping_nothing<P: AsRef<Path>>(
+    path: P,
+    options: &Options,
+) -> Result<LigninEngine, grovedb_storage::Error> {
+    let engine = LigninEngine::open_keeping_nothing(path, options)?;
+    engine.unkept_hand_over_at(HAND_OVER_AT);
+    Ok(engine)
+}
+
 /// A database on the writer that keeps nothing, in the new directory
 /// `at`, with what `load` writes through it made pages of its store:
 /// what follows reads the load from the pages.
 fn unkept_with(at: &Path, load: impl FnOnce(&Grove)) -> Grove {
-    let unkept = LigninEngine::open_keeping_nothing(at, &Options::default());
+    let unkept = open_keeping_nothing(at, &Options::default());
     let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database on the writer"));
     load(&unkept);
     if let Some(handed) = unkept.engine().unkept_hand_over() {
@@ -385,7 +400,7 @@ fn a_tree_that_two_transactions_enter_one_after_the_other_is_as_on_todays_transa
 fn a_wipe_is_refused_by_name_and_what_was_written_is_read_after_it() {
     let version = GroveVersion::latest();
     let scratch = tempfile::tempdir().expect("a directory");
-    let unkept = LigninEngine::open_keeping_nothing(scratch.path(), &Options::default());
+    let unkept = open_keeping_nothing(scratch.path(), &Options::default());
     let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database"));
     let nowhere: &[&[u8]] = &[];
     let item = grovedb::Element::new_item(b"v".to_vec());
@@ -410,7 +425,7 @@ fn a_checkpoint_is_refused_by_name_and_a_flush_answers() {
     let version = GroveVersion::latest();
     let scratch = tempfile::tempdir().expect("a directory");
     let beside = tempfile::tempdir().expect("a directory");
-    let unkept = LigninEngine::open_keeping_nothing(scratch.path(), &Options::default());
+    let unkept = open_keeping_nothing(scratch.path(), &Options::default());
     let unkept: Grove = GroveDb::from_engine(unkept.expect("a new database"));
     let nowhere: &[&[u8]] = &[];
     let item = grovedb::Element::new_item(b"v".to_vec());
@@ -1541,7 +1556,7 @@ fn a_cursor_that_leaves_its_subtree_stands_as_on_rocksdb_whatever_lies_beside() 
                 false => {
                     drop(over);
                     let fresh = scratch.path().join("fresh");
-                    let fresh = LigninEngine::open_keeping_nothing(&fresh, &Options::default());
+                    let fresh = open_keeping_nothing(&fresh, &Options::default());
                     let fresh = Grove::from_engine(fresh.expect("a new database"));
                     fill(&fresh);
                     fresh
@@ -2198,7 +2213,7 @@ fn a_tree_of_flat_records_with_keyed_children_is_acted_on_as_on_rocksdb() {
                 let of_today = acted_on(&today, case, version);
                 drop(today);
                 let unkept = scratch.path().join("unkept");
-                let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                let unkept = open_keeping_nothing(unkept, &Options::default());
                 let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
                 let got = acted_on(&unkept, case, version);
                 ran += 1;
@@ -2651,8 +2666,7 @@ fn every_call_that_moves(
 #[test]
 fn a_tree_of_flat_records_with_a_keyed_child_is_moved_as_on_rocksdb_by_every_call_that_moves() {
     let ran = every_call_that_moves(|named, kind, case, version, scratch, wanted| {
-        let unkept =
-            LigninEngine::open_keeping_nothing(scratch.join("unkept"), &Options::default());
+        let unkept = open_keeping_nothing(scratch.join("unkept"), &Options::default());
         let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
         let got = moved_by(&unkept, kind, case, version);
         assert_eq!(got.len(), wanted.len(), "{named}");
@@ -2971,7 +2985,7 @@ fn a_child_under_the_key_that_an_append_writes_stands_as_on_rocksdb_in_one_batch
                     let rocks = rocks.expect("a database on RocksDB");
                     let wanted = child_and_append(&rocks, kind, order, before, version);
                     let unkept = scratch.path().join("unkept");
-                    let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                    let unkept = open_keeping_nothing(unkept, &Options::default());
                     let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
                     let got = child_and_append(&unkept, kind, order, before, version);
                     assert_eq!(got.len(), wanted.len(), "{named}");
@@ -3143,7 +3157,7 @@ fn keyed_children_are_dumped_and_loaded_in_their_transaction_as_on_rocksdb() {
             let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
             let wanted = dumped_and_loaded(&rocks.expect("a database on RocksDB"), kind, version);
             let unkept = scratch.path().join("unkept");
-            let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+            let unkept = open_keeping_nothing(unkept, &Options::default());
             let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
             let got = dumped_and_loaded(&unkept, kind, version);
             assert_eq!(got.len(), wanted.len(), "{named}");
@@ -3510,7 +3524,7 @@ fn the_root_of_a_merk_under_a_tree_of_flat_records_is_what_its_statement_says() 
                 let rocks = rocks.expect("a database on RocksDB");
                 let wanted = rooted_history(&rocks, history, committed, version, &mut |_, _| {});
                 let unkept = scratch.path().join("unkept");
-                let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                let unkept = open_keeping_nothing(unkept, &Options::default());
                 let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
                 let counts = unkept.engine().unkept_counts().expect("the writer");
                 let mut looked = Vec::new();
@@ -3708,7 +3722,7 @@ fn a_clear_and_a_put_of_the_tree_s_neighbour_commit_in_either_order_as_on_rocksd
                 let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
                 let wanted = ran(&rocks.expect("a database"), neighbour, clear_first, version);
                 let unkept = scratch.path().join("unkept");
-                let unkept = LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                let unkept = open_keeping_nothing(unkept, &Options::default());
                 let unkept: Grove = GroveDb::from_engine(unkept.expect("a database"));
                 let got = ran(&unkept, neighbour, clear_first, version);
                 assert_eq!(wanted, got, "{named}");
@@ -4158,8 +4172,7 @@ fn a_put_at_the_key_of_a_child_tree_is_stated_in_its_group() {
                             _ => {
                                 let rocks = Rocks::open_with_engine(scratch.path().join("rocksdb"));
                                 let unkept = scratch.path().join("unkept");
-                                let unkept =
-                                    LigninEngine::open_keeping_nothing(unkept, &Options::default());
+                                let unkept = open_keeping_nothing(unkept, &Options::default());
                                 let unkept: Grove =
                                     GroveDb::from_engine(unkept.expect("a database"));
                                 (rocks.expect("a database on RocksDB"), unkept)
@@ -4810,7 +4823,7 @@ mod a_record_after_a_child_under_its_key {
 /// Each history runs on RocksDB and on the writer, by the runner that
 /// compares two engines after every operation and their stored records
 /// after every write (`lignin_testkit::diff::run`), with the writer
-/// handing over at the engine's size and behind every commit.
+/// handing over at the kit's own size and behind every commit.
 #[cfg(grovedb_engine_seam)]
 mod a_row_that_a_repair_leaves_in_no_merk {
     use grovedb::{engine::lignin::LigninEngine, AxisQuery, Element, GroveDb, PathQuery};
@@ -5118,7 +5131,7 @@ mod a_row_that_a_repair_leaves_in_no_merk {
     }
 
     /// Every history is as on RocksDB to its end, on every grove
-    /// version, with a hand-over at the engine's size and with one
+    /// version, with a hand-over at the kit's own size and with one
     /// behind every commit: every operation has the answer, the cost
     /// and the root hash of RocksDB, and the two hold the same records
     /// after each.
@@ -5161,10 +5174,8 @@ mod a_row_that_a_repair_leaves_in_no_merk {
                     let applied = std::thread::Builder::new()
                         .stack_size(STACK_BYTES)
                         .spawn_scoped(scope, || {
-                            let engine = LigninEngine::open_keeping_nothing(
-                                scratch.path(),
-                                &Options::default(),
-                            );
+                            let engine =
+                                super::open_keeping_nothing(scratch.path(), &Options::default());
                             let engine = engine.expect("a new database on the writer");
                             engine.unkept_hand_over_at(1);
                             let db: GroveDb<LigninEngine> = GroveDb::from_engine(engine);

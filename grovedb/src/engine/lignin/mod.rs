@@ -160,9 +160,13 @@ pub struct LigninEngine {
         lignin_tree::node::Lease,
         std::sync::Arc<grovedb_merk::store::lignin::LigninOpened>,
     )>,
-    /// The pages under that writer: a page store in memory, which its
-    /// commits are made into.
+    /// The pages under that writer, which its commits are made into: a
+    /// page store in memory, or one on a file
+    /// ([`Self::open_over_a_store`]).
     pages: Option<UnkeptPages>,
+    /// What the open of a page store on a file made of the commits that
+    /// no write-back covered ([`Self::unkept_recovered`]).
+    recovered: Option<lignindb::writer::Recovered>,
     /// How many bytes of groups the commits of that writer leave
     /// outstanding before they are handed over to its pages.
     hand_over_at: std::sync::atomic::AtomicUsize,
@@ -178,12 +182,88 @@ pub struct LigninEngine {
 /// it.
 pub const NO_TREE_TYPE: u8 = 0xEE;
 
-/// The page store in memory under the writer that keeps nothing.
-type UnkeptPages = lignindb::writer::MemPages<grovedb_merk::store::lignin::LigninHashes>;
+/// The page store under the writer that keeps nothing of today's
+/// store: one in memory, or one on a file.
+#[derive(Debug)]
+enum UnkeptPages {
+    Memory(Box<lignindb::writer::MemPages<grovedb_merk::store::lignin::LigninHashes>>),
+    File(std::sync::Arc<lignindb::writer::DiskPages<grovedb_merk::store::lignin::LigninHashes>>),
+}
+
+impl UnkeptPages {
+    fn hand_over(
+        &self,
+        session: &lignindb::writer::Session,
+    ) -> Result<bool, lignindb::writer::WriterError> {
+        match self {
+            Self::Memory(pages) => pages.hand_over(session),
+            Self::File(pages) => pages.hand_over(session),
+        }
+    }
+
+    /// Whether a hand-over would take the commits of `session`, and,
+    /// over a store on a file, whether an open would take them from
+    /// its log: nothing is written.
+    fn would_hand_over(
+        &self,
+        session: &lignindb::writer::Session,
+    ) -> Result<(), lignindb::writer::WriterError> {
+        match self {
+            Self::Memory(pages) => pages.would_hand_over(session),
+            // The dry run of the open tries the hand-over first, and
+            // holds the open to it.
+            Self::File(pages) => pages.would_recover(session),
+        }
+    }
+
+    /// Over a store on a file, whether an open would take the commits
+    /// of `session` from its log ([`Self::would_hand_over`]). Nothing
+    /// is asked of a store in memory, which no open reads.
+    fn would_open(
+        &self,
+        session: &lignindb::writer::Session,
+    ) -> Result<(), lignindb::writer::WriterError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::File(pages) => pages.would_recover(session),
+        }
+    }
+
+    /// How often the dry run of an open left out what lies under a
+    /// drop, over a store on a file: none over one in memory.
+    fn spared_under_a_drop(&self) -> [u64; 2] {
+        match self {
+            Self::Memory(_) => [0; 2],
+            Self::File(pages) => pages.spared_under_a_drop(),
+        }
+    }
+
+    /// How many dry runs of an open were asked for, over a store on a
+    /// file: none over one in memory.
+    fn dry_runs(&self) -> u64 {
+        match self {
+            Self::Memory(_) => 0,
+            Self::File(pages) => pages.dry_runs(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(pages) => pages.len(),
+            Self::File(pages) => pages.len(),
+        }
+    }
+}
+
+/// The directory of the page store on a file, inside the engine's
+/// ([`LigninEngine::open_over_a_store`]).
+const PAGES: &str = "pages";
 
 /// How many bytes of groups the commits of the writer that keeps nothing
-/// leave outstanding before a hand-over, where nothing else was set.
-const HAND_OVER_AT: usize = 4096;
+/// leave outstanding before a hand-over, where nothing else was set:
+/// 512 KiB. A test sets the size that it is written for
+/// ([`LigninEngine::unkept_hand_over_at`]).
+const HAND_OVER_AT: usize = 512 << 10;
 
 /// The tree types as the elements of a grove say them, for pages that
 /// keep one byte of a tree type.
@@ -205,6 +285,12 @@ impl lignindb::writer::TreeTypes for ByElement {
             }
         };
         hosted.map(tree_type_bytes)
+    }
+
+    fn place(&self, value: &[u8], own: &[u8; 32], of: &[u8; 32]) -> Option<u8> {
+        let hosted = enter::hosted_by(value, *own).ok()?;
+        let at = hosted.iter().position(|prefix| prefix == of)?;
+        u8::try_from(at).ok()
     }
 }
 
@@ -247,6 +333,7 @@ impl LigninEngine {
             taken: named::Taken::default(),
             unkept: None,
             pages: None,
+            recovered: None,
             hand_over_at: std::sync::atomic::AtomicUsize::new(HAND_OVER_AT),
             tries_every_commit: AtomicBool::new(false),
         };
@@ -300,7 +387,40 @@ impl LigninEngine {
     /// option of `GroveDb` and no setting of the environment does.
     #[doc(hidden)]
     pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, |session| session)
+        Self::open_keeping_nothing_as(path, options, false, |session| session)
+    }
+
+    /// As [`Self::open_keeping_nothing`], with the writer's pages in a
+    /// page store on a file (`lignin_store::v2`), in the directory
+    /// `pages` inside `path`, through the file layer of `options`:
+    /// **what is written is kept there.** A directory that holds
+    /// nothing gets a store that is made. One that holds such a store
+    /// has it opened again: the open is the store's recovery, and the
+    /// commits that it read from the log above its pages are made into
+    /// pages by one write-back, before the engine reads or writes
+    /// ([`Self::unkept_recovered`]). Any other directory that is not
+    /// empty is refused by name.
+    ///
+    /// The group of each commit is appended to the store's log before
+    /// the commit is published, and a commit whose group the log does
+    /// not take has not happened. A hand-over is one write-back, made
+    /// by the thread that commits, with the cut of the log behind it. A
+    /// flush makes every commit durable that has happened. A close
+    /// writes nothing: what no write-back covers is in the log, and the
+    /// next open makes it pages.
+    ///
+    /// One thing is opened otherwise than it was written: a subtree
+    /// that a commit stated anew with another tree type, with no
+    /// hand-over behind it, comes back with the tree type that it had
+    /// before (`lignindb::writer`, "What an open gives back otherwise
+    /// than it was written"). Only tests reach this, and the next
+    /// change to the writer mends it.
+    ///
+    /// **No API of this crate**, as [`Self::open_keeping_nothing`] is
+    /// none.
+    #[doc(hidden)]
+    pub fn open_over_a_store<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
+        Self::open_keeping_nothing_as(path, options, true, |session| session)
     }
 
     /// As [`Self::open_keeping_nothing`], with the namespaces of the
@@ -318,7 +438,9 @@ impl LigninEngine {
         options: &Options,
         left_out: impl Fn(&lignindb::writer::PagesEntry) -> bool,
     ) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, |session| session.leaving_out(left_out))
+        Self::open_keeping_nothing_as(path, options, false, |session| {
+            session.leaving_out(left_out)
+        })
     }
 
     /// As [`Self::open_keeping_nothing`], with the writer that asks the
@@ -333,7 +455,9 @@ impl LigninEngine {
         path: P,
         options: &Options,
     ) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, |session| session.asking_the_directory())
+        Self::open_keeping_nothing_as(path, options, false, |session| {
+            session.asking_the_directory()
+        })
     }
 
     /// Opens the engine on the writer that keeps nothing, with the
@@ -341,6 +465,7 @@ impl LigninEngine {
     fn open_keeping_nothing_as<P: AsRef<Path>>(
         path: P,
         options: &Options,
+        on_a_file: bool,
         told: impl FnOnce(lignindb::writer::Session) -> lignindb::writer::Session,
     ) -> Result<Self, Error> {
         /// How many Merks the element with the bytes `value` hosts by
@@ -354,12 +479,16 @@ impl LigninEngine {
         // The writer is over pages of its own, which begin with none:
         // nothing brings what a directory holds into them, a store or
         // any other file.
-        let held = match options.vfs.read_dir(path.as_ref()) {
-            Ok(entries) => !entries.is_empty(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(failed(error.to_string())),
+        let holds = |dir: &Path| match options.vfs.read_dir(dir) {
+            Ok(entries) => Ok(!entries.is_empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(failed(error.to_string())),
         };
-        if held {
+        // A page store on a file that is there is opened again, with
+        // the database beside it.
+        let pages_dir = path.as_ref().join(PAGES);
+        let again = on_a_file && holds(&pages_dir)?;
+        if !again && holds(path.as_ref())? {
             return Err(failed(
                 "the directory is not empty, and the writer that keeps nothing is opened over \
                  no store",
@@ -374,12 +503,58 @@ impl LigninEngine {
             let tree_type = enter::element_of(value).and_then(|element| element.tree_type());
             tree_type.is_some_and(|tree_type| !tree_type.uses_non_merk_data_storage())
         }
-        let pages = lignindb::writer::MemPages::new(grovedb_merk::store::lignin::LigninHashes);
-        let pages = pages.naming_no_tree_type(NO_TREE_TYPE);
+        let hashes = grovedb_merk::store::lignin::LigninHashes;
         let types: std::sync::Arc<dyn lignindb::writer::TreeTypes> = std::sync::Arc::new(ByElement);
-        let pages = pages.with_tree_types(std::sync::Arc::clone(&types));
         let none = lignin_tree::layer::Counter::NONE;
-        let session = lignindb::writer::Session::after(none).over_empty_pages(pages.epoch());
+        let (pages, session, begun) = match on_a_file {
+            false => {
+                let pages = lignindb::writer::MemPages::new(hashes);
+                let pages = pages.naming_no_tree_type(NO_TREE_TYPE);
+                let pages = pages.with_tree_types(std::sync::Arc::clone(&types));
+                let session = lignindb::writer::Session::after(none);
+                let session = session.over_empty_pages(pages.epoch());
+                (UnkeptPages::Memory(Box::new(pages)), session, None)
+            }
+            true => {
+                let vfs = std::sync::Arc::clone(&options.vfs);
+                let (pages, begun) = match again {
+                    true => lignindb::writer::DiskPages::open(vfs, &pages_dir, hashes),
+                    false => {
+                        let made = options.vfs.create_dir(&pages_dir);
+                        made.map_err(|error| failed(error.to_string()))?;
+                        lignindb::writer::DiskPages::make(vfs, &pages_dir, hashes)
+                    }
+                }
+                .map_err(|error| failed(error.to_string()))?;
+                let pages = pages.naming_no_tree_type(NO_TREE_TYPE);
+                let pages = pages.with_tree_types(std::sync::Arc::clone(&types));
+                let pages = std::sync::Arc::new(pages);
+                let session = lignindb::writer::Session::after(begun.covers);
+                // The pages of a store that is opened again are not
+                // this session's: a Merk of theirs is found through the
+                // element that hosts it, which the engine tells, and
+                // one that no element hosts by its entry.
+                let session = match again {
+                    true => {
+                        let none = lignindb::writer::Namespaces::these(std::iter::empty());
+                        let session = session.beginning_at(begun.covered);
+                        session.over_pages(pages.epoch()).with_namespaces(none)
+                    }
+                    false => session.over_empty_pages(pages.epoch()),
+                };
+                let log: lignindb::writer::LogSink = {
+                    let pages = std::sync::Arc::clone(&pages);
+                    std::sync::Arc::new(move |group: &[u8]| {
+                        pages.append(group).map_err(|error| error.to_string())
+                    })
+                };
+                (
+                    UnkeptPages::File(pages),
+                    session.logging_to(log),
+                    Some(begun),
+                )
+            }
+        };
         let session = told(session).with_flat_kinds(keeps_flat_records);
         let session = session.with_places(places).with_merk_trees(merk_tree);
         let session = session.with_no_tree_type(NO_TREE_TYPE);
@@ -387,8 +562,17 @@ impl LigninEngine {
         // The Merk at the root of a grove is the base Merk of the store.
         let session = session.with_base(lignindb::txn::Subtree::new(ROOT));
         let lease = lignin_tree::node::Lease::take();
+        // The commits that the open read from the log are made into
+        // pages before anything reads the session.
+        if let (UnkeptPages::File(pages), Some(begun), true) = (&pages, &begun, again) {
+            let recovered = pages.recover(&session, begun);
+            engine.recovered = Some(recovered.map_err(|error| failed(error.to_string()))?);
+        }
         engine.unkept = Some((session, lease, std::sync::Arc::default()));
         engine.pages = Some(pages);
+        if again {
+            return Ok(engine);
+        }
         // The root Merk and the namespace that no element hosts are
         // entered through the writer: its pages hold neither.
         let normal = tree_type_bytes(TreeType::NormalTree);
@@ -414,6 +598,16 @@ impl LigninEngine {
         let (session, ..) = self.unkept.as_ref()?;
         let handed = self.pages.as_ref()?.hand_over(session);
         Some(handed.map_err(|error| failed(error.to_string())))
+    }
+
+    /// What the open of a page store on a file made of the commits
+    /// that no write-back covered: how many there were, and how many
+    /// records of the pages were read for them. `None` for an engine
+    /// that was not opened so ([`Self::open_over_a_store`]). No API of
+    /// this crate.
+    #[doc(hidden)]
+    pub const fn unkept_recovered(&self) -> Option<lignindb::writer::Recovered> {
+        self.recovered
     }
 
     /// Sets how many bytes of groups the commits of the writer that
@@ -537,22 +731,55 @@ impl LigninEngine {
     /// [`Self::unkept_try_every_commit`] asked for it, a commit that is
     /// not handed over is tried: the hand-over is carried out in a copy
     /// of the pages and let go, and what it would refuse is the answer
-    /// of that commit.
+    /// of that commit. Over a store on a file the open is tried as
+    /// well: the groups that the commits left in the log are laid over
+    /// the pages as an open lays them, and what that open would refuse
+    /// is the answer of the commit that left the log so.
+    ///
+    /// The open is tried behind a commit that is handed over too,
+    /// before the hand-over takes the groups: its group is in the log
+    /// until the pages are made, and a store that is cut off between
+    /// the two opens from that log. The hand-over is made whatever the
+    /// try answers, and the commit answers what the hand-over refused,
+    /// else what the try did.
     fn hand_over_where_due(&self) -> Result<(), Error> {
         let (Some((session, ..)), Some(pages)) = (&self.unkept, &self.pages) else {
             return Ok(());
         };
+        let tries = cfg!(debug_assertions) || self.tries_every_commit.load(Ordering::Relaxed);
+        let refused = |error: lignindb::writer::WriterError| failed(error.to_string());
         if session.outstanding_bytes() < self.hand_over_at.load(Ordering::Relaxed) {
-            let tries = cfg!(debug_assertions) || self.tries_every_commit.load(Ordering::Relaxed);
             return match tries {
-                true => (pages.would_hand_over(session)).map_err(|error| failed(error.to_string())),
+                true => pages.would_hand_over(session).map_err(refused),
                 false => Ok(()),
             };
         }
-        let handed = pages.hand_over(session);
-        handed
-            .map(|_| ())
-            .map_err(|error| failed(error.to_string()))
+        let tried = match tries {
+            true => pages.would_open(session).map_err(refused),
+            false => Ok(()),
+        };
+        pages.hand_over(session).map_err(refused)?;
+        tried
+    }
+
+    /// How often the dry run of an open left out what lies under a
+    /// drop: the dry runs that passed with a difference left out, and
+    /// the differences that they left out
+    /// (`lignindb::writer::DiskPages::spared_under_a_drop`). `None` for
+    /// an engine that does not write through the writer that keeps
+    /// nothing. No API of this crate ([`Self::open_over_a_store`]).
+    #[doc(hidden)]
+    pub fn unkept_spared_under_a_drop(&self) -> Option<[u64; 2]> {
+        (self.pages.as_ref()).map(UnkeptPages::spared_under_a_drop)
+    }
+
+    /// How many times the open of the store on a file was tried behind
+    /// a commit ([`Self::hand_over_where_due`]). `None` for an engine
+    /// that does not write through the writer that keeps nothing. No
+    /// API of this crate ([`Self::open_over_a_store`]).
+    #[doc(hidden)]
+    pub fn unkept_dry_runs(&self) -> Option<u64> {
+        (self.pages.as_ref()).map(UnkeptPages::dry_runs)
     }
 
     /// What the hand-overs of the writer that keeps nothing made whole
@@ -1834,7 +2061,9 @@ enum Records<'db> {
 /// frees nothing. No record is written.
 #[derive(Debug)]
 pub struct LigninSubtreeMove<'db> {
-    records: Records<'db>,
+    /// The walk of the records, or `None` for a move that is refused:
+    /// nothing is asked of the subtree then.
+    records: Option<Records<'db>>,
     /// The handle the subtree is read by where it is.
     source: LigninNodeStore<'db>,
     from: SubtreePrefix,
@@ -1842,6 +2071,9 @@ pub struct LigninSubtreeMove<'db> {
     batch: &'db LigninBatch,
     /// Whether the batch was told of the move.
     told: bool,
+    /// Why the move is not made: the writer's commits go to a log,
+    /// which takes no commit with a move. The batch was told of none.
+    refused: Option<String>,
 }
 
 impl SubtreeMove for LigninSubtreeMove<'_> {
@@ -1857,7 +2089,18 @@ impl SubtreeMove for LigninSubtreeMove<'_> {
             to,
             batch,
             told,
+            refused,
         } = self;
+        let records = match (refused, records) {
+            (None, Some(records)) => records,
+            (refused, _) => {
+                let why = refused
+                    .as_deref()
+                    .unwrap_or("a move with no walk of its records");
+                let refused = crate::Error::from(error::failed(why));
+                return Err(refused).wrap_with_cost(OperationCost::default());
+            }
+        };
         let staged = || Ok(()).wrap_with_cost(OperationCost::default());
         let land = |key: &[u8], record: &[u8]| {
             batch.charge_landed(to, key, record.len(), bill(key, record));
@@ -2095,11 +2338,13 @@ fn beside<'b, B: AsRef<[u8]> + 'b>(
 ///
 /// A subtree beside the path's own is a secondary of the tree at the
 /// path, under the tag of one of its axes. Which place it has among the
-/// Merks of the element is the element's to say, so the view is told
-/// that it is not the first: a batch that deletes a tree opens the
-/// three by their prefixes whatever the tree is, and under a tree that
-/// is not indexed the cell of the element names nothing after the
-/// first.
+/// Merks of the element is the element's to say, and another once the
+/// element is written again with other axes: the view is told that the
+/// subtree is not the first, with the subtree of the path's own, and
+/// one that reads the element finds the place from it at each ask. A
+/// batch that deletes a tree opens the three by their prefixes
+/// whatever the tree is: under a tree that is not indexed, or not on
+/// that axis, the element hosts no such subtree.
 ///
 /// A view that finds a subtree by its prefix takes nothing and derives
 /// nothing, and the engine calls this only where it keeps nothing: no
@@ -2137,7 +2382,10 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
             })
         });
         if beside.take() {
-            view.tell_host_from(&of, &|| {
+            // The view finds the Merk of the element through the hosts
+            // of the path: those are told as well.
+            let own = build_prefix(hung.clone()).value;
+            view.tell_host_from(&of, &own, &|| {
                 let (parent, key) = hung.derive_parent()?;
                 Some(LigninHosted {
                     subtree: build_prefix(parent).value,
@@ -2145,6 +2393,7 @@ fn tell_host<'b, B: AsRef<[u8]> + 'b>(
                     position: 1,
                 })
             });
+            tell_host(view, &hung, &own);
             return;
         }
         // A view that took nothing is told nothing further, and
@@ -2216,8 +2465,12 @@ impl Engine for LigninEngine {
     fn flush(&self) -> Result<(), Error> {
         // The writer that keeps nothing has nothing that a sync would
         // make durable, and the pages under it are not written: the
-        // call answers and syncs nothing.
+        // call answers and syncs nothing. Over a page store on a file
+        // it makes every commit durable that has happened.
         if self.unkept.is_some() {
+            if let Some(UnkeptPages::File(pages)) = &self.pages {
+                pages.sync().map_err(|error| failed(error.to_string()))?;
+            }
             return Ok(());
         }
         self.db.flush().map(|_| ()).map_err(failed)
@@ -2466,6 +2719,12 @@ impl Engine for LigninEngine {
     where
         B: AsRef<[u8]> + 'b,
     {
+        // Only the views of an engine that keeps nothing take a host:
+        // the subtree is one that the element at the path hosts beside
+        // its own.
+        if self.unkept.is_some() {
+            tell_host(transaction.view(), &path, &prefix);
+        }
         let subtree = beside(path, prefix, batch.is_some());
         let handle = LigninNodeStore::deferred(transaction.view(), subtree, batch);
         counting_what_is_left(keeping_its_root_key(handle)).wrap_with_cost(OperationCost::default())
@@ -2982,6 +3241,22 @@ impl Engine for LigninEngine {
         LigninCursor::retarget(cursor, &prefix)
     }
 
+    /// As [`Self::retarget_cursor`], with the view that the cursor was
+    /// opened on told the element that hosts the subtree
+    /// ([`tell_host`]): a view that takes no host is asked once and
+    /// told nothing.
+    fn retarget_cursor_under<'db, 'b, B>(
+        cursor: SubtreeCursor<'db, Self>,
+        path: SubtreePath<'b, B>,
+        prefix: SubtreePrefix,
+    ) -> SubtreeCursor<'db, Self>
+    where
+        B: AsRef<[u8]> + 'b,
+    {
+        tell_host(cursor.view(), &path, &prefix);
+        LigninCursor::retarget(cursor, &prefix)
+    }
+
     fn move_subtree<'a>(
         &'a self,
         from: SubtreePrefix,
@@ -2994,6 +3269,29 @@ impl Engine for LigninEngine {
             beside_the_group(due);
         }
         let source = LigninNodeStore::read_only(transaction.view(), LigninSubtree::alone(from));
+        // A writer whose commits go to the log of a store on a file takes
+        // no commit with a move: the move is refused by that name at its
+        // first step, with nothing of it staged, and counted as the
+        // commit would count it.
+        let refused = self
+            .unkept
+            .as_ref()
+            .and_then(|(session, ..)| session.unlogged(lignindb::writer::Unlogged::Rows));
+        if let Some(refused) = refused {
+            // Nothing is asked of the subtree: an ask by its prefix
+            // alone, before a caller names the element that hosts it,
+            // would be the first that the writer hears of the prefix.
+            return LigninSubtreeMove {
+                records: None,
+                source,
+                from,
+                to,
+                batch,
+                told: true,
+                refused: Some(refused.to_string()),
+            }
+            .wrap_with_cost(OperationCost::default());
+        }
         // A subtree that is not entered has no record and no entry to
         // move: its walk finds nothing, and the batch is told of no move.
         // Where it is not entered at the end of the walk either, the batch
@@ -3024,12 +3322,13 @@ impl Engine for LigninEngine {
             }
         };
         LigninSubtreeMove {
-            records,
+            records: Some(records),
             source,
             from,
             to,
             batch,
             told,
+            refused: None,
         }
         .wrap_with_cost(cost)
     }

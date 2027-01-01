@@ -23,6 +23,13 @@ tempfile = { workspace = true, optional = true }
 # is the one user. It is switched on from `[dev-dependencies]` only, and no
 # other feature turns it on.
 testing = ["dep:tempfile"]
+# A check, and no API: lets a test of another crate take one rule of the
+# writer out (`writer::Fault`, `writer::plant`), so that a campaign can
+# show that it finds a store whose writer does not keep it. This crate's
+# own tests plant without it. Nothing switches it on by default, and no
+# build that ships has it: without it nothing is planted, and the
+# question whether a fault is planted is the constant `false`.
+planted = []
 # A check, and no API: the answers that decide what a transaction reads of
 # a subtree which it moved, or which is below one it moved, are held to
 # the functions that made them before they were made to cost less than the

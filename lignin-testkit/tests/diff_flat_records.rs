@@ -1792,7 +1792,7 @@ fn what_is_stored_under_a_key_that_a_record_took_is_counted_once_the_tree_is_gon
 /// RocksDB takes it. In a run that sets the size of a hand-over the
 /// case ends there, counted, with no divergence. With the same size
 /// and a side that is not of such a run the refusal is a divergence, at
-/// that commit and in those words. At the size that the engine has no
+/// that commit and in those words. At the kit's own size no
 /// hand-over comes between, and the commit is taken.
 #[test]
 fn a_commit_that_the_writer_refuses_over_two_hand_overs_ends_a_case_where_the_run_sets_the_size() {
@@ -1851,8 +1851,8 @@ fn a_commit_that_the_writer_refuses_over_two_hand_overs_ends_a_case_where_the_ru
     );
     assert_eq!(run.tally.read_before_two_hand_overs, 0);
 
-    let at_the_engines_size = keeping_nothing_handing_over(None, true);
-    let run = sound(&case, &at_the_engines_size, "the size that the engine has");
+    let at_the_kits_size = keeping_nothing_handing_over(None, true);
+    let run = sound(&case, &at_the_kits_size, "the kit's own size");
     assert_eq!(run.tally.read_before_two_hand_overs, 0);
     assert_eq!(run.tally.steps as usize, last + 1);
 }

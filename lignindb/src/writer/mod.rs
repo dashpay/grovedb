@@ -1,14 +1,20 @@
 //! A writer that keeps what it writes by the identity of each node, in a
 //! layer over pages that it only reads. It lays out no page itself.
 //!
-//! **Nothing that is written through it is kept.** Its commits are in
-//! memory and are gone when its [`Session`] ends: no store is opened
-//! from them. Where its caller hands them over
-//! ([`Session::hand_over`]), a maker of pages makes them into pages of a
-//! page store in memory ([`MemPages`]), which the session reads from
-//! then on. It stands beside the write transaction of [`crate::txn`],
-//! which is the engine's, and is reached by tests and by the bench
-//! alone.
+//! **Over pages in memory nothing that is written through it is
+//! kept.** Its commits are in memory and are gone when its [`Session`]
+//! ends: no store is opened from them. Where its caller hands them
+//! over ([`Session::hand_over`]), a maker of pages makes them into
+//! pages of a page store, which the session reads from then on: a
+//! store in memory ([`MemPages`]), or a store on a file
+//! ([`DiskPages`]). **Over a store on a file what is written is
+//! kept**: the group of each commit is appended to the log of the
+//! store before the commit is kept or published
+//! ([`Session::logging_to`]), and a store that is opened with groups
+//! in its log makes them pages before its session is read
+//! ([`Session::recover`]). The writer stands beside the write
+//! transaction of [`crate::txn`], which is the engine's, and is
+//! reached by tests and by the bench alone.
 //!
 //! A [`Session`] reads the pages of one epoch ([`Base`]), which do not
 //! change while a view is read over them; a hand-over makes the next
@@ -62,18 +68,182 @@
 //! entry of its own, as a Merk that no element hosts, and is counted
 //! ([`Session::unnamed_holding`]). Where the group of the removal states
 //! a node with nothing over it in a Merk below it, its hand-over fails.
+//!
+//! # Over a store on a file
+//!
+//! **What its log does not take yet.** A group of the log states a
+//! hosted Merk through the whole record of the node that hosts it, and
+//! names no prefix of it. A commit whose group would say less than the
+//! commit did is refused before anything is appended to the log, kept
+//! or published, by the name of the reason
+//! ([`WriterError::Unlogged`], [`Unlogged`]) and counted under it
+//! ([`Counts::unlogged`]). The transaction is empty afterwards and
+//! takes the next writes. A session over pages in memory takes the
+//! same commit. The reasons:
+//!
+//! - **A move or a clear of a subtree** ([`Unlogged::Rows`]).
+//! - **The root or the mark of a hosted Merk that no whole record of
+//!   the group names** ([`Unlogged::Host`]).
+//! - **A record that no node links** ([`Unlogged::Unlinked`]). The
+//!   commit makes a node that no stated record links, takes a link
+//!   away from a child that is neither removed nor linked by another
+//!   stated record nor the root, or states a root where the root
+//!   before is neither linked nor removed. It is asked of what the
+//!   commit states, by keys, of a Merk that the transaction marked and
+//!   does not drop. A record that the commit does not state links no
+//!   node that the commit makes: a link names a node by its identity,
+//!   so a node that is made under the key of one that is removed is
+//!   left where the record over it is not stated again. The answer is
+//!   sound because no commit before left such a record in a store on
+//!   a file: this rule refused each. A writer that takes such a commit
+//!   has to ask otherwise.
+//! - **A Merk under an element that is no tree**
+//!   ([`Unlogged::UnderNoTree`]).
+//! - **A node, a root, a mark or the drop of a Merk that no element
+//!   hosts** and that is not the base Merk ([`Unlogged::Unhosted`]).
+//!   The entry of such a namespace with no root is taken, and so are
+//!   the flat records under it.
+//! - **A node that no record of the log leads to**
+//!   ([`Unlogged::NoWay`]). The commit states a node that is not the
+//!   root of its Merk, and no record links it that the log holds
+//!   since the pages under the session were made: none of this
+//!   commit, and none of a commit that no hand-over has made pages
+//!   of. A commit that states a node of a hosted Merk and writes
+//!   nothing of the element that hosts it brings the record of the
+//!   host into its group, and no record over the host: so does a
+//!   write that changes no hash above it. The hand-over lays such a
+//!   host with the way to it, which it finds through the views; an
+//!   open has the log and the pages. The session keeps what the
+//!   records of the log link ([`Session::hand_over`] lets it go where
+//!   it makes pages), and a link that a later record took back stays
+//!   with it: no change set of a Merk and no brought host uses one.
+//!
+//! **What an open makes.** A store that is opened with groups in its
+//! log makes them pages by one write-back before its session is read
+//! or written ([`Session::recover`], [`DiskPages::recover`]). An open
+//! that cannot finish fails by name ([`WriterError::Recover`]) and
+//! loses nothing: the groups are in the log still, the pages are as
+//! the open found them, and the next open makes the same recovery. A
+//! page that a group names and that cannot be read fails the open, and
+//! not a read behind it. A checkpoint that is opened with groups in
+//! its log writes into files of its own alone.
+//!
+//! **What an open gives back otherwise than it was written: the tree
+//! type of a subtree that a commit of the log stated anew.** The log
+//! says the tree type of a Merk in the record of its host, and leaves
+//! it unsaid of a Merk that the pages hold. So a subtree that a commit
+//! stated anew with another tree type, and that no hand-over made
+//! pages of before the store was closed or cut off, comes back from
+//! the open with the tree type that it had before. Its nodes and its
+//! records come back as they were written, and a hand-over of the
+//! session that took the commit names the new type. This is a known
+//! defect. Only tests reach it: nothing but a test opens a store on a
+//! file. The next change to the writer states the type in the log.
+//!
+//! **What an open refuses, and what it does not tell.** The replay of
+//! the groups refuses by name, laying nothing: a group that clears a
+//! subtree; one that moves a Merk; one that states a node, a rooted
+//! entry or the removed entry of a Merk that no element hosts; one
+//! that names a Merk under an element which has no place for one. A
+//! group that states a node which no record of the log leads to from
+//! the root of its Merk is refused where its pages are laid out. A
+//! group that states a host by its change alone, where the root of a
+//! Merk under it moved, is refused where its pages are laid out, in
+//! the shapes that the tests make: the page of the host names the root
+//! before, which the group removed or which reaches the stated nodes
+//! no more. That no shape of a tree passes is a reading of the lay-out
+//! and no proof; a planted fault holds those shapes to it. **One group
+//! in part passes
+//! an open, in every build: a group whose commit left a record that
+//! no node links, and which does not state that record.** The open
+//! takes it for a whole group, and the record is in no Merk and in no
+//! flat row afterwards. The commit appends no such group. A caller
+//! may have each commit tried as an open would take it
+//! ([`DiskPages::would_recover`]), as the engine does in a build with
+//! debug assertions: the open is held to what the hand-over makes of
+//! the same commits, and the commit that left the log otherwise
+//! answers with the difference.
+//!
+//! **Under a drop the two are not held to each other.** What a commit
+//! stated of a Merk that lies below one which a later commit of the
+//! same log drops is written by an open, which lays every record of
+//! the log. A hand-over lets go of it where the walk from the dropped
+//! root does not come to it through the entries of its group, and
+//! leaves the pages there as they were; so it withholds the drop
+//! record of a tree that was deleted below, which an open keeps. No
+//! reader comes below a drop, and the drop takes either. The dry run
+//! leaves out a node that a drop record takes for both, each by its
+//! own walk, and a drop record that one of them alone states where
+//! the other comes to its Merk from a drop record of its own; it
+//! counts what it left out ([`DiskPages::spared_under_a_drop`]).
+//!
+//! **What a commit is not held to.** The reasons above are what a
+//! store that is opened could not tell. Whether the change sets of a
+//! commit are such as a Merk stages is asked by the maker of the
+//! pages, at the hand-over and at an open, and at the commit only by
+//! the dry run of a build with debug assertions. A batch that removes
+//! a node and leaves a link to it, in a record that the commit does
+//! not state or in one that it stated before the removal, or that puts
+//! a second node as the host of a Merk, is taken by the commit where
+//! none of the reasons above refuses it: one that makes a node again
+//! under the key of the removed node, with the record over it not
+//! stated, is refused as leaving a record that no node links. No pages
+//! are made of the group of one that is taken: the hand-over fails by
+//! the name that the maker gives, over pages in memory as over a file,
+//! and each open of the store fails by the same name and leaves the
+//! store as it is. No change set of a Merk is so: the record over a
+//! node that goes lets go of it, and its hashes change.
+//!
+//! **Behind a hand-over that failed for its group a session whose
+//! commits go to a log takes no commit** ([`WriterError::Stopped`],
+//! [`Session::stopped`]): a transaction that wrote something is
+//! refused its commit by that name, before a conflict is looked for,
+//! with nothing appended, kept or published, since an open would not
+//! come to it. One that wrote nothing commits nothing, as before, and
+//! one that cannot be committed as it stands (a scope of it open, a
+//! mark left, or poisoned) answers that first. A hand-over that the
+//! store did not carry out, and one that was only tried, stop nothing.
+//!
+//! **A subtree that is asked for by its prefix alone.** The pages of a
+//! store on a file name a hosted Merk by its generation, in the record
+//! of its host, and by no prefix. A session over a store that was
+//! opened finds such a Merk through the element that a caller with the
+//! path tells it ([`Txn::tell_host`]). **A caller that has the prefix
+//! and no path is answered that nothing is entered there, also where
+//! the pages hold a Merk**, and the answer is kept for the pages of
+//! that epoch: a host that is told afterwards is not taken for it. The
+//! ask cannot be refused, since nothing entered is an answer that its
+//! callers need: GroveDB's engine asks what is entered under a prefix
+//! where it plans a batch, where it applies one and where it enters
+//! the subtrees that a write group owes; a change set states a subtree
+//! as a whole by its prefix; and a cursor asks at its first step
+//! whether flat records are kept under its prefix. Where a host
+//! is told behind such an answer and its record names a Merk there,
+//! the answer was wrong: from then on the session refuses each ask of
+//! the prefix over those pages by a name of its own
+//! ([`WriterError::PrefixAlone`]) and counts it
+//! ([`Counts::prefix_alone`]). A transaction keeps what it was
+//! answered: one that is told a host of the prefix asks the session
+//! again, and one that is never told goes on with the answer that it
+//! has. A caller that never tells a host, as
+//! one does that serves a part of a subtree by its prefix, reads an
+//! empty subtree where the pages hold one. This holds until the pages
+//! name a hosted Merk by its prefix.
 
 mod after;
 mod base;
+mod disk;
 mod error;
 mod fault;
 mod fold;
 mod group;
+mod loose;
 mod lower;
 mod mem;
 mod namespaces;
 mod over;
 mod read;
+mod replay;
 mod session;
 mod set;
 mod stands;
@@ -82,13 +252,17 @@ mod tests;
 mod txn;
 
 pub use base::Base;
-pub use error::WriterError;
+pub use disk::{Begun, DiskPages};
+pub use error::{Unlogged, WriterError};
+#[cfg(feature = "planted")]
+#[doc(hidden)]
+pub use fault::{plant, Fault};
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;
 pub use namespaces::Namespaces;
 pub use over::{Epoch, Hosts, Over, TreeTypes};
 pub use read::{Flat, Pages, Read};
-pub use session::{Asker, Counts, Holds, Session, Under, View};
+pub use session::{Asker, Counts, Holds, LogSink, NotMade, Recovered, Session, Under, View};
 pub use stands::{Entered, Name, PagesEntry, PagesHosted, PagesMerk};
 pub use txn::{Applied, Committed, Kept, RootSaid, Scope, Staged, Txn};

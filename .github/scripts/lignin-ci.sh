@@ -32,6 +32,9 @@
 #   lignin-ci.sh docs                rustdoc with warnings denied, for the
 #                                    crates whose documentation builds clean
 #   lignin-ci.sh loom                the loom models
+#   lignin-ci.sh release-libs        the library tests of lignindb and
+#                                    lignin-tree as a release build has them:
+#                                    optimized, with no debug assertions
 #   lignin-ci.sh miri [--full]       Miri over the file layer, the ring of its
 #                                    direct I/O path, the buffer pool and the
 #                                    software path of the checksum; --full
@@ -526,6 +529,18 @@ features)
     # LigninDB selected its tests are type-checked for LigninDB alone.
     GROVEDB_TEST_ENGINE=lignin cargo check -p grovedb --no-default-features --features lignin_storage,estimated_costs --lib --tests
 
+    say "No build that ships has a planted feature on"
+    for build in \
+        "grovedb --no-default-features --features lignin_storage" \
+        "grovedb-merk --no-default-features --features lignin_storage" \
+        "lignindb"; do
+        # The words of a build are its arguments.
+        # shellcheck disable=SC2086
+        cargo tree -p $build -e normal,build --prefix none --format '{p} [{f}]' |
+            refuse '\[([^]]*,)?planted(,[^]]*)?\]' \
+                "a crate of $build is built with the feature planted"
+    done
+
     say "GroveDB on RocksDB alone: no LigninDB among its crates"
     build_of normal,build grovedb --no-default-features --features rocksdb_storage |
         refuse '^lignin' "LigninDB is among the crates of GroveDB on RocksDB"
@@ -608,6 +623,20 @@ docs)
     say "RUSTDOCFLAGS=-D warnings cargo doc ${packages[*]} --all-features --no-deps"
     RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" \
         cargo doc "${packages[@]}" --all-features --no-deps
+    ;;
+
+release-libs)
+    [ $# -eq 1 ] || fail "usage: lignin-ci.sh release-libs"
+    # Every other job builds its tests with debug assertions, and the writer
+    # of lignindb holds much of what it does to assertions of such a build.
+    # A rule that only an assertion keeps would pass them all and fail where
+    # the code ships. Here the library tests of the writer and of the layer
+    # under it run as a release build has them: optimized, and with no debug
+    # assertion, whatever a profile of the workspace says.
+    raise_open_files
+    say "cargo test --release -p lignindb -p lignin-tree --lib, with no debug assertions"
+    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
+        cargo test --release -p lignindb -p lignin-tree --lib
     ;;
 
 loom)

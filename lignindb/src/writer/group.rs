@@ -1,14 +1,17 @@
 //! The group of a commit: what the commit changed, as the entries of the
 //! log of the new store state it (`docs/lignindb/v2-log.md`).
 //!
-//! **A group is kept until its commit is made into pages.** This writer
-//! keeps nothing in a file: a group is encoded so that a commit does the
-//! work of one, and the bytes of the newest lie in the session until the
-//! next commit. Over pages that are made of the commits, the session
-//! also keeps the groups of the commits since the last hand-over, in
-//! their order, and the hand-over reads them (`Session::hand_over`).
-//! Over other pages nothing reads a group but a test and whoever counts
-//! it.
+//! **A group is kept until its commit is made into pages.** Over pages
+//! in memory the writer keeps nothing in a file: a group is encoded so
+//! that a commit does the work of one, and the bytes of the newest lie
+//! in the session until the next commit. Over pages that are made of
+//! the commits, the session also keeps the groups of the commits since
+//! the last hand-over, in their order, and the hand-over reads them
+//! (`Session::hand_over`). A session whose commits go to the log of a
+//! store on a file appends each group there before the commit is kept
+//! or published (`Session::logging_to`), and an open of that store
+//! reads them from the log (`replay`). Over other pages nothing reads a
+//! group but a test and whoever counts it.
 //!
 //! A group states:
 //!
@@ -44,12 +47,21 @@
 //! the entries and the flat records of what it moves under their new
 //! prefixes, and a clear the flat records that stay under the new
 //! generation. Neither is stated here, and the session says of such a
-//! group that it leaves rows out (`Session::group_leaves_rows_out`).
+//! group that it leaves rows out (`Session::group_leaves_rows_out`). A
+//! session whose commits go to a log refuses the commit
+//! (`Unlogged::Rows`).
 //!
 //! **So is a commit that states the root of a hosted Merk whose host
 //! names no Merk in the layer:** a host that the pages alone hold, or
 //! one whose record keeps the hosts of its cell. What a cell hosts is
 //! read from its page with its value, and no record here states it.
+//! Over pages that are made of the commits the group states such a
+//! host whole all the same: the commit brings a host that the pages
+//! alone hold as its page has it, and a record that keeps the hosts of
+//! its cell is stated with what the cell hosts (`Commit::whole`).
+//! Where a group names such a Merk in no whole record after that, a
+//! session whose commits go to a log refuses the commit
+//! (`Unlogged::Host`).
 //!
 //! The nodes of a Merk come in the order in which the transaction first
 //! wrote them, and a Merk is named again wherever the nodes of another
@@ -61,15 +73,26 @@
 //! made and removed again, which was never a node of the store, nor one
 //! that it wrote as it was.
 //!
-//! These are not as a store that is opened from its log needs them.
-//! The hand-over has the layer and the views beside the groups, and
-//! makes up for each; whoever has the groups alone does not:
+//! These are as the hand-over needs them, which has the pages beside
+//! the groups and makes up for each. An open of a store on a file hands
+//! the groups of its log over in the same way, before its session is
+//! read (`Session::recover`). Nothing else makes pages of a group: a
+//! build with debug assertions reads each group behind its commit,
+//! where it holds what the commits fold to against the view
+//! (`Session::fold_on`), and a test reads what one names
+//! (`Session::group_named`).
 //!
-//! - **A hint for a root alone.** The root of a Merk is stated with the
-//!   place of its record in the pages, where the commit has it from
-//!   them. A link states none, and neither does a removal: the
-//!   hand-over takes the place of a removed node from its entry in the
-//!   layer.
+//! - **A place is the one that the entry of the layer has.** A record,
+//!   a change and a removal are stated with the place of the node's
+//!   record in the pages, where the node has one, a link with the place
+//!   that its child was last seen at, and the root of a Merk with the
+//!   place of its record, where the commit has it from the pages or an
+//!   entry of the root has one (`placed`). A place is of the pages
+//!   that the commit was made over: the pages that an open finds under
+//!   the groups which no write-back covers. It is a hint all the same:
+//!   an open lays a change, a kept value and a removal only where the
+//!   record at the place is the node's, and fails by name where it is
+//!   not.
 //! - **No adopted entry.** The hand-over gives the maker nodes of the
 //!   pages that no commit wrote, as their pages have them: those on the
 //!   way to a host that no commit stated, and to a node that a commit
@@ -151,6 +174,8 @@ pub(super) struct Brought {
     /// names that Merk as.
     pub(super) merk: Generation,
     pub(super) kind: Kind,
+    /// The prefix that this Merk stands under.
+    pub(super) under: Subtree,
     pub(super) identity: Identity,
     /// Its record, as one that is stated whole with its value kept.
     pub(super) record: Arc<Record>,
@@ -212,6 +237,22 @@ pub(super) struct Commit<'a> {
     /// Counts a record that names a Merk under an element that is no
     /// tree (`Session::named_under_no_tree`).
     pub(super) under_no_tree: &'a dyn Fn(),
+    /// Told each Merk that a whole record of the group names as one
+    /// that its node hosts, by the Merk's generation: the record states
+    /// the root and the mark of the Merk.
+    pub(super) named: &'a dyn Fn(Generation),
+    /// Told where the group states a node of a Merk that no element
+    /// hosts and that is not the base Merk.
+    pub(super) alone: &'a dyn Fn(),
+    /// Whether the record of the node is stated whole whatever changed
+    /// of it: the node hosts a Merk whose root or mark the transaction
+    /// stated, and its record keeps what its cell hosts, so it names
+    /// no Merk by which [`Self::moved`] could be asked.
+    pub(super) whole: &'a dyn Fn(Identity) -> bool,
+    /// Told each node that the group states with a record, with the
+    /// generation of its Merk: the transaction's own and the brought
+    /// ones, as whoever reads the group has them.
+    pub(super) stays: &'a dyn Fn(Generation, Identity, &Record),
     /// Told where the group is refused for a node that it would state
     /// twice.
     pub(super) twice: &'a dyn Fn(),
@@ -241,6 +282,27 @@ fn roots_moved(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
 /// that it names as hosted nor is the first to mark one.
 pub(super) fn left_out(record: &Record, moved: &dyn Fn(Generation) -> bool) -> bool {
     record.changed.is_nothing() && !roots_moved(record, moved)
+}
+
+/// The root `root` of a Merk as a group states it: with the place of
+/// its record in the pages, where the commit names none and an entry
+/// of the node has one. The entry of a node of which nothing changed
+/// is not stated, and whoever has the group and the pages alone finds
+/// such a root by its place.
+fn placed(
+    commit: &Commit<'_>,
+    root: Option<(Identity, Option<Place>)>,
+) -> Option<(Identity, Option<Place>)> {
+    let (identity, hint) = root?;
+    if hint.is_some() || planted(Fault::RootOfPagesUnplaced) {
+        return Some((identity, hint));
+    }
+    let entry = (commit.own.get(identity)).or_else(|| commit.before.get(identity));
+    let cell = match entry {
+        Some(Entry::Record(record) | Entry::Hashes(record)) => record.cell,
+        Some(Entry::Removed(_)) | None => None,
+    };
+    Some((identity, cell))
 }
 
 /// The columns that hold records.
@@ -274,7 +336,9 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             continue;
         };
         let nothing = match entry {
-            Entry::Record(record) | Entry::Hashes(record) => left_out(record, commit.moved),
+            Entry::Record(record) | Entry::Hashes(record) => {
+                left_out(record, commit.moved) && !(commit.whole)(*identity)
+            }
             // A node that the transaction made and removed again was
             // never a node of the store.
             Entry::Removed(_) => match commit.before.get(*identity) {
@@ -297,14 +361,18 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             let merk = match &commit.merks[found].1 {
                 Kind::Hosted => MerkEntry::Hosted(*generation),
                 Kind::Base => MerkEntry::Base(*generation),
-                Kind::Unhosted(prefix) => MerkEntry::Unhosted(*generation, prefix.as_bytes()),
+                Kind::Unhosted(prefix) => {
+                    (commit.alone)();
+                    MerkEntry::Unhosted(*generation, prefix.as_bytes())
+                }
             };
             group.merk(merk).map_err(refused)?;
             named = Some(*generation);
         }
         match entry {
-            Entry::Removed(gone) => group.removed(*identity, None, &gone.0).map_err(refused)?,
+            Entry::Removed(gone) => group.removed(*identity, gone.1, &gone.0).map_err(refused)?,
             Entry::Record(record) | Entry::Hashes(record) => {
+                (commit.stays)(*generation, *identity, record);
                 node(&mut group, *identity, record, commit)?;
             }
         }
@@ -334,11 +402,15 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             let merk = match &host.kind {
                 Kind::Hosted => MerkEntry::Hosted(host.merk),
                 Kind::Base => MerkEntry::Base(host.merk),
-                Kind::Unhosted(prefix) => MerkEntry::Unhosted(host.merk, prefix.as_bytes()),
+                Kind::Unhosted(prefix) => {
+                    (commit.alone)();
+                    MerkEntry::Unhosted(host.merk, prefix.as_bytes())
+                }
             };
             group.merk(merk).map_err(refused)?;
             named = Some(host.merk);
         }
+        (commit.stays)(host.merk, host.identity, &host.record);
         node(&mut group, host.identity, &host.record, commit)?;
     }
     let mut key = Vec::new();
@@ -376,7 +448,9 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             tree_type: merk.tree_type,
             columns: columns(&RowColumn::RECORDS),
             unlinked: merk.unreached,
-            unhosted: Some(LogUnhosted { root: merk.root }),
+            unhosted: Some(LogUnhosted {
+                root: placed(commit, merk.root),
+            }),
         };
         group.namespace(&entry).map_err(refused)?;
     }
@@ -421,12 +495,12 @@ fn node(
     commit: &Commit<'_>,
 ) -> Result<(), WriterError> {
     let changed = record.changed;
-    let whole = changed.is_whole() || roots_moved(record, commit.moved);
+    let whole = changed.is_whole() || roots_moved(record, commit.moved) || (commit.whole)(identity);
     if changed.is_nothing() && !whole {
         return Ok(());
     }
     if !whole {
-        let mut change = Change::of(identity, None);
+        let mut change = Change::of(identity, record.cell);
         let (left, right) = (record.left.as_ref(), record.right.as_ref());
         let named = |field: Changed| changed.has(field);
         let of = |link, field: Changed| of_side(link, named(field));
@@ -460,6 +534,12 @@ fn node(
                 }
                 Some(known) => {
                     hosted[..known.len()].copy_from_slice(known);
+                    for merk in &mut hosted[..known.len()] {
+                        merk.root = placed(commit, merk.root);
+                    }
+                    known
+                        .iter()
+                        .for_each(|merk| (commit.named)(merk.generation));
                     let merks = LogMerks::new(&hosted[..known.len()]);
                     LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)
                 }
@@ -497,9 +577,10 @@ fn node(
                         .and_then(|bytes| bytes.first().copied())
                         .unwrap_or(0),
                     generation: merk.generation,
-                    root: (commit.rooted)(merk),
+                    root: placed(commit, (commit.rooted)(merk)),
                     unlinked: (commit.marked)(merk.generation),
                 };
+                (commit.named)(merk.generation);
             }
             let merks = LogMerks::new(&hosted[..merks.len()]);
             LogHosting::Merks(merks.ok_or_else(|| not_stated("a node that hosts no Merk"))?)
@@ -515,7 +596,7 @@ fn node(
     };
     let stated = LogRecord {
         identity,
-        hint: None,
+        hint: record.cell,
         key: &record.key,
         left: stated_link(&record.left)?,
         right: stated_link(&record.right)?,
@@ -739,7 +820,7 @@ fn stated_link(link: &Option<Link>) -> Result<Option<LogLink<'_>>, WriterError> 
     let child = child.ok_or_else(|| not_stated("a link to a key that has no node"))?;
     Ok(Some(LogLink {
         child,
-        hint: None,
+        hint: link.hint,
         key: &link.key,
         hash: &link.side.hash,
         heights: heights(link),

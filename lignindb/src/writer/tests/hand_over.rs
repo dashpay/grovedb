@@ -5880,3 +5880,48 @@ fn a_merk_moved_from_a_host_that_its_batch_puts_is_looked_for_where_the_transact
     assert_eq!(hosted_in_pages(&store, b"h"), 1);
     assert_eq!(hosted_in_pages(&store, b"j"), 2);
 }
+
+/// A batch that removes a node and leaves the record that links it
+/// unstated is none that pages are made of, with a node made under the
+/// key or without: the record over the key links the node that is
+/// gone, the maker refuses the group by name, and the hand-over fails.
+/// No change set of a Merk is so. A session whose commits go to the
+/// log of a store refuses the commit that makes a node under the key,
+/// as one that leaves a record which no node links, and takes no
+/// commit behind such a hand-over; this one has no log, and takes the
+/// next.
+#[test]
+fn a_removal_that_leaves_the_record_over_its_node_unstated_makes_its_hand_over_fail_by_name() {
+    for made_again in [false, true] {
+        let store = Store::with_a_hosted_merk();
+        let (txn, pages) = store.begin();
+        let again = put(b"c", &TWO, ValuePut::Value(b"again"), None);
+        let parts = [
+            merk(UNDER, &[], &[b"c"], RootPut::Keep),
+            merk(UNDER, std::slice::from_ref(&again), &[], RootPut::Keep),
+        ];
+        for part in &parts[..1 + usize::from(made_again)] {
+            let batch = Batch {
+                merks: std::slice::from_ref(part),
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::UNTOLD, &*pages);
+            applied.expect("a batch that is applied by key");
+        }
+        txn.commit().expect("a commit");
+        let handed = store.pages.hand_over(&store.session);
+        let failed = handed.expect_err("no pages are made of the group");
+        let WriterError::HandOver(why) = &failed else {
+            panic!("made again: {made_again}: {failed}");
+        };
+        assert!(why.contains("is removed and named"), "{why}");
+        assert_eq!(store.session.stopped(), None);
+        let host = Store::host(&TWO, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&host), &[], RootPut::Keep);
+        let before = store.session.view().version();
+        store
+            .commit(&[above], &[])
+            .expect("the next commit is taken");
+        assert_eq!(store.session.view().version(), before + 1);
+    }
+}

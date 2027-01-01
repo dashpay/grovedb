@@ -1,12 +1,15 @@
 //! Faults that a test plants in the writer: each takes one rule out, and
 //! the test of the writer against a map by record key has to fail with
-//! it. Outside a test build nothing is planted and every question here
-//! is answered with a constant.
+//! it. A fault is planted in the tests of this crate, and by a test of
+//! another crate in a build with the feature `planted`, which is a
+//! check and no API: off by default, and on in no build that ships. In
+//! every other build nothing is planted and every question here is
+//! answered with a constant.
 
 /// One rule of the writer, taken out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) enum Fault {
+pub enum Fault {
     /// A batch is applied as its handles read, whatever its stamp says:
     /// a written node is the one its handle named.
     StampIgnored,
@@ -205,7 +208,7 @@ pub(super) enum Fault {
     /// marks plant it.
     RewindKeepsMarks,
     /// No rule: a commit ends where it has laid its nodes and not yet
-    /// its flat records ([`fail_where_planted`]).
+    /// its flat records (`fail_where_planted`).
     CommitFailsInItsLay,
     /// A node of the pages that is removed by the place its handle told
     /// is stated with no place. The model is over no pages that a
@@ -474,15 +477,51 @@ pub(super) enum Fault {
     /// the prefix of the record alone: a Merk that a move brought
     /// under another prefix since is stated with no root.
     RootByThePrefixOfTheRecord,
+    /// A host of which the transaction holds an entry that keeps what
+    /// its cell hosts is stated by what changed of it alone, also
+    /// where the transaction stated the root of a Merk that the cell
+    /// hosts: the group names the Merk in no record.
+    HostOfItsCellInPart,
+    /// A session whose commits go to a log takes every commit, and
+    /// appends the group of one that it would refuse
+    /// (`WriterError::Unlogged`): how a test puts such a group into a
+    /// log, for the open that has to refuse it.
+    UnloggedToTheLog,
+    /// A commit that leaves a record which no node links is not asked
+    /// whether it does, and its group is appended. An open does not
+    /// tell that group from a whole one: the dry run of the open has
+    /// to name it.
+    UnlinkedToTheLog,
+    /// A host of which the transaction holds an entry that keeps what
+    /// its cell hosts is stated by what changed of it alone
+    /// ([`Self::HostOfItsCellInPart`]), and the commit is not refused
+    /// for it: the root of the Merk under that host is in no record of
+    /// the log. An open does not tell that group from a whole one: the
+    /// dry run of the open has to name it.
+    HostInPartToTheLog,
+    /// A commit that states a node which no record of the log leads
+    /// to is not asked whether it does, and its group is appended: how
+    /// a test puts such a group into a log, for the open that has to
+    /// refuse it and the dry run that has to name it.
+    NoWayToTheLog,
+    /// The dry run of an open leaves out what the drop records take
+    /// for the hand-over, as if every node that its walk comes to stood:
+    /// a node that lies under a drop for the open alone has to be held
+    /// as any other.
+    UnderADropForTheOpenAlone,
+    /// The dry run of an open leaves the drop records out of what the
+    /// open would make, and what they take with them: a drop record
+    /// that one of the two alone states has to be named.
+    DropLeftOutOfTheOpen,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 thread_local! {
     static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `fault` is planted in this thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 pub(super) fn planted(fault: Fault) -> bool {
     PLANTED.with(|planted| planted.get() == Some(fault))
 }
@@ -490,14 +529,14 @@ pub(super) fn planted(fault: Fault) -> bool {
 /// The fault that is planted on this thread, for a probe that prints.
 #[cfg(debug_assertions)]
 pub(super) fn planted_now() -> Option<Fault> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "planted"))]
     return PLANTED.with(std::cell::Cell::get);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "planted")))]
     None
 }
 
-/// Whether `fault` is planted: never, outside a test build.
-#[cfg(not(test))]
+/// Whether `fault` is planted: never, in a build that plants none.
+#[cfg(not(any(test, feature = "planted")))]
 #[inline(always)]
 pub(super) const fn planted(_fault: Fault) -> bool {
     false
@@ -505,20 +544,21 @@ pub(super) const fn planted(_fault: Fault) -> bool {
 
 /// Ends the call that asks, where `fault` is planted in this thread: how
 /// a test makes a call fail in its middle.
-#[cfg(test)]
+#[cfg(any(test, feature = "planted"))]
 pub(super) fn fail_where_planted(fault: Fault) {
     assert!(!planted(fault), "planted: {fault:?}");
 }
 
-/// Ends no call outside a test build.
-#[cfg(not(test))]
+/// Ends no call in a build that plants none.
+#[cfg(not(any(test, feature = "planted")))]
 #[inline(always)]
 pub(super) const fn fail_where_planted(_fault: Fault) {}
 
 /// Plants `fault` in this thread, or with `None` takes out what is
-/// planted.
-#[cfg(test)]
-pub(super) fn plant(fault: Option<Fault>) {
+/// planted. One fault is planted at a time, and a thread plants for
+/// itself alone: the writer asks on the thread that calls it.
+#[cfg(any(test, feature = "planted"))]
+pub fn plant(fault: Option<Fault>) {
     PLANTED.with(|planted| planted.set(fault));
 }
 

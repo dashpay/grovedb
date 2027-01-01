@@ -473,6 +473,34 @@ pages it does not leave for a later turn. The cleaner and the
 reclaimer are not waited for. `pace=free`, the default, applies blocks back
 to back, which is how the RocksDB baseline is measured.
 
+### The writer that keeps nothing
+
+Three variables of the environment are for measurements of the writer of
+`lignindb::writer` (`LigninEngine::open_keeping_nothing`), which tests and
+this harness alone reach. Each is read by the process that opens the engine,
+and a figure that was made with one says so where it is used.
+
+- `LIGNIN_BENCH_KEEPS_NOTHING=1` opens LigninDB through that writer. Nothing
+  that is written is in the files of the database afterwards, so the parts of
+  the harness that read what they wrote from a kept database are refused
+  under it, before any of them is run.
+- `LIGNIN_BENCH_FROM_NOTHING=1` has each worker of a sitting load its state
+  in its own process, over a directory that held nothing (`<engine>-loaded`,
+  where the copy of a kept database would be), in place of such a copy: the
+  set-up block and the load, as a whole run applies them, and then its turn.
+  It is the one sitting of an engine that is opened over no store. What the
+  load took is written to standard error, and a state that the process loaded
+  has had no step of age.
+- `LIGNIN_BENCH_HAND_OVER_AT=BYTES` sets how many bytes of groups the commits
+  of that writer leave outstanding before they are handed over to its pages,
+  where a measurement names another size than the engine's 512 KiB. It is
+  refused where it is no number, and where the writer is not the one that
+  keeps nothing.
+
+`a_sitting_from_nothing_loads_in_each_turn_and_hands_over_at_the_size_it_is_told`
+(`lignin-testkit/tests/bench.rs`) holds the last two through the program
+itself.
+
 ### The log file's length
 
 `Options::log_file_len` is 16 MiB by default. It is the length at which

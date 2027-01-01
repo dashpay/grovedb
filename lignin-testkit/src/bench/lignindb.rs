@@ -1007,6 +1007,25 @@ impl LigninDbEngine {
             false => LigninEngine::open_with(dir, &tuning.options),
         }
         .map_err(grovedb::Error::StorageError)?;
+        // How many bytes of groups the commits of the writer that keeps
+        // nothing leave outstanding before they are handed over to its
+        // pages, where a measurement names another number than the
+        // engine's: `LIGNIN_BENCH_HAND_OVER_AT=BYTES`.
+        if let Some(bytes) = std::env::var_os("LIGNIN_BENCH_HAND_OVER_AT") {
+            let bytes = bytes.to_str().and_then(|bytes| bytes.parse::<usize>().ok());
+            let bytes = bytes.ok_or_else(|| {
+                BenchError::Check("LIGNIN_BENCH_HAND_OVER_AT takes a number of bytes".to_string())
+            })?;
+            if !keeps_nothing() {
+                return Err(BenchError::Check(
+                    "LIGNIN_BENCH_HAND_OVER_AT is of the writer that keeps nothing \
+                     (LIGNIN_BENCH_KEEPS_NOTHING=1)"
+                        .to_string(),
+                ));
+            }
+            engine.unkept_hand_over_at(bytes);
+            eprintln!("lignin-bench: a hand-over at {bytes} bytes of groups");
+        }
         Ok(LigninDbEngine {
             db: GroveDb::from_engine(engine),
             dir: dir.to_path_buf(),

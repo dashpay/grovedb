@@ -38,6 +38,14 @@ impl Source {
         }
     }
 
+    /// Goes on behind `given`, where that is above the last identity
+    /// that this source gave: no identity that `given` names or that is
+    /// below it is given from here on.
+    pub fn behind(&self, given: Counter) {
+        let given = given.last().map_or(0, Identity::get);
+        self.last.fetch_max(given, Ordering::Relaxed);
+    }
+
     /// An identity that no node has had, or `None` where none is left.
     pub fn take(&self) -> Option<Identity> {
         let mut last = self.last.load(Ordering::Relaxed);

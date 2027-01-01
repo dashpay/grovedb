@@ -71,6 +71,19 @@ pub trait Pages {
         Ok(true)
     }
 
+    /// What the record of `host` says of the subtree under `subtree`,
+    /// which its element has beside the subtree `own` of its own path
+    /// ([`Base::hosted_beside`](super::Base::hosted_beside)).
+    fn hosted_beside(
+        &self,
+        _subtree: Subtree,
+        _host: &HostName,
+        _at: Option<Handle>,
+        _own: Subtree,
+    ) -> Result<Option<(Option<u8>, PagesHosted)>, Self::Error> {
+        Ok(None)
+    }
+
     /// The nearest key from `from` on, or with `back` from `from` back,
     /// under which the Merk of `subtree` has a node: what a cursor over
     /// the nodes of that Merk comes to. `None` where it has no node on

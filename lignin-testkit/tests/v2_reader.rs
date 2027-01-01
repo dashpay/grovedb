@@ -1471,10 +1471,15 @@ fn names_itself(store: &mut MemStore) -> NodePlace {
 const ORDINARY_STACK: usize = 2 << 20;
 
 /// Whether a walk that took `stack` bytes of the stack of an ordinary
-/// thread left its callers theirs: half of it in a release build, and an
-/// eighth in a debug build, whose frames are several times as large.
+/// thread left its callers theirs: half of it in an optimized build,
+/// and an eighth in one that is not, whose frames are several times as
+/// large. A build with debug assertions is taken for one that is not
+/// optimized, and so is one that says so where it is compiled
+/// (`LIGNIN_TEST_UNOPTIMIZED`): the dev profile with its debug
+/// assertions switched off.
 fn leaves_room(stack: usize) -> bool {
-    match cfg!(debug_assertions) {
+    let unoptimized = cfg!(debug_assertions) || option_env!("LIGNIN_TEST_UNOPTIMIZED").is_some();
+    match unoptimized {
         true => stack < ORDINARY_STACK / 8 * 7,
         false => stack < ORDINARY_STACK / 2,
     }
@@ -2767,6 +2772,9 @@ fn a_snapshot_on_the_writer_that_keeps_nothing_is_given_no_joined_view() {
     let fresh = tempfile::tempdir().expect("a directory");
     let engine = LigninEngine::open_keeping_nothing(fresh.path(), &lignindb::Options::default());
     let unkept: OnLignin = GroveDb::from_engine(engine.expect("the database opens"));
+    // The size of the groups at which this test's writer hands its
+    // commits over by itself: none of its commits reaches it.
+    unkept.engine().unkept_hand_over_at(4096);
     let to = ReferencePathType::AbsolutePathReference(vec![b"tree".to_vec(), b"key".to_vec()]);
     put(&unkept, &[], b"tree", Element::empty_tree());
     put(&unkept, &[b"tree".to_vec()], b"key", text("of the store"));
