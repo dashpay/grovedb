@@ -2291,9 +2291,15 @@ impl OnDisk {
     /// the Merk of `LOWER` with the root `x`: one commit behind
     /// [`Self::with_a_hosted_merk`].
     fn with_a_merk_under_a_node_below_the_root(&self) {
+        self.with_a_merk_of_the_type_below_the_root(&[0]);
+    }
+
+    /// [`Self::with_a_merk_under_a_node_below_the_root`], the Merk of
+    /// `LOWER` entered as a tree of the type `tree_type`.
+    fn with_a_merk_of_the_type_below_the_root(&self, tree_type: &[u8]) {
         let enter = [SubtreeWrite::Enter {
             subtree: LOWER,
-            tree_type: &[0],
+            tree_type,
             host: Some(HostPut {
                 subtree: ROOT,
                 key: b"g",
@@ -2335,6 +2341,74 @@ impl OnDisk {
     fn refused(&self) -> [u64; 6] {
         let counted = self.session.counts().unlogged.each_ref();
         counted.map(|count| count.load(Relaxed))
+    }
+
+    /// The root `x` of the Merk of `LOWER` is written by a batch that
+    /// is not tight: the Merk is marked as one that may hold a record
+    /// which no node links.
+    fn lower_written_by_a_batch_that_is_not_tight(&self) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(LOWER, || Some(lower_host()));
+        let low = put(b"x", &TWO, ValuePut::Value(b"low, written"), None);
+        let below = merk(LOWER, std::slice::from_ref(&low), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: std::slice::from_ref(&below),
+            ..Batch::default()
+        };
+        let staged = Staged {
+            tight: false,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, &*pages)?;
+        txn.commit().map(|_| ())
+    }
+
+    /// The tree `g` is deleted: its node goes from the base Merk and
+    /// the Merk of `LOWER` is dropped. Where `before` is not empty, a
+    /// batch of the same transaction states it of the subtrees first:
+    /// one batch does not state a subtree anew and drop it.
+    fn lower_is_dropped(&self, before: &[SubtreeWrite<'_>]) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        txn.tell_host(LOWER, || Some(lower_host()));
+        let apply = |merks: &[MerkWrite<'_>], subtrees: &[SubtreeWrite<'_>]| {
+            let batch = Batch {
+                merks,
+                subtrees,
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.map(|_| ())
+        };
+        if !before.is_empty() {
+            apply(&[], before)?;
+        }
+        let top = Self::host_again(&ONE, &[UNDER]);
+        let above = merk(ROOT, std::slice::from_ref(&top), &[b"g"], RootPut::Keep);
+        apply(&[above], &[SubtreeWrite::Drop { subtree: LOWER }])?;
+        txn.commit().map(|_| ())
+    }
+
+    /// The tree type and the mark of each drop record in the group of
+    /// the newest commit, as the bytes of the log state them.
+    fn dropped_by_the_last_commit(&self) -> Vec<(u8, bool)> {
+        let version = self.session.view().version();
+        let after = CommitVersion::new(version - 1).expect("a version");
+        let header = FileHeader::new(FileKind::Log, 1).expect("a header");
+        let mut file = Vec::new();
+        let start = LogStart { base: 0, after };
+        write_file_start(&header, &start, &mut file).expect("the start of a log");
+        file.extend_from_slice(&self.session.group());
+        let (_, _, mut groups) = scan(&file).expect("a log");
+        let (_, group) = groups.next().expect("the group of the commit");
+        let dropped = group.entries().filter_map(|entry| match entry {
+            lignin_format::v2::log::Entry::Dropped(record) => {
+                Some((record.tree_type, record.unlinked))
+            }
+            _ => None,
+        });
+        dropped.collect()
     }
 
     /// The tree type of the Merk of `UNDER`, as the pages under the
@@ -2873,30 +2947,36 @@ fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walke
 /// are held here, and three by nothing, which is held too.
 #[test]
 fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open() {
-    // Who names it: the commit, which is refused; the dry run of the
-    // open behind the commits; or the hand-over, which holds in a
-    // debug build that a reader has behind it what it had before.
+    let said_by = |panic: Box<dyn std::any::Any + Send>| {
+        let why = (panic.downcast_ref::<String>().cloned())
+            .or_else(|| panic.downcast_ref::<&str>().map(|why| (*why).to_owned()));
+        why.unwrap_or_default()
+    };
+    // Who names it: the commit, which is refused, or which reads back
+    // in a debug build what it encoded; the dry run of the open behind
+    // the commits; or the hand-over, which holds in a debug build that
+    // a reader has behind it what it had before.
     let named = |said: Option<Said>| -> Option<(&'static str, String)> {
         let dir = tempfile::tempdir().expect("a directory");
         let refused = std::cell::RefCell::new(None);
         let history = |store: &OnDisk| {
             plant(said.map(Planted::SaidOtherwiseToTheLog));
-            let marked = store.written_by_a_batch_that_is_not_tight();
-            let moved = marked.and_then(|()| store.root_of_the_deepest_moves());
-            let deleted = moved.and_then(|()| store.tree_below_is_deleted());
+            let committed = catch_unwind(AssertUnwindSafe(|| {
+                let marked = store.written_by_a_batch_that_is_not_tight();
+                let moved = marked.and_then(|()| store.root_of_the_deepest_moves());
+                moved.and_then(|()| store.tree_below_is_deleted())
+            }));
             plant(None);
-            *refused.borrow_mut() = deleted.err().map(|error| error.to_string());
+            *refused.borrow_mut() = match committed {
+                Ok(committed) => committed.err().map(|why| ("the commit", why.to_string())),
+                Err(panic) => Some(("an assertion of the commit", said_by(panic))),
+            };
         };
         let store = OnDisk::with_commits_over_two_merks(dir.path(), history);
-        if let Some(why) = refused.take() {
-            return Some(("the commit", why));
+        if let Some(named) = refused.take() {
+            return Some(named);
         }
         assert_eq!(store.refused(), [0; 6], "{said:?}");
-        let said_by = |panic: Box<dyn std::any::Any + Send>| {
-            let why = (panic.downcast_ref::<String>().cloned())
-                .or_else(|| panic.downcast_ref::<&str>().map(|why| (*why).to_owned()));
-            why.unwrap_or_default()
-        };
         let tried = catch_unwind(AssertUnwindSafe(|| {
             store.pages.would_recover(&store.session)
         }));
@@ -2912,9 +2992,27 @@ fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open(
         Some(("the hand-over", said_by(handed.err()?)))
     };
     assert_eq!(named(None), None, "the commits as they are");
-    // Who names each, and by what words.
+    // Who names each, and by what words. A row that names a root is
+    // read back by the commit of a debug build; in a build without
+    // debug assertions the columns of a drop record are named where
+    // they read as a clear, and its tree type and its mark by nothing
+    // in this history.
     let by_the_dry_run = "the dry run";
-    let namers = [
+    let read_back = "states the rows that name a root otherwise";
+    let of_a_row =
+        |said: Said, without: Option<(&'static str, &'static str)>| match cfg!(debug_assertions) {
+            true => Some((said, "an assertion of the commit", read_back)),
+            false => without.map(|(by, words)| (said, by, words)),
+        };
+    let rows = [
+        of_a_row(Said::RowTreeType, None),
+        of_a_row(
+            Said::RowColumns,
+            Some((by_the_dry_run, "it clears a subtree")),
+        ),
+        of_a_row(Said::RowMark, None),
+    ];
+    let mut namers = vec![
         (Said::Counter, by_the_dry_run, "the identity counter"),
         (Said::MerkOfNodes, by_the_dry_run, "as a node of two Merks"),
         (Said::Removal, by_the_dry_run, "is gone for the views"),
@@ -2937,8 +3035,8 @@ fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open(
             by_the_dry_run,
             "names it in the log with no mark",
         ),
-        (Said::RowColumns, by_the_dry_run, "it clears a subtree"),
     ];
+    namers.extend(rows.into_iter().flatten());
     let mut unnamed = Vec::new();
     for said in Said::ALL {
         let Some((by, why)) = named(Some(said)) else {
@@ -2953,12 +3051,142 @@ fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open(
     }
     // What nothing names here. The place of a link's child is a hint:
     // an open finds the child by its entry or where the last hand-over
-    // laid it, as in these stores of one page, and refuses by name a
-    // child that it finds by neither. The tree type and the mark of a
-    // drop record are read by both from the log alone, and the views
-    // say nothing of a Merk that stands no more.
-    let unseen = [Said::ChildPlace, Said::RowTreeType, Said::RowMark];
+    // laid it, as in these stores of one page. The tree type and the
+    // mark of a drop record are read from the log by both sides of the
+    // dry run, and the views say nothing of a Merk that stands no
+    // more.
+    let unseen = match cfg!(debug_assertions) {
+        true => vec![Said::ChildPlace],
+        false => vec![Said::ChildPlace, Said::RowTreeType, Said::RowMark],
+    };
     assert_eq!(unnamed, unseen, "stated otherwise, and not named");
+    // The tree type and the mark of a drop record are named in every
+    // build by the test that reads the log against what it made
+    // itself: by the commit's own reading where it is built with debug
+    // assertions, and else by what the log states.
+    for said in [Said::RowTreeType, Said::RowMark] {
+        plant(Some(Planted::SaidOtherwiseToTheLog(said)));
+        let read = catch_unwind(AssertUnwindSafe(drop_records_as_made));
+        plant(None);
+        let asserts = cfg!(debug_assertions);
+        match read {
+            Err(panic) if asserts => {
+                assert!(said_by(panic).contains(read_back), "{said:?}");
+            }
+            Ok(read) if !asserts => {
+                let why = read.expect_err("the drop record is stated otherwise");
+                assert!(why.contains("the drop record states"), "{said:?}: {why}");
+            }
+            Err(panic) => panic!(
+                "{said:?}: a build with no debug assertions read its group back: {}",
+                said_by(panic)
+            ),
+            Ok(read) => panic!("{said:?}: the commit did not read its group back: {read:?}"),
+        }
+    }
+}
+
+/// Every drop record of the log against what this function made
+/// itself, or the first that states another tree type or another mark
+/// than the Merk was made with. A Merk is entered as a tree of one
+/// type or another, in the pages or in the log alone; it is marked as
+/// one that may hold a record which no node links by a commit of the
+/// same log, or by one that a hand-over made pages of, or not at all;
+/// it is stated anew as a tree of another type by the commit before
+/// its drop, or by a batch before the drop in the commit that drops
+/// it, or not at all. Then its tree is deleted, and the drop record
+/// is read from the bytes of the group.
+fn drop_records_as_made() -> Result<(), String> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Marked {
+        No,
+        InTheLog,
+        InThePages,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Anew {
+        No,
+        Before(&'static [u8]),
+        With(&'static [u8]),
+    }
+    type Case = (&'static [u8], bool, Marked, Anew);
+    let cases: [Case; 11] = [
+        (&[0], true, Marked::No, Anew::No),
+        (&[3], true, Marked::No, Anew::No),
+        (&[3], false, Marked::No, Anew::No),
+        (&[3], true, Marked::InTheLog, Anew::No),
+        (&[0], false, Marked::InTheLog, Anew::No),
+        (&[3], true, Marked::InThePages, Anew::No),
+        (&[3], true, Marked::No, Anew::Before(&[5])),
+        (&[3], false, Marked::No, Anew::Before(&[5])),
+        (&[3], true, Marked::No, Anew::With(&[5])),
+        (&[3], false, Marked::No, Anew::With(&[5])),
+        (&[3], true, Marked::InThePages, Anew::Before(&[5])),
+    ];
+    for (entered, in_pages, marked, anew) in cases {
+        let named = format!(
+            "entered as {entered:?}, in the pages: {in_pages}, marked: {marked:?}, stated anew: \
+             {anew:?}"
+        );
+        let said = |done: Result<(), WriterError>, what: &str| {
+            done.map_err(|error| format!("{named}: {what}: {error}"))
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.with_a_merk_of_the_type_below_the_root(entered);
+        if marked == Marked::InThePages {
+            said(
+                store.lower_written_by_a_batch_that_is_not_tight(),
+                "the mark",
+            )?;
+        }
+        if in_pages {
+            store.hand_over();
+        }
+        if marked == Marked::InTheLog {
+            said(
+                store.lower_written_by_a_batch_that_is_not_tight(),
+                "the mark",
+            )?;
+        }
+        let convert = |tree_type| SubtreeWrite::Convert {
+            subtree: LOWER,
+            tree_type,
+            position: Some(0),
+        };
+        let (with, kind) = match anew {
+            Anew::No => (Vec::new(), entered),
+            Anew::Before(kind) => {
+                let stated = store.commit_told(&[], &[convert(kind)]);
+                said(stated, "the statement anew")?;
+                (Vec::new(), kind)
+            }
+            Anew::With(kind) => (vec![convert(kind)], kind),
+        };
+        said(store.lower_is_dropped(&with), "the drop")?;
+        let stated = store.dropped_by_the_last_commit();
+        let made = vec![(kind[0], marked != Marked::No)];
+        if stated != made {
+            return Err(format!(
+                "{named}: the drop record states {stated:?}, and the Merk was made as {made:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The drop record of a Merk states the tree type and the mark that
+/// the Merk has when it is dropped, whatever stated them: the commit
+/// that entered it, a commit that stated it anew, the commit that
+/// drops it, a commit that marked it, or the pages. The bytes of the
+/// log are read here against what the test made, and nothing of the
+/// session is asked: both sides of the dry run of an open read these
+/// two from the log, and the views say nothing of a Merk that stands
+/// no more.
+#[test]
+fn the_drop_record_of_a_merk_states_the_tree_type_and_the_mark_that_the_merk_was_made_with() {
+    assert_eq!(drop_records_as_made(), Ok(()));
 }
 
 /// A commit writes into two Merks that lie one below the other under
@@ -3238,7 +3466,9 @@ fn a_merk_that_is_stated_anew_with_the_type_that_the_log_leaves_unsaid_is_refuse
 /// the views left out, the element whose Merk has another root in the
 /// log lies under a drop for the open alone, and is named. And a drop
 /// record that the open is made to leave out is named: the drop
-/// records stay compared.
+/// records stay compared. A node that the views have nothing of is
+/// left out only where a drop record of the views takes its Merk too:
+/// with the Merks of that walk left out, it is named.
 #[test]
 fn a_node_under_a_drop_for_one_alone_and_a_drop_record_of_one_alone_are_named() {
     let named = |fault: Planted| {
@@ -3263,4 +3493,11 @@ fn a_node_under_a_drop_for_one_alone_and_a_drop_record_of_one_alone_are_named() 
     assert!(why.contains("hosts"), "{why}");
     let why = named(Planted::DropLeftOutOfTheOpen);
     assert!(why.contains("the roots that a row names"), "{why}");
+    // The node that the first commit made the root of the lower Merk:
+    // the views have nothing of it, and the drop takes it for the
+    // open. With no Merk taken by the drop records of the views it is
+    // named, and the element over it, which both walks still take, is
+    // not.
+    let why = named(Planted::NoMerkUnderADropForTheViews);
+    assert!(why.contains("is gone by the hand-over"), "{why}");
 }

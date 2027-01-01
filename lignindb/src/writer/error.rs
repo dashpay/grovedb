@@ -147,7 +147,8 @@ pub enum WriterError {
     /// A commit of a session whose commits go to a log is refused so
     /// too, where its transaction stated a Merk that has another tree
     /// type anew as a tree of the type whose byte is zero: a record of
-    /// the log says nothing of a tree type by that byte. Nothing was
+    /// the log says nothing of a tree type by that byte, and the
+    /// format of the log is fixed, so this limit stays. Nothing was
     /// appended, kept or published, and the transaction is as it was.
     TreeType(String),
     /// The commits since the last hand-over were not made into pages:

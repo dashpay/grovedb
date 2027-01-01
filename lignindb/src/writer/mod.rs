@@ -144,10 +144,15 @@
 //! Merk that was stated anew the record of the host is whole in the
 //! group with the new type, and the commit brings the host where the
 //! transaction did not write it. So an open gives a subtree the tree
-//! type that it was stated with last. A Merk that has another type
-//! cannot be stated anew as a tree of the type whose byte is zero:
-//! that commit is refused before anything is appended
-//! ([`WriterError::TreeType`]), and its transaction is as it was.
+//! type that it was stated with last.
+//!
+//! **A limit of the log that stays: a Merk that has another tree type
+//! cannot be stated anew as a tree of the type whose byte is zero.**
+//! That byte says nothing in a record of the log, and the format of
+//! the log is fixed. The commit is refused before anything is
+//! appended ([`WriterError::TreeType`]), and its transaction is as it
+//! was. GroveDB makes no such statement: the one conversion that it
+//! has goes to tree types of other bytes.
 //!
 //! **What an open refuses, and what it does not tell.** The replay of
 //! the groups refuses by name, laying nothing: a group that clears a

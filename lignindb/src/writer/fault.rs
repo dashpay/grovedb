@@ -537,6 +537,12 @@ pub enum Fault {
     /// open would make, and what they take with them: a drop record
     /// that one of the two alone states has to be named.
     DropLeftOutOfTheOpen,
+    /// The dry run of an open takes no Merk for one that the drop
+    /// records of the hand-over take, and keeps the nodes that they
+    /// take: a node that the hand-over has nothing of and that a drop
+    /// takes for the open has to be named, since no drop record of the
+    /// hand-over takes its Merk.
+    NoMerkUnderADropForTheViews,
 }
 
 /// One thing that the group of a commit states, which a test makes

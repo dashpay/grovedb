@@ -533,6 +533,10 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         }
         .map_err(refused)?;
     }
+    // The rows that name a root, as the commit has them: a debug
+    // build holds what was encoded to them (`round_trip`).
+    #[cfg(debug_assertions)]
+    let mut rows: Vec<(bool, LogNamespace<'_>)> = Vec::new();
     for merk in commit.unhosted {
         if planted(Fault::EntryLeftOut) {
             break;
@@ -540,17 +544,18 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         let entry = LogNamespace {
             prefix: merk.subtree.as_bytes(),
             generation: merk.generation,
-            tree_type: merk.tree_type ^ u8::from(otherwise(Said::RowTreeType)),
-            columns: match otherwise(Said::RowColumns) {
-                true => columns(&[RowColumn::Data]),
-                false => columns(&RowColumn::RECORDS),
-            },
-            unlinked: merk.unreached != otherwise(Said::RowMark),
+            tree_type: merk.tree_type,
+            columns: columns(&RowColumn::RECORDS),
+            unlinked: merk.unreached,
             unhosted: Some(LogUnhosted {
                 root: placed(commit, merk.root),
             }),
         };
-        group.namespace(&entry).map_err(refused)?;
+        #[cfg(debug_assertions)]
+        rows.push((false, entry));
+        group
+            .namespace(&row_otherwise(entry, true))
+            .map_err(refused)?;
     }
     for merk in commit.dropped {
         if planted(Fault::DropRecordLeftOut) {
@@ -559,15 +564,19 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
         let record = LogNamespace {
             prefix: merk.subtree.as_bytes(),
             generation: merk.generation,
-            tree_type: merk.tree_type ^ u8::from(otherwise(Said::RowTreeType)),
-            columns: match merk.cleared != otherwise(Said::RowColumns) {
+            tree_type: merk.tree_type,
+            columns: match merk.cleared {
                 true => columns(&[RowColumn::Data]),
                 false => columns(&RowColumn::RECORDS),
             },
-            unlinked: merk.unreached != otherwise(Said::RowMark),
+            unlinked: merk.unreached,
             unhosted: Some(LogUnhosted { root: merk.root }),
         };
-        group.dropped(&record).map_err(refused)?;
+        #[cfg(debug_assertions)]
+        rows.push((true, record));
+        group
+            .dropped(&row_otherwise(record, !merk.cleared))
+            .map_err(refused)?;
         // The entry of a Merk that nothing hosted goes with the Merk. A
         // clear leaves the namespace, whose entry is of the new Merk.
         if !merk.hosted && !merk.cleared {
@@ -581,7 +590,72 @@ pub(super) fn encode(commit: &Commit<'_>, out: &mut Vec<u8>) -> Result<usize, Wr
             group.flat_remove(&key).map_err(refused)?;
         }
     }
-    group.finish().map_err(refused)
+    let len = group.finish().map_err(refused)?;
+    // Only the two loops above encode such a row, and each notes what
+    // it encodes: a group with none is not read back.
+    #[cfg(debug_assertions)]
+    if !rows.is_empty() {
+        round_trip(commit.version, &out[out.len() - len..], &rows);
+    }
+    Ok(len)
+}
+
+/// Holds the group `bytes` of the commit `version`, as it was encoded,
+/// to the rows that name a root as the commit has them: `given` is
+/// each entry of a namespace (`false`) and each drop record (`true`),
+/// in their order. A debug build asks behind every group that it
+/// encodes with such a row.
+///
+/// Such a row states the tree type, the columns and the mark of its
+/// Merk. Whoever makes pages of the log reads them from the log, and
+/// so does the dry run of an open on both of its sides; once the
+/// commit is made, no view of the session says anything of a Merk that
+/// stands no more. So this is what holds the encoder in them, and it
+/// holds nothing before the encoder.
+#[cfg(debug_assertions)]
+fn round_trip(version: u64, bytes: &[u8], given: &[(bool, LogNamespace<'_>)]) {
+    let read = |what: Error| -> ! { panic!("the group that was encoded is no group: {what}") };
+    let after = version.checked_sub(1).and_then(CommitVersion::new);
+    let Some(after) = after else {
+        return;
+    };
+    let header = FileHeader::new(FileKind::Log, 1).unwrap_or_else(|what| read(what));
+    let mut file = Vec::new();
+    let start = LogStart { base: 0, after };
+    write_file_start(&header, &start, &mut file).unwrap_or_else(|what| read(what));
+    file.extend_from_slice(bytes);
+    let (_, _, mut groups) = scan(&file).unwrap_or_else(|what| read(what));
+    let Some((_, group)) = groups.next() else {
+        panic!("the group that was encoded is not read");
+    };
+    let mut stated = Vec::new();
+    for entry in group.entries() {
+        match entry {
+            Stated::Namespace(entry) => stated.push((false, entry)),
+            Stated::Dropped(record) => stated.push((true, record)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stated, given,
+        "the group of the commit {version} states the rows that name a root otherwise than the \
+         commit has them"
+    );
+}
+
+/// `row` with one thing otherwise, where a test makes the commits
+/// state that thing of a row that names a root otherwise: `whole` says
+/// that the row names every column that holds records.
+fn row_otherwise(mut row: LogNamespace<'_>, whole: bool) -> LogNamespace<'_> {
+    row.tree_type ^= u8::from(otherwise(Said::RowTreeType));
+    if otherwise(Said::RowColumns) {
+        row.columns = match whole {
+            true => columns(&[RowColumn::Data]),
+            false => columns(&RowColumn::RECORDS),
+        };
+    }
+    row.unlinked ^= otherwise(Said::RowMark);
+    row
 }
 
 /// States what the transaction changed of the node `identity`, whose

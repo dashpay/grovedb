@@ -641,9 +641,12 @@ impl Makes {
     /// states of it. No reader comes below a drop, and the drop takes
     /// either. A node that only one of them has under a drop is held as
     /// any other, but for one that the other has nothing of, neither an
-    /// entry nor a record in the pages: a commit made that node below
-    /// the tree that is dropped, the hand-over let go of it, and an
-    /// open writes its record where its drop takes it.
+    /// entry nor a record in the pages, where a drop record of that
+    /// other takes the Merk of the node too: a commit made that node
+    /// below the tree that is dropped, the hand-over let go of it, and
+    /// an open writes its record where its drop takes it. Both have
+    /// the drop. Where the one that has nothing has no drop record
+    /// that takes the Merk, the node is named.
     ///
     /// So of a tree that a commit deleted below a tree which a later
     /// commit deletes: the hand-over lets the removal of its element
@@ -668,7 +671,11 @@ impl Makes {
     /// entry that states hashes alone, or that keeps the value or the
     /// hosts of its page, is read with its page ([`Self::left_by`]);
     /// a node that one of the two does not state is as its page has
-    /// it.
+    /// it, at the place that the entry of the other says. The Merk
+    /// and the place of an entry are held by the lay-out that each of
+    /// the two goes through before: it takes no entry that states
+    /// another Merk than the one it is reached in, and none at another
+    /// place than the record says that names its node.
     ///
     /// `None` is answered where the two give the maker the same.
     fn differs(
@@ -785,15 +792,20 @@ impl Makes {
                 };
                 one.taken.contains(node) || gone.is_some_and(|merk| one.taken_merks.contains(merk))
             };
-            // A node that one of them has nothing of: no entry, and no
-            // record in the pages.
-            let nothing = |one: &Self, left: &Option<RecordAs>| {
-                !one.nodes.contains_key(node) && left.is_none()
+            // A node that one of them has nothing of, no entry and no
+            // record in the pages, and whose Merk, as the other states
+            // the node, a drop record of that one takes too: both have
+            // the drop, and the node goes with it for either.
+            let nothing = |one: &Self, left: &Option<RecordAs>, other: &Self| {
+                let merk = other.nodes.get(node).map(|(merk, ..)| merk);
+                !one.nodes.contains_key(node)
+                    && left.is_none()
+                    && merk.is_some_and(|merk| one.taken_merks.contains(merk))
             };
             let left_out = match (under_a_drop(self), under_a_drop(opened)) {
                 (true, true) => true,
-                (false, true) => nothing(self, &by_hand_over),
-                (true, false) => nothing(opened, &by_open),
+                (false, true) => nothing(self, &by_hand_over, opened),
+                (true, false) => nothing(opened, &by_open, self),
                 (false, false) => false,
             };
             if left_out {
@@ -1073,9 +1085,10 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     ///
     /// What a drop record of the group takes for both is held to
     /// nothing, and so is a node that a drop record takes for one of
-    /// them and that the other has nothing of: under a drop the views
-    /// let go of what their walk does not come to, and an open lays
-    /// every record of the log ([`Self::spared_under_a_drop`]).
+    /// them and that the other has nothing of, where a drop record of
+    /// the other takes the node's Merk: under a drop the views let go
+    /// of what their walk does not come to, and an open lays every
+    /// record of the log ([`Self::spared_under_a_drop`]).
     pub fn would_recover(&self, session: &Session) -> Result<(), WriterError> {
         const TRIED: &str = "the groups were laid out over the pages, and nothing was written";
         self.dry_runs.fetch_add(1, Ordering::Relaxed);
@@ -1187,6 +1200,11 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
             && planted(Fault::UnderADropForTheOpenAlone)
         {
             handed.taken.clear();
+            handed.taken_merks.clear();
+        }
+        if let Some(handed) = &mut handed
+            && planted(Fault::NoMerkUnderADropForTheViews)
+        {
             handed.taken_merks.clear();
         }
         if let Some(opened) = &mut opened
@@ -1384,6 +1402,41 @@ mod makes {
         makes.named.insert((generation(1), 0), named);
         makes.nodes.insert(node(7), entry(whole(&record())));
         makes
+    }
+
+    /// A node that one of the two alone states is held to the page at
+    /// the place that its entry says: where that place holds no record
+    /// of the node, the other has nothing of it, and the node is
+    /// named.
+    #[test]
+    fn an_entry_of_one_alone_is_read_against_the_page_at_its_own_place() {
+        let page = |of: Identity, at: Option<Place>| -> Result<Option<RecordAs>, String> {
+            Ok((of == node(7) && at == Some(place())).then(record))
+        };
+        let mut unstated = handed();
+        unstated.nodes.clear();
+        let elsewhere = Place::new(PageNumber::new(10).expect("a page"), Slot::MIN);
+        let mut misplaced = handed();
+        let stated = (generation(1), Some(elsewhere), whole(&record()));
+        misplaced.nodes.insert(node(7), stated);
+        let cases = [
+            (&unstated, &misplaced, "is gone by the hand-over and hosts"),
+            (
+                &misplaced,
+                &unstated,
+                "by the hand-over and is gone by the open",
+            ),
+        ];
+        for (handed, opened, named) in cases {
+            let differs = handed.differs(opened, &page, &hashed);
+            let (why, spared) = differs.expect("no read fails");
+            let why = why.expect("the node is named");
+            assert!(why.contains(named), "{why}");
+            assert_eq!(spared, 0);
+        }
+        // At its own place the page has what the entry states.
+        let differs = unstated.differs(&handed(), &page, &hashed);
+        assert_eq!(differs.expect("no read fails"), (None, 0));
     }
 
     /// An open that states the node otherwise and leaves the same
@@ -1691,6 +1744,11 @@ mod makes {
         // neither an entry nor a record in the pages: it is left out
         // where a drop takes it for the open, and named where none
         // does.
+        // It is of the Merk 1. Where a drop record of the hand-over
+        // takes that Merk, both have the drop: the node is left out
+        // where a drop takes it for the open, and named where none
+        // does. Where no drop record of the hand-over takes the Merk,
+        // the node is named.
         let made = |taken: bool| {
             let mut makes = handed(false);
             let mut stated = entry(whole(&record()));
@@ -1699,13 +1757,21 @@ mod makes {
             makes.taken.extend(taken.then(|| node(30)));
             makes
         };
+        let dropping = |merk: u64| {
+            let mut makes = handed(false);
+            makes.taken_merks.insert(generation(merk));
+            makes
+        };
         let named = |handed: &Makes, opened: &Makes| {
             let (differs, spared) = self::differs(handed, opened);
             (differs.is_some(), spared)
         };
-        assert_eq!(named(&handed(false), &made(true)), (false, 1));
-        assert_eq!(named(&made(true), &handed(false)), (false, 1));
-        assert_eq!(named(&handed(false), &made(false)), (true, 0));
+        assert_eq!(named(&dropping(1), &made(true)), (false, 1));
+        assert_eq!(named(&made(true), &dropping(1)), (false, 1));
+        assert_eq!(named(&dropping(1), &made(false)), (true, 0));
+        assert_eq!(named(&handed(false), &made(true)), (true, 0));
+        assert_eq!(named(&made(true), &handed(false)), (true, 0));
+        assert_eq!(named(&dropping(2), &made(true)), (true, 0));
         // A node that the hand-over leaves as its page has it is held
         // as any other, whatever takes it for the open.
         let mut under = handed(false);
