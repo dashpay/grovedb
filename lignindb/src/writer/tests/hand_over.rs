@@ -208,14 +208,23 @@ impl Store {
     }
 }
 
-/// Whether `scenario` fails with `fault` planted, after it passed with
-/// nothing planted.
-fn fails_without_its_rule(fault: Fault, scenario: impl Fn()) -> bool {
+/// What `scenario` fails with when `fault` is planted, after it passed
+/// with nothing planted: the words of its panic.
+fn said_without_its_rule(fault: Fault, scenario: impl Fn()) -> Option<String> {
     scenario();
     plant(Some(fault));
     let outcome = catch_unwind(AssertUnwindSafe(scenario));
     plant(None);
-    outcome.is_err()
+    let said = outcome.err()?;
+    let words = said.downcast_ref::<String>().cloned();
+    let words = words.or_else(|| said.downcast_ref::<&str>().map(|said| said.to_string()));
+    Some(words.unwrap_or_default())
+}
+
+/// Whether `scenario` fails with `fault` planted, after it passed with
+/// nothing planted.
+fn fails_without_its_rule(fault: Fault, scenario: impl Fn()) -> bool {
+    said_without_its_rule(fault, scenario).is_some()
 }
 
 #[test]
@@ -1400,10 +1409,14 @@ fn a_host_in_a_dropped_merk_is_given_with_what_the_commits_said_it_hosts() {
         assert!(!store.entered_in_pages(BROUGHT));
         assert_eq!(hosted_in_pages(&store, b"h"), 0);
     };
-    // A check that only a build with debug assertions makes shows this
-    // rule out: a build without them is not asked for it.
-    let shown = fails_without_its_rule(Fault::HostOfADroppedMerkAsItsPage, scenario);
-    assert!(shown || !cfg!(debug_assertions));
+    // The maker shows this rule out: two records name one node in the
+    // group that the hand-over gives it then, and it refuses the group.
+    let said = said_without_its_rule(Fault::HostOfADroppedMerkAsItsPage, scenario);
+    let said = said.expect("the hand-over fails without the rule");
+    assert!(
+        said.contains("no group: node ") && said.contains(" is named twice"),
+        "{said}"
+    );
     // The way to `k` starts at `j`, the root that the commit made.
     assert!(fails_without_its_rule(
         Fault::WayFromTheRootOfThePagesAlone,

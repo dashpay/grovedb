@@ -27,9 +27,9 @@ use crate::maker::{
         Change, EntryBy, Group, HostingBy, LinkBy, MerkBy, Named, RecordBy, RootBy, RootKind,
         RootRow, RowBy, ValueBy,
     },
-    lay_out,
+    lay_out, lay_out_relaying,
     mem::MemStore,
-    GroupFault, MakeError, MakeReport, RootMade,
+    GroupFault, MakeError, MakeReport, Pass, RootMade,
 };
 
 fn id(raw: u64) -> Identity {
@@ -3708,6 +3708,425 @@ fn a_page_in_which_a_record_is_named_twice_is_cut_as_by_a_walk_from_each_record(
             walks.map(|made| made.1)
         ),
     }
+}
+
+/// A root Merk of several pages and a group that changes the value of
+/// one node of it: what the tests of a record that two records name
+/// lay out.
+///
+/// The walk from the roots holds an entry to one name, and it passes
+/// no record that the group does not state. In each of these tests a
+/// second record names a record where the walk does not look. The
+/// layout tells each record in memory which record in memory names it,
+/// and ends by name where that is a second one while a record may
+/// still move.
+struct Twice {
+    bench: Bench,
+    before: Model,
+    /// The node that the group changes: one with nothing under it
+    /// whose way from the root passes the fewest pages.
+    leaf: u64,
+    /// The pages on that way: those that a layout reads for the group.
+    read: HashSet<PageNumber>,
+    /// The group as the model gives it.
+    good: OwnedGroup,
+    /// The node whose record names each node.
+    above: HashMap<u64, u64>,
+}
+
+impl Twice {
+    fn new() -> Self {
+        let key = |at: u16| at.to_be_bytes();
+        let mut bench = Bench::new();
+        bench.group(|model| {
+            for at in 0..240u16 {
+                model.put(MerkAt::Base, &key(at * 37 % 240), vec![1; 20]);
+            }
+        });
+        let before = bench.model.clone();
+        let above: HashMap<u64, u64> = (before.nodes.iter())
+            .flat_map(|(&node, held)| {
+                (held.left.iter().chain(&held.right)).map(move |&child| (child, node))
+            })
+            .collect();
+        let pages_to = |node: u64| -> HashSet<PageNumber> {
+            let to_it = way(&before, &before.nodes[&node].key);
+            to_it
+                .iter()
+                .map(|node| before.places[node].page())
+                .collect()
+        };
+        let (_, leaf) = (before.nodes.iter())
+            .filter(|(_, held)| held.left.is_none() && held.right.is_none())
+            .map(|(&node, _)| (pages_to(node).len(), node))
+            .min()
+            .expect("a node with nothing under it");
+        let read = pages_to(leaf);
+        let mut after = before.clone();
+        after.put(MerkAt::Base, &before.nodes[&leaf].key, vec![2; 20]);
+        let good = OwnedGroup::between(&before, &after, bench.round + 1, &mut bench.rng);
+        assert_eq!(
+            good.entries.len(),
+            way(&before, &before.nodes[&leaf].key).len()
+        );
+        for relayout in [false, true] {
+            let report = Self::ends(&bench.store, &good, relayout).expect("the group as it is");
+            assert_eq!(report.places_read, 0, "{report:?}");
+        }
+        Self {
+            bench,
+            before,
+            leaf,
+            read,
+            good,
+            above,
+        }
+    }
+
+    /// What a layout of `group` over `store` ends with, with a relayout
+    /// of the whole tree or without one.
+    fn ends(store: &MemStore, group: &OwnedGroup, relayout: bool) -> Result<MakeReport, MakeError> {
+        let root = store.flat_root();
+        match relayout {
+            true => lay_out_relaying(store, root, group, &Pass::new(), 64),
+            false => lay_out(store, root, group),
+        }
+        .map(|layout| layout.report())
+    }
+
+    /// The rule by whose name a layout of `group` over `store` ends.
+    fn refused(store: &MemStore, group: &OwnedGroup, relayout: bool) -> GroupFault {
+        match Self::ends(store, group, relayout) {
+            Err(MakeError::Group(fault)) => fault,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn page_of(&self, node: u64) -> PageNumber {
+        self.before.places[&node].page()
+    }
+
+    /// The group with the entry of the changed node linking the node
+    /// `to` on its left, as the epoch below has that node.
+    fn linking(&self, to: u64) -> OwnedGroup {
+        let mut group = self.good.clone();
+        let link = OwnedLink {
+            named: Named {
+                identity: id(to),
+                at: Some(self.before.places[&to]),
+            },
+            link: self.before.link(Some(to), &mut HashMap::new()).unwrap(),
+        };
+        match group.entries.get_mut(&self.leaf) {
+            Some((_, OwnedChange::Record { left, .. })) => *left = Some(link),
+            other => panic!("{other:?}"),
+        }
+        group
+    }
+
+    /// The nodes whose records lie in pages that a layout does not read
+    /// for the group, in the order of their identities. The group
+    /// states none of them.
+    fn off_the_way(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.before.nodes.keys().copied()).filter(|node| !self.read.contains(&self.page_of(*node)))
+    }
+
+    /// Whether the record that names `node` lies in a page that a
+    /// layout reads for the group.
+    fn named_from_the_way(&self, node: u64) -> bool {
+        (self.above.get(&node)).is_some_and(|&over| self.read.contains(&self.page_of(over)))
+    }
+
+    /// `store` with its page `number` made again, the first link of it
+    /// that `takes` turned to `to`: a page that no builder made.
+    /// `takes` is told the slot of the link's record. `None` where the
+    /// page has no such link, or does not hold its records with the
+    /// link turned.
+    fn turned(
+        &self,
+        store: &MemStore,
+        number: PageNumber,
+        to: NodePlace,
+        takes: impl Fn(Slot, &lignin_format::v2::spine::Link<'_>) -> bool,
+    ) -> Option<MemStore> {
+        let (place, image) = store.get(number).expect("the page");
+        let page = SpinePage::from_opened(image).unwrap();
+        let mut builder = lignin_format::v2::SpineBuilder::new(number);
+        let mut turned = false;
+        for index in 0..Slot::PER_PAGE {
+            let slot = Slot::new(index).unwrap();
+            let Some(mut node) = page.node(slot).unwrap() else {
+                continue;
+            };
+            for link in [node.left.as_mut(), node.right.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                if !turned && takes(slot, link) {
+                    link.child = to;
+                    turned = true;
+                }
+            }
+            builder.push(slot, &node).ok()?;
+        }
+        let mut damaged = store.clone();
+        damaged.swap(number, Box::new(builder.finish(place).unwrap()));
+        turned.then_some(damaged)
+    }
+
+    /// `store` with a page on the way made again, a page that no
+    /// builder made: one more record of it that the group does not
+    /// state names the node `node`, by a link that named none of
+    /// `named` before. It is a record that did not name the node yet.
+    /// The record is in memory when every record is told which record
+    /// names it, and the group reads no page for the place that it
+    /// names.
+    fn with_a_name_from_the_way(&self, store: &MemStore, node: u64, named: &[u64]) -> MemStore {
+        let at = |node: &u64| self.before.places[node];
+        let stated: HashSet<NodePlace> = self.good.entries.keys().map(at).collect();
+        let named: HashSet<NodePlace> = named.iter().map(at).collect();
+        let mut on_the_way: Vec<PageNumber> = self.read.iter().copied().collect();
+        on_the_way.sort();
+        // The records on the way that name the node already.
+        let mut names_it: HashSet<NodePlace> = HashSet::new();
+        for &number in &on_the_way {
+            let (_, image) = store.get(number).expect("the page");
+            let page = SpinePage::from_opened(image).unwrap();
+            for index in 0..Slot::PER_PAGE {
+                let slot = Slot::new(index).unwrap();
+                let Some(held) = page.node(slot).unwrap() else {
+                    continue;
+                };
+                let links = [held.left, held.right];
+                if links.iter().flatten().any(|link| link.child == at(&node)) {
+                    names_it.insert(NodePlace::new(number, slot));
+                }
+            }
+        }
+        let free = |number: PageNumber, slot: Slot, child: NodePlace| {
+            let record = NodePlace::new(number, slot);
+            !stated.contains(&record) && !names_it.contains(&record) && !named.contains(&child)
+        };
+        // A link that leaves its page is as long when it names the
+        // node. One within its page gets four bytes longer, which its
+        // page may not hold: such a page is passed over.
+        (on_the_way.iter())
+            .find_map(|&number| {
+                self.turned(store, number, at(&node), |slot, link| {
+                    link.child.page() != number && free(number, slot, link.child)
+                })
+            })
+            .or_else(|| {
+                (on_the_way.iter()).find_map(|&number| {
+                    self.turned(store, number, at(&node), |slot, link| {
+                        free(number, slot, link.child)
+                    })
+                })
+            })
+            .expect("a record on the way that the group does not state, with a link to turn")
+    }
+}
+
+/// Two records that a layout has in memory, when it tells every record
+/// which record names it, name one record. The entry of the changed
+/// node links a node that the group does not state, which the record of
+/// that node's parent names:
+///
+/// - a node of the changed node's page: the three records are read for
+///   the group;
+/// - a node in a page off the way, under a node on it: its page is read
+///   for the place that the entry says of it, with a relayout or
+///   without one.
+#[test]
+fn a_record_that_two_records_read_for_the_group_name_ends_the_layout_by_name() {
+    let twice = Twice::new();
+    let beside = (twice.before.nodes.keys().copied())
+        .filter(|node| !twice.good.entries.contains_key(node))
+        .filter(|node| twice.page_of(*node) == twice.page_of(twice.leaf))
+        .find(|node| twice.named_from_the_way(*node))
+        .expect("a node of the changed node's page that the group does not state");
+    assert_eq!(
+        Twice::refused(&twice.bench.store, &twice.linking(beside), false),
+        GroupFault::ReachedTwice {
+            identity: id(beside)
+        }
+    );
+    let away = (twice.off_the_way())
+        .find(|node| twice.named_from_the_way(*node))
+        .expect("a node off the way under a node on it");
+    for relayout in [false, true] {
+        assert_eq!(
+            Twice::refused(&twice.bench.store, &twice.linking(away), relayout),
+            GroupFault::ReachedTwice { identity: id(away) },
+            "{relayout}"
+        );
+    }
+}
+
+/// Two records that a layout has in memory name a place whose record it
+/// has not read: a node in a page off the way, which the record of its
+/// parent on the way names, is named by a record of a page on the way
+/// that the group does not state too, in a page that no builder made.
+/// The group is as the model gives it, and no page is read for a place.
+/// The layout keeps the place, and ends when a relayout reads the
+/// record at it. With no relayout the page is not read, and the maker
+/// reads none to look for a second name: the group is laid out.
+#[test]
+fn a_place_that_two_records_name_ends_the_layout_when_its_record_is_read() {
+    let twice = Twice::new();
+    let away = (twice.off_the_way())
+        .find(|node| twice.named_from_the_way(*node))
+        .expect("a node off the way under a node on it");
+    let damaged = twice.with_a_name_from_the_way(&twice.bench.store, away, &[]);
+    assert_eq!(
+        Twice::refused(&damaged, &twice.good, true),
+        GroupFault::ReachedTwice { identity: id(away) }
+    );
+    let unread = Twice::ends(&damaged, &twice.good, false);
+    let report = unread.expect("the group is laid out where no record at the place is read");
+    assert_eq!(report.read, twice.read.len() as u64, "{report:?}");
+    assert_eq!(report.places_read, 0, "{report:?}");
+}
+
+/// A page that a layout reads for a relayout alone holds a record that
+/// no builder made: it names the node that the group changed, whose
+/// record is in memory and is named by the record of its parent. The
+/// group is as the model gives it.
+#[test]
+fn a_record_of_a_page_read_behind_the_group_that_names_a_record_in_memory_ends_the_layout_by_name()
+{
+    let twice = Twice::new();
+    let store = &twice.bench.store;
+    let leaf_at = twice.before.places[&twice.leaf];
+    let mut off: Vec<PageNumber> = (twice.off_the_way())
+        .map(|node| twice.page_of(node))
+        .collect();
+    off.sort();
+    off.dedup();
+    // A link that leaves its page is as long when it names the changed
+    // node. One within its page gets four bytes longer, which its page
+    // may not hold: such a page is passed over.
+    let damaged = (off.iter())
+        .find_map(|&number| {
+            twice.turned(store, number, leaf_at, |_, link| {
+                link.child.page() != number
+            })
+        })
+        .or_else(|| {
+            (off.iter()).find_map(|&number| twice.turned(store, number, leaf_at, |_, _| true))
+        })
+        .expect("a page off the way with a link that can name the changed node");
+    assert_eq!(
+        Twice::refused(&damaged, &twice.good, true),
+        GroupFault::ReachedTwice {
+            identity: id(twice.leaf)
+        }
+    );
+}
+
+/// A record that is named from its own page and from a page that was
+/// read before. When a relayout reads the page, a record in memory
+/// waits for the record at the place, and a record of the page names
+/// it too. The layout ends whichever of the two the record that is
+/// read is told of first. The group is as the model gives it, over a
+/// page that no builder made:
+///
+/// - a record of a page on the way that the group does not state names
+///   a node in a page off the way, which a record of that page at a
+///   lower slot names: the record that is read is told of the record
+///   of its page first;
+/// - a node in a page off the way is named by the record of its parent
+///   in a page on the way, and a record of its own page at a higher
+///   slot names it too: the record that is read is told of the record
+///   that waited first.
+#[test]
+fn a_record_that_a_record_of_its_page_and_one_read_before_name_ends_the_layout_by_name() {
+    let twice = Twice::new();
+    let store = &twice.bench.store;
+    let place = |node: u64| twice.before.places[&node];
+    let mut wrong = Vec::new();
+    let mut holds = |what: &str, node: u64, ended: Result<MakeReport, MakeError>| match ended {
+        Err(MakeError::Group(GroupFault::ReachedTwice { identity })) if identity == id(node) => {}
+        other => wrong.push(format!("{what}: {other:?}")),
+    };
+
+    let under = (twice.off_the_way())
+        .find(|node| {
+            (twice.above.get(node)).is_some_and(|&over| {
+                twice.page_of(over) == twice.page_of(*node) && place(over) < place(*node)
+            })
+        })
+        .expect("a node off the way under a record of its page at a lower slot");
+    let damaged = twice.with_a_name_from_the_way(store, under, &[]);
+    let ended = Twice::ends(&damaged, &twice.good, true);
+    holds("told of the record of its page first", under, ended);
+
+    // A link within the page is as long when it names another record
+    // of the page, and one that leaves the page gets shorter.
+    let (away, damaged) = (twice.off_the_way())
+        .filter(|node| twice.named_from_the_way(*node))
+        .find_map(|node| {
+            let at = place(node);
+            let damaged = twice.turned(store, at.page(), at, |slot, _| slot > at.slot())?;
+            Some((node, damaged))
+        })
+        .expect("a node off the way under a node on it, and a link at a higher slot of its page");
+    let ended = Twice::ends(&damaged, &twice.good, true);
+    holds("told of the record that waited first", away, ended);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two records that are each named twice, found in one read of a page:
+/// the layout ends by the one that is found first, the one at the lower
+/// slot.
+///
+/// Two nodes of one page off the way, each of which a record of that
+/// page at a lower slot names, are each named too by a record of a page
+/// on the way that the group does not state, in a page that no builder
+/// made: each is found when it is told of the record that waited for
+/// it. Then a second such record names the one at the higher slot: two
+/// records in memory name its place, so it is found by its place as
+/// well, and the layout ends by the other all the same. The group is
+/// as the model gives it.
+#[test]
+fn of_two_records_that_are_named_twice_the_one_found_first_ends_the_layout() {
+    let twice = Twice::new();
+    let place = |node: u64| twice.before.places[&node];
+    let under: Vec<u64> = (twice.off_the_way())
+        .filter(|node| {
+            (twice.above.get(node)).is_some_and(|&over| {
+                twice.page_of(over) == twice.page_of(*node) && place(over) < place(*node)
+            })
+        })
+        .collect();
+    let (first, last) = (under.iter())
+        .find_map(|&one| {
+            let other = (under.iter().copied())
+                .find(|&other| other != one && twice.page_of(other) == twice.page_of(one))?;
+            Some(match place(one) < place(other) {
+                true => (one, other),
+                false => (other, one),
+            })
+        })
+        .expect("two nodes of one page off the way under records of their page");
+    let each = twice.with_a_name_from_the_way(&twice.bench.store, first, &[]);
+    let each = twice.with_a_name_from_the_way(&each, last, &[first]);
+    let by_its_place = twice.with_a_name_from_the_way(&each, last, &[first, last]);
+    let mut wrong = Vec::new();
+    for (what, store) in [
+        ("each found by the record that waited", &each),
+        (
+            "the one at the higher slot found by its place too",
+            &by_its_place,
+        ),
+    ] {
+        match Twice::ends(store, &twice.good, true) {
+            Err(MakeError::Group(GroupFault::ReachedTwice { identity }))
+                if identity == id(first) => {}
+            other => wrong.push(format!("{what}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
