@@ -54,6 +54,13 @@
 #
 #   lignin-ci.sh diff-fuzz SECONDS [ARGS] the differential fuzzer; ARGS
 #                                         follow `lignin-diff fuzz`
+#   lignin-ci.sh diff-planted SECONDS     three rules taken out of the writer
+#                                         over a store on a file: with each
+#                                         out, the engines have to differ
+#                                         within SECONDS on a case whose
+#                                         comparison with it in finds no
+#                                         divergence, is not cut short
+#                                         and goes past that step
 #   lignin-ci.sh corpus-reference [ARGS]  the corpus of the reference scale;
 #                                         ARGS follow `lignin-golden replay`
 #                                         (`--engine lignindb` as above)
@@ -733,6 +740,25 @@ diff-fuzz)
     shift 2
     say "lignin-diff fuzz --duration $seconds $*"
     cargo run --release -p lignin-testkit --bin lignin-diff -- fuzz --duration "$seconds" "$@"
+    ;;
+
+diff-planted)
+    seconds=${2:?"usage: lignin-ci.sh diff-planted SECONDS"}
+    # A fuzzer that cannot find a rule taken out of the writer has shown
+    # nothing by finding nothing. These three are rules of what a commit
+    # states to the log of a store: with one out, the engines have to
+    # differ in time on a case whose comparison with the rule in finds no
+    # divergence, is not cut short and goes past the step at which they
+    # differed. The test kit is built with its feature `planted` for
+    # them, which no build that ships has. The cases are of the shape of
+    # the nightly run over a store, which is without the scene of an
+    # indexed tree for now.
+    for rule in EntryLeftOut DropRecordLeftOut SaidOtherwiseToTheLog:Removal; do
+        say "lignin-diff seeded --over-a-store --seldom-refused --plant $rule"
+        cargo run --release -p lignin-testkit --features planted --bin lignin-diff -- \
+            seeded --seed 1 --duration "$seconds" --no-shrink \
+            --over-a-store --seldom-refused --no-indexed-scene --plant "$rule"
+    done
     ;;
 
 corpus)
