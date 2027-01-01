@@ -365,16 +365,47 @@ fn computed_line(tally: &Tally) -> String {
     )
 }
 
+/// The schedule on which what the engines store is compared, in the
+/// words of a report, with the option that asks for it where there is
+/// one. A run can compare more often than its schedule says: a scene can
+/// ask for a comparison of its own.
+fn cadence(stored: Stored) -> String {
+    match stored {
+        Stored::Never => "never".to_string(),
+        Stored::AtTheEnd => "after the last operation (--stored-every 0)".to_string(),
+        // An interval of 0 operations is run as one of 1.
+        Stored::Every(0 | 1) => "after every operation that is not a read and after the last \
+                                 (--stored-every 1)"
+            .to_string(),
+        Stored::Every(every) => format!(
+            "after every {every} operations that are not reads and after the last \
+             (--stored-every {every})"
+        ),
+    }
+}
+
 /// Writes out a stream that was shrunk: every operation it is left with,
-/// and how the engines differ on it.
+/// and how the engines differ on it. Where what the first run of the
+/// shrinking left of the stream did not show the divergence on the
+/// shrinker's own schedule, that is said first, with the schedule on
+/// which the stream was shrunk.
 fn write_shrunk(out: &mut dyn Write, shrunk: &Shrunk, reference: &str, candidate: &str) {
     if !shrunk.reproduced {
         let _ = writeln!(
             out,
-            "the divergence did not show when the case was run again: the engines do not answer \
-             the same stream the same way twice. Nothing was shrunk."
+            "the divergence did not show when the case was run again. Nothing was shrunk."
         );
         return;
+    }
+    if let Some(own) = shrunk.not_at {
+        let _ = writeln!(
+            out,
+            "run again as the run compared, the case showed the divergence. What that run left \
+             of the stream did not show it with what the engines store compared {}: the stream \
+             was shrunk with it compared {}, as the run compared it",
+            cadence(own),
+            cadence(shrunk.stored)
+        );
     }
     let _ = writeln!(
         out,
@@ -385,7 +416,7 @@ fn write_shrunk(out: &mut dyn Write, shrunk: &Shrunk, reference: &str, candidate
         if shrunk.minimal {
             "; none of them can be left out"
         } else {
-            "; the budget ran out before every operation was tried"
+            "; the budget of the shrinking was reached"
         }
     );
     for (index, op) in shrunk.case.ops.iter().enumerate() {
@@ -683,6 +714,7 @@ fn case_and_report<A: StreamEngine, B: StreamEngine>(
                 reference,
                 candidate,
                 &settings.scratch,
+                settings.stored,
                 budget,
             )),
             _ => None,
@@ -1232,6 +1264,8 @@ mod tests {
             runs: 1,
             took: Duration::from_millis(1500),
             reproduced: false,
+            stored: Stored::Never,
+            not_at: None,
             minimal: false,
         };
         let written = |shrunk: &Shrunk| {
@@ -1239,14 +1273,39 @@ mod tests {
             write_shrunk(&mut out, shrunk, "one", "two");
             String::from_utf8(out).expect("text")
         };
-        assert!(written(&shrunk).starts_with("the divergence did not show when the case was run"));
+        assert_eq!(
+            written(&shrunk),
+            "the divergence did not show when the case was run again. Nothing was shrunk.\n"
+        );
         shrunk.reproduced = true;
         assert_eq!(
             written(&shrunk),
-            "shrunk to 0 operations in 1 runs and 1.5 s; the budget ran out before every \
-             operation was tried:\nstep 0 of 0: the engines differ in cost\n  one: cost 1\n  \
-             two: cost 2\n"
+            "shrunk to 0 operations in 1 runs and 1.5 s; the budget of the shrinking was \
+             reached:\nstep 0 of 0: the engines differ in cost\n  one: cost 1\n  two: cost 2\n"
         );
+        // A stream that was shrunk as the run compared says so first.
+        (shrunk.stored, shrunk.not_at) = (Stored::Every(32), Some(Stored::Every(1)));
+        let said = written(&shrunk);
+        let first = said.lines().next().expect("a line");
+        assert_eq!(
+            first,
+            "run again as the run compared, the case showed the divergence. What that run left \
+             of the stream did not show it with what the engines store compared after every \
+             operation that is not a read and after the last (--stored-every 1): the stream was \
+             shrunk with it compared after every 32 operations that are not reads and after the \
+             last (--stored-every 32), as the run compared it"
+        );
+        assert!(said
+            .lines()
+            .nth(1)
+            .expect("a line")
+            .starts_with("shrunk to 0 operations"));
+        assert_eq!(cadence(Stored::Never), "never");
+        assert_eq!(
+            cadence(Stored::AtTheEnd),
+            "after the last operation (--stored-every 0)"
+        );
+        assert_eq!(cadence(Stored::Every(0)), cadence(Stored::Every(1)));
     }
 
     /// The engines differ on a stream whether or not it can be shrunk.

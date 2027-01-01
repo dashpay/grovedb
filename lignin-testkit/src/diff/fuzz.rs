@@ -383,6 +383,7 @@ pub fn fuzz<A: StreamEngine, B: StreamEngine>(
                                     reference,
                                     candidate,
                                     scratch.path(),
+                                    settings.stored,
                                     budget,
                                 )
                             })
