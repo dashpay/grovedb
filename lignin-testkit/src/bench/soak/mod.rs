@@ -1216,10 +1216,15 @@ fn verify_checkpoint(
 mod tests {
     use super::*;
 
-    /// A soak of seconds: 200 documents, a window every half second.
+    /// A soak of seconds: 200 documents, a window every half second. Its
+    /// duration of ten minutes is a guard and no test's measure: a test
+    /// ends its run by a stop file or by a failure, or gives it a duration
+    /// of its own. A run that the soak ends at the ten minutes is done at
+    /// its duration, and the test that waited for the stop file or for
+    /// the failure fails on how the run ended.
     fn short(dir: &Path) -> SoakSettings {
         SoakSettings {
-            duration: Duration::from_secs(21),
+            duration: Duration::from_secs(600),
             documents: 200,
             owners: 10,
             creates: 3,
@@ -1239,14 +1244,53 @@ mod tests {
         }
     }
 
+    /// Runs the soak of `settings` until its windows show what a test waits
+    /// for: `shown` is asked with the windows that the run has written so
+    /// far, each time it writes one, and once it says yes a stop file ends
+    /// the run as done at its next sample. So a test counts what its run
+    /// did, in blocks or in what the schedule made, and not what fitted
+    /// into a number of seconds: a machine that is slow makes the run
+    /// longer. The duration of the settings still bounds the run, and a
+    /// run that is done by it fails here: the duration was up before a
+    /// sample found the stop file. A run that the stop file ends has
+    /// every block that it made in a window, the last with the sample at
+    /// which the file was found.
+    fn run_until(settings: &SoakSettings, mut shown: impl FnMut(&[Window]) -> bool + Send) -> End {
+        let stop = Layout::new(&settings.dir).stop();
+        let mut windows = Vec::new();
+        let end = run(settings, |window| {
+            windows.push(window.clone());
+            if shown(&windows) {
+                std::fs::write(&stop, b"").unwrap();
+            }
+        })
+        .unwrap();
+        if end.result == "done" {
+            assert_eq!(end.cause.as_deref(), Some("stop"), "{end:?}");
+        }
+        end
+    }
+
+    /// The sum of one count over windows.
+    fn total(windows: &[Window], of: fn(&Window) -> u64) -> u64 {
+        windows.iter().map(of).sum()
+    }
+
     /// A short soak runs to its duration and records what the check needs:
-    /// every window has samples and blocks, checkpoints were made, opened
-    /// and deleted, snapshots were held, read through and closed, and the
-    /// check reads the records.
+    /// every window has blocks, a window that has samples has what they
+    /// measured, and the check reads the records. What fits into the
+    /// duration follows the machine's pace and is not asked here: not
+    /// what the schedule made
+    /// (`a_short_soak_keeps_its_schedule_of_checkpoints_and_snapshots`),
+    /// not that a window has a sample, and not that the run came to its
+    /// first block, without which it has no window.
     #[test]
     fn a_short_soak_runs_to_its_duration_and_records_every_window() {
         let dir = tempfile::tempdir().unwrap();
-        let settings = short(dir.path());
+        let settings = SoakSettings {
+            duration: Duration::from_secs(2),
+            ..short(dir.path())
+        };
         let mut seen = 0;
         let end = run(&settings, |_| seen += 1).unwrap();
         assert_eq!(end.result, "done", "{end:?}");
@@ -1259,38 +1303,52 @@ mod tests {
         let records = check::read(dir.path()).unwrap();
         let (header, windows, read_end) = (&records.header, &records.windows, &records.end);
         assert_eq!(*read_end, Some(end));
-        assert!(!records.cut && records.sample_age_s.is_some());
+        assert!(!records.cut);
         assert_eq!(seen, windows.len());
         assert_eq!(header.documents, 200);
         assert!(header.load_s.is_some() && header.churn_started_at_unix.is_some());
-        assert!(!windows.is_empty());
+        // The first block is followed by a sample, and what was gathered
+        // with a sample is written when the run ends at the latest: a run
+        // that is done has written a window if and only if it has taken
+        // a sample. A single window can be without one.
+        let samples = std::fs::read_to_string(Layout::new(dir.path()).samples()).unwrap();
+        assert_eq!(samples.is_empty(), windows.is_empty());
+        if windows.is_empty() {
+            // The machine stalled through the whole duration before the
+            // run's first block, and there is no more of the run to read.
+            return;
+        }
         for (index, window) in windows.iter().enumerate() {
             assert_eq!(window.index, index as u64);
-            assert!(window.samples > 0 && window.blocks > 0, "{window:?}");
+            // A window is written behind a block.
+            assert!(window.blocks > 0, "{window:?}");
             assert_eq!(window.transitions, 10 * window.blocks);
             assert_eq!(window.latest_reads, 2 * window.blocks);
             assert_eq!(window.block_ms.count, window.blocks);
-            assert!(window.db_bytes.mean > 0.0 && window.last.segment_bytes > 0);
-            assert!((0.0..=100.0).contains(&window.dead_percent.max));
+            // A machine that stalls across the time of a sample can write
+            // a window that has none.
+            if window.samples > 0 {
+                assert!(window.db_bytes.mean > 0.0 && window.last.segment_bytes > 0);
+                assert!((0.0..=100.0).contains(&window.dead_percent.max));
+            }
         }
-        let total = |of: fn(&Window) -> u64| windows.iter().map(of).sum::<u64>();
-        // How many of each the schedule fits follows the machine; that
-        // each ran, and that every checkpoint but the kept ones was verified,
-        // does not.
-        let made = total(|w| w.checkpoint_ms.count);
-        assert!(made >= 1 && total(|w| w.short_closed) >= 1 && total(|w| w.long_closed) >= 1);
-        assert!(total(|w| w.short_reads) > 0 && total(|w| w.long_reads) > 0);
-        assert!(windows.iter().any(|w| w.long_closed_at_s.is_some()));
-        let kept = made.min(2);
-        assert_eq!(total(|w| w.checkpoints_verified), made - kept);
+        // Every checkpoint but the two that are kept was verified, however
+        // many the duration had room for.
+        let made = total(windows, |w| w.checkpoint_ms.count);
+        assert_eq!(
+            total(windows, |w| w.checkpoints_verified),
+            made.saturating_sub(2)
+        );
         // Linux gives every probe; a system without `/proc` gives none.
         let missing = match cfg!(target_os = "linux") {
             true => 0,
-            false => total(|w| w.samples),
+            false => total(windows, |w| w.samples),
         };
-        assert_eq!(total(|w| w.probes_missing), missing);
-        let samples = std::fs::read_to_string(Layout::new(dir.path()).samples()).unwrap();
-        assert_eq!(samples.lines().count() as u64, total(|w| w.samples));
+        assert_eq!(total(windows, |w| w.probes_missing), missing);
+        assert_eq!(
+            samples.lines().count() as u64,
+            total(windows, |w| w.samples)
+        );
         for line in samples.lines() {
             let sample: Sample = serde_json::from_str(line).unwrap();
             let stats = sample
@@ -1301,12 +1359,6 @@ mod tests {
                 "{stats}"
             );
         }
-        let left = std::fs::read_dir(Layout::new(dir.path()).checkpoints()).unwrap();
-        assert_eq!(
-            left.count() as u64,
-            kept,
-            "the last two checkpoints are kept"
-        );
         // Which bounds a run of seconds can decide follows the machine's
         // pace; that the check reads the records whole and the run ended as
         // done does not.
@@ -1319,6 +1371,37 @@ mod tests {
             report.contains("last window") && report.contains("verdict: "),
             "{report}"
         );
+    }
+
+    /// A short soak keeps its schedule: checkpoints are made, opened,
+    /// verified and deleted but for the two that are kept, and the short
+    /// and the long snapshot are held, read through and closed. The run
+    /// goes on until its windows have shown each of these, and for no
+    /// number of seconds that a slow machine could use up before one of
+    /// them came, short of the ten minutes that bound it.
+    #[test]
+    fn a_short_soak_keeps_its_schedule_of_checkpoints_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let end = run_until(&short(dir.path()), |windows| {
+            total(windows, |w| w.checkpoint_ms.count) >= 3
+                && total(windows, |w| w.checkpoints_verified) >= 1
+                && total(windows, |w| w.short_closed) >= 1
+                && total(windows, |w| w.long_closed) >= 1
+                && total(windows, |w| w.short_reads) > 0
+                && total(windows, |w| w.long_reads) > 0
+        });
+        assert_eq!(end.result, "done", "{end:?}");
+        assert_eq!((end.cause.as_deref(), end.verified), (Some("stop"), true));
+        let records = check::read(dir.path()).unwrap();
+        let windows = &records.windows;
+        let made = total(windows, |w| w.checkpoint_ms.count);
+        assert!(made >= 3, "{made}");
+        assert_eq!(total(windows, |w| w.checkpoints_verified), made - 2);
+        let left = std::fs::read_dir(Layout::new(dir.path()).checkpoints()).unwrap();
+        assert_eq!(left.count(), 2, "the last two checkpoints are kept");
+        assert!(total(windows, |w| w.short_closed) >= 1 && total(windows, |w| w.long_closed) >= 1);
+        assert!(total(windows, |w| w.short_reads) > 0 && total(windows, |w| w.long_reads) > 0);
+        assert!(windows.iter().any(|w| w.long_closed_at_s.is_some()));
     }
 
     /// A stop file ends the run as done at the next sample.
@@ -1351,20 +1434,19 @@ mod tests {
     /// A soak continues the churn an earlier one left on its database from
     /// the block after that run's last; a count of blocks that is not the
     /// database's ends the run before a block is made, and a directory
-    /// without the database is refused.
+    /// without the database is refused. The runs are bound by their
+    /// blocks and not by seconds: the first goes on until its windows hold
+    /// two blocks, and a continued one until its windows hold one.
     #[test]
     fn a_soak_continues_the_churn_an_earlier_soak_left() {
         let first = tempfile::tempdir().unwrap();
-        let settings = SoakSettings {
-            duration: Duration::from_secs(3),
-            ..short(first.path())
-        };
-        let end = run(&settings, |_| {}).unwrap();
+        let settings = short(first.path());
+        let blocks_of = |windows: &[Window]| total(windows, |w| w.blocks);
+        let end = run_until(&settings, |windows| blocks_of(windows) >= 2);
         assert_eq!(end.result, "done", "{end:?}");
-        let blocks: u64 = (check::read(first.path()).unwrap().windows.iter())
-            .map(|w| w.blocks)
-            .sum();
-        assert!(blocks > 1);
+        assert_eq!(end.cause.as_deref(), Some("stop"), "{end:?}");
+        let blocks = blocks_of(&check::read(first.path()).unwrap().windows);
+        assert!(blocks >= 2);
         let continued = |after: u64| {
             let dir = tempfile::tempdir().unwrap();
             let (from, to) = (Layout::new(first.path()).db(), Layout::new(dir.path()).db());
@@ -1374,13 +1456,16 @@ mod tests {
                 continue_after: Some(after),
                 ..settings.clone()
             };
-            let end = run(&settings, |_| {}).unwrap();
+            // A run that is refused for its count makes no block and
+            // writes no window, so it is not asked anything.
+            let end = run_until(&settings, |windows| blocks_of(windows) >= 1);
             (dir, end)
         };
         let (dir, end) = continued(blocks);
         assert_eq!(end.result, "done", "{end:?}");
         let records = check::read(dir.path()).unwrap();
         assert_eq!(records.header.continued_after, Some(blocks));
+        assert!(blocks_of(&records.windows) >= 1);
         assert!(records.windows.iter().all(|w| w.blocks > 0));
         let (report, _) = check::report(&records);
         assert!(
