@@ -333,6 +333,21 @@ pub enum Fault {
     /// session handed over: its commit behind a hand-over beside it
     /// fails for a prefix that was not asked.
     PagesOfAnotherEpochUnasked,
+    /// A transaction that goes onto the pages of another epoch keeps
+    /// the places that it read in the pages before, in its entries and
+    /// with the roots of the Merks that it dropped: its commit states
+    /// a node that was in the log then with no place, and the dry run
+    /// of an open names the node.
+    PlacesOfThePagesBefore,
+    /// A transaction that goes onto the pages of another epoch keeps
+    /// the places of the pages before in the entries that its undo
+    /// lists hold: a rewind behind the crossing puts back an entry
+    /// that names no place, or another than its node has.
+    UndoOfThePagesBefore,
+    /// The pages of an epoch are not read where the session asks them
+    /// at a first use what it asked the pages before: the ask fails as
+    /// a page that cannot be read fails it.
+    AskOfTheFirstUseUnread,
     /// A Merk whose host's node a flat record of its transaction took
     /// is committed as one that the node hosts still: no node names
     /// it, and it has no entry among the namespaces.

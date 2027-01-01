@@ -820,6 +820,10 @@ pub struct Session {
     /// Why the session takes no commit, where it takes none
     /// ([`Self::stopped`]).
     stopped: OnceLock<String>,
+    /// Why the pages of an epoch could not be asked what they hold
+    /// under a prefix, where an ask at a first use failed
+    /// ([`Self::unread`]).
+    unread: OnceLock<String>,
     /// The nodes that the records link which the commits stated since
     /// the pages under the session were made: what an open that lays
     /// the groups of the log over those pages reaches through them
@@ -1134,6 +1138,7 @@ impl Session {
             touched: Mutex::default(),
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
+            unread: OnceLock::new(),
             linked: Mutex::default(),
             marked_by_pages: Mutex::default(),
             made_every_page: false,
@@ -2240,8 +2245,11 @@ impl Session {
         // gone over.
         let of_pages: Vec<(Subtree, Arc<Standing>)> = (touched.iter())
             .filter(|prefix| view.subtrees.stands.get(prefix.as_bytes()).is_none())
-            .filter_map(|prefix| Some((*prefix, self.cached(*prefix, view.epoch)??)))
+            .filter_map(|prefix| Some((*prefix, self.asked(*prefix, view.epoch)??)))
             .collect();
+        if let Some(why) = self.unread() {
+            return Err(why.to_owned());
+        }
         // They come in the order of the touched prefixes.
         let mut from_pages = of_pages.iter().peekable();
         let under_touched: Touched<'_> = (touched.iter())
@@ -2429,10 +2437,13 @@ impl Session {
         for prefix in owed {
             if view.subtrees.stands.get(prefix.as_bytes()).is_none()
                 && !whole.iter().any(|(known, ..)| known == prefix)
-                && let Some(Some(merk)) = self.cached(*prefix, view.epoch)
+                && let Some(Some(merk)) = self.asked(*prefix, view.epoch)
             {
                 whole.push((*prefix, merk, true));
             }
+        }
+        if let Some(why) = self.unread() {
+            return Err(why.to_owned());
         }
         let [hosts_named, merks_rewritten, rows_rewritten, ..] = &self.made_whole;
         // The nodes that the hand-over states as their pages have
@@ -4595,12 +4606,6 @@ impl Session {
         near.copied()
     }
 
-    /// Whether the pages hold only what this session handed over to
-    /// them ([`Self::over_empty_pages`]).
-    pub(super) fn made_every_page(&self) -> bool {
-        self.made_every_page
-    }
-
     /// Whether the pages mark the Merk of the generation `generation`
     /// as one that may hold a record which no node links, where the
     /// session has read the entry of the Merk in them. Whatever states
@@ -4654,7 +4659,92 @@ impl Session {
         let views_say = self.made_every_page
             && !planted(Fault::PagesSayWhatIsEntered)
             && !planted(Fault::PagesOfAnotherEpochUnasked);
-        self.cached(subtree, epoch).or(views_say.then_some(None))
+        self.asked(subtree, epoch).or(views_say.then_some(None))
+    }
+
+    /// [`Self::cached`], and for a prefix that the pages of another
+    /// epoch were asked under, what the pages of `epoch` hold there:
+    /// they are asked here where they were not. So a reader that went
+    /// onto the pages of `epoch` behind a hand-over has, of the pages
+    /// that it reads, what the session asked the pages before.
+    /// `None` for a prefix that no pages were asked under, and where
+    /// no view is read over the pages of `epoch`.
+    ///
+    /// Where those pages cannot be read there is no answer, and the
+    /// session takes no commit from there on ([`Self::unread`]): the
+    /// reader that asked is told at once where it can be
+    /// ([`Self::answered`]), and every commit before it appends
+    /// anything. So no caller is answered from a prefix that was taken
+    /// for one with nothing under it.
+    pub(super) fn asked(&self, subtree: Subtree, epoch: u64) -> Option<Option<Arc<Standing>>> {
+        if let Some(pages) = self.cached(subtree, epoch) {
+            return Some(pages);
+        }
+        let before = {
+            let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            (known.get(&subtree)).is_some_and(|known| !known.pages.is_empty())
+        };
+        if !before || planted(Fault::PagesOfAnotherEpochUnasked) {
+            return None;
+        }
+        let pages = {
+            let epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = epochs.iter().find(|(read, _)| *read == epoch);
+            read.and_then(|(_, pages)| pages.upgrade())
+        }?;
+        let base: &dyn Base = &*pages;
+        let answer = match planted(Fault::AskOfTheFirstUseUnread) {
+            true => Err(WriterError::Base("a page was not read".to_owned())),
+            false => self.of_pages::<WriterError>(subtree, &OfBase(base, Asker::Entry)),
+        };
+        match answer {
+            Ok(pages) => Some(pages),
+            Err(why) => {
+                let why = match why {
+                    WriterError::Base(why) => why,
+                    other => other.to_string(),
+                };
+                let _ = self.unread.set(format!(
+                    "the pages of the epoch {epoch} were asked what they hold under {subtree:?}: \
+                     {why}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// [`Self::asked`], for a reader that can tell its caller: an
+    /// error where there is no answer and an ask of the session failed
+    /// ([`Self::unread`]).
+    pub(super) fn answered(
+        &self,
+        subtree: Subtree,
+        epoch: u64,
+    ) -> Result<Option<Option<Arc<Standing>>>, WriterError> {
+        match (self.asked(subtree, epoch), self.unread()) {
+            (None, Some(why)) => Err(WriterError::Base(why.to_owned())),
+            (answer, _) => Ok(answer),
+        }
+    }
+
+    /// Why an ask of the pages at a first use failed, where one did
+    /// ([`Self::asked`]): the pages could not be read. The session
+    /// takes no commit from there on, and makes no pages of its
+    /// commits: what was read beside the failed ask may have taken a
+    /// prefix for one with nothing under it.
+    pub(super) fn unread(&self) -> Option<&str> {
+        self.unread.get().map(String::as_str)
+    }
+
+    /// What a reader is refused with that finds no answer for a
+    /// prefix: the failed ask where there was one, and else that the
+    /// pages were not asked, which is a fault of the caller.
+    pub(super) fn not_asked(&self) -> WriterError {
+        let why = self.unread().map_or_else(
+            || "what the pages hold of a subtree was not asked".to_owned(),
+            str::to_owned,
+        );
+        WriterError::Base(why)
     }
 
     /// What the pages hold of the subtree under `subtree`, as the Merk

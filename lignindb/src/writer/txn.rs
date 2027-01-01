@@ -339,9 +339,12 @@ pub(super) struct Reading {
 pub(super) struct State {
     /// The view of the transaction's last operation.
     view: Arc<View>,
-    /// The epoch of the pages under its view when it last held no node
-    /// of its own: a place that an entry of it names is of that epoch
-    /// or of a later one.
+    /// The epoch of the pages that every place which the transaction
+    /// holds is of. It follows the view over each hand-over that the
+    /// transaction goes over by itself, which makes its places exact
+    /// ([`Self::onto_other_pages`]), and stays behind where the
+    /// transaction went over more than one at once while it held a
+    /// place.
     from_epoch: u64,
     /// Whether the transaction reads one version: its view is the one
     /// it was made at, and it takes no write (`Txn::at_one_version`).
@@ -603,7 +606,7 @@ impl State {
     fn committed_above(&self, session: &Session, subtree: Subtree) -> Box<[Name]> {
         let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
             Some(entry) => entry.clone(),
-            None => session.cached(subtree, self.view.epoch).flatten(),
+            None => session.asked(subtree, self.view.epoch).flatten(),
         };
         committed.map_or_else(Box::default, |entry| entry.above.clone())
     }
@@ -729,7 +732,7 @@ impl State {
     fn committed_under(&self, session: &Session, subtree: Subtree) -> Option<Arc<Standing>> {
         let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
             Some(entry) => entry.clone(),
-            None => session.cached(subtree, self.view.epoch).flatten(),
+            None => session.asked(subtree, self.view.epoch).flatten(),
         };
         committed.filter(|entry| {
             let gone = &self.view.subtrees.gone;
@@ -813,9 +816,7 @@ impl State {
         };
         let of_pages = || {
             let asked = session.held_by_pages(subtree, self.view.epoch);
-            asked.ok_or_else(|| {
-                WriterError::Base("what the pages hold of a subtree was not asked".to_owned())
-            })
+            asked.ok_or_else(|| session.not_asked())
         };
         let committed = match self.view.subtrees.stands.get(subtree.as_bytes()) {
             Some(entry) => entry.clone(),
@@ -1119,7 +1120,7 @@ impl State {
         let Some(prefix) = pages else {
             return Ok(false);
         };
-        match session.cached(prefix, self.view.epoch) {
+        match session.answered(prefix, self.view.epoch)? {
             // The pages were not asked under that prefix: nothing says
             // that they hold no node there.
             None => Ok(true),
@@ -1477,7 +1478,7 @@ impl State {
     /// hold none, no commit of the view left anything there, and the
     /// transaction holds nothing of the prefix. The pages were asked.
     fn never_entered(&self, session: &Session, subtree: Subtree) -> bool {
-        (session.cached(subtree, self.view.epoch)).is_some_and(|pages| pages.is_none())
+        (session.asked(subtree, self.view.epoch)).is_some_and(|pages| pages.is_none())
             && self.view.subtrees.stands.get(subtree.as_bytes()).is_none()
             && !self.subtrees.stands.contains_key(&subtree)
     }
@@ -2132,7 +2133,7 @@ impl State {
             // that it was entered with.
             None if named.tree_type.is_none() => {
                 let entered = match self.quiet() {
-                    true => session.cached(subtree, self.view.epoch).flatten(),
+                    true => session.answered(subtree, self.view.epoch)?.flatten(),
                     false => self.stood(session, subtree)?.merk().cloned(),
                 };
                 let entered = entered.filter(|merk| merk.generation == generation);
@@ -2292,10 +2293,166 @@ impl State {
         }
     }
 
+    /// Takes the transaction onto the view `to`, which is read over
+    /// other pages than its own: a hand-over made the commits under
+    /// its view into pages. It is the one place where that is done
+    /// ([`Txn::begin_over`]), for an operation and for the commit
+    /// alike, and whatever the transaction keeps of the pages before
+    /// goes one of three ways. Nothing that it reads afterwards is of
+    /// those pages.
+    ///
+    /// - **Let go**: what it read in the pages, and what it worked out
+    ///   from what they answered. The next use reads the pages of `to`.
+    /// - **Made exact**: each place that it holds, which is of one
+    ///   epoch: the place of each node that it wrote or removed, the
+    ///   place that a link names its child at, and the place of the
+    ///   root of each Merk that it dropped; in its entries, and in the
+    ///   entries that its undo lists hold for a rewind. The pages of
+    ///   `to` have the place that their hand-over gave each node
+    ///   ([`Below::moved`]), and a node that it gave none lies where
+    ///   it lay: at the place that the transaction read it at, or
+    ///   where the entry of the view before says its record lay. A
+    ///   node that the log alone held had no place, and has one
+    ///   there. And each Merk that a record of it names with the tree
+    ///   type of an entry, which says that the pages do not have the
+    ///   Merk: the pages of `to` have every Merk that a commit
+    ///   entered, and the record names it as theirs.
+    /// - **Asked again**: what the pages hold under a prefix. The
+    ///   transaction keeps no answer: the session keeps each by the
+    ///   epoch of the pages that gave it, and asks the pages of an
+    ///   epoch, at the first use, what it asked those before
+    ///   ([`Session::asked`]).
+    ///
+    /// The list of a hand-over is of that hand-over alone. Where more
+    /// than one lies between the pages that the places of the
+    /// transaction are of and those of `to`, the places are not exact,
+    /// and the commit of a transaction that holds one is refused
+    /// ([`Self::holds_places`]).
+    fn onto_other_pages(&mut self, to: &View) {
+        let holds = self.holds_places();
+        // Every field of the state, with what the crossing does to it.
+        // None is left out: a field that is added does not compile
+        // here until that is said.
+        let Self {
+            // Set by the caller, once the commits of `to` are compared
+            // with the transaction.
+            view,
+            from_epoch,
+            // Of no pages: what the transaction stated, by the key,
+            // the prefix, the name and the generation, and the counts
+            // and the marks of its own course.
+            reads_one_version: _,
+            through: _,
+            since: _,
+            flat: _,
+            looks: _,
+            found: _,
+            applying: _,
+            keys: _,
+            met: _,
+            savepoints: _,
+            undo_scopes: _,
+            poisoned: _,
+            count: _,
+            taken: _,
+            unreached: _,
+            left_hosts: _,
+            pending: _,
+            laid: _,
+            scopes: _,
+            within: _,
+            // Let go: the records that it read in the pages, and what
+            // the session said of the Merk that the pages have under a
+            // prefix.
+            seen,
+            known,
+            last,
+            nodes_under,
+            // Let go by the caller, as at every change of the view:
+            // where a node was found by its key, and what stands under
+            // a prefix.
+            places: _,
+            resolved: _,
+            resolved_last: _,
+            standing: _,
+            // Let go: a node of the pages that was kept as the root of
+            // a Merk is the pages' to name again. The rest is by the
+            // prefix, the name and the generation.
+            subtrees,
+            // Made exact: the places in its entries, with the roots of
+            // the Merks that it dropped, and in the entries that a
+            // rewind puts back.
+            own,
+            took,
+            undo,
+            scoped,
+        } = self;
+        *seen = IdMap::default();
+        known.get_mut().clear();
+        last.set(None);
+        nodes_under.set(None);
+        subtrees.page_roots.clear();
+        // The places are exact for `to` where they were for the view
+        // before and one hand-over lies between the two.
+        let one = *from_epoch == view.epoch && to.epoch == view.epoch + 1;
+        if let Some(pages) = to.under.pages() {
+            let below: &dyn Epoch = &**pages;
+            // A node that a commit under the view before stated is
+            // named with no place where the transaction read it in
+            // the entry of that commit: the log held the entry. The
+            // entry says where the record of the node lay, and a
+            // hand-over that gave the node no place left it there.
+            let lay = |node: Identity| match view.nodes.get(node)? {
+                Entry::Record(record) | Entry::Hashes(record) => record.cell,
+                Entry::Removed(_) => None,
+            };
+            let exact = |node: Identity, was: Option<Place>| {
+                (Below::moved(below, node).or(was)).or_else(|| lay(node))
+            };
+            // The Merks that the view `to` says the pages have: every
+            // one that a commit entered. A record finds its Merk under
+            // the prefix that it names while no move is taken.
+            let in_pages = |named: &HostedMerk| {
+                let stands = to.subtrees.stands.get(&named.subtree);
+                stands
+                    .and_then(Option::as_ref)
+                    .is_some_and(|merk| merk.generation == named.generation && merk.pages.is_some())
+            };
+            let placed = |node: Identity, entry: &Entry| placed(node, entry, &exact, &in_pages);
+            if !planted(Fault::PlacesOfThePagesBefore) {
+                let anew: Vec<(Identity, Entry)> = (own.entries())
+                    .filter_map(|(node, entry)| Some((node, placed(node, entry)?)))
+                    .collect();
+                for (identity, entry) in anew {
+                    own.put(identity, entry);
+                }
+                for merk in took.iter_mut().flat_map(|took| &mut took.dropped) {
+                    if let Some((root, at)) = &mut merk.root {
+                        *at = exact(*root, *at);
+                    }
+                }
+            }
+            if !planted(Fault::UndoOfThePagesBefore) {
+                let scoped = scoped.iter_mut().flat_map(|(_, undo)| undo);
+                for undo in undo.iter_mut().chain(scoped) {
+                    if let Undo::Node(identity, Some(entry)) = undo
+                        && let Some(now) = placed(*identity, entry)
+                    {
+                        *entry = now;
+                    }
+                }
+            }
+        }
+        if one || !holds {
+            *from_epoch = to.epoch;
+        }
+    }
+
     /// Whether the transaction holds a place that it read in the pages:
     /// in an entry of a node, or with the root of a Merk that it took
-    /// out. The pages that are made of its commit have the list of one
-    /// hand-over to make such a place exact by.
+    /// out. Such a place is made exact where the transaction goes onto
+    /// other pages, by the list of the hand-over that made them
+    /// ([`Self::onto_other_pages`]).
     fn holds_places(&self) -> bool {
         let placed = |merk: &Dropped| matches!(merk.root, Some((_, Some(_))));
         !self.own.is_empty() || self.took.iter().any(|took| took.dropped.iter().any(placed))
@@ -2456,7 +2613,7 @@ impl State {
         let mut left = Vec::new();
         if let Some(now) = self.view.subtrees.stands.get(subtree.as_bytes()) {
             left.extend(now.as_ref().map(|now| now.name));
-        } else if let Some(Some(now)) = session.cached(subtree, self.view.epoch) {
+        } else if let Some(Some(now)) = session.answered(subtree, self.view.epoch)? {
             left.push(now.name);
         }
         if let Some(own) = stood.own.as_ref().filter(|own| !keeps_its_name(own)) {
@@ -2582,7 +2739,7 @@ impl State {
         subtree: Subtree,
     ) -> Result<Option<HostName>, WriterError> {
         if self.quiet() {
-            let pages = session.cached(subtree, self.view.epoch).flatten();
+            let pages = session.answered(subtree, self.view.epoch)?.flatten();
             return Ok(pages.and_then(|pages| pages.host.clone()));
         }
         let stood = self.stood(session, subtree)?;
@@ -3734,6 +3891,68 @@ enum Wanted<'a> {
     AsBefore,
 }
 
+/// The entry `entry` of the node `identity` as it is over other pages:
+/// with each place in it as `exact` gives it, the place of the node
+/// and the place that each link names its child at, and with each
+/// Merk that its record names and that those pages have (`in_pages`)
+/// named as theirs, with no tree type of an entry. `None` where
+/// nothing changes.
+fn placed(
+    identity: Identity,
+    entry: &Entry,
+    exact: &dyn Fn(Identity, Option<Place>) -> Option<Place>,
+    in_pages: &dyn Fn(&HostedMerk) -> bool,
+) -> Option<Entry> {
+    let record = match entry {
+        Entry::Record(record) | Entry::Hashes(record) => record,
+        Entry::Removed(gone) => {
+            let at = exact(identity, gone.1);
+            return (at != gone.1).then(|| Entry::Removed(Arc::new((gone.0.clone(), at))));
+        }
+    };
+    let named = |link: &Option<Link>| {
+        let link = link.as_ref()?;
+        match link.child {
+            Some(child) => exact(child, link.hint),
+            None => link.hint,
+        }
+    };
+    let said = |link: &Option<Link>| link.as_ref().and_then(|link| link.hint);
+    let cell = exact(identity, record.cell);
+    let (left, right) = (named(&record.left), named(&record.right));
+    let of_pages = |merk: &HostedMerk| merk.tree_type.is_some() && in_pages(merk);
+    let hosts = match &record.hosts {
+        Hosts::These(merks) if merks.iter().any(of_pages) => {
+            let merks = merks.iter().map(|merk| HostedMerk {
+                tree_type: merk.tree_type.clone().filter(|_| !in_pages(merk)),
+                ..merk.clone()
+            });
+            Some(Hosts::these(merks.collect()))
+        }
+        Hosts::These(_) | Hosts::Cell => None,
+    };
+    let places = cell == record.cell && left == said(&record.left) && right == said(&record.right);
+    if places && hosts.is_none() {
+        return None;
+    }
+    let mut now = Record::clone(record);
+    now.cell = cell;
+    if let Some(hosts) = hosts {
+        now.hosts = hosts;
+    }
+    if let Some(link) = &mut now.left {
+        link.hint = left;
+    }
+    if let Some(link) = &mut now.right {
+        link.hint = right;
+    }
+    let now = Arc::new(now);
+    Some(match entry.is_hashes() {
+        true => Entry::Hashes(now),
+        false => Entry::Record(now),
+    })
+}
+
 /// A subtree that a batch found not entered under a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Look {
@@ -4046,8 +4265,8 @@ impl<'s> Txn<'s> {
 
     /// [`Self::begin`], and with `over` also onto a view that is read
     /// over other pages than the view of the operation before. What the
-    /// transaction kept of those pages is given up then: the records it
-    /// read in them, and what it knew of the Merk under a prefix.
+    /// transaction keeps of those pages is let go or made exact then,
+    /// here and nowhere else ([`State::onto_other_pages`]).
     fn begin_over(&self, state: &mut State, over: bool) {
         if state.reads_one_version {
             return;
@@ -4063,15 +4282,7 @@ impl<'s> Txn<'s> {
             return;
         }
         if crossing {
-            state.seen = IdMap::default();
-            state.known.borrow_mut().clear();
-            state.last.set(None);
-            // A node of the pages that was kept as the root of a Merk
-            // is the pages' to name again.
-            state.subtrees.page_roots.clear();
-            if !state.holds_places() {
-                state.from_epoch = published.view.epoch;
-            }
+            state.onto_other_pages(&published.view);
         }
         let newest = published.view.version;
         // The commits are compared with the transaction as they are
@@ -4929,7 +5140,7 @@ impl<'s> Txn<'s> {
         let mut state = self.lock();
         self.begin(&mut state);
         let epoch = state.view.epoch;
-        let asked = |at| Ok(self.session.cached(at, epoch).flatten());
+        let asked = |at| Ok(self.session.answered(at, epoch)?.flatten());
         self.claim_read::<WriterError>(&mut state, Unit::data(subtree), asked)?;
         let Some(under) = state.under(self.session, subtree)? else {
             return Ok(Some(None));
@@ -6370,8 +6581,8 @@ impl<'s> Txn<'s> {
             return Ok(own.clone());
         }
         if state.quiet() {
-            let pages = (self.session).cached(subtree, state.view.epoch).flatten();
-            let entered = pages.as_ref().and_then(|pages| pages.root.clone());
+            let pages = (self.session).answered(subtree, state.view.epoch)?;
+            let entered = pages.flatten().and_then(|pages| pages.root.clone());
             return Ok(match state.view.subtrees.roots.is_empty() {
                 true => entered,
                 false => {
@@ -8823,6 +9034,14 @@ impl<'s> Txn<'s> {
             *state = State::fresh(before, count);
             return Err(WriterError::Stopped(why.to_owned()));
         }
+        // The same behind an ask of the pages that could not read
+        // them: what the session read beside it may have taken a
+        // prefix for one with nothing under it.
+        if !nothing && let Some(why) = self.session.unread() {
+            let before = Arc::clone(&state.view);
+            *state = State::fresh(before, count);
+            return Err(WriterError::Base(why.to_owned()));
+        }
         if state.met > 0 {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
@@ -8841,10 +9060,13 @@ impl<'s> Txn<'s> {
             *state = State::fresh(before, count);
             return Err(WriterError::Batch(BatchError::HostUnlinked { subtree }));
         }
-        // An entry names the places it was read at, and the pages that
-        // are made of the commit have the list of one hand-over to make
-        // them exact by.
-        if state.view.epoch > state.from_epoch + 1 && state.holds_places() {
+        // The group of the commit goes into a log that lies over the
+        // pages of its view, and a place that it states is of those
+        // pages. The places of the transaction are made exact at each
+        // hand-over that it goes over, by the list of that hand-over;
+        // one that went over two at once has the list of the second
+        // alone.
+        if state.view.epoch != state.from_epoch && state.holds_places() {
             let before = Arc::clone(&state.view);
             *state = State::fresh(before, count);
             (self.session.refused_over_hand_overs).fetch_add(1, Ordering::Relaxed);
@@ -8858,24 +9080,6 @@ impl<'s> Txn<'s> {
         }
         if !state.found.is_empty() {
             self.lay_found(&mut state);
-        }
-        // The commit is laid over the pages of its view, and says of
-        // each prefix what those pages hold there. A transaction that
-        // wrote a node before a hand-over is over pages that it asked
-        // nothing: each batch asked the pages that it was applied
-        // over. They are asked here for every prefix that the
-        // transaction wrote under. Pages that hold only what the
-        // session handed over are not asked: the views say what
-        // stands under every prefix of them.
-        if state.view.epoch != state.from_epoch && !self.session.made_every_page() {
-            let mut asked = None;
-            let flat = state.flat.keys().map(|(unit, _)| unit);
-            for unit in state.keys.keys().chain(flat) {
-                if asked != Some(unit.subtree) {
-                    state.generation(self.session, unit.subtree)?;
-                    asked = Some(unit.subtree);
-                }
-            }
         }
         // A Merk whose host's node the transaction removed with no
         // drop of the Merk, or wrote with what the node hosts and
@@ -9168,7 +9372,9 @@ impl<'s> Txn<'s> {
             let subtree = wrote.subtree;
             let stand = match state.quiet() {
                 true => [
-                    (self.session).cached(subtree, state.view.epoch).flatten(),
+                    (self.session)
+                        .answered(subtree, state.view.epoch)?
+                        .flatten(),
                     None,
                 ],
                 false => {
@@ -9777,7 +9983,7 @@ impl<'s> Txn<'s> {
                     group::Kind::Base => self.session.base?,
                     group::Kind::Unhosted(subtree) => *subtree,
                 };
-                let pages = (self.session).cached(subtree, state.view.epoch).flatten();
+                let pages = (self.session).asked(subtree, state.view.epoch).flatten();
                 let stands = state.view.subtrees.stands.get(subtree.as_bytes());
                 let merk = stands.cloned().flatten().or(pages)?;
                 (merk.generation == *generation).then_some((subtree, merk, false))
@@ -10098,7 +10304,7 @@ impl<'s> Txn<'s> {
                                 let subtree = Subtree::new(named.subtree);
                                 cached = match standing_named(named) {
                                     Ok(stands) => stands?,
-                                    Err(()) => match (self.session).cached(subtree, before.epoch) {
+                                    Err(()) => match (self.session).asked(subtree, before.epoch) {
                                         Some(cached) => cached?,
                                         None => return rooted_in_pages(subtree, generation),
                                     },
@@ -10367,7 +10573,7 @@ impl<'s> Txn<'s> {
                         Ok(None) => return,
                         Err(()) => {
                             let subtree = Subtree::new(named.subtree);
-                            let of_pages = self.session.cached(subtree, before.epoch);
+                            let of_pages = self.session.asked(subtree, before.epoch);
                             match of_pages.flatten() {
                                 Some(merk) if merk.generation == named.generation => merk,
                                 _ => return,
@@ -10383,7 +10589,7 @@ impl<'s> Txn<'s> {
                         None => match before.subtrees.stands.get(host.subtree.as_bytes()) {
                             Some(stands) => stands.as_ref().map(|merk| merk.generation),
                             None => {
-                                let cached = self.session.cached(host.subtree, before.epoch);
+                                let cached = self.session.asked(host.subtree, before.epoch);
                                 cached.flatten().map(|merk| merk.generation)
                             }
                         },
@@ -10437,7 +10643,7 @@ impl<'s> Txn<'s> {
                     let base = self.session.base?;
                     let committed = match before.subtrees.stands.get(base.as_bytes()) {
                         Some(stands) => stands.clone(),
-                        None => self.session.cached(base, before.epoch).flatten(),
+                        None => self.session.asked(base, before.epoch).flatten(),
                     };
                     committed.filter(|merk| merk.generation == generation)
                 };
@@ -10519,7 +10725,7 @@ impl<'s> Txn<'s> {
                         let prefix = under?;
                         let committed = match before.subtrees.stands.get(prefix.as_bytes()) {
                             Some(stands) => stands.clone(),
-                            None => self.session.cached(prefix, before.epoch).flatten(),
+                            None => self.session.asked(prefix, before.epoch).flatten(),
                         };
                         committed.filter(|standing| standing.generation == merk)
                     })
@@ -10938,6 +11144,15 @@ impl<'s> Txn<'s> {
                     }
                 }
             }
+            // The group was made from what the pages of the view
+            // answered. Where an ask of them failed while it was made,
+            // some reader of the commit had no answer: nothing of the
+            // group is appended.
+            if let Some(why) = self.session.unread() {
+                out.clear();
+                *state = State::fresh(Arc::clone(&before), count);
+                return Err(WriterError::Base(why.to_owned()));
+            }
             // A session whose commits go to a log appends the group
             // before anything of the commit is kept or published: a
             // group that the log does not take leaves no commit.
@@ -10976,7 +11191,7 @@ impl<'s> Txn<'s> {
                     match before.subtrees.stands.get(prefix.as_bytes()) {
                         Some(stands) => stands.as_ref().map(|merk| merk.generation),
                         None => {
-                            let cached = self.session.cached(prefix, before.epoch).flatten();
+                            let cached = self.session.asked(prefix, before.epoch).flatten();
                             cached.map(|merk| merk.generation)
                         }
                     }
