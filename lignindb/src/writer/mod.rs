@@ -193,9 +193,14 @@
 //! record of a tree that was deleted below, which an open keeps. No
 //! reader comes below a drop, and the drop takes either. The dry run
 //! leaves out a node that a drop record takes for both, each by its
-//! own walk, and a drop record that one of them alone states where
-//! the other comes to its Merk from a drop record of its own; it
-//! counts what it left out ([`DiskPages::spared_under_a_drop`]).
+//! own walk; a node that a drop record takes for one of them and that
+//! the other has nothing of, neither an entry nor a record in the
+//! pages; and a drop record that one of them alone states where the
+//! other comes to its Merk from a drop record of its own. It counts
+//! what it left out ([`DiskPages::spared_under_a_drop`]). Everything
+//! else that a group gives the maker is held to the views, field by
+//! field ([`DiskPages::would_recover`] says what is compared with
+//! what, and the two fields of a drop record that nothing holds).
 //!
 //! **What no Merk stages.** The reasons above are what a store that
 //! is opened could not tell. Whether the change sets of a commit are
@@ -283,7 +288,7 @@ pub use disk::{Begun, DiskPages};
 pub use error::{Unlogged, WriterError};
 #[cfg(feature = "planted")]
 #[doc(hidden)]
-pub use fault::{plant, Fault};
+pub use fault::{plant, Fault, Said};
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;

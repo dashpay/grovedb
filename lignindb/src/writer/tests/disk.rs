@@ -4,6 +4,7 @@
 //! before its session is read.
 
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{atomic::Ordering::Relaxed, Arc},
 };
@@ -38,7 +39,7 @@ use crate::{
         ValuePut,
     },
     writer::{
-        fault::{plant, Fault as Planted},
+        fault::{plant, Fault as Planted, Said},
         over::Epoch,
         replay::{replay, Beside},
         Base, Committed, DiskPages, Made, Namespaces, PagesHosted, Recovered, Session, Staged, Txn,
@@ -2689,6 +2690,27 @@ impl OnDisk {
         self.commit_deep(&[above, lower, mid, deep], &[])
     }
 
+    /// The node `c` of the Merk of `UNDER` is written by a batch that
+    /// is not tight: the Merk is marked as one that may hold a record
+    /// which no node links, and the commit states the mark in the whole
+    /// record of the host.
+    fn written_by_a_batch_that_is_not_tight(&self) -> Result<(), WriterError> {
+        let (txn, pages) = self.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let child = put(b"c", &TWO, ValuePut::Value(b"child, written"), None);
+        let below = merk(UNDER, std::slice::from_ref(&child), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: std::slice::from_ref(&below),
+            ..Batch::default()
+        };
+        let staged = Staged {
+            tight: false,
+            ..Staged::at(txn.stamp())
+        };
+        txn.apply(&batch, &staged, &*pages)?;
+        txn.commit().map(|_| ())
+    }
+
     /// The tree `g` is deleted: its node goes from the base Merk and
     /// the Merk of `LOWER` is dropped, with what lies below it.
     fn tree_above_is_deleted(&self) -> Result<(), WriterError> {
@@ -2836,6 +2858,109 @@ fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walke
     (handed, store.walked())
 }
 
+/// The dry run of an open holds the log to the views of the session
+/// in everything that a group gives the maker. Three commits write
+/// whole records with links into five Merks: one by a batch that is
+/// not tight, which marks its Merk; one moves the root of a Merk; one
+/// removes a node and drops a tree. Stated as they are, the dry run
+/// holds. Then each commits with one thing of its group stated
+/// otherwise: the counter, the Merk of a node, a removal; of a record
+/// the key, the place, a link, and of a link's child the place, the
+/// key, the heights, the hash and the aggregate, the feature, the
+/// hash of the value and the value; the mark of a hosted Merk; the
+/// tree type, the columns and the mark of a drop record. Fifteen are
+/// named, each by the commit or by the dry run and in the words that
+/// are held here, and three by nothing, which is held too.
+#[test]
+fn a_commit_that_states_one_thing_otherwise_is_named_by_the_dry_run_of_the_open() {
+    // Who names it: the commit, which is refused; the dry run of the
+    // open behind the commits; or the hand-over, which holds in a
+    // debug build that a reader has behind it what it had before.
+    let named = |said: Option<Said>| -> Option<(&'static str, String)> {
+        let dir = tempfile::tempdir().expect("a directory");
+        let refused = std::cell::RefCell::new(None);
+        let history = |store: &OnDisk| {
+            plant(said.map(Planted::SaidOtherwiseToTheLog));
+            let marked = store.written_by_a_batch_that_is_not_tight();
+            let moved = marked.and_then(|()| store.root_of_the_deepest_moves());
+            let deleted = moved.and_then(|()| store.tree_below_is_deleted());
+            plant(None);
+            *refused.borrow_mut() = deleted.err().map(|error| error.to_string());
+        };
+        let store = OnDisk::with_commits_over_two_merks(dir.path(), history);
+        if let Some(why) = refused.take() {
+            return Some(("the commit", why));
+        }
+        assert_eq!(store.refused(), [0; 6], "{said:?}");
+        let said_by = |panic: Box<dyn std::any::Any + Send>| {
+            let why = (panic.downcast_ref::<String>().cloned())
+                .or_else(|| panic.downcast_ref::<&str>().map(|why| (*why).to_owned()));
+            why.unwrap_or_default()
+        };
+        let tried = catch_unwind(AssertUnwindSafe(|| {
+            store.pages.would_recover(&store.session)
+        }));
+        match tried {
+            Ok(Ok(())) => {}
+            Ok(Err(WriterError::Recover(why) | WriterError::HandOver(why))) => {
+                return Some(("the dry run", why));
+            }
+            Ok(Err(other)) => panic!("{said:?}: the dry run fails otherwise: {other}"),
+            Err(panic) => return Some(("an assertion of the dry run", said_by(panic))),
+        }
+        let handed = catch_unwind(AssertUnwindSafe(|| store.hand_over()));
+        Some(("the hand-over", said_by(handed.err()?)))
+    };
+    assert_eq!(named(None), None, "the commits as they are");
+    // Who names each, and by what words.
+    let by_the_dry_run = "the dry run";
+    let namers = [
+        (Said::Counter, by_the_dry_run, "the identity counter"),
+        (Said::MerkOfNodes, by_the_dry_run, "as a node of two Merks"),
+        (Said::Removal, by_the_dry_run, "is gone for the views"),
+        (Said::Key, by_the_dry_run, "has the key"),
+        (
+            Said::Place,
+            "the commit",
+            "no record of its group names the Merk",
+        ),
+        (Said::Link, by_the_dry_run, "is reached from no root"),
+        (Said::ChildKey, by_the_dry_run, "has the left link"),
+        (Said::ChildHeights, by_the_dry_run, "has the left link"),
+        (Said::ChildHash, by_the_dry_run, "has the left link"),
+        (Said::ChildAggregate, by_the_dry_run, "has the left link"),
+        (Said::Feature, by_the_dry_run, "has the feature"),
+        (Said::ValueHash, by_the_dry_run, "has the hash of its value"),
+        (Said::Value, by_the_dry_run, "has the value"),
+        (
+            Said::MerkMark,
+            by_the_dry_run,
+            "names it in the log with no mark",
+        ),
+        (Said::RowColumns, by_the_dry_run, "it clears a subtree"),
+    ];
+    let mut unnamed = Vec::new();
+    for said in Said::ALL {
+        let Some((by, why)) = named(Some(said)) else {
+            unnamed.push(said);
+            continue;
+        };
+        println!("{said:?}: {by}: {why}");
+        let namer = namers.iter().find(|(of, ..)| *of == said);
+        let (_, namer, words) = namer.unwrap_or_else(|| panic!("{said:?} is named: {by}: {why}"));
+        assert_eq!(by, *namer, "{said:?}: {why}");
+        assert!(why.contains(words), "{said:?}: {why}");
+    }
+    // What nothing names here. The place of a link's child is a hint:
+    // an open finds the child by its entry or where the last hand-over
+    // laid it, as in these stores of one page, and refuses by name a
+    // child that it finds by neither. The tree type and the mark of a
+    // drop record are read by both from the log alone, and the views
+    // say nothing of a Merk that stands no more.
+    let unseen = [Said::ChildPlace, Said::RowTreeType, Said::RowMark];
+    assert_eq!(unnamed, unseen, "stated otherwise, and not named");
+}
+
 /// A commit writes into two Merks that lie one below the other under
 /// a tree, and states the element that hosts the lower one with its
 /// new root; the commit behind it deletes the tree. The views of the
@@ -2845,9 +2970,12 @@ fn handed_over_and_opened(history: impl Fn(&OnDisk), spared: [u64; 2]) -> (Walke
 /// stated of the two Merks leaves the group. The log states that
 /// element whole with its Merk, so the walk of an open goes on. Both
 /// lie under the drop, where no reader comes: the dry run leaves the
-/// difference out and counts it. The hand-over makes its pages as the
-/// open does: both stores read the same, and both hold under the drop
-/// what the first commit left there.
+/// differences out and counts them, the element that names another
+/// root of the lower Merk, and the node that the first commit made the
+/// root of that Merk, which the views have nothing of and which the
+/// drop takes for the open. The hand-over makes its pages as the open
+/// does: both stores read the same, and both hold under the drop what
+/// the first commit left there.
 #[test]
 fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_drop_for_both() {
     let history = |store: &OnDisk| {
@@ -2859,7 +2987,7 @@ fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_dro
             .tree_above_is_deleted()
             .expect("the delete of the tree");
     };
-    let (handed, opened) = handed_over_and_opened(history, [1, 1]);
+    let (handed, opened) = handed_over_and_opened(history, [1, 2]);
     // The base Merk has `h`, and under it the Merk with `m` and `c`.
     // Under the drop: `x`, `y`, `w`, `v` and `p` as the pages had
     // them, and with them the root `q` that the commit made.
@@ -2878,11 +3006,13 @@ fn what_the_log_states_below_a_tree_that_is_deleted_behind_it_lies_under_the_dro
 /// record: by them the pages name the inner Merk under that element
 /// still, and the outer drop takes it there. An open comes to the
 /// removal through the element that the log states whole, and keeps
-/// the inner drop record. The dry run leaves both out and counts them:
-/// the drop record, since the views come to its Merk from the outer
-/// drop, and the element, which the outer drop takes as its page has
-/// it for the one and which is gone from a Merk that the drop takes
-/// for the other. The hand-over makes its pages as the open does: each
+/// the inner drop record. The dry run leaves three things out and
+/// counts them: the drop record, since the views come to its Merk from
+/// the outer drop; the element, which the outer drop takes as its page
+/// has it for the one and which is gone from a Merk that the drop
+/// takes for the other; and the node over the element, which links it
+/// for the one and not for the other, and which the outer drop takes
+/// for both. The hand-over makes its pages as the open does: each
 /// store holds every node under one of the two drop records, and none
 /// twice.
 #[test]
@@ -2896,7 +3026,7 @@ fn a_tree_that_is_deleted_below_a_tree_that_is_deleted_behind_it_is_dropped_once
             .tree_above_is_deleted()
             .expect("the delete of the tree");
     };
-    let (handed, opened) = handed_over_and_opened(history, [1, 2]);
+    let (handed, opened) = handed_over_and_opened(history, [1, 3]);
     // The outer drop takes `x`, `y` and `p`, and the inner one takes
     // `v`: `w` is gone.
     assert_eq!(handed, opened);
