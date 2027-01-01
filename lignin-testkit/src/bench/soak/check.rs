@@ -963,6 +963,21 @@ pub fn report(records: &Records) -> (String, Verdict) {
                 "ended {}: {} (unix {})",
                 end.result, end.reason, end.at_unix
             );
+            if let Some(blocks) = end.churn_blocks {
+                // A soak with no create in a block is not continued: what
+                // is live does not move, and no count is told from
+                // another.
+                let given = match header.creates {
+                    0 => String::new(),
+                    _ => format!(
+                        ": a soak that continues it is given --continue-after-blocks {blocks}"
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "the database holds {blocks} blocks of the churn{given}"
+                );
+            }
         }
         None => {
             let _ = writeln!(
@@ -1137,6 +1152,8 @@ mod tests {
             reason: reason.to_string(),
             at_unix: 9,
             windows: (result == "done").then_some(168),
+            // The blocks of the windows of `steady`.
+            churn_blocks: (result == "done").then_some(168 * 25 * 3_600),
         }
     }
 
@@ -1638,6 +1655,16 @@ mod tests {
         assert_eq!(verdict, Verdict::Pass);
         assert!(said.contains("commit c"), "{said}");
         assert!(said.contains("ended done: the duration"), "{said}");
+        let continues = "the database holds 15120000 blocks of the churn: a soak that continues \
+                         it is given --continue-after-blocks 15120000\n";
+        assert!(said.contains(continues), "{said}");
+        // A soak with no create in a block is not continued, and its
+        // report names no option for that.
+        let mut alone = records(&windows, done());
+        alone.header.creates = 0;
+        let (without, _) = report(&alone);
+        let holds = "the database holds 15120000 blocks of the churn\n";
+        assert!(without.contains(holds), "{without}");
         assert!(said.contains("last window 167 at 168.00 h"), "{said}");
         assert_eq!(said.matches("\nholds ").count(), 14, "{said}");
         assert!(said.ends_with("verdict: PASS\n"), "{said}");

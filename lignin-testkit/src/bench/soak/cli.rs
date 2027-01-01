@@ -16,9 +16,11 @@
 //! setting of LigninDB as `bench/lignindb.rs` lists them, `pace`
 //! excepted), `--label TEXT`, `--commit SHA`, `--continue-after-blocks N`
 //! (DIR holds `db`, the database an earlier soak with the same workload
-//! left after N blocks of its churn, and no record of a run; see
-//! [`SoakSettings::continue_after`]). `run` prints a line for
-//! every window and exits 0 when the run ends as done, 1 when it fails.
+//! left after N blocks of its churn, and no record of a run; N is what
+//! that soak's `end.json` states as `churn_blocks` where it ended as
+//! done, and its report prints; see [`SoakSettings::continue_after`]).
+//! `run` prints a line for every window and exits 0 when the run ends as
+//! done, 1 when it fails.
 
 use std::{
     io::Write as _,

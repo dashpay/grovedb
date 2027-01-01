@@ -41,12 +41,14 @@
 //!    checkpoints' times.
 //!
 //! **What ends the run.** Its duration, or a file `<dir>/STOP`: both end it
-//! as done. An error of GroveDB or of the engine, a turn of the background
-//! work that failed, a read that does not find its document, a root hash
-//! that is not the one it should be, and more than `max_disk_bytes`
-//! allocated: each ends it as failed. Either way the run writes
-//! `<dir>/end.json`, and nothing it wrote is removed: a failed run leaves
-//! its database as the failure left it.
+//! as done, and `end.json` then states how many blocks of the churn the
+//! database holds ([`End::churn_blocks`]), which is what a soak that
+//! continues it is given. An error of GroveDB or of the engine, a turn of
+//! the background work that failed, a read that does not find its
+//! document, a root hash that is not the one it should be, and more than
+//! `max_disk_bytes` allocated: each ends it as failed. Either way the run
+//! writes `<dir>/end.json`, and nothing it wrote is removed: a failed run
+//! leaves its database as the failure left it.
 //!
 //! A bound of the check that is broken does not end the run: the check
 //! reads the records, at any time ([`check::status`]).
@@ -128,11 +130,13 @@ pub struct SoakSettings {
     pub commit: Option<String>,
     /// Where set, `<dir>/db` holds the database an earlier soak of the same
     /// seed, documents, owners, creates and updates left after this many
-    /// blocks of its churn: the load is not made, the churn goes on from
-    /// the next block, and before it the documents at the edges of what is
-    /// live are read (the oldest and the newest are there, the one before
-    /// the oldest, where there is one, and the next to create are not). It
-    /// needs a create in a block: with none, what is live does not move.
+    /// blocks of its churn, the count that the earlier soak states
+    /// ([`End::churn_blocks`]) and not the sum of its windows' blocks: the
+    /// load is not made, the churn goes on from the next block, and before
+    /// it the documents at the edges of what is live are read (the oldest
+    /// and the newest are there, the one before the oldest, where there is
+    /// one, and the next to create are not). It needs a create in a block:
+    /// with none, what is live does not move.
     /// The reads do not see another number of owners, another number of
     /// creates a block with the same product of blocks and creates, another
     /// number of replacements, what the bodies hold (only their length) or
@@ -410,6 +414,7 @@ pub fn run(
             reason: finished.reason,
             at_unix: super::run::unix_now(),
             windows: Some(finished.windows),
+            churn_blocks: Some(finished.churn_blocks),
         },
         Err(error) => End {
             result: "failed".to_string(),
@@ -418,6 +423,7 @@ pub fn run(
             reason: error.to_string(),
             at_unix: super::run::unix_now(),
             windows: None,
+            churn_blocks: None,
         },
     };
     write_json(&layout.end(), &end)?;
@@ -790,12 +796,14 @@ impl Slot {
 }
 
 /// How a soak that ended as done ended: [`End::cause`] (`duration` or
-/// `stop`), the words of [`End::reason`], and the windows it wrote. It
+/// `stop`), the words of [`End::reason`], the windows it wrote, and the
+/// blocks of the churn that its database holds ([`End::churn_blocks`]). It
 /// ends so only once its store has been verified sound.
 struct Finished {
     cause: &'static str,
     reason: String,
     windows: u64,
+    churn_blocks: u64,
 }
 
 /// The soak itself, on its thread. The progress callback is called on
@@ -1106,6 +1114,10 @@ fn soak(
         cause,
         reason: format!("{reason}; {verified}"),
         windows: window_index,
+        // Every block that the loop made: also those behind its last
+        // window that are in no window, since no sample was taken among
+        // them.
+        churn_blocks: settings.continue_after.unwrap_or(0) + blocks,
     })
 }
 
@@ -1276,6 +1288,22 @@ mod tests {
         windows.iter().map(of).sum()
     }
 
+    /// A soak of `short` on a copy of the database that the soak in `first`
+    /// left, continued after `after` blocks until its windows hold a block:
+    /// its directory and how it ended. A run that is refused for its count
+    /// makes no block and writes no window, so it is not asked anything.
+    fn continued(first: &Path, after: u64) -> (tempfile::TempDir, End) {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (Layout::new(first).db(), Layout::new(dir.path()).db());
+        crate::bench::machine::copy_tree(&from, &to).unwrap();
+        let settings = SoakSettings {
+            continue_after: Some(after),
+            ..short(dir.path())
+        };
+        let end = run_until(&settings, |windows| total(windows, |w| w.blocks) >= 1);
+        (dir, end)
+    }
+
     /// A short soak runs to its duration and records what the check needs:
     /// every window has blocks, a window that has samples has what they
     /// measured, and the check reads the records. What fits into the
@@ -1436,37 +1464,28 @@ mod tests {
     /// database's ends the run before a block is made, and a directory
     /// without the database is refused. The runs are bound by their
     /// blocks and not by seconds: the first goes on until its windows hold
-    /// two blocks, and a continued one until its windows hold one.
+    /// two blocks, and a continued one until its windows hold one. A run
+    /// that a stop file ends has every block that it made in a window, so
+    /// the first run states the sum of its windows' blocks, and a
+    /// continued one that sum and the count that it was given.
     #[test]
     fn a_soak_continues_the_churn_an_earlier_soak_left() {
         let first = tempfile::tempdir().unwrap();
-        let settings = short(first.path());
         let blocks_of = |windows: &[Window]| total(windows, |w| w.blocks);
-        let end = run_until(&settings, |windows| blocks_of(windows) >= 2);
+        let end = run_until(&short(first.path()), |windows| blocks_of(windows) >= 2);
         assert_eq!(end.result, "done", "{end:?}");
         assert_eq!(end.cause.as_deref(), Some("stop"), "{end:?}");
         let blocks = blocks_of(&check::read(first.path()).unwrap().windows);
         assert!(blocks >= 2);
-        let continued = |after: u64| {
-            let dir = tempfile::tempdir().unwrap();
-            let (from, to) = (Layout::new(first.path()).db(), Layout::new(dir.path()).db());
-            crate::bench::machine::copy_tree(&from, &to).unwrap();
-            let settings = SoakSettings {
-                dir: dir.path().to_path_buf(),
-                continue_after: Some(after),
-                ..settings.clone()
-            };
-            // A run that is refused for its count makes no block and
-            // writes no window, so it is not asked anything.
-            let end = run_until(&settings, |windows| blocks_of(windows) >= 1);
-            (dir, end)
-        };
+        assert_eq!(end.churn_blocks, Some(blocks));
+        let continued = |after: u64| continued(first.path(), after);
         let (dir, end) = continued(blocks);
         assert_eq!(end.result, "done", "{end:?}");
         let records = check::read(dir.path()).unwrap();
         assert_eq!(records.header.continued_after, Some(blocks));
         assert!(blocks_of(&records.windows) >= 1);
         assert!(records.windows.iter().all(|w| w.blocks > 0));
+        assert_eq!(end.churn_blocks, Some(blocks + blocks_of(&records.windows)));
         let (report, _) = check::report(&records);
         assert!(
             report.contains(&format!("continued after {blocks} blocks")),
@@ -1475,6 +1494,7 @@ mod tests {
         for wrong in [blocks - 1, blocks + 1] {
             let (dir, end) = continued(wrong);
             assert_eq!(end.result, "failed", "{end:?}");
+            assert_eq!(end.churn_blocks, None);
             assert!(check::read(dir.path()).unwrap().windows.is_empty());
             assert!(
                 end.reason
@@ -1490,6 +1510,60 @@ mod tests {
         let refused = run(&settings, |_| {}).unwrap_err().to_string();
         assert!(refused.contains("needs its database"), "{refused}");
         assert!(!Layout::new(empty.path()).checkpoints().exists());
+    }
+
+    /// A soak that ends as done states how many blocks of the churn its
+    /// database holds, its report says so, and a soak that continues it is
+    /// given that count. The windows of a run that ends at its duration
+    /// can hold fewer blocks: what the run has gathered since its last
+    /// window is written at the end only where a sample was taken in it,
+    /// so blocks that were made behind the last window with no sample
+    /// among them are in no window. The run here is set to end so where
+    /// nothing delays it: a block every 50 milliseconds, a sample and a
+    /// window every half second, the end 200 milliseconds behind such a
+    /// time. Whether it does is the machine's: the test reads the two
+    /// counts. Where the database holds more blocks than the windows, a
+    /// soak that is given the sum of the windows is refused; where the
+    /// counts are one, that part of the test is not run.
+    #[test]
+    fn a_soak_states_the_blocks_of_the_churn_that_its_database_holds() {
+        let first = tempfile::tempdir().unwrap();
+        let settings = SoakSettings {
+            duration: Duration::from_millis(1200),
+            blocks_per_second: 20.0,
+            sample: Duration::from_millis(500),
+            ..short(first.path())
+        };
+        let end = run(&settings, |_| {}).unwrap();
+        assert_eq!(end.result, "done", "{end:?}");
+        assert_eq!(end.cause.as_deref(), Some("duration"), "{end:?}");
+        let records = check::read(first.path()).unwrap();
+        let in_windows = total(&records.windows, |w| w.blocks);
+        let held = end.churn_blocks.expect("a run that is done states it");
+        assert!(held >= in_windows, "{held} {in_windows}");
+        let (report, _) = check::report(&records);
+        assert!(
+            report.contains(&format!("the database holds {held} blocks of the churn")),
+            "{report}"
+        );
+        if held == 0 {
+            // The machine stalled through the whole duration before the
+            // run's first block, and there is no churn to continue.
+            return;
+        }
+
+        let (dir, end) = continued(first.path(), held);
+        assert_eq!(end.result, "done", "{end:?}");
+        let made = total(&check::read(dir.path()).unwrap().windows, |w| w.blocks);
+        assert_eq!(end.churn_blocks, Some(held + made));
+
+        println!("the database holds {held} blocks of the churn, and its windows {in_windows}");
+        if held > in_windows {
+            let (_, end) = continued(first.path(), in_windows);
+            assert_eq!(end.result, "failed", "{end:?}");
+            let refused = format!("continued after {in_windows} blocks");
+            assert!(end.reason.contains(&refused), "{end:?}");
+        }
     }
 
     /// More bytes on disk than the bound ends the run as failed, and the

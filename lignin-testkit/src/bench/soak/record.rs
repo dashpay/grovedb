@@ -343,6 +343,18 @@ pub struct End {
     /// How many windows the run wrote, where it ended as done.
     #[serde(default)]
     pub windows: Option<u64>,
+    /// How many blocks of the churn the database holds, where the run
+    /// ended as done: those that an earlier soak left, where the run
+    /// continued one, and every block that this run made. The blocks of
+    /// the run's windows can add up to fewer than it made: what a run has
+    /// gathered since its last window is written when it ends only where
+    /// a sample was taken in it, so blocks that it made behind its last
+    /// window with no sample among them are in no window. It is the count
+    /// that a soak which continues this one is given
+    /// (`--continue-after-blocks`). A record that was written before
+    /// there was this count has none.
+    #[serde(default)]
+    pub churn_blocks: Option<u64>,
 }
 
 /// The paths of a soak's directory.
