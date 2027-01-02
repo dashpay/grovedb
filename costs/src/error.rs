@@ -29,7 +29,7 @@
 use crate::StorageCost;
 
 /// An Error coming from costs
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Storage Cost Value mismatch
     #[error("storage_cost cost mismatch added: {0} replaced: {1} actual:{actual_total_bytes}",

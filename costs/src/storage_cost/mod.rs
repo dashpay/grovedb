@@ -64,6 +64,7 @@ impl Add for StorageCost {
 }
 
 impl AddAssign for StorageCost {
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         self.added_bytes = self.added_bytes.saturating_add(rhs.added_bytes);
         self.replaced_bytes = self.replaced_bytes.saturating_add(rhs.replaced_bytes);

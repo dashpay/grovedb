@@ -61,24 +61,42 @@ use grovedb_merk::{
     Merk,
 };
 use grovedb_path::SubtreePath;
-use grovedb_storage::{rocksdb_storage::PrefixedRocksDbTransactionContext, StorageBatch};
 use grovedb_version::version::GroveVersion;
 
 use super::super::{check_wide_sum_tree_creation, InsertOptions};
-use crate::{Element, Error, GroveDb, Transaction};
+use crate::{propagation, Element, Engine, Error, GroveDb, Transaction};
 
-impl GroveDb {
+impl<E: Engine> GroveDb<E> {
+    /// Refuses the insert of an indexed tree element that names roots, over
+    /// the indexed tree at `tree_path`, while a mark stands at or under it.
+    /// What such an element names is held to the element that is stored,
+    /// and that one is behind until a finalize.
+    fn refuse_indexed_claim_while_marked<B: AsRef<[u8]>>(
+        &self,
+        tree_path: &SubtreePath<B>,
+        transaction: &Transaction<'_, E>,
+        grove_version: &GroveVersion,
+    ) -> Result<(), Error> {
+        propagation::operations::refuse_while_marked(
+            &self.db,
+            &tree_path.to_vec(),
+            "the insert of an indexed tree element that names its roots",
+            transaction,
+            grove_version,
+        )
+    }
+
     /// `add_element_on_transaction` v2 — see the module documentation.
-    pub(crate) fn add_element_on_transaction_v2<'db, B: AsRef<[u8]>>(
+    pub(crate) fn add_element_on_transaction_v2<'a, 'db: 'a, B: AsRef<[u8]>>(
         &'db self,
         path: SubtreePath<B>,
         key: &[u8],
         element: Element,
         options: InsertOptions,
-        transaction: &'db Transaction,
-        batch: &'db StorageBatch,
+        transaction: &'a Transaction<'db, E>,
+        batch: &'a E::Batch,
         grove_version: &GroveVersion,
-    ) -> CostResult<Merk<PrefixedRocksDbTransactionContext<'db>>, Error> {
+    ) -> CostResult<Merk<E::Subtree<'a>>, Error> {
         let mut cost = OperationCost::default();
 
         let mut subtree_to_insert_into = cost_return_on_error!(
@@ -107,15 +125,15 @@ impl GroveDb {
     }
 
     /// V4 insertion mechanics applied to an already prepared Merk.
-    pub(crate) fn add_element_to_cached_merk_v2<'db, B: AsRef<[u8]>>(
+    pub(crate) fn add_element_to_cached_merk_v2<'a, 'db: 'a, B: AsRef<[u8]>>(
         &'db self,
-        subtree_to_insert_into: &mut Merk<PrefixedRocksDbTransactionContext<'db>>,
+        subtree_to_insert_into: &mut Merk<E::Subtree<'a>>,
         path: SubtreePath<B>,
         key: &[u8],
         element: Element,
         options: InsertOptions,
-        transaction: &'db Transaction,
-        batch: &'db StorageBatch,
+        transaction: &'a Transaction<'db, E>,
+        batch: &'a E::Batch,
         grove_version: &GroveVersion,
     ) -> CostResult<(), Error> {
         let mut cost = OperationCost::default();
@@ -438,6 +456,14 @@ impl GroveDb {
                         // inconsistent root_hash chain.
                         let child_path_owned = path.derive_owned_with_child(key.to_vec());
                         let child_path = SubtreePath::from(&child_path_owned);
+                        cost_return_on_error_no_add!(
+                            cost,
+                            self.refuse_indexed_claim_while_marked(
+                                &child_path,
+                                transaction,
+                                grove_version
+                            )
+                        );
                         let primary_merk = cost_return_on_error!(
                             &mut cost,
                             self.open_transactional_merk_at_path(
@@ -610,6 +636,14 @@ impl GroveDb {
                         }
                         let child_path_owned = path.derive_owned_with_child(key.to_vec());
                         let child_path = SubtreePath::from(&child_path_owned);
+                        cost_return_on_error_no_add!(
+                            cost,
+                            self.refuse_indexed_claim_while_marked(
+                                &child_path,
+                                transaction,
+                                grove_version
+                            )
+                        );
                         let primary_merk = cost_return_on_error!(
                             &mut cost,
                             self.open_transactional_merk_at_path(
@@ -764,6 +798,14 @@ impl GroveDb {
                         }
                         let child_path_owned = path.derive_owned_with_child(key.to_vec());
                         let child_path = SubtreePath::from(&child_path_owned);
+                        cost_return_on_error_no_add!(
+                            cost,
+                            self.refuse_indexed_claim_while_marked(
+                                &child_path,
+                                transaction,
+                                grove_version
+                            )
+                        );
                         let primary_merk = cost_return_on_error!(
                             &mut cost,
                             self.open_transactional_merk_at_path(
@@ -950,6 +992,14 @@ impl GroveDb {
                     // (Axes canonical form already validated above.)
                     let child_path_owned = path.derive_owned_with_child(key.to_vec());
                     let child_path = SubtreePath::from(&child_path_owned);
+                    cost_return_on_error_no_add!(
+                        cost,
+                        self.refuse_indexed_claim_while_marked(
+                            &child_path,
+                            transaction,
+                            grove_version
+                        )
+                    );
                     let primary_merk = cost_return_on_error!(
                         &mut cost,
                         self.open_transactional_merk_at_path(
@@ -1184,6 +1234,14 @@ impl GroveDb {
                     // (Axes canonical form already validated above.)
                     let child_path_owned = path.derive_owned_with_child(key.to_vec());
                     let child_path = SubtreePath::from(&child_path_owned);
+                    cost_return_on_error_no_add!(
+                        cost,
+                        self.refuse_indexed_claim_while_marked(
+                            &child_path,
+                            transaction,
+                            grove_version
+                        )
+                    );
                     let primary_merk = cost_return_on_error!(
                         &mut cost,
                         self.open_transactional_merk_at_path(

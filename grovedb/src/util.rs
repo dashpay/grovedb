@@ -1,43 +1,86 @@
 pub(crate) mod compat;
 pub(crate) mod visitor;
 
-use grovedb_storage::Storage;
+use grovedb_costs::{cost_return_on_error, CostResult, CostsExt, OperationCost};
+use grovedb_merk::cost_model::Carrier;
+use grovedb_version::version::GroveVersion;
 
-use crate::{Error, RocksDbStorage, Transaction, TransactionArg};
+use crate::{Engine, Error, Transaction, TransactionArg};
 
-pub(crate) enum TxRef<'a, 'db: 'a> {
-    Owned(Transaction<'db>),
-    Borrowed(&'a Transaction<'db>),
+/// The transaction of one operation: the caller's, or one the operation
+/// started for itself and commits when it is done.
+pub(crate) enum TxRef<'a, 'db: 'a, E: Engine> {
+    Owned(&'db E, Transaction<'db, E>),
+    Borrowed(&'a Transaction<'db, E>),
 }
 
-impl<'a, 'db> TxRef<'a, 'db> {
-    pub(crate) fn new(db: &'db RocksDbStorage, transaction_arg: TransactionArg<'db, 'a>) -> Self {
+impl<'a, 'db, E: Engine> TxRef<'a, 'db, E> {
+    pub(crate) fn new(db: &'db E, transaction_arg: TransactionArg<'db, 'a, E>) -> Self {
         if let Some(tx) = transaction_arg {
             Self::Borrowed(tx)
         } else {
-            Self::Owned(db.start_transaction())
+            Self::Owned(db, db.start_transaction())
+        }
+    }
+
+    /// The transaction of an operation that only reads: the caller's, or one
+    /// the engine may pin for the length of the operation.
+    pub(crate) fn for_read(db: &'db E, transaction_arg: TransactionArg<'db, 'a, E>) -> Self {
+        if let Some(tx) = transaction_arg {
+            Self::Borrowed(tx)
+        } else {
+            Self::Owned(db, db.start_read_transaction())
         }
     }
 
     /// Whether this transaction was started locally (and so will really
     /// commit in `commit_local`) rather than borrowed from the caller.
     pub(crate) fn is_owned(&self) -> bool {
-        matches!(self, TxRef::Owned(_))
+        matches!(self, TxRef::Owned(..))
+    }
+
+    /// Ends a write as the grove version carries one. Where a write
+    /// carries to the root of the grove it is [`Self::commit_local`], at no
+    /// cost. Where it stops at a stop point it is
+    /// [`Self::commit_finalized_v1`].
+    pub(crate) fn commit_finalized(self, grove_version: &GroveVersion) -> CostResult<(), Error> {
+        match crate::propagation::rules(grove_version).map(|rules| rules.carrier()) {
+            Ok(Carrier::Write) => self.commit_local().wrap_with_cost(OperationCost::default()),
+            Ok(Carrier::Finalize) => self.commit_finalized_v1(grove_version),
+            Err(error) => Err(error).wrap_with_cost(OperationCost::default()),
+        }
+    }
+
+    /// Ends a write that stopped at a stop point: commits the transaction
+    /// if the write started it, and before that carries what the write
+    /// changed to the root of the grove ([`crate::GroveDb::finalize`]): a
+    /// commit takes a finalized tree. The cost is that of the finalize. A
+    /// transaction that was received from outside is left as it is, for
+    /// its owner to finalize and commit.
+    fn commit_finalized_v1(self, grove_version: &GroveVersion) -> CostResult<(), Error> {
+        let mut cost = OperationCost::default();
+        if let TxRef::Owned(db, tx) = &self {
+            cost_return_on_error!(
+                &mut cost,
+                crate::propagation::finalize(*db, tx, grove_version)
+            );
+        }
+        self.commit_local().wrap_with_cost(cost)
     }
 
     /// Commit the transaction if it wasn't received from outside
     pub(crate) fn commit_local(self) -> Result<(), Error> {
         match self {
-            TxRef::Owned(tx) => tx.commit().map_err(Into::into),
+            TxRef::Owned(db, tx) => db.commit_transaction(tx).value.map_err(Into::into),
             TxRef::Borrowed(_) => Ok(()),
         }
     }
 }
 
-impl<'db> AsRef<Transaction<'db>> for TxRef<'_, 'db> {
-    fn as_ref(&self) -> &Transaction<'db> {
+impl<'db, E: Engine> AsRef<Transaction<'db, E>> for TxRef<'_, 'db, E> {
+    fn as_ref(&self) -> &Transaction<'db, E> {
         match self {
-            TxRef::Owned(tx) => tx,
+            TxRef::Owned(_, tx) => tx,
             TxRef::Borrowed(tx) => tx,
         }
     }

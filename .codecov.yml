@@ -23,6 +23,10 @@ ignore:
   - "**/test_utils/**"
   - "**/tests.rs"
   - "**/tests/**"
+  # The tests of the rules of stop points and of their estimates are a
+  # directory of tests under another name
+  # (grovedb/src/estimated_costs/stop_point_tests).
+  - "**/stop_point_tests/**"
   - "fuzz/**"
   - "**/debugger.rs"
   - "**/visualize.rs"
