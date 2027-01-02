@@ -183,6 +183,7 @@ fn answer_alike(candidate: &(dyn Fn(Counted) -> Side<LigninEngine> + Sync)) {
                 scopes: 0,
                 keeps_the_put_contract: false,
                 behind: Vec::new(),
+                beside: Vec::new(),
             };
             (spec.grove_version.protocol_version, spec.name, case)
         })

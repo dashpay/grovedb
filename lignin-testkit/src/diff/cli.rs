@@ -78,6 +78,10 @@ options:
                       root path is still taken
   --no-indexed-scene  with --over-a-store: no case takes the scene of an
                       indexed tree
+  --no-first-touch-scene
+                      with --over-a-store: no case takes the scene of a
+                      tree that keeps flat records and is first touched
+                      behind an open
   --no-undo-scopes    no case has undo scopes put around its writes: the
                       cases as their seeds gave them before there were
                       undo scopes
@@ -143,6 +147,23 @@ options:
                       one in sixteen of them draws a second behind the
                       next such operation of the block, where there is one
                       (default: 0, none)
+  --looks-every N     with --over-a-store: readers beside the candidate's
+                      open block, from an open that a case draws to the
+                      next commit or the end of the case. One such open in
+                      two is quiet: the walk of what is stored that is due
+                      behind it is left to the end of its block. Behind
+                      one in three a transaction is begun before the
+                      block's. Behind a write or a batch that changes the
+                      block's transaction, a reader that gives no
+                      transaction and, while it is open, that transaction
+                      read what is committed and are held to RocksDB: such
+                      an operation draws it one time in two while the
+                      block has drawn none and one time in N from then on,
+                      and a rollback or an abandoning of a block that has
+                      written one time in two. A case that took the scene
+                      of a first touch has every such open quiet and a
+                      look behind the first such operation behind each
+                      (default: 4; 0 for no reader and no quiet open)
   --seldom-refused    with --over-a-store: a case takes no stream from the
                       workloads whose commits that writer refuses by name
                       most often (index-rekey, moves, index-aggregates,
@@ -155,8 +176,8 @@ options:
   --no-shrink         leave a stream the engines differ on as it is
 
 With --over-a-store a case is a function as well of --opens-every,
---hand-overs-every, --hand-overs-inside, --seldom-refused and
---no-indexed-scene.
+--hand-overs-every, --hand-overs-inside, --looks-every, --seldom-refused,
+--no-indexed-scene and --no-first-touch-scene.
 A case is a function of its seed and of --grove-version, --workloads,
 --max-ops, --keep-the-drop-contract, --no-put-contract, --no-scenes,
 --no-plain-delete-scene and --no-undo-scopes, and, where it took the scene
@@ -226,8 +247,10 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     let mut opens_every = None;
     let mut hand_overs_every = None;
     let mut hand_overs_inside = None;
+    let mut looks_every = None;
     let mut seldom_refused = false;
     let mut indexed_scene = true;
+    let mut first_touch_scene = true;
     let mut plant = None;
     let mut flat_records = None;
     let mut under_record_keys = false;
@@ -264,6 +287,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--no-scenes" => settings.shape.scenes = 0,
             "--no-undo-scopes" => settings.shape.scoped = 0,
             "--no-indexed-scene" => indexed_scene = false,
+            "--no-first-touch-scene" => first_touch_scene = false,
             "--flat-records" => flat_records = Some(true),
             "--no-flat-records" => flat_records = Some(false),
             "--under-record-keys" => under_record_keys = true,
@@ -283,6 +307,7 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--opens-every" => opens_every = Some(number(value()?)?),
             "--hand-overs-every" => hand_overs_every = Some(number(value()?)?),
             "--hand-overs-inside" => hand_overs_inside = Some(number(value()?)?),
+            "--looks-every" => looks_every = Some(number(value()?)?),
             "--seldom-refused" => seldom_refused = true,
             "--plant" => plant = Some(value()?),
             "--shrink-seconds" => shrink_time = Some(Duration::from_secs(number(value()?)?)),
@@ -315,6 +340,9 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     if !indexed_scene && !over_a_store {
         return Err("`--no-indexed-scene` is an option with `--over-a-store`".to_string());
     }
+    if !first_touch_scene && !over_a_store {
+        return Err("`--no-first-touch-scene` is an option with `--over-a-store`".to_string());
+    }
     if seldom_refused && workloads.is_some() {
         return Err(
             "`--seldom-refused` and `--workloads` both name the workloads: give one of \
@@ -339,18 +367,29 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         if indexed_scene {
             settings.shape.scene_kinds.push(Scene::IndexedBehindOpens);
         }
+        // A tree that keeps flat records, first touched behind an open:
+        // another.
+        if first_touch_scene {
+            settings.shape.scene_kinds.push(Scene::FlatBehindAnOpen);
+        }
         settings.shape.behind = Rates {
             opens: opens_every.unwrap_or(OPENS_EVERY),
             hand_overs: hand_overs_every.unwrap_or(HAND_OVERS_EVERY),
             inside: hand_overs_inside.unwrap_or(HAND_OVERS_INSIDE),
         };
+        settings.shape.looks = looks_every.unwrap_or(LOOKS_EVERY);
     }
-    let behind = [opens_every, hand_overs_every, hand_overs_inside];
+    let behind = [
+        opens_every,
+        hand_overs_every,
+        hand_overs_inside,
+        looks_every,
+    ];
     match command {
         _ if !over_a_store && behind.iter().any(Option::is_some) => {
             return Err(
-                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options \
-                 with `--over-a-store`"
+                "`--opens-every`, `--hand-overs-every`, `--hand-overs-inside` and \
+                 `--looks-every` are options with `--over-a-store`"
                     .to_string(),
             );
         }
@@ -453,6 +492,13 @@ const HAND_OVERS_EVERY: u64 = 8;
 /// `--hand-overs-inside` says otherwise: none.
 const HAND_OVERS_INSIDE: u64 = 0;
 
+/// The rate at which an operation behind an open that a case draws,
+/// before the next commit, draws a look of the readers beside the
+/// block, once the block has drawn one
+/// ([`drawn_beside`](super::case::drawn_beside)), unless
+/// `--looks-every` says otherwise.
+const LOOKS_EVERY: u64 = 4;
+
 /// What a report says of a candidate over a store on a file: what the
 /// run did to its database behind the operations, what its writer
 /// tried and refused, and how many cases ended at a refusal by a name
@@ -505,6 +551,18 @@ fn behind_lines(tally: &Tally) -> Vec<String> {
             "cases that ended at an operation which RocksDB takes and the writer over a store \
              on a file refuses by a name of its list: {}",
             names(&done.refused, &REFUSED_ON_A_FILE)
+        ),
+        format!(
+            "readers beside the candidate's open block that give no transaction looked {} \
+             times, {} of them behind a rollback or an abandoning of the block, and in {} of \
+             them a transaction that was begun before the block's read as well; {} opens were \
+             quiet, the walk of what is stored behind them left to the end of their block, and \
+             behind {} opens such a transaction was begun",
+            done.readers.looks,
+            done.readers.behind_a_rollback,
+            done.readers.through_older,
+            done.readers.quiet_opens,
+            done.readers.older
         ),
     ]
 }
@@ -669,6 +727,9 @@ fn write_shrunk(out: &mut dyn Write, shrunk: &Shrunk, reference: &str, candidate
         if let Some(said) = shrunk.case.behind(index).said() {
             let _ = writeln!(out, "     {said}");
         }
+        for said in shrunk.case.beside(index).said() {
+            let _ = writeln!(out, "     {said}");
+        }
     }
     for line in shrunk.divergence.report(&shrunk.case, reference, candidate) {
         let _ = writeln!(out, "{line}");
@@ -720,8 +781,9 @@ fn write_again(out: &mut dyn Write, case: &Case, over_a_store: bool) {
         let _ = writeln!(
             out,
             "the case is one of the candidate over a store on a file: with --over-a-store and \
-             the --opens-every, --hand-overs-every, --hand-overs-inside, --seldom-refused, \
-             --no-indexed-scene and --plant of this run"
+             the --opens-every, --hand-overs-every, --hand-overs-inside, --looks-every, \
+             --seldom-refused, --no-indexed-scene, --no-first-touch-scene and --plant of this \
+             run"
         );
     }
     if case.flat_scene.is_some() {
@@ -968,6 +1030,13 @@ fn fuzz_and_report<A: StreamEngine, B: StreamEngine>(
         untried: untried.is_some(),
         untold: untold.is_some(),
     })
+}
+
+/// When the engines differed, where that was within the duration of
+/// the run: what a run found behind its deadline, `seeded` did not find
+/// in time.
+fn in_time(differed: Option<Duration>, duration: Option<Duration>) -> Option<Duration> {
+    differed.filter(|after| duration.is_none_or(|limit| *after <= limit))
 }
 
 /// Whether `run`, the comparison of a case on the writer as it is,
@@ -1266,8 +1335,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
-            let in_time = |after: Duration| settings.duration.is_none_or(|limit| after <= limit);
-            let found = (found.differed.filter(|after| in_time(*after))).zip(found.case);
+            let found = in_time(found.differed, settings.duration).zip(found.case);
             let Some((after, (case, step))) = found else {
                 let _ = writeln!(
                     out,
@@ -1311,7 +1379,7 @@ fn execute(invocation: &Invocation, out: &mut dyn Write) -> Result<u8, Error> {
         Command::Seeded => {
             let fault = fault.unwrap_or(SEEDED_FAULT);
             let found = fuzz_and_report(&reference, &StandIn::side(fault), settings, out)?;
-            let found = found.differed;
+            let found = in_time(found.differed, settings.duration);
             let within = settings.duration.map_or(String::new(), |duration| {
                 format!(" within {}", seconds(duration))
             });
@@ -1528,7 +1596,9 @@ mod tests {
         let as_it_was = Case::generate(without.settings.seed, &without.settings.shape);
         assert!(as_it_was.behind.is_empty());
         for seed in 0..32 {
-            let over = format!("case --seed {seed} --over-a-store --no-indexed-scene");
+            let over = format!(
+                "case --seed {seed} --over-a-store --no-indexed-scene --no-first-touch-scene"
+            );
             let over = parse(&arguments(&over)).expect("an invocation");
             let plain = parse(&arguments(&format!("case --seed {seed}"))).expect("an invocation");
             let over = Case::generate(seed, &over.settings.shape);
@@ -1559,7 +1629,8 @@ mod tests {
         // store can take, unless the run leaves it out.
         let indexed = |shape: &Shape| shape.scene_kinds.contains(&Scene::IndexedBehindOpens);
         assert!(indexed(&over.settings.shape) && indexed(&seldom.settings.shape));
-        let without = "fuzz --over-a-store --seldom-refused --no-indexed-scene";
+        let without =
+            "fuzz --over-a-store --seldom-refused --no-indexed-scene --no-first-touch-scene";
         let without = parse(&arguments(without)).expect("an invocation");
         assert!(!indexed(&without.settings.shape));
         assert_eq!(without.settings.shape.scene_kinds, Scene::ALL);
@@ -1624,8 +1695,22 @@ mod tests {
         done.dry_runs = 11;
         done.unlogged = [6, 0, 1, 0, 0, 0];
         done.refused = [1, 0, 0, 0];
+        (done.readers.looks, done.readers.behind_a_rollback) = (9, 2);
+        (
+            done.readers.through_older,
+            done.readers.quiet_opens,
+            done.readers.older,
+        ) = (3, 4, 5);
         let lines = behind_lines(&tally);
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
+        assert!(lines[6].starts_with(
+            "readers beside the candidate's open block that give no transaction looked 9 \
+             times, 2 of them behind a rollback or an abandoning of the block, and in 3 of them"
+        ));
+        assert!(lines[6].ends_with(
+            "4 opens were quiet, the walk of what is stored behind them left to the end of \
+             their block, and behind 5 opens such a transaction was begun"
+        ));
         assert!(lines[0].starts_with(
             "the candidate's database was closed and opened again 3 times, 2 of them with \
              commits in the log of its store, 7 commits in all"
@@ -1686,13 +1771,13 @@ mod tests {
             ),
             (
                 "fuzz --opens-every 2",
-                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options with \
-                 `--over-a-store`",
+                "`--opens-every`, `--hand-overs-every`, `--hand-overs-inside` and `--looks-every` \
+                 are options with `--over-a-store`",
             ),
             (
                 "case --keeps-nothing --hand-overs-inside 4",
-                "`--opens-every`, `--hand-overs-every` and `--hand-overs-inside` are options with \
-                 `--over-a-store`",
+                "`--opens-every`, `--hand-overs-every`, `--hand-overs-inside` and `--looks-every` \
+                 are options with `--over-a-store`",
             ),
             (
                 "seeded --over-a-store",
@@ -1851,6 +1936,17 @@ mod tests {
         );
     }
 
+    /// What a run found behind its deadline, `seeded` did not find in
+    /// time, with a planted defect as with a rule taken out.
+    #[test]
+    fn a_finding_behind_the_deadline_is_not_one_in_time() {
+        let (limit, late) = (Duration::from_secs(60), Duration::from_millis(60_001));
+        assert_eq!(in_time(Some(limit), Some(limit)), Some(limit));
+        assert_eq!(in_time(Some(late), Some(limit)), None);
+        assert_eq!(in_time(Some(late), None), Some(late));
+        assert_eq!(in_time(None, Some(limit)), None);
+    }
+
     /// A rule taken out of the writer is shown missing by a case only
     /// where the writer as it is goes past the step of the finding: a
     /// case that ends at that step or before it says nothing of what
@@ -1969,7 +2065,8 @@ mod tests {
         assert!(text.ends_with(
             "--keeps-nothing of this run)\nthe case is one of the candidate over a store on a \
              file: with --over-a-store and the --opens-every, --hand-overs-every, \
-             --hand-overs-inside, --seldom-refused, --no-indexed-scene and --plant of this run\n"
+             --hand-overs-inside, --looks-every, --seldom-refused, --no-indexed-scene, \
+             --no-first-touch-scene and --plant of this run\n"
         ));
         let mut out = Vec::new();
         write_finding(&mut out, &finding, ("one", "two"), false);

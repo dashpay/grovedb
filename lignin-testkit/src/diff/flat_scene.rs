@@ -387,7 +387,7 @@ fn step(step: TransactionOp) -> Op {
 
 /// `count` appends to the tree of `kind` at `tree`: by a batch for a
 /// kind that takes an entry by a batch alone, and else one time in four.
-fn appends(ops: &mut Vec<Op>, rng: &mut Rng, kind: AppendKind, tree: &Path, count: u64) {
+pub(super) fn appends(ops: &mut Vec<Op>, rng: &mut Rng, kind: AppendKind, tree: &Path, count: u64) {
     for _ in 0..count {
         let entry = append_entry(kind, rng);
         let path = tree.clone();

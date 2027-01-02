@@ -75,11 +75,17 @@ jobs:
       # commit such a store refuses yet. `--no-indexed-scene` leaves the
       # scene of an indexed tree out of this step for now: the switch goes
       # from here with the repair of the writer that the scene waits for.
+      # `--looks-every 0` leaves out the readers beside an open block and
+      # the opens behind which nothing is walked, and
+      # `--no-first-touch-scene` the scene of a tree of flat records that
+      # is first touched behind an open: the two are turned on here when
+      # the store takes those cases.
       - name: Fuzz over a store that is opened again
         run: >
           .github/scripts/lignin-ci.sh diff-fuzz
           ${{ github.event_name == 'pull_request' && '60' || format('600 --seed {0}', github.run_id) }}
           --over-a-store --seldom-refused --no-indexed-scene
+          --looks-every 0 --no-first-touch-scene
 
   # The page store crashed at every write boundary of random workloads on the
   # simulated file layer (VER-03): first the planted defects the campaign has
