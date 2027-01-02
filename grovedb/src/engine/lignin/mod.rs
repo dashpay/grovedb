@@ -398,7 +398,7 @@ impl LigninEngine {
     /// option of `GroveDb` and no setting of the environment does.
     #[doc(hidden)]
     pub fn open_keeping_nothing<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, false, |session| session)
+        Self::open_keeping_nothing_as(path, options, None, |session| session)
     }
 
     /// As [`Self::open_keeping_nothing`], with the writer's pages in a
@@ -424,7 +424,21 @@ impl LigninEngine {
     /// none.
     #[doc(hidden)]
     pub fn open_over_a_store<P: AsRef<Path>>(path: P, options: &Options) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, true, |session| session)
+        Self::open_over_a_store_as(path, options, lignindb::writer::StoreOptions::default())
+    }
+
+    /// As [`Self::open_over_a_store`], with a page store that is opened
+    /// as `store` says (`lignin_store::v2::Options`): for a test that
+    /// sets the size at which a file of the store's log is full, or
+    /// how many writes of a write-back are in flight. **No API of this
+    /// crate**, as [`Self::open_keeping_nothing`] is none.
+    #[doc(hidden)]
+    pub fn open_over_a_store_as<P: AsRef<Path>>(
+        path: P,
+        options: &Options,
+        store: lignindb::writer::StoreOptions,
+    ) -> Result<Self, Error> {
+        Self::open_keeping_nothing_as(path, options, Some(store), |session| session)
     }
 
     /// As [`Self::open_keeping_nothing`], with the namespaces of the
@@ -442,9 +456,7 @@ impl LigninEngine {
         options: &Options,
         left_out: impl Fn(&lignindb::writer::PagesEntry) -> bool,
     ) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, false, |session| {
-            session.leaving_out(left_out)
-        })
+        Self::open_keeping_nothing_as(path, options, None, |session| session.leaving_out(left_out))
     }
 
     /// As [`Self::open_keeping_nothing`], with the writer that asks the
@@ -459,17 +471,18 @@ impl LigninEngine {
         path: P,
         options: &Options,
     ) -> Result<Self, Error> {
-        Self::open_keeping_nothing_as(path, options, false, |session| {
+        Self::open_keeping_nothing_as(path, options, None, |session| {
             session.asking_the_directory()
         })
     }
 
     /// Opens the engine on the writer that keeps nothing, with the
-    /// session as `told` leaves it.
+    /// session as `told` leaves it: over a page store on a file that is
+    /// opened as `on_a_file` says, or over one in memory.
     fn open_keeping_nothing_as<P: AsRef<Path>>(
         path: P,
         options: &Options,
-        on_a_file: bool,
+        on_a_file: Option<lignindb::writer::StoreOptions>,
         told: impl FnOnce(lignindb::writer::Session) -> lignindb::writer::Session,
     ) -> Result<Self, Error> {
         /// How many Merks the element with the bytes `value` hosts by
@@ -491,7 +504,7 @@ impl LigninEngine {
         // A page store on a file that is there is opened again, with
         // the database beside it.
         let pages_dir = path.as_ref().join(PAGES);
-        let again = on_a_file && holds(&pages_dir)?;
+        let again = on_a_file.is_some() && holds(&pages_dir)?;
         if !again && holds(path.as_ref())? {
             return Err(failed(
                 "the directory is not empty, and the writer that keeps nothing is opened over \
@@ -511,7 +524,7 @@ impl LigninEngine {
         let types: std::sync::Arc<dyn lignindb::writer::TreeTypes> = std::sync::Arc::new(ByElement);
         let none = lignin_tree::layer::Counter::NONE;
         let (pages, session, begun) = match on_a_file {
-            false => {
+            None => {
                 let pages = lignindb::writer::MemPages::new(hashes);
                 let pages = pages.naming_no_tree_type(NO_TREE_TYPE);
                 let pages = pages.with_tree_types(std::sync::Arc::clone(&types));
@@ -519,14 +532,14 @@ impl LigninEngine {
                 let session = session.over_empty_pages(pages.epoch());
                 (UnkeptPages::Memory(Box::new(pages)), session, None)
             }
-            true => {
+            Some(store) => {
                 let vfs = std::sync::Arc::clone(&options.vfs);
                 let (pages, begun) = match again {
-                    true => lignindb::writer::DiskPages::open(vfs, &pages_dir, hashes),
+                    true => lignindb::writer::DiskPages::open_as(vfs, &pages_dir, hashes, store),
                     false => {
                         let made = options.vfs.create_dir(&pages_dir);
                         made.map_err(|error| failed(error.to_string()))?;
-                        lignindb::writer::DiskPages::make(vfs, &pages_dir, hashes)
+                        lignindb::writer::DiskPages::make_as(vfs, &pages_dir, hashes, store)
                     }
                 }
                 .map_err(|error| failed(error.to_string()))?;
