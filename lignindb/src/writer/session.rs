@@ -434,11 +434,12 @@ type Records = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
 type Shown = (Vec<u64>, BTreeMap<Subtree, Records>);
 
 /// The pages of one epoch as a read goes to them, for the reader that
-/// holds a hand-over to what stood before it.
-#[cfg(debug_assertions)]
-struct Through<'a>(&'a dyn Epoch);
+/// holds a hand-over to what stood before it, and for a test that
+/// reads through a transaction.
+#[cfg(any(test, debug_assertions))]
+pub(super) struct Through<'a>(pub(super) &'a dyn Epoch);
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 impl Pages for Through<'_> {
     type Node = super::lower::Node;
     type Error = WriterError;
@@ -780,7 +781,7 @@ pub struct Session {
     /// The epoch of the pages under the newest view.
     pub(super) epoch: AtomicU64,
     /// How many transactions were refused at their commit because they
-    /// held nodes over two hand-overs.
+    /// held nodes over more hand-overs than they had the pages of.
     pub(super) refused_over_hand_overs: AtomicU64,
     /// How many hand-overs were refused because the node that hosts a
     /// Merk was stated by no commit of the group and its record in the
@@ -820,6 +821,10 @@ pub struct Session {
     /// Why the session takes no commit, where it takes none
     /// ([`Self::stopped`]).
     stopped: OnceLock<String>,
+    /// Why the pages of an epoch could not be asked what they hold
+    /// under a prefix, where an ask at a first use failed
+    /// ([`Self::unread`]).
+    unread: OnceLock<String>,
     /// The nodes that the records link which the commits stated since
     /// the pages under the session were made: what an open that lays
     /// the groups of the log over those pages reaches through them
@@ -880,6 +885,9 @@ pub struct Session {
     /// compares its key set with each of them when it is published
     /// (`transactions.md` CF3).
     open: Mutex<Vec<Weak<Mutex<State>>>>,
+    /// How many pages of hand-overs the open transactions hold
+    /// ([`Self::pages_held_for_transactions`]).
+    held_for_transactions: Arc<AtomicU64>,
     counts: Counts,
 }
 
@@ -1022,6 +1030,53 @@ pub struct Holds {
 /// snapshot that was opened before a hand-over.
 const KEPT_EPOCHS: usize = 4;
 
+/// How many groups of commits are to stand at once behind the pages
+/// of a session at most, each of which a hand-over of its own makes
+/// into pages: so many hand-overs can end between two operations of a
+/// transaction that does nothing wrong. Nothing lets more than one
+/// group stand yet, and nothing is held to this number but
+/// [`HAND_OVERS_KEPT`], which has to stay above it.
+pub(super) const GROUPS_AT_ONCE: usize = 4;
+
+/// How many hand-overs a transaction that has written goes through
+/// between two of its operations, and is given the pages of
+/// ([`Session::passes`]). Each has the list of the places that its
+/// hand-over gave, and the transaction makes its own exact by them, in
+/// their order, where it goes onto the newest. One that does nothing
+/// while more are made holds places that it cannot follow: its commit
+/// is refused by name where it holds such a place still and nothing
+/// refuses the commit before. The pages of a hand-over are held while
+/// a transaction holds them, so the number is small. It has to stay
+/// above [`GROUPS_AT_ONCE`].
+pub(super) const HAND_OVERS_KEPT: usize = 8;
+
+const _: () = assert!(HAND_OVERS_KEPT > GROUPS_AT_ONCE);
+
+/// The pages that a hand-over made, as an open transaction holds them
+/// until it goes onto them or ends: for the list of the places that
+/// the hand-over gave. They are counted while they are held
+/// ([`Session::pages_held_for_transactions`]).
+pub(super) struct Passed {
+    pub(super) pages: Arc<dyn Epoch>,
+    held: Arc<AtomicU64>,
+}
+
+impl Passed {
+    pub(super) fn new(pages: &Arc<dyn Epoch>, held: &Arc<AtomicU64>) -> Self {
+        held.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pages: Arc::clone(pages),
+            held: Arc::clone(held),
+        }
+    }
+}
+
+impl Drop for Passed {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// How many commits a session keeps the key sets of: what a write that
 /// keeps a value of the committed state is dated against
 /// (`transactions.md` CF2a, CF3). A read from further back is one that
@@ -1134,6 +1189,8 @@ impl Session {
             touched: Mutex::default(),
             epochs: Mutex::default(),
             stopped: OnceLock::new(),
+            unread: OnceLock::new(),
+            held_for_transactions: Arc::default(),
             linked: Mutex::default(),
             marked_by_pages: Mutex::default(),
             made_every_page: false,
@@ -1553,6 +1610,7 @@ impl Session {
         after.epoch = Base::epoch(&*next);
         after.covered = covered;
         self.read_over(after.epoch, &next);
+        let made = Arc::clone(&next);
         after.under = Under(Some(next));
         let before = {
             let mut published = self.published();
@@ -1560,6 +1618,7 @@ impl Session {
             std::mem::replace(&mut published.view, Arc::new(after))
         };
         drop((before, view));
+        self.passes(&made);
         #[cfg(debug_assertions)]
         if let Some(stood) = stood {
             self.changed_no_stored_record(stood, &named);
@@ -2240,8 +2299,11 @@ impl Session {
         // gone over.
         let of_pages: Vec<(Subtree, Arc<Standing>)> = (touched.iter())
             .filter(|prefix| view.subtrees.stands.get(prefix.as_bytes()).is_none())
-            .filter_map(|prefix| Some((*prefix, self.cached(*prefix, view.epoch)??)))
+            .filter_map(|prefix| Some((*prefix, self.asked(*prefix, view.epoch)??)))
             .collect();
+        if let Some(why) = self.unread() {
+            return Err(why.to_owned());
+        }
         // They come in the order of the touched prefixes.
         let mut from_pages = of_pages.iter().peekable();
         let under_touched: Touched<'_> = (touched.iter())
@@ -2429,10 +2491,13 @@ impl Session {
         for prefix in owed {
             if view.subtrees.stands.get(prefix.as_bytes()).is_none()
                 && !whole.iter().any(|(known, ..)| known == prefix)
-                && let Some(Some(merk)) = self.cached(*prefix, view.epoch)
+                && let Some(Some(merk)) = self.asked(*prefix, view.epoch)
             {
                 whole.push((*prefix, merk, true));
             }
+        }
+        if let Some(why) = self.unread() {
+            return Err(why.to_owned());
         }
         let [hosts_named, merks_rewritten, rows_rewritten, ..] = &self.made_whole;
         // The nodes that the hand-over states as their pages have
@@ -3847,7 +3912,7 @@ impl Session {
     }
 
     /// How many transactions were refused at their commit because they
-    /// held nodes over two hand-overs.
+    /// held nodes over more hand-overs than they had the pages of.
     pub fn refused_over_hand_overs(&self) -> u64 {
         self.refused_over_hand_overs.load(Ordering::Relaxed)
     }
@@ -4595,12 +4660,6 @@ impl Session {
         near.copied()
     }
 
-    /// Whether the pages hold only what this session handed over to
-    /// them ([`Self::over_empty_pages`]).
-    pub(super) fn made_every_page(&self) -> bool {
-        self.made_every_page
-    }
-
     /// Whether the pages mark the Merk of the generation `generation`
     /// as one that may hold a record which no node links, where the
     /// session has read the entry of the Merk in them. Whatever states
@@ -4640,12 +4699,14 @@ impl Session {
         at.ok().map(|at| known.pages[at].1.clone())
     }
 
-    /// [`Self::cached`], and what the session can say of the epoch
+    /// [`Self::asked`], and what the session can say of the epoch
     /// `epoch` with no read where that was not asked: pages that hold
     /// only what the session handed over hold nothing that a view does
-    /// not say, whichever epoch they are of. A transaction that goes
-    /// onto the pages of another epoch at its commit has asked those
-    /// pages nothing.
+    /// not say, whichever epoch they are of. Those are not asked
+    /// again: no read of them can fail here, and no answer of theirs
+    /// stands before what the views say. A transaction that goes onto
+    /// the pages of another epoch at its commit has asked those pages
+    /// nothing.
     pub(super) fn held_by_pages(
         &self,
         subtree: Subtree,
@@ -4654,7 +4715,118 @@ impl Session {
         let views_say = self.made_every_page
             && !planted(Fault::PagesSayWhatIsEntered)
             && !planted(Fault::PagesOfAnotherEpochUnasked);
-        self.cached(subtree, epoch).or(views_say.then_some(None))
+        match views_say {
+            true => self.cached(subtree, epoch).or(Some(None)),
+            false => self.asked(subtree, epoch),
+        }
+    }
+
+    /// [`Self::cached`], and for a prefix that the pages of another
+    /// epoch were asked under, what the pages of `epoch` hold there:
+    /// they are asked here where they were not. So a reader that went
+    /// onto the pages of `epoch` behind a hand-over has, of the pages
+    /// that it reads, what the session asked the pages before.
+    /// `None` for a prefix that no pages were asked under, and where
+    /// no view is read over the pages of `epoch`.
+    ///
+    /// Where those pages cannot be read there is no answer, and the
+    /// session stops ([`Self::unread`]). The reader that asked is told
+    /// at once where it can be ([`Self::answered`]). A reader that has
+    /// no error to give is one of an operation that holds itself to
+    /// [`Self::asks_read`] before it answers its caller: an operation
+    /// of a transaction where it begins, which is behind what its
+    /// begin asked, a batch before anything of it is taken, and a
+    /// commit before it appends anything. So no caller is answered
+    /// from a prefix that was taken for one with nothing under it. A
+    /// commit that is appended stays: an ask that fails where it is
+    /// held against the other open transactions afterwards stops what
+    /// comes behind it. What a transaction answers of itself alone is
+    /// held to nothing here: its stamp, its version, its own entries
+    /// and the places that it keeps.
+    pub(super) fn asked(&self, subtree: Subtree, epoch: u64) -> Option<Option<Arc<Standing>>> {
+        if let Some(pages) = self.cached(subtree, epoch) {
+            return Some(pages);
+        }
+        let before = {
+            let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            (known.get(&subtree)).is_some_and(|known| !known.pages.is_empty())
+        };
+        if !before || planted(Fault::PagesOfAnotherEpochUnasked) {
+            return None;
+        }
+        let pages = {
+            let epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = epochs.iter().find(|(read, _)| *read == epoch);
+            read.and_then(|(_, pages)| pages.upgrade())
+        }?;
+        let base: &dyn Base = &*pages;
+        // Pages that hold only what the session handed over are not
+        // read for the answer: nothing fails there.
+        let read = !self.made_every_page || planted(Fault::PagesSayWhatIsEntered);
+        let answer = match read && planted(Fault::AskOfTheFirstUseUnread) {
+            true => Err(WriterError::Base("a page was not read".to_owned())),
+            false => self.of_pages::<WriterError>(subtree, &OfBase(base, Asker::Entry)),
+        };
+        match answer {
+            Ok(pages) => Some(pages),
+            Err(why) => {
+                let why = match why {
+                    WriterError::Base(why) => why,
+                    other => other.to_string(),
+                };
+                let _ = self.unread.set(format!(
+                    "the pages of the epoch {epoch} were asked what they hold under {subtree:?}: \
+                     {why}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// [`Self::asked`], for a reader that can tell its caller: an
+    /// error where there is no answer and an ask of the session failed
+    /// ([`Self::unread`]).
+    pub(super) fn answered(
+        &self,
+        subtree: Subtree,
+        epoch: u64,
+    ) -> Result<Option<Option<Arc<Standing>>>, WriterError> {
+        match (self.asked(subtree, epoch), self.unread()) {
+            (None, Some(why)) => Err(WriterError::Base(why.to_owned())),
+            (answer, _) => Ok(answer),
+        }
+    }
+
+    /// Why an ask of the pages at a first use failed, where one did
+    /// ([`Self::asked`]): the pages could not be read. The session
+    /// takes no commit from there on, makes no pages of its commits,
+    /// and no operation of a transaction that answers its caller or
+    /// takes a write begins ([`Self::asks_read`]): what was read
+    /// beside the failed ask may have taken a prefix for one with
+    /// nothing under it.
+    pub(super) fn unread(&self) -> Option<&str> {
+        self.unread.get().map(String::as_str)
+    }
+
+    /// An error where an ask of the pages at a first use failed
+    /// ([`Self::unread`]): what an operation is refused with that
+    /// would answer its caller behind such an ask.
+    pub(super) fn asks_read(&self) -> Result<(), WriterError> {
+        match self.unread() {
+            Some(why) => Err(WriterError::Base(why.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// What a reader is refused with that finds no answer for a
+    /// prefix: the failed ask where there was one, and else that the
+    /// pages were not asked, which is a fault of the caller.
+    pub(super) fn not_asked(&self) -> WriterError {
+        let why = self.unread().map_or_else(
+            || "what the pages hold of a subtree was not asked".to_owned(),
+            str::to_owned,
+        );
+        WriterError::Base(why)
     }
 
     /// What the pages hold of the subtree under `subtree`, as the Merk
@@ -5083,6 +5255,37 @@ impl Session {
         known
             .get(&subtree)
             .is_some_and(|known| known.late.is_some())
+    }
+
+    /// Gives every open transaction that has written the pages
+    /// `pages`, which a hand-over has just made and the newest view is
+    /// read over ([`State::passed_by`]). The caller holds the commit
+    /// lock and the lock of no transaction, and the lock of the
+    /// published view is not held: a transaction that begins an
+    /// operation meanwhile, which takes its own lock and then that
+    /// one, waits for nothing this waits for. Such a transaction can
+    /// come to the view over `pages` before it is given them here: it
+    /// has them with that view, and takes none here.
+    pub(super) fn passes(&self, pages: &Arc<dyn Epoch>) {
+        if planted(Fault::PagesOfAHandOverGivenLate) {
+            return;
+        }
+        let open: Vec<Arc<Mutex<State>>> = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.retain(|state| state.strong_count() > 0);
+            open.iter().filter_map(Weak::upgrade).collect()
+        };
+        for state in &open {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.passed_by(pages, &self.held_for_transactions);
+        }
+    }
+
+    /// How many pages of hand-overs the open transactions of the
+    /// session hold, each until its transaction goes onto it or ends.
+    /// A transaction holds those of `HAND_OVERS_KEPT` hand-overs at most.
+    pub fn pages_held_for_transactions(&self) -> u64 {
+        self.held_for_transactions.load(Ordering::Relaxed)
     }
 
     /// Takes in that a transaction is open, by what it holds.

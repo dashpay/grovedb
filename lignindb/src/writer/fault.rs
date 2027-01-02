@@ -333,6 +333,41 @@ pub enum Fault {
     /// session handed over: its commit behind a hand-over beside it
     /// fails for a prefix that was not asked.
     PagesOfAnotherEpochUnasked,
+    /// A transaction that goes onto the pages of another epoch keeps
+    /// the places that it read in the pages before, in its entries and
+    /// with the roots of the Merks that it dropped: its commit states
+    /// a node that was in the log then with no place, and the dry run
+    /// of an open names the node.
+    PlacesOfThePagesBefore,
+    /// A transaction that goes onto the pages of another epoch keeps
+    /// the places of the pages before in the entries that its undo
+    /// lists hold: a rewind behind the crossing puts back an entry
+    /// that names no place, or another than its node has.
+    UndoOfThePagesBefore,
+    /// The pages of an epoch are not read where the session asks them
+    /// at a first use what it asked the pages before: the ask fails as
+    /// a page that cannot be read fails it.
+    AskOfTheFirstUseUnread,
+    /// A transaction that goes onto the pages of another epoch takes a
+    /// Merk that a record names for one of those pages only where it
+    /// stands under the prefix of the record for the view that it
+    /// goes onto: a Merk that the transaction moved itself is named
+    /// with the tree type of the entry that entered it, as one that
+    /// the pages do not have.
+    MovedMerkByThePrefixOfItsRecord,
+    /// A transaction that goes onto the pages of another epoch keeps a
+    /// Merk that a move of it brought, or that a clear of it left, as
+    /// the committed Merk stood when it took it: with the prefix under
+    /// which the pages before had its nodes and its flat records, or
+    /// with none where they had none. It reads no node of such a Merk
+    /// in the pages that have them now, and its commit states the Merk
+    /// with no root.
+    StandingsOfThePagesBefore,
+    /// A hand-over gives its pages to no open transaction: how a test
+    /// has a transaction come to the new view before the session has
+    /// given it the pages of that view, as one does that begins an
+    /// operation between the two.
+    PagesOfAHandOverGivenLate,
     /// A Merk whose host's node a flat record of its transaction took
     /// is committed as one that the node hosts still: no node names
     /// it, and it has no entry among the namespaces.
@@ -642,12 +677,28 @@ impl Said {
 #[cfg(any(test, feature = "planted"))]
 thread_local! {
     static PLANTED: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    static MET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `fault` is planted in this thread.
 #[cfg(any(test, feature = "planted"))]
 pub(super) fn planted(fault: Fault) -> bool {
-    PLANTED.with(|planted| planted.get() == Some(fault))
+    let planted = PLANTED.with(|planted| planted.get() == Some(fault));
+    if planted {
+        MET.with(|met| met.set(met.get() + 1));
+    }
+    planted
+}
+
+/// How often the writer asked on this thread whether a fault is planted
+/// and was answered that it is, since a fault was last planted or taken
+/// out ([`plant`]). It is the most the fault can have done: a place of
+/// the writer can ask and then go on as its rule says. Zero says that
+/// nothing on this thread came to a place of the fault.
+#[cfg(any(test, feature = "planted"))]
+#[cfg_attr(not(feature = "planted"), allow(dead_code))]
+pub fn met() -> u64 {
+    MET.with(std::cell::Cell::get)
 }
 
 /// The fault that is planted on this thread, for a probe that prints.
@@ -684,6 +735,7 @@ pub(super) const fn fail_where_planted(_fault: Fault) {}
 #[cfg(any(test, feature = "planted"))]
 pub fn plant(fault: Option<Fault>) {
     PLANTED.with(|planted| planted.set(fault));
+    MET.with(|met| met.set(0));
 }
 
 #[cfg(test)]

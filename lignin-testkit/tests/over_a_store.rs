@@ -983,3 +983,333 @@ fn a_tree_that_is_converted_has_its_new_type_in_the_store_that_is_opened() {
     }
     println!("{runs} histories of a conversion were opened");
 }
+
+/// One insert of a block: the path, the key and the element.
+type Put<'a> = (&'a [&'a [u8]], &'a [u8], Element);
+
+/// One block of writes: each insert in the block's one transaction,
+/// and `before_the_commit` between the last of them and the commit.
+fn block<E: StreamEngine>(db: &GroveDb<E>, writes: &[Put<'_>], before_the_commit: impl FnOnce()) {
+    let version = GroveVersion::latest();
+    let transaction = db.start_transaction();
+    for (path, key, element) in writes {
+        let made = db.insert(
+            *path,
+            key,
+            element.clone(),
+            None,
+            Some(&transaction),
+            version,
+        );
+        made.unwrap()
+            .unwrap_or_else(|error| panic!("the insert of {key:?}: {error}"));
+    }
+    before_the_commit();
+    let committed = db.commit_transaction(transaction).unwrap();
+    committed.unwrap_or_else(|error| panic!("the commit of the block: {error}"));
+}
+
+/// Five trees, one in the other.
+const NESTED: [&[u8]; 5] = [b"a", b"b", b"c", b"d", b"e"];
+
+/// The trees of [`NESTED`], in one block.
+fn nested<E: StreamEngine>(db: &GroveDb<E>) {
+    let trees: Vec<Put<'_>> = (0..NESTED.len())
+        .map(|depth| (&NESTED[..depth], NESTED[depth], Element::empty_tree()))
+        .collect();
+    block(db, &trees, || ());
+}
+
+/// Holds the store of `db` to the one of `rocks`: every record and the
+/// root hash.
+fn held_as_on_rocksdb(named: &str, db: &Grove, rocks: &GroveDb<RocksDbEngine>) {
+    let version = GroveVersion::latest();
+    let (theirs, ours) = (held(rocks, version), held(db, version));
+    if let Some((was, is)) = first_difference(&theirs.0, &ours.0) {
+        let text = |record: Option<&Record>| record.map_or("nothing".to_owned(), Record::text);
+        panic!(
+            "{named}: RocksDB holds {}, the store {}",
+            text(was),
+            text(is)
+        );
+    }
+    assert_eq!(ours.1, theirs.1, "{named}: the root hash");
+}
+
+/// A hand-over that falls between the last write of an open block and
+/// the block's commit makes pages of the block before, with no commit
+/// beside the open block. The open block read the nodes of the block
+/// before in the log: the five trees that lie one in the other, whose
+/// hashes its item changes. Its commit is taken, the store holds what
+/// RocksDB holds, and so does the store that is opened behind a
+/// hand-over of that commit.
+#[test]
+fn a_block_whose_commit_comes_behind_the_hand_over_of_the_block_before_is_taken() {
+    fn history<E: StreamEngine>(db: &GroveDb<E>, hand_over: impl FnOnce()) {
+        nested(db);
+        block(db, &[(&NESTED[..], b"item", item(1))], hand_over);
+    }
+    let scratch = tempfile::tempdir().expect("a directory");
+    let rocks = GroveDb::<RocksDbEngine>::open_with_engine(scratch.path());
+    let rocks = rocks.expect("a database on RocksDB");
+    history(&rocks, || ());
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = open(dir.path());
+    history(&db, || hand_over(&db));
+    held_as_on_rocksdb("behind the commit", &db, &rocks);
+    hand_over(&db);
+    held_as_on_rocksdb("behind its hand-over", &db, &rocks);
+    drop(db);
+    let db = open(dir.path());
+    held_as_on_rocksdb("opened again", &db, &rocks);
+}
+
+/// The same over nodes of the pages and of the log at once, with the
+/// session that made the pages and behind an open: the innermost tree
+/// holds items that fill its pages, a block that stays in the log adds
+/// one more, and the hand-over that makes pages of it falls between
+/// the last write of the next block, which adds another, and that
+/// block's commit.
+#[test]
+fn a_block_over_nodes_of_the_pages_and_of_the_log_commits_behind_the_hand_over_of_that_log() {
+    fn large(n: u8, len: usize) -> Element {
+        Element::new_item(vec![n; len])
+    }
+    fn first<E: StreamEngine>(db: &GroveDb<E>) {
+        nested(db);
+        let keys: Vec<[u8; 1]> = (1..=6).map(|n| [n]).collect();
+        let items: Vec<Put<'_>> = (keys.iter())
+            .map(|key| (&NESTED[..], &key[..], large(key[0], 1_400)))
+            .collect();
+        block(db, &items, || ());
+    }
+    fn second<E: StreamEngine>(db: &GroveDb<E>, hand_over: impl FnOnce()) {
+        block(db, &[(&NESTED[..], &[7], large(7, 860))], || ());
+        block(db, &[(&NESTED[..], &[8], item(8))], hand_over);
+    }
+    let scratch = tempfile::tempdir().expect("a directory");
+    let rocks = GroveDb::<RocksDbEngine>::open_with_engine(scratch.path());
+    let rocks = rocks.expect("a database on RocksDB");
+    first(&rocks);
+    second(&rocks, || ());
+    for opened in [false, true] {
+        let named = format!("opened before the last two blocks: {opened}");
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut db = open(dir.path());
+        first(&db);
+        hand_over(&db);
+        if opened {
+            drop(db);
+            db = open(dir.path());
+        }
+        second(&db, || hand_over(&db));
+        held_as_on_rocksdb(&format!("{named}, behind the commit"), &db, &rocks);
+        hand_over(&db);
+        held_as_on_rocksdb(&format!("{named}, behind its hand-over"), &db, &rocks);
+        drop(db);
+        let db = open(dir.path());
+        held_as_on_rocksdb(&format!("{named}, opened again"), &db, &rocks);
+    }
+}
+
+/// Holds the store in `dir` to the one of `rocks` at three moments:
+/// as `db` has it behind the commit, behind a hand-over of that
+/// commit, and opened again.
+fn held_at_three_moments(dir: &Path, db: Grove, rocks: &GroveDb<RocksDbEngine>) {
+    held_as_on_rocksdb("behind the commit", &db, rocks);
+    hand_over(&db);
+    held_as_on_rocksdb("behind its hand-over", &db, rocks);
+    drop(db);
+    let db = open(dir);
+    held_as_on_rocksdb("opened again", &db, rocks);
+}
+
+/// A block appends to an MMR tree twice, and a hand-over falls
+/// between the two: it makes pages of the block before, which made
+/// the tree. The first append enters the subtree of the tree, so the
+/// second, which states the element of the tree again with what it
+/// hosts, is applied over pages that were asked nothing of a subtree
+/// that no commit has entered. It is taken as RocksDB takes it, in a
+/// store that an open made: the store holds what RocksDB holds behind
+/// the commit, behind its hand-over and opened again.
+#[test]
+fn a_second_append_behind_a_hand_over_inside_its_block_is_taken() {
+    fn history<E: StreamEngine>(db: &GroveDb<E>, hand_over: impl FnOnce()) {
+        let version = GroveVersion::latest();
+        let zoo: &[&[u8]] = &[b"zoo"];
+        let direct: &[&[u8]] = &[b"zoo", b"direct"];
+        let count: &[&[u8]] = &[b"zoo", b"direct", b"count"];
+        block(
+            db,
+            &[
+                (NOWHERE, b"zoo", Element::empty_tree()),
+                (zoo, b"direct", Element::empty_tree()),
+                (direct, b"count", Element::empty_count_tree()),
+                (direct, b"mmr", Element::empty_mmr_tree()),
+            ],
+            || (),
+        );
+        let transaction = db.start_transaction();
+        let made = db.insert(count, b"g1", item(1), None, Some(&transaction), version);
+        made.unwrap().expect("an insert");
+        let first = db.mmr_tree_append(direct, b"mmr", vec![7; 40], Some(&transaction), version);
+        first.unwrap().expect("the first append");
+        hand_over();
+        let second = db.mmr_tree_append(direct, b"mmr", vec![8; 40], Some(&transaction), version);
+        second
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the append behind the hand-over: {error}"));
+        let committed = db.commit_transaction(transaction).unwrap();
+        committed.unwrap_or_else(|error| panic!("the commit of the block: {error}"));
+    }
+    let scratch = tempfile::tempdir().expect("a directory");
+    let rocks = GroveDb::<RocksDbEngine>::open_with_engine(scratch.path());
+    let rocks = rocks.expect("a database on RocksDB");
+    history(&rocks, || ());
+    let dir = tempfile::tempdir().expect("a directory");
+    // The store is one that an open made: its views say nothing of
+    // what the pages hold.
+    drop(open(dir.path()));
+    let db = open(dir.path());
+    history(&db, || hand_over(&db));
+    held_at_three_moments(dir.path(), db, &rocks);
+}
+
+/// A tree is converted to another tree type, and a block writes under
+/// it behind the commit of the conversion, with a hand-over of that
+/// commit between the write and the block's commit. The block read
+/// the element of the tree while the conversion was in the log, and
+/// states it again with what it hosts. Its commit is taken, the trial
+/// of an open behind it holds, and the store holds what RocksDB holds
+/// behind the commit, behind its hand-over and opened again: with the
+/// tree type that the conversion gave. Two histories: the conversion
+/// in the block before, and a conversion of the tree above in a
+/// transaction of its own beside the open block.
+#[test]
+fn a_block_under_a_converted_tree_commits_behind_the_hand_over_of_the_conversion() {
+    fn in_the_block_before<E: StreamEngine>(db: &GroveDb<E>, hand_over: impl FnOnce()) {
+        let version = GroveVersion::latest();
+        let top: &[&[u8]] = &[b"conversions"];
+        let tree: &[&[u8]] = &[b"conversions", b"r"];
+        let sum: &[&[u8]] = &[b"conversions", b"r", b"sum"];
+        let transaction = db.start_transaction();
+        for (path, key, element) in [
+            (NOWHERE, &b"conversions"[..], Element::empty_tree()),
+            (top, b"r", Element::empty_tree()),
+            (tree, b"sum", Element::empty_sum_tree()),
+            (sum, b"b", Element::new_sum_item(-914_504)),
+        ] {
+            let made = db.insert(path, key, element, None, Some(&transaction), version);
+            made.unwrap().expect("an insert");
+        }
+        let converted = db.convert_to_big_sum_tree(tree, b"sum", Some(&transaction), version);
+        converted.unwrap().expect("the conversion");
+        let committed = db.commit_transaction(transaction).unwrap();
+        committed.expect("the block of the conversion");
+        let transaction = db.start_transaction();
+        let deleted = db.delete(sum, b"b", None, Some(&transaction), version);
+        deleted.unwrap().expect("the delete");
+        hand_over();
+        let committed = db.commit_transaction(transaction).unwrap();
+        committed.unwrap_or_else(|error| panic!("the commit of the block: {error}"));
+    }
+    fn beside_the_block<E: StreamEngine>(db: &GroveDb<E>, hand_over: impl FnOnce()) {
+        let version = GroveVersion::latest();
+        let top: &[&[u8]] = &[b"conversions"];
+        let outer: &[&[u8]] = &[b"conversions", b"outer"];
+        block(
+            db,
+            &[
+                (NOWHERE, b"conversions", Element::empty_tree()),
+                (top, b"outer", Element::empty_sum_tree()),
+                (outer, b"inner", Element::empty_sum_tree()),
+            ],
+            || (),
+        );
+        let transaction = db.start_transaction();
+        let beside = db.convert_to_big_sum_tree(top, b"outer", None, version);
+        beside.unwrap().expect("the conversion beside the block");
+        let inside = db.convert_to_big_sum_tree(outer, b"inner", Some(&transaction), version);
+        inside.unwrap().expect("the conversion in the block");
+        hand_over();
+        let committed = db.commit_transaction(transaction).unwrap();
+        committed.unwrap_or_else(|error| panic!("the commit of the block: {error}"));
+    }
+    for beside in [false, true] {
+        let scratch = tempfile::tempdir().expect("a directory");
+        let rocks = GroveDb::<RocksDbEngine>::open_with_engine(scratch.path());
+        let rocks = rocks.expect("a database on RocksDB");
+        let dir = tempfile::tempdir().expect("a directory");
+        let db = open(dir.path());
+        match beside {
+            false => {
+                in_the_block_before(&rocks, || ());
+                in_the_block_before(&db, || hand_over(&db));
+            }
+            true => {
+                beside_the_block(&rocks, || ());
+                beside_the_block(&db, || hand_over(&db));
+            }
+        }
+        held_at_three_moments(dir.path(), db, &rocks);
+    }
+}
+
+/// A block writes an item below a tree, with a hand-over of the block
+/// before between its write and its commit: its commit states the
+/// nodes above the item by their hashes alone, in the log. The next
+/// block removes the tree with what it holds, by a delete of a batch,
+/// again with a hand-over between its write and its commit: that
+/// hand-over writes those nodes again where they lie. The removal
+/// names the root of each Merk that goes, which it read in the log.
+/// Its commit is taken, and the store opens again and holds what it
+/// held: an open finds each node that the commit names.
+#[test]
+fn a_tree_whose_nodes_the_block_before_wrote_is_removed_behind_a_hand_over_and_the_store_opens() {
+    use grovedb::batch::QualifiedGroveDbOp;
+    let version = GroveVersion::latest();
+    let dir = tempfile::tempdir().expect("a directory");
+    let db = open(dir.path());
+    let a: &[&[u8]] = &[b"a"];
+    let b: &[&[u8]] = &[b"a", b"b"];
+    let k: &[&[u8]] = &[b"a", b"b", b"k"];
+    let one: &[&[u8]] = &[b"a", b"b", b"k", b"1"];
+    block(
+        &db,
+        &[
+            (NOWHERE, b"a", Element::empty_tree()),
+            (a, b"b", Element::empty_tree()),
+            (a, b"stays", item(3)),
+            (b, b"k", Element::empty_tree()),
+            (k, b"1", Element::empty_tree()),
+            (one, b"x", item(1)),
+        ],
+        || (),
+    );
+    block(&db, &[(one, b"y", item(2))], || hand_over(&db));
+    let transaction = db.start_transaction();
+    let ops = vec![QualifiedGroveDbOp::delete_op(
+        vec![b"a".to_vec(), b"b".to_vec()],
+        b"k".to_vec(),
+    )];
+    let removed = db.apply_batch(ops, None, Some(&transaction), version);
+    removed
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the removal of the tree: {error}"));
+    hand_over(&db);
+    let committed = db.commit_transaction(transaction).unwrap();
+    committed.unwrap_or_else(|error| panic!("the commit of the removal: {error}"));
+    let before = root_hash(&db);
+    drop(db);
+    let engine = LigninEngine::open_over_a_store(dir.path(), &Options::default());
+    let engine = engine.unwrap_or_else(|error| panic!("the store opened again: {error:?}"));
+    let db: Grove = GroveDb::from_engine(engine);
+    assert_eq!(
+        root_hash(&db),
+        before,
+        "the root hash of the store opened again"
+    );
+    assert_eq!(get(&db, a, b"stays"), item(3));
+    let gone = db.get(b, b"k", None, version).unwrap();
+    assert!(gone.is_err(), "the tree that was removed: {gone:?}");
+}

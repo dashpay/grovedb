@@ -209,9 +209,8 @@ impl Txn<'_> {
         }
         match wrote {
             Some(None) => return found(Read::None),
-            Some(Some(identity)) => {
-                let Some(Entry::Record(record) | Entry::Hashes(record)) = self.node(identity)
-                else {
+            Some(Some((identity, held))) => {
+                let Some(Entry::Record(record) | Entry::Hashes(record)) = held else {
                     return Err(WriterError::Base("a written node has no record".to_owned()).into());
                 };
                 return found(Read::Entry(identity, record));
@@ -248,7 +247,7 @@ impl Txn<'_> {
         let root = root.map(|root| root.identity);
         if let Some(identity) = root
             && let Some(Entry::Record(record) | Entry::Hashes(record)) =
-                self.committed_node(identity)
+                self.committed_node(identity)?
             && *record.key == *key
         {
             Counts::add(&counts.hits);
@@ -271,7 +270,7 @@ impl Txn<'_> {
             && let Some(HostedRoot::Node(root)) = self.hosted_root(host, host_key, subtree)?
             && *root.key == *key
         {
-            match self.committed_node(root.identity) {
+            match self.committed_node(root.identity)? {
                 Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
                     Counts::add(&counts.hits);
                     Counts::add(&counts.roots_by_host);
@@ -300,7 +299,7 @@ impl Txn<'_> {
             Some(None) => return found(Read::None),
             Some(Some(identity)) => {
                 let Some(Entry::Record(record) | Entry::Hashes(record)) =
-                    self.committed_node(identity)
+                    self.committed_node(identity)?
                 else {
                     return Err(WriterError::Base("a noted node has no record".to_owned()).into());
                 };
@@ -325,7 +324,7 @@ impl Txn<'_> {
         let Some(identity) = self.session().identity_at(at)? else {
             return found(Read::None);
         };
-        match self.committed_node(identity) {
+        match self.committed_node(identity)? {
             // The page was read for the search: it is not read again.
             None => {
                 self.saw_in(pages, identity, key, &node);
@@ -354,7 +353,7 @@ impl Txn<'_> {
             return Ok(None);
         };
         let counts = self.session().counts();
-        match self.committed_node(identity) {
+        match self.committed_node(identity)? {
             Some(Entry::Record(record) | Entry::Hashes(record)) if *record.key == *key => {
                 Counts::add(&counts.hits);
                 Ok(Some(Read::Entry(identity, record)))

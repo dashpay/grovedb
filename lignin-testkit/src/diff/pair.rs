@@ -1243,10 +1243,11 @@ fn the_writer_refuses_a_child_beside(
 }
 
 /// The words of the refusal of a commit whose transaction read before
-/// the last two hand-overs, by the writer that keeps nothing
-/// (`lignindb::writer::Txn::commit`).
+/// more hand-overs than it has the pages of, by the writer that keeps
+/// nothing (`lignindb::writer::Txn::commit`): it is given the pages of
+/// eight between two of its operations.
 const READ_BEFORE_TWO_HAND_OVERS: &str =
-    "the transaction holds nodes that it read before the last two hand-overs";
+    "the transaction holds nodes that it read before more hand-overs than it has the pages of";
 
 /// Whether the engines answered `op` as RocksDB and the writer that
 /// keeps nothing answer the commit of a block whose transaction read

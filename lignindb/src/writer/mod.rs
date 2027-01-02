@@ -29,6 +29,16 @@
 //! again, and a hand-over between them moves no transaction off the
 //! pages that it reads.
 //!
+//! **A page that cannot be read.** A transaction that goes onto the
+//! pages of a hand-over has the session ask those pages again, at the
+//! first use, what it had asked the pages before. On RocksDB a page
+//! that cannot be read fails the reads that need it; here, where it
+//! fails such an ask, it ends the session's answers until the store is
+//! opened again: every operation of a transaction that reads or
+//! writes through the pages is refused from there on, and each
+//! refusal has the words of that first failure, with the epoch and
+//! the prefix that were asked and what the pages said of the read.
+//!
 //! # What it does not take yet
 //!
 //! **A Merk that no element hosts** and that is not the base Merk: a
@@ -311,7 +321,7 @@ pub use disk::{Begun, DiskPages};
 pub use error::{Unlogged, WriterError};
 #[cfg(feature = "planted")]
 #[doc(hidden)]
-pub use fault::{plant, Fault, Said};
+pub use fault::{met, plant, Fault, Said};
 pub use group::GroupNamed;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;

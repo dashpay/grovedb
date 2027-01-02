@@ -35,13 +35,14 @@ use lignin_tree::{
 use super::{link, put};
 use crate::{
     txn::{
-        Batch, HostName, HostPut, Hosted, MerkWrite, NodePut, RootPut, Subtree, SubtreeWrite,
-        ValuePut,
+        Batch, Column, HostName, HostPut, Hosted, MerkWrite, NodePut, RecordWrite, RootPut,
+        Subtree, SubtreeWrite, Unit, ValuePut,
     },
     writer::{
         fault::{plant, Fault as Planted, Said},
         over::Epoch,
         replay::{replay, Beside},
+        session::HAND_OVERS_KEPT,
         Base, Committed, DiskPages, Made, Namespaces, PagesHosted, Recovered, Session, Staged, Txn,
         Unlogged, WriterError,
     },
@@ -2098,8 +2099,7 @@ impl OnDisk {
             merks: &[above],
             ..Batch::default()
         };
-        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
-        applied.expect("the batch is applied");
+        txn.apply(&batch, &Staged::at(txn.stamp()), &*pages)?;
         txn.commit().map(|_| ())
     }
 
@@ -4143,6 +4143,808 @@ fn a_commit_behind_a_hand_over_states_what_it_wrote(last: Last) {
             store.lower_is_dropped(&[]).expect("the drop");
             assert_eq!(store.dropped_by_the_last_commit(), [(3, true)], "{wrote:?}");
         }
+    }
+}
+
+/// Where the nodes that a transaction changes were when its batch was
+/// applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ReadIn {
+    /// In the log: no hand-over had made pages of their commit.
+    TheLog,
+    /// In the pages, and in the log behind them: a commit that no
+    /// hand-over had made pages of changed them. The hand-over writes
+    /// their records again where they lay.
+    ThePagesAndTheLog,
+}
+
+/// A hand-over between a batch of a transaction and its commit, with
+/// no commit beside the transaction, makes pages of the commits that
+/// were in the log when the batch was applied. A node of such a commit
+/// had no place in the pages then. The commit states every node with
+/// the place that the pages of its view have it at: its group goes
+/// into a log that lies over those pages, and an open has nothing else
+/// of a node that no group of that log states. So the commit is
+/// taken, the dry run of an open holds, and the pages that are made of
+/// it, and the store that is opened behind them, hold what was
+/// written: where the nodes were changed by their hashes alone and
+/// where they were stated with their values. The places are made
+/// exact where the transaction goes onto those pages. With the places
+/// left as the batch read them, the dry run names the first node: its
+/// change names no place.
+///
+/// The same history over nodes that lay in the pages, with a commit in
+/// the log that changed them, is taken too, with the session kept and
+/// behind an open: the hand-over writes those records again where
+/// they lay, so their places stand either way.
+#[test]
+fn a_commit_behind_the_hand_over_of_what_its_batch_read_in_the_log_states_the_places_of_its_pages()
+{
+    a_commit_states_the_places_of_its_pages(ReadIn::TheLog, Last::Kept);
+    Last::both(|last| a_commit_states_the_places_of_its_pages(ReadIn::ThePagesAndTheLog, last));
+    let as_read = ends_with(Planted::PlacesOfThePagesBefore, || {
+        a_commit_states_the_places_of_its_pages(ReadIn::TheLog, Last::Kept);
+    });
+    assert!(as_read.contains("names no place"), "{as_read}");
+}
+
+/// The words that `history` ends with where `fault` is planted: those
+/// of its panic, and none where it ends well.
+fn ends_with(fault: Planted, history: impl Fn() + std::panic::UnwindSafe) -> String {
+    plant(Some(fault));
+    let ended = catch_unwind(history);
+    plant(None);
+    let Err(panic) = ended else {
+        return String::new();
+    };
+    match panic.downcast::<String>() {
+        Ok(words) => *words,
+        Err(panic) => match panic.downcast::<&str>() {
+            Ok(words) => (*words).to_owned(),
+            Err(_) => String::new(),
+        },
+    }
+}
+
+fn a_commit_states_the_places_of_its_pages(read_in: ReadIn, last: Last) {
+    let three = [3; 32];
+    for hashes in [true, false] {
+        let how = format!("{read_in:?}, {last:?}, by hashes alone: {hashes}");
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        let made = store.said_by_the_last_commit(|entry| match entry {
+            lignin_format::v2::log::Entry::Record(record) => {
+                Some((record.key.to_vec(), record.identity))
+            }
+            _ => None,
+        });
+        if read_in == ReadIn::ThePagesAndTheLog {
+            store.hand_over();
+            store = store.for_the_last_step(dir.path(), last);
+            // A commit that stays in the log: it writes the child, and
+            // with it the hashes of the two nodes over it.
+            let above = OnDisk::host_again(&TWO, &[UNDER]);
+            let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+            let mut top = put(b"m", &TWO, ValuePut::Keep, Some(store.read(UNDER, b"m")));
+            top.left = link(b"c", &TWO);
+            let child = put(b"c", &TWO, ValuePut::Value(b"child, written"), None);
+            let below = [top, child];
+            let below = merk(UNDER, &below, &[], RootPut::Keep);
+            let stays = store.commit(&[above, below], &[]);
+            stays.unwrap_or_else(|error| panic!("{how}: the commit that stays: {error}"));
+        }
+        // What a read of the transaction names a node by: a node of
+        // the log alone has no place.
+        let read = |subtree: Subtree, key: &[u8]| match read_in {
+            ReadIn::ThePagesAndTheLog => store.read(subtree, key),
+            ReadIn::TheLog => {
+                let (_, identity) = made
+                    .iter()
+                    .find(|(known, _)| known == key)
+                    .expect("the node");
+                Handle {
+                    identity: *identity,
+                    place: None,
+                }
+            }
+        };
+        {
+            let (txn, pages) = store.begin();
+            txn.tell_host(UNDER, || Some(host()));
+            let (above, mut top) = match hashes {
+                true => (
+                    put(b"h", &three, ValuePut::Keep, Some(read(ROOT, b"h"))),
+                    put(b"m", &three, ValuePut::Keep, Some(read(UNDER, b"m"))),
+                ),
+                false => (
+                    OnDisk::host_again(&three, &[UNDER]),
+                    put(b"m", &three, ValuePut::Value(b"top, written"), None),
+                ),
+            };
+            top.left = link(b"c", &three);
+            let child = put(b"c", &three, ValuePut::Value(b"child, written again"), None);
+            let below = [top, child];
+            let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+            let below = merk(UNDER, &below, &[], RootPut::Keep);
+            let batch = Batch {
+                merks: &[above, below],
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.unwrap_or_else(|error| panic!("{how}: the batch: {error}"));
+            // The hand-over of what was in the log, with nothing
+            // committed beside the transaction.
+            store.hand_over();
+            let committed = txn.commit();
+            committed.unwrap_or_else(|error| panic!("{how}: the commit: {error}"));
+        }
+        let tried = store.pages.would_recover(&store.session);
+        tried.unwrap_or_else(|error| panic!("{how}: the dry run: {error}"));
+        store.hand_over();
+        for opened in [false, true] {
+            if opened {
+                drop(store);
+                store = OnDisk::again(dir.path());
+            }
+            for (subtree, key) in [(ROOT, &b"h"[..]), (UNDER, b"m"), (UNDER, b"c")] {
+                let (_, record) = store.in_pages(subtree, key).expect("the node");
+                assert_eq!(record.value_hash, three, "{how}: {key:?}, opened: {opened}");
+            }
+        }
+    }
+}
+
+impl OnDisk {
+    /// [`Self::with_a_hosted_merk`], which stays in the log, and how a
+    /// read over that log names each of its nodes by its key: with no
+    /// place.
+    fn with_a_hosted_merk_in_the_log(&self) -> impl Fn(&[u8]) -> Handle + use<> {
+        self.with_a_hosted_merk();
+        let made = self.said_by_the_last_commit(|entry| match entry {
+            lignin_format::v2::log::Entry::Record(record) => {
+                Some((record.key.to_vec(), record.identity))
+            }
+            _ => None,
+        });
+        move |key| {
+            let (_, identity) = made
+                .iter()
+                .find(|(known, _)| known == key)
+                .expect("the node");
+            Handle {
+                identity: *identity,
+                place: None,
+            }
+        }
+    }
+
+    /// The nodes `m` and `c` of the Merk of `UNDER`, and with `host`
+    /// the node `h` over them, hold the hash `hash` in the pages under
+    /// the newest view, and in the store that is opened again.
+    fn holds_in_pages_and_opened_again(mut self, dir: &Path, hash: [u8; 32], host: bool) {
+        for opened in [false, true] {
+            if opened {
+                drop(self);
+                self = Self::again(dir);
+            }
+            let nodes = [(UNDER, &b"m"[..]), (UNDER, b"c"), (ROOT, b"h")];
+            for (subtree, key) in &nodes[..2 + usize::from(host)] {
+                let (_, record) = self.in_pages(*subtree, key).expect("the node");
+                assert_eq!(record.value_hash, hash, "{key:?}, opened: {opened}");
+            }
+        }
+    }
+}
+
+/// A hand-over between two batches of a transaction, with no commit
+/// beside it, leaves the second batch over pages that the transaction
+/// asked nothing. The first batch enters a subtree if it is absent,
+/// under a node that it writes; the second states that node again and
+/// keeps what it hosts. The writer looks under the prefix that the
+/// record of the node names, before anything of the second batch asks
+/// the pages under that prefix, and no view says anything of a
+/// subtree that no commit entered. The session asks the pages of an
+/// epoch, at the first use, what it asked the pages before: so the
+/// batch is taken as it is with no hand-over before it, the dry run
+/// of an open holds behind the commit, and the pages that are made of
+/// it, and the store that is opened behind them, hold what was
+/// written. Without that rule the batch is refused: what the pages
+/// hold of the subtree was not asked.
+#[test]
+fn a_batch_behind_a_hand_over_states_a_host_again_with_what_it_hosts() {
+    Last::both(a_host_is_stated_again_behind_a_hand_over);
+    for last in [Last::Kept, Last::Opened] {
+        let unasked = ends_with(Planted::PagesOfAnotherEpochUnasked, || {
+            a_host_is_stated_again_behind_a_hand_over(last);
+        });
+        assert!(
+            unasked.contains("what the pages hold of a subtree was not asked"),
+            "{last:?}: {unasked}"
+        );
+    }
+}
+
+fn a_host_is_stated_again_behind_a_hand_over(last: Last) {
+    // The subtree that the transaction enters, under the node `n`.
+    let entered = Subtree::new([21; 32]);
+    let (three, four) = ([3; 32], [4; 32]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    store = store.for_the_last_step(dir.path(), last);
+    // A commit that stays in the log.
+    store.with_a_flat_tree();
+    {
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        let enter = [SubtreeWrite::EnterIfAbsent {
+            subtree: entered,
+            tree_type: &[0],
+            host: Some(HostPut {
+                subtree: ROOT,
+                key: b"n",
+                position: 0,
+            }),
+        }];
+        let mut top = OnDisk::host_again(&three, &[UNDER]);
+        top.left = link(b"f", &ONE);
+        top.right = link(b"n", &three);
+        let mut named = put(b"n", &three, ValuePut::Value(b"a tree"), None);
+        let hosted = [entered];
+        named.hosted = Hosted::Set(&hosted);
+        let above = [top, named];
+        let above = merk(ROOT, &above, &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above],
+            subtrees: &enter,
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.unwrap_or_else(|error| panic!("{last:?}: the first batch: {error}"));
+        store.hand_over();
+        // The pages that the hand-over made, as a caller takes them
+        // for its next operation, and the host with what it hosts
+        // already.
+        let view = txn.pin();
+        let pages = view.under().pages().expect("a view over pages");
+        let kept = put(b"n", &four, ValuePut::Value(b"a tree"), None);
+        let above = merk(ROOT, std::slice::from_ref(&kept), &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.unwrap_or_else(|error| panic!("{last:?}: the batch behind the hand-over: {error}"));
+        let committed = txn.commit();
+        committed.unwrap_or_else(|error| panic!("{last:?}: the commit: {error}"));
+    }
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("{last:?}: the dry run: {error}"));
+    store.hand_over();
+    for opened in [false, true] {
+        if opened {
+            drop(store);
+            store = OnDisk::again(dir.path());
+        }
+        let (_, record) = store.in_pages(ROOT, b"n").expect("the host");
+        assert_eq!(record.value_hash, four, "{last:?}, opened: {opened}");
+    }
+}
+
+/// The same history with pages that are not read from the hand-over
+/// on, in a store that an open made: the ask at the first use fails.
+/// The caller has the error, and no answer: at the batch that states
+/// the host again, and at the commit of a transaction that did
+/// nothing behind the hand-over, whose commit is the first to ask.
+/// Nothing of the transaction is appended. From there on the session
+/// takes no batch and no commit and answers no read of a transaction:
+/// each is refused where it begins. The store that is opened again
+/// holds what was committed before the transaction, whole, and
+/// nothing of it.
+///
+/// The read is failed where the ask is made
+/// ([`Planted::AskOfTheFirstUseUnread`]): behind a hand-over the pages
+/// that such an ask reads are held in memory, and a failure of the
+/// file layer does not reach it.
+#[test]
+fn pages_that_are_not_read_at_an_ask_of_the_first_use_fail_the_operation_and_the_commit() {
+    let unread = "were asked what they hold under";
+    // Each refusal has the words of the first failure: the epoch and
+    // the prefix that were asked, and what the pages said of the read.
+    let first = "a page was not read";
+    let refused = |what: &str, answer: Result<(), WriterError>| match answer {
+        Err(WriterError::Base(why)) if why.contains(unread) && why.contains(first) => why,
+        other => panic!("{what}: {other:?}"),
+    };
+    for at_the_commit in [false, true] {
+        let entered = Subtree::new([21; 32]);
+        let (three, four) = ([3; 32], [4; 32]);
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        store.with_a_hosted_merk();
+        store.hand_over();
+        let store = store.for_the_last_step(dir.path(), Last::Opened);
+        // A commit that stays in the log.
+        store.with_a_flat_tree();
+        {
+            let (txn, pages) = store.begin();
+            txn.tell_host(UNDER, || Some(host()));
+            let enter = [SubtreeWrite::EnterIfAbsent {
+                subtree: entered,
+                tree_type: &[0],
+                host: Some(HostPut {
+                    subtree: ROOT,
+                    key: b"n",
+                    position: 0,
+                }),
+            }];
+            let mut top = OnDisk::host_again(&three, &[UNDER]);
+            top.left = link(b"f", &ONE);
+            top.right = link(b"n", &three);
+            let mut named = put(b"n", &three, ValuePut::Value(b"a tree"), None);
+            let hosted = [entered];
+            named.hosted = Hosted::Set(&hosted);
+            let above = [top, named];
+            let above = merk(ROOT, &above, &[], RootPut::Keep);
+            let batch = Batch {
+                merks: &[above],
+                subtrees: &enter,
+                ..Batch::default()
+            };
+            let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+            applied.expect("the first batch");
+            store.hand_over();
+            // From here on the pages are not read at such an ask.
+            plant(Some(Planted::AskOfTheFirstUseUnread));
+            if !at_the_commit {
+                let view = txn.pin();
+                let pages = view.under().pages().expect("a view over pages");
+                let kept = put(b"n", &four, ValuePut::Value(b"a tree"), None);
+                let above = merk(ROOT, std::slice::from_ref(&kept), &[], RootPut::Keep);
+                let batch = Batch {
+                    merks: &[above],
+                    ..Batch::default()
+                };
+                let stamp = txn.stamp();
+                let applied = txn.apply(&batch, &Staged::at(stamp), &**pages);
+                refused("the batch behind the hand-over", applied.map(|_| ()));
+                // A batch that is refused is not counted.
+                assert_eq!(txn.stamp(), stamp);
+            }
+            refused("the commit", txn.commit().map(|_| ()));
+            plant(None);
+        }
+        // The session takes no batch more, with the cause gone too,
+        // and answers no read.
+        assert!(store
+            .session
+            .unread()
+            .is_some_and(|why| why.contains(unread)));
+        let again = store.flat_alone(&TWO);
+        refused("a batch behind the failed ask", again);
+        {
+            let reader = store.session.begin();
+            let read = reader.hosted_root(ROOT, b"h", UNDER);
+            refused("a read behind the failed ask", read.map(|_| ()));
+        }
+        // The store opens whole.
+        drop(store);
+        let store = OnDisk::again(dir.path());
+        // Nothing of the transaction was in the log: the hand-over had
+        // made pages of the commit before it.
+        assert_eq!(store.recovered.commits, 0, "at the commit: {at_the_commit}");
+        let (_, top) = store
+            .in_pages(ROOT, b"h")
+            .expect("the root of the base Merk");
+        assert_eq!(top.value_hash, ONE, "at the commit: {at_the_commit}");
+        assert!(store.in_pages(ROOT, b"f").is_some() && store.in_pages(UNDER, b"m").is_some());
+        assert!(
+            store.in_pages(ROOT, b"n").is_none(),
+            "at the commit: {at_the_commit}"
+        );
+    }
+}
+
+/// A commit is held against the open transactions where it is
+/// published, and a read of a node answers by what that comparison
+/// met. A transaction writes under a Merk of the pages and goes onto
+/// the pages of a hand-over, and a commit beside it takes a range of
+/// flat records out: the comparison asks what the Merk that the
+/// transaction wrote under is below, of pages that were not asked
+/// under that prefix yet. Where that ask fails the commit stays, which
+/// is appended, and the read of a node by the transaction gives the
+/// error of the ask and no node.
+#[test]
+fn a_read_of_a_node_gives_the_error_of_an_ask_that_failed_where_a_commit_was_held_against_it() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    store.with_a_hosted_merk();
+    store.hand_over();
+    let store = store.for_the_last_step(dir.path(), Last::Opened);
+    store.with_a_flat_tree();
+    let (txn, pages) = store.begin();
+    let child = store.read(UNDER, b"c").identity;
+    store
+        .root_alone(&txn, &pages)
+        .expect("a batch under the Merk");
+    store.hand_over();
+    let _onto = txn.pin();
+    // A commit beside the transaction that takes a range out.
+    {
+        let (beside, pages) = store.begin();
+        beside.tell_host(FLATS, || Some(flat_host()));
+        let range = [RecordWrite::DeleteRange {
+            unit: Unit {
+                subtree: FLATS,
+                column: Column::Aux,
+            },
+            start: b"a",
+            end: None,
+        }];
+        let batch = Batch {
+            records: &range,
+            ..Batch::default()
+        };
+        let applied = beside.apply(&batch, &Staged::at(beside.stamp()), &*pages);
+        applied.expect("the range is taken out");
+        plant(Some(Planted::AskOfTheFirstUseUnread));
+        let committed = beside.commit();
+        plant(None);
+        committed.expect("the commit beside the transaction");
+    }
+    assert!(store.session.unread().is_some(), "the comparison asked");
+    let read = txn.committed_node(child);
+    match read {
+        Err(WriterError::Base(why)) if why.contains("were asked what they hold under") => {}
+        other => panic!("the read: {other:?}"),
+    }
+}
+
+/// A transaction writes nodes that are in the log, sets a savepoint or
+/// begins an undo scope, and writes them again: its undo list holds
+/// the entries of before, which name no place. A hand-over makes pages
+/// of the log, the transaction goes onto them, and a rewind puts the
+/// entries back. The crossing made their places exact as it made those
+/// of the entries that stood: the commit states each node at the place
+/// that the pages have it at, the dry run of an open holds, and the
+/// pages that are made of the commit, and the store that is opened
+/// behind them, hold what the first write stated. With the entries of
+/// the undo list left as they were read, the dry run names the first
+/// node: its change names no place.
+#[test]
+fn a_rewind_behind_a_hand_over_puts_back_entries_with_the_places_of_its_pages() {
+    for scope in [false, true] {
+        a_rewind_behind_a_hand_over(scope);
+        let as_read = ends_with(Planted::UndoOfThePagesBefore, || {
+            a_rewind_behind_a_hand_over(scope);
+        });
+        assert!(
+            as_read.contains("names no place"),
+            "an undo scope: {scope}: {as_read}"
+        );
+    }
+}
+
+fn a_rewind_behind_a_hand_over(scope: bool) {
+    let (three, four) = ([3; 32], [4; 32]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    let read = store.with_a_hosted_merk_in_the_log();
+    {
+        let (txn, pages) = store.begin();
+        txn.tell_host(UNDER, || Some(host()));
+        // By their hashes alone: each entry keeps what its node holds.
+        let above = put(b"h", &three, ValuePut::Keep, Some(read(b"h")));
+        let mut top = put(b"m", &three, ValuePut::Keep, Some(read(b"m")));
+        top.left = link(b"c", &three);
+        let child = put(b"c", &three, ValuePut::Value(b"child, written"), None);
+        let below = [top, child];
+        let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+        let below = merk(UNDER, &below, &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above, below],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("the first batch");
+        let marked = match scope {
+            true => txn.begin_undo_scope(),
+            false => txn.set_savepoint(),
+        };
+        marked.expect("a mark");
+        // The same nodes again, each with its whole record.
+        let above = OnDisk::host_again(&four, &[UNDER]);
+        let mut top = put(b"m", &four, ValuePut::Value(b"top, written"), None);
+        top.left = link(b"c", &four);
+        let child = put(b"c", &four, ValuePut::Value(b"child, written again"), None);
+        let below = [top, child];
+        let above = merk(ROOT, std::slice::from_ref(&above), &[], RootPut::Keep);
+        let below = merk(UNDER, &below, &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[above, below],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &*pages);
+        applied.expect("the second batch");
+        store.hand_over();
+        let _onto = txn.pin();
+        let rewound = match scope {
+            true => txn.rollback_undo_scope(),
+            false => txn.rollback_to_savepoint(),
+        };
+        rewound.expect("a rewind");
+        txn.commit().expect("the commit");
+    }
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("the dry run: {error}"));
+    store.hand_over();
+    store.holds_in_pages_and_opened_again(dir.path(), three, true);
+}
+
+impl OnDisk {
+    /// A transaction that writes the nodes `m` and `c` of the Merk of
+    /// `UNDER` with the hash `hash`, by the handles that `read` gives:
+    /// with nothing of their host.
+    fn writes_under(&self, read: &impl Fn(&[u8]) -> Handle, hash: &[u8; 32]) -> Txn<'_> {
+        let (txn, pages) = self.begin();
+        Self::write_under(&txn, &pages, read, hash);
+        txn
+    }
+
+    /// The batch of [`Self::writes_under`], through `txn` over the
+    /// pages `pages` that it took.
+    fn write_under(
+        txn: &Txn<'_>,
+        pages: &Arc<dyn Epoch>,
+        read: &impl Fn(&[u8]) -> Handle,
+        hash: &[u8; 32],
+    ) {
+        txn.tell_host(UNDER, || Some(host()));
+        let mut top = put(b"m", hash, ValuePut::Keep, Some(read(b"m")));
+        top.left = link(b"c", hash);
+        let child = put(b"c", hash, ValuePut::Value(b"child, written"), None);
+        let below = [top, child];
+        let below = merk(UNDER, &below, &[], RootPut::Keep);
+        let batch = Batch {
+            merks: &[below],
+            ..Batch::default()
+        };
+        let applied = txn.apply(&batch, &Staged::at(txn.stamp()), &**pages);
+        applied.expect("the batch");
+    }
+
+    /// A commit beside a transaction that wrote under `UNDER`, which
+    /// writes no key of it, and the hand-over of that commit: the
+    /// `made`th hand-over since the transaction wrote, the first of
+    /// which is of the commit that its nodes were in.
+    fn hands_over_beside(&self, made: usize) {
+        match made {
+            1 => {}
+            2 => self.with_a_flat_tree(),
+            _ => {
+                let hash = [u8::try_from(made).expect("few hand-overs") + 10; 32];
+                self.flat_alone(&hash)
+                    .expect("a commit beside the transaction");
+            }
+        }
+        self.hand_over();
+    }
+}
+
+/// A transaction writes nodes that are in the log, and hand-overs are
+/// made before its commit: of the commit that the nodes were in, and
+/// of commits beside the transaction. The list of a hand-over says
+/// where that hand-over laid each node, and is the pages' of that
+/// epoch alone, so the session gives a transaction that has written
+/// the pages of each hand-over as it is made, and the transaction
+/// makes its places exact by each list in turn where it goes onto the
+/// newest. Its commit is taken behind two hand-overs, whether it took
+/// the pages anew between them or did nothing, and behind as many as
+/// a transaction is given the pages of: the dry run of an open holds,
+/// and the pages and the store that is opened behind them hold what it
+/// wrote. Behind one more it has let the pages go: its commit is
+/// refused by name and counted, and the session goes on.
+///
+/// The pages are counted while a transaction holds them. One that has
+/// written nothing is given none, and one that went onto the newest,
+/// was committed or was refused holds none.
+#[test]
+fn a_transaction_over_hand_overs_is_committed_while_it_has_the_pages_of_each() {
+    let three = [3; 32];
+    for (slept, anew) in [
+        (2, true),
+        (2, false),
+        (HAND_OVERS_KEPT, false),
+        (HAND_OVERS_KEPT + 1, false),
+    ] {
+        let how = format!("{slept} hand-overs, the pages taken anew between them: {anew}");
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        let read = store.with_a_hosted_merk_in_the_log();
+        let held = || store.session.pages_held_for_transactions();
+        // A transaction that writes nothing, open to the end.
+        let (idle, _) = store.begin();
+        let committed = {
+            let txn = store.writes_under(&read, &three);
+            for made in 1..=slept {
+                store.hands_over_beside(made);
+                let given = match (anew, made <= HAND_OVERS_KEPT) {
+                    (true, _) => 1,
+                    (false, true) => made,
+                    (false, false) => 0,
+                };
+                assert_eq!(held(), given as u64, "{how}: behind {made}");
+                if anew {
+                    let _onto = txn.pin();
+                    assert_eq!(held(), 0, "{how}: onto the pages of {made}");
+                }
+            }
+            txn.commit()
+        };
+        assert_eq!(held(), 0, "{how}: behind the commit");
+        drop(idle);
+        if slept > HAND_OVERS_KEPT {
+            let why = "the transaction holds nodes that it read before more hand-overs than it \
+                       has the pages of";
+            let refused = committed.err().map(|error| error.to_string());
+            assert!(
+                refused.as_ref().is_some_and(|said| said.contains(why)),
+                "{how}: {refused:?}"
+            );
+            assert_eq!(store.session.refused_over_hand_overs(), 1, "{how}");
+            // The session goes on: a commit is taken, and the pages
+            // hold what they held before the transaction.
+            let next = store.flat_alone(&[99; 32]);
+            next.unwrap_or_else(|error| panic!("{how}: a commit behind the refusal: {error}"));
+            let tried = store.pages.would_recover(&store.session);
+            tried.unwrap_or_else(|error| panic!("{how}: the dry run behind the refusal: {error}"));
+            store.hand_over();
+            store.holds_in_pages_and_opened_again(dir.path(), ONE, false);
+            continue;
+        }
+        committed.unwrap_or_else(|error| panic!("{how}: the commit: {error}"));
+        assert_eq!(store.session.refused_over_hand_overs(), 0, "{how}");
+        let tried = store.pages.would_recover(&store.session);
+        tried.unwrap_or_else(|error| panic!("{how}: the dry run: {error}"));
+        store.hand_over();
+        store.holds_in_pages_and_opened_again(dir.path(), three, false);
+    }
+}
+
+/// A transaction begins an operation between the moment at which a
+/// hand-over publishes its view and the moment at which the session
+/// gives the open transactions the pages of that view. It has those
+/// pages with the view, and those of the hand-over before it from the
+/// session: it goes through each, and its commit is taken. The pages
+/// that the session gives it afterwards, of the epoch that it has
+/// reached, it does not take.
+#[test]
+fn a_transaction_that_comes_to_a_view_before_it_is_given_its_pages_lacks_nothing() {
+    let three = [3; 32];
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    let read = store.with_a_hosted_merk_in_the_log();
+    let held = || store.session.pages_held_for_transactions();
+    let txn = store.writes_under(&read, &three);
+    store.hands_over_beside(1);
+    assert_eq!(held(), 1);
+    // The second hand-over gives its pages late.
+    plant(Some(Planted::PagesOfAHandOverGivenLate));
+    store.hands_over_beside(2);
+    plant(None);
+    assert_eq!(held(), 1);
+    let onto = txn.pin();
+    assert_eq!(held(), 0, "onto the newest pages");
+    let pages = Arc::clone(onto.under().pages().expect("a view over pages"));
+    store.session.passes(&pages);
+    assert_eq!(held(), 0, "the pages of an epoch that is reached");
+    let committed = txn.commit();
+    committed.unwrap_or_else(|error| panic!("the commit: {error}"));
+    drop((onto, pages, txn));
+    assert_eq!(store.session.refused_over_hand_overs(), 0);
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("the dry run: {error}"));
+    store.hand_over();
+    store.holds_in_pages_and_opened_again(dir.path(), three, false);
+}
+
+/// A transaction that has written nothing is given no pages. Where it
+/// then writes on the view that it has, behind a hand-over that it did
+/// not go onto, and another hand-over is made, it has the pages of the
+/// second alone: its places are of the epoch that it read them in, its
+/// commit is refused by name, and the session goes on. A caller that
+/// takes the pages anew before it writes is on the newest view when
+/// it writes, and is given the pages of every hand-over from there.
+#[test]
+fn a_transaction_that_first_writes_behind_a_hand_over_it_did_not_go_onto_is_refused_by_name() {
+    let three = [3; 32];
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    let read = store.with_a_hosted_merk_in_the_log();
+    let held = || store.session.pages_held_for_transactions();
+    let (txn, pages) = store.begin();
+    store.hands_over_beside(1);
+    assert_eq!(held(), 0, "it has written nothing");
+    OnDisk::write_under(&txn, &pages, &read, &three);
+    store.hands_over_beside(2);
+    assert_eq!(held(), 1);
+    let refused = txn.commit().err().map(|error| error.to_string());
+    let why = "the transaction holds nodes that it read before more hand-overs than it has the \
+               pages of";
+    assert!(
+        refused.as_ref().is_some_and(|said| said.contains(why)),
+        "{refused:?}"
+    );
+    assert_eq!(held(), 0, "behind the refusal");
+    assert_eq!(store.session.refused_over_hand_overs(), 1);
+    drop((pages, txn));
+    let next = store.flat_alone(&[99; 32]);
+    next.unwrap_or_else(|error| panic!("a commit behind the refusal: {error}"));
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("the dry run behind the refusal: {error}"));
+    store.hand_over();
+    store.holds_in_pages_and_opened_again(dir.path(), ONE, false);
+}
+
+/// A transaction that went over a hand-over whose pages it did not
+/// have holds places of the epoch that it read them in, and its commit
+/// would be refused. Where it rewinds what it wrote then, to a
+/// savepoint from before, it holds no such place any more and no
+/// rewind puts one back: what it writes from there on has places of
+/// the pages of its view, and its commit is taken.
+#[test]
+fn a_rewind_that_leaves_no_place_of_the_pages_before_lets_the_transaction_commit() {
+    let three = [3; 32];
+    let dir = tempfile::tempdir().expect("a directory");
+    let store = OnDisk::made(dir.path());
+    let read = store.with_a_hosted_merk_in_the_log();
+    let (txn, pages) = store.begin();
+    store.hands_over_beside(1);
+    txn.set_savepoint().expect("a savepoint");
+    OnDisk::write_under(&txn, &pages, &read, &[7; 32]);
+    store.hands_over_beside(2);
+    // Onto the newest pages, with the pages of the second hand-over
+    // alone: the places stay of the epoch that they were read in.
+    let onto = txn.pin();
+    let newest = Arc::clone(onto.under().pages().expect("a view over pages"));
+    txn.rollback_to_savepoint().expect("a rewind");
+    // What it writes now, it reads in the pages of its view.
+    let now = |key: &[u8]| store.read(UNDER, key);
+    OnDisk::write_under(&txn, &newest, &now, &three);
+    let committed = txn.commit();
+    committed.unwrap_or_else(|error| panic!("the commit: {error}"));
+    drop((onto, newest, pages, txn));
+    assert_eq!(store.session.refused_over_hand_overs(), 0);
+    let tried = store.pages.would_recover(&store.session);
+    tried.unwrap_or_else(|error| panic!("the dry run: {error}"));
+    store.hand_over();
+    store.holds_in_pages_and_opened_again(dir.path(), three, false);
+}
+
+/// A transaction that ends lets go of the pages of the hand-overs that
+/// it was given: one that is rolled back, and one that is dropped.
+#[test]
+fn a_transaction_that_ends_lets_go_of_the_pages_that_it_was_given() {
+    for rolled_back in [true, false] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = OnDisk::made(dir.path());
+        let read = store.with_a_hosted_merk_in_the_log();
+        let txn = store.writes_under(&read, &[3; 32]);
+        store.hands_over_beside(1);
+        store.hands_over_beside(2);
+        assert_eq!(store.session.pages_held_for_transactions(), 2);
+        if rolled_back {
+            txn.rollback().expect("a rollback");
+            assert_eq!(store.session.pages_held_for_transactions(), 0);
+        }
+        drop(txn);
+        assert_eq!(store.session.pages_held_for_transactions(), 0);
+        // A hand-over more gives nothing to a transaction that is
+        // gone.
+        store.hands_over_beside(3);
+        assert_eq!(store.session.pages_held_for_transactions(), 0);
     }
 }
 

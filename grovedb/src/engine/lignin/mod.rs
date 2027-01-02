@@ -634,7 +634,8 @@ impl LigninEngine {
 
     /// How many pages the store under the writer that keeps nothing
     /// holds, and what that writer refused over them: how many
-    /// transactions because they held nodes over two hand-overs, and
+    /// transactions because they held nodes over more hand-overs than
+    /// they had the pages of, and
     /// how many hand-overs because the node that hosts a Merk was
     /// stated by no commit, its record in the pages did not name the
     /// Merk as it is, and no way to it was found, or because the node
@@ -696,7 +697,8 @@ impl LigninEngine {
         let by_key = session.refused_links_by_key();
         let unnamed = session.unnamed_holding();
         Some(format!(
-            "{pages} pages; refused: {over_hand_overs} transactions over two hand-overs, \
+            "{pages} pages; refused: {over_hand_overs} transactions over more hand-overs than \
+             they had the pages of, \
              {unstated_hosts} hand-overs for a host that no commit states, {with_no_host} \
              transactions for a Merk that no element hosts, {twice} transactions for a node \
              that their group would state twice, {by_key} hand-overs for a link that names no \
