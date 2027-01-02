@@ -6,10 +6,18 @@
 //! finds it. Where the list comes from is said in [`super::grove`]: a
 //! second database that is never crashed.
 
-use std::{collections::BTreeSet, fmt, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use super::check::Held;
-use crate::diff::state::{Keyspace, Listing, Place, Record};
+use crate::{
+    diff::state::{Keyspace, Listing, Place, Record},
+    workload::Op,
+};
 
 /// A hash of GroveDB.
 pub type Hash = [u8; 32];
@@ -86,6 +94,76 @@ impl State {
             incomplete_restore,
             listed_twice,
         }
+    }
+
+    /// How this state differs from `expected`, as [`Self::difference`]
+    /// says it, and behind that what each of the two has alone: the
+    /// records that only this state holds, those that only `expected`
+    /// holds, and those that the two hold with other bytes, each by its
+    /// keyspace, its path, its key and the length of its bytes, and at
+    /// most `most` of each.
+    pub fn differences(&self, expected: &Self, most: usize) -> Option<String> {
+        let first = self.difference(expected)?;
+        let name = |record: &Record| {
+            let text = record.text();
+            let named = text.split(" = ").next().unwrap_or_default().to_string();
+            let left = match record.left_behind {
+                true => ", left behind",
+                false => "",
+            };
+            format!("{named} ({} bytes{left})", record.value.len())
+        };
+        let same = |one: &Record, other: &Record| {
+            (
+                &one.path,
+                one.secondary,
+                one.keyspace,
+                &one.key,
+                one.left_behind,
+            ) == (
+                &other.path,
+                other.secondary,
+                other.keyspace,
+                &other.key,
+                other.left_behind,
+            )
+        };
+        let alone = |ours: &[Record], theirs: &[Record]| -> Vec<String> {
+            (ours.iter())
+                .filter(|record| !theirs.iter().any(|other| same(record, other)))
+                .map(name)
+                .collect()
+        };
+        let changed: Vec<String> = (self.records.iter())
+            .filter(|record| {
+                (expected.records.iter())
+                    .any(|other| same(record, other) && record.value != other.value)
+            })
+            .map(name)
+            .collect();
+        let listed = |what: &str, records: Vec<String>| match records.len() {
+            0 => String::new(),
+            count => {
+                let shown: Vec<&str> = records.iter().take(most).map(String::as_str).collect();
+                let more = match count > shown.len() {
+                    true => ", …",
+                    false => "",
+                };
+                format!("\n    {count} records {what}: {}{more}", shown.join(", "))
+            }
+        };
+        Some(format!(
+            "{first}{}{}{}",
+            listed(
+                "that it alone holds",
+                alone(&self.records, &expected.records)
+            ),
+            listed(
+                "that the other alone holds",
+                alone(&expected.records, &self.records)
+            ),
+            listed("that the two hold with other bytes", changed),
+        ))
     }
 
     /// How this state differs from `expected`, in a line: nothing if it
@@ -410,6 +488,9 @@ pub enum Doing {
     DropsFlushed,
     /// `GroveDb::flush`.
     Flush,
+    /// Handing the commits of the engine's writer over to the pages of
+    /// its store, as a step of the workload.
+    HandOver,
     /// Making a checkpoint of the database.
     Checkpoint,
     /// Deleting a checkpoint.
@@ -430,6 +511,7 @@ impl Doing {
             Self::Beside => "a write with no transaction",
             Self::DropsFlushed => "a flush of pending drops",
             Self::Flush => "a flush",
+            Self::HandOver => "a hand-over",
             Self::Checkpoint => "the making of a checkpoint",
             Self::DeleteCheckpoint => "the deletion of a checkpoint",
             Self::Wipe => "a wipe",
@@ -539,6 +621,24 @@ impl fmt::Display for Expect {
         write!(f, ", during {}", self.doing.name())
     }
 }
+
+/// What a commit of a lineage did, for a database of another engine that
+/// is to hold the same.
+#[derive(Clone, Debug)]
+pub enum Did {
+    /// The operations of a stream that the block's transaction took,
+    /// in their order, and the commit behind them. Those that the
+    /// database refused are not among them, nor are the reads.
+    Stream(Vec<Op>),
+    /// A write of one item of the root tree with no transaction
+    /// (`grove::BESIDE_KEY`), with its value.
+    Beside(u64),
+}
+
+/// The commits of a lineage, each under the version that it made or
+/// was to make. A commit that did not happen leaves its entry, and the
+/// commit that makes the version takes its place.
+pub type Ledger = BTreeMap<u64, Arc<Did>>;
 
 /// The subtrees that the walks of a lineage have reached: every walk is
 /// told of them, and lists what a subtree that it does not reach has left
@@ -794,6 +894,7 @@ mod tests {
             Doing::Beside,
             Doing::DropsFlushed,
             Doing::Flush,
+            Doing::HandOver,
             Doing::Checkpoint,
             Doing::DeleteCheckpoint,
             Doing::Wipe,

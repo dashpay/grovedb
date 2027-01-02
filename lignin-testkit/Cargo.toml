@@ -34,7 +34,11 @@ tempfile = { workspace = true }
 # A check, and no API: lets the differential fuzzer take one rule of
 # LigninDB's writer out (`lignindb::writer::Fault`), so that it can be shown
 # to find a store whose writer does not keep it
-# (`lignin-diff seeded --over-a-store --plant`). Off by default.
+# (`lignin-diff seeded --over-a-store --plant`), and lets the engine crash
+# campaign over a page store plant each of those rules as a defect
+# (`lignin-crash engine planted --over-a-store`). Off by default: with it
+# every writer of the build asks at each of its rules whether a fault is
+# planted, which no build that is measured does.
 planted = ["lignindb/planted"]
 
 # The LigninDB engine behind GroveDB (`grovedb::engine::lignin`), which the

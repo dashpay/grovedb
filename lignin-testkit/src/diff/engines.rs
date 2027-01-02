@@ -225,8 +225,19 @@ pub fn opened_over_a_store(
     at: Option<usize>,
     tried: bool,
 ) -> Result<GroveDb<Candidate>, grovedb::Error> {
-    let options = lignindb::Options::default();
-    let opened = LigninEngine::open_over_a_store(dir, &options)?;
+    opened_over_a_store_with(dir, &lignindb::Options::default(), at, tried)
+}
+
+/// [`opened_over_a_store`], with the options of the engine's database:
+/// for a caller whose database is on another file layer than the
+/// process's, or is opened with other settings than the engine's own.
+pub fn opened_over_a_store_with(
+    dir: &Path,
+    options: &lignindb::Options,
+    at: Option<usize>,
+    tried: bool,
+) -> Result<GroveDb<Candidate>, grovedb::Error> {
+    let opened = LigninEngine::open_over_a_store(dir, options)?;
     opened.unkept_hand_over_at(at.unwrap_or(usize::MAX));
     if tried {
         opened.unkept_try_every_commit();

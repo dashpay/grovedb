@@ -1,8 +1,11 @@
 //! Engine crash campaign (VER-04): GroveDB on the LigninDB engine is run
 //! through random workloads with the three threads of each database at
-//! work, crashed at every write boundary, and every state that the
-//! campaign's crash plans leave is opened and held to the blocks that were
-//! committed.
+//! work, crashed at every write boundary that has a crash image, and every
+//! state that the campaign's crash plans leave is opened and held to the
+//! blocks that were committed. Every write boundary has one, but where the
+//! engine writes into a page store and changes its files more often
+//! between two looks at the images than their watcher holds images of
+//! ("Over a page store").
 //!
 //! It is the campaign of the page store ([`crate::crash`], VER-03) one
 //! level up, and takes from it what a write boundary, a crash image, a
@@ -417,8 +420,205 @@
 //! threads are counted for the process, so the test has a process of its
 //! own (`tests/engine_thread_panic.rs`).
 //!
+//! # Over a page store
+//!
+//! With [`campaign::Shape::over_a_store`] the engine of every database
+//! of a run writes into a page store (`LigninEngine::open_over_a_store`):
+//! through its writer, which keeps nothing in the database, into the
+//! directory `pages` under the database's. A commit appends one group to
+//! the store's log and makes nothing durable; a flush syncs the log; a
+//! hand-over makes the commits since the last one into pages by one
+//! write-back and cuts the log behind it; a close writes nothing; and an
+//! open of a store that is there is its recovery, which makes the
+//! commits of the log into pages. The database in the directory is
+//! opened and closed beside the store, with its three threads, and
+//! holds nothing of what the engine wrote. The database that is not
+//! crashed writes into a store of its own, and hands over at the same
+//! size, so that the two logs hold the same commits.
+//!
+//! **The steps.** Such an engine refuses a wipe and a checkpoint by
+//! name. A lineage hands over in their place, and in the place of the
+//! deletion of a checkpoint, also while the open block has written: a
+//! hand-over then falls between a block's write and its commit, by a
+//! step of its own or by a write beside the block that brings the
+//! commits to the size at which they are handed over. A run that is
+//! told to keep a hand-over out of a block
+//! ([`campaign::Shape::hand_over_in_a_block`]) flushes in the place of
+//! such a step, and such a write brings no hand-over. A lineage ends with its
+//! stream, where another wipes its database. Two operations of a stream
+//! are left out and counted: a flush of the pending drops, whose drop
+//! records such an engine does not drain, and a read of a chunk that
+//! names its subtree by the prefix alone. The size at which the commits
+//! are handed over by the commit that brings them there, and the size
+//! at which a file of the log is full, go by turns from session to
+//! session ([`grove::Tuning::writing`]); a run can set both, and how
+//! many writes of a write-back are in flight ([`grove::OverAStore`]).
+//!
+//! **What is durable.** No commit: a block is durable once a flush or a
+//! hand-over that was called behind it has answered `Ok`, or an open has
+//! returned. The first lineage of a run begins with a store that was
+//! made, every change of its making durable: the engine's own making of
+//! a store is not what a node runs, and a lineage that begins with no
+//! database is a switch ([`campaign::Shape::crash_in_the_create`]).
+//!
+//! **Which states are distinct.** Two crash states are one where the
+//! files of their stores hold the same ([`grove::store_fingerprint`]):
+//! the same names from `pages` down, with the same bytes. The files of
+//! the database in the directory are left out. The engine reads nothing
+//! there of what it wrote, and the three threads of that database
+//! change them at moments that are the machine's: with them one state
+//! of a store would be counted as many.
+//!
+//! **What a state is held to.** It opens, which is the recovery. The
+//! version of its writer is that of a block that may be there, and its
+//! root hash and its records are that block's, as everywhere. The
+//! engine's checker finds the database in the directory sound, beside
+//! its threads and after a close. Then the engine is opened once more
+//! and closed, and the store that the close left is held to its own
+//! check and walked from the entry of the root Merk through every Merk
+//! that an element hosts and through the flat tree
+//! ([`grove::verify_the_store`]); what that second open holds is what
+//! the first held. The record of an element names each Merk that the
+//! element hosts with the tree type that the element gives it. Every
+//! page of the store's table is reached by that walk or by the Merk of
+//! a drop record ([`grove::Unreached`]): the delete of a tree leaves a
+//! drop record, which names the root of the tree's Merk, and the pages
+//! that held nothing but the tree stay in the table until the record
+//! is drained, which such an engine does not do yet. A report counts
+//! those pages, and a page that neither reaches is a violation. Behind
+//! every commit of a session the database tries
+//! an open and a hand-over of what it holds
+//! (`LigninEngine::unkept_try_every_commit`): a trial that is refused
+//! is the error of that commit, which was published, and a violation.
+//! A report counts the trials.
+//!
+//! **A state that goes on** is held to RocksDB
+//! ([`check::go_on_over_a_store`]). The commits of its lineage, up to
+//! the version it is at, are made in a RocksDB grove, each with the
+//! rule of the flat drops around its operations
+//! (`diff::leaves::Rule`), and the two hold the same root hash and the
+//! same records. Then both take one block: an item under the root,
+//! under a plain tree that the pages of the store held when the state
+//! was opened, and under one that only its log held, where there is
+//! one. The engine commits, hands over, is closed and opened, and the
+//! two hold the same again.
+//!
+//! **The images between two looks** are those of 1,024 changes at most
+//! (`observe::MOST_KEPT`), and the images of no change beside them. A
+//! change that is made while that many are held has no image and is
+//! counted, the look that finds such changes is a violation by name, and
+//! its lineage ends: a database that writes its pages over and over in
+//! one call does not fill the memory of a run with images.
+//!
+//! **Where a crash falls** is said of every write boundary that has an
+//! image, and of each state of a crash there that its lineage recovers
+//! for the first time ([`campaign::Fall`]): in the append of a commit;
+//! in a turn of the log inside a commit, or in the cut of the log by a
+//! commit that finds no file ready; in the sync of a flush; in a
+//! hand-over, at the
+//! sync of the log before its pages, at a write of pages, at the sync
+//! of a page file, at the append of its record and at the sync that
+//! puts the record in force; in the cut of the log behind a hand-over;
+//! in an open that recovers, by what it changes (the log, the journal,
+//! the pages, the manifest, another name); in the making of a store; in
+//! a close; or at a change of the database in the directory. A report
+//! has the boundaries and the states of each.
+//!
+//! **A commit that the writer refuses by name.** The writer refuses a
+//! commit whose group its log does not take yet, by one of four names
+//! ([`grove::REFUSED_FOR_NOW`]). Such a commit has not happened: the
+//! block ends, the stream goes on behind it, the database that is not
+//! crashed has to refuse its commit by the same name, and a report
+//! counts the blocks by the name. Every other error of a commit with no
+//! fault injected is a violation.
+//!
+//! **Readers beside the open block**
+//! ([`campaign::Shape::readers_beside`]). Nothing that an open
+//! transaction wrote, or that one wrote which was rolled back, is in
+//! what another reader is answered. At a drawn share of the steps while
+//! the open block has written, and behind a drawn share of the
+//! rollbacks of such a block, two readers read the whole state, in the
+//! database and in the one that is not crashed, and are held to the
+//! block that was last published: one with no transaction, and, in a
+//! drawn share of the blocks, one on a transaction that was begun
+//! before the block's and takes no write. A block that has such a
+//! reader has its own transaction begun again at its first operation,
+//! behind the reader's. The draws are a stream of their own: a run
+//! draws the steps that it draws without the readers, and its first
+//! lineage commits the blocks that it commits without them. It does
+//! not write the same bytes into its store: the commit of a block
+//! beside which a reader has read the grove appends another group
+//! than the commit of that block with no reader. So a run with the
+//! readers and the run of its seed without them are two runs, and a
+//! campaign is to have both ([`campaign::Shape::readers_beside`]).
+//!
+//! **Faults** are planted in the store, and only where a run asks for
+//! them ([`campaign::Shape::faults`]): the first call of the file layer
+//! on each of the two newest files of one part of the store fails, in a
+//! call of the database that is made with the fault armed, a flush and
+//! a hand-over behind one commit that is neither synced nor handed over.
+//! The places are a write
+//! to the log in a commit, the sync of a flush, and in a hand-over the
+//! sync of the log, a write and the sync of a page file, and a write
+//! to the journal and its sync. A call in which a sync failed answers
+//! an error, or it is a violation, and behind it the database takes no
+//! commit: a write with no transaction is refused and makes no
+//! version, or it is a violation, and the session is left. A call in
+//! which the write failed that it answers for, the append of a
+//! commit's group or of a hand-over's record, answers an error. Where
+//! a later write of the same file failed, the turn of the log behind
+//! the group or what the cut of the log writes behind the hand-over,
+//! the call answers `Ok`, which a report counts, and what it answered
+//! for stands. Behind a write that failed the store may take the next
+//! commit or refuse it. The next open of the lineage finds the last
+//! block that was published, and so nothing of a commit that was
+//! refused, and a crash leaves no state below what was durable before
+//! the fault.
+//!
+//! **The acceptance test over a page store.** `lignin-crash engine
+//! planted --over-a-store` plants the defects of such a run
+//! ([`cli::DEFECTS_OVER_A_STORE`]): a reader beside the open block that
+//! is answered by the transaction of that block
+//! ([`campaign::Planted::OpenAnswer`]). The defects of the page store
+//! are planted too ([`cli::store_defects`]): a rule of the store taken
+//! out in every store of a run ([`campaign::Planted::Store`]), and the
+//! syncs of the store's files that the file layer can report and not
+//! make. Those that the campaign finds within a few seeds are required
+//! ([`cli::REQUIRED_OF_THE_STORE`]); the others are of what such an
+//! engine does not make, a load, a base, a pin or a checkpoint, and the
+//! store's own campaign finds them. In a build of the kit with the
+//! feature `planted` a run can have one rule of the engine's
+//! writer taken out (`lignindb::writer::Fault`,
+//! [`cli::writer_defects`]): the fault is planted for the thread of
+//! the run, so in both databases and in every open of a state, and
+//! every violation of a run in which the writer came to a place of the
+//! rule fits it. The feature is off by default: with it every writer of
+//! the build asks at each of its rules whether a fault is planted.
+//! Two lists of those faults are required in such a build:
+//! `planted --over-a-store` plants, behind the defects above, those
+//! that the campaign finds within a few seeds
+//! ([`cli::REQUIRED_OF_THE_WRITER`]), and with `--flat-records` those
+//! that it finds so only where its runs take the scene
+//! ([`cli::REQUIRED_WITH_THE_SCENE`]). Every other fault is planted by
+//! the survey alone (`--defect writer`), which is made again when the
+//! writer lifts one of its refusals by name.
+//!
 //! # What is not in it
 //!
+//! - **Over a page store: what an operation of a block answers.** The
+//!   two databases of a run answer alike, and a state that goes on
+//!   beside RocksDB replays the operations that the database took. An
+//!   operation that the engine refuses and RocksDB takes is seen by the
+//!   comparison of the two engines over a store ([`crate::diff`]),
+//!   which holds every answer to RocksDB's.
+//! - **Over a page store: what no answer of the grove depends on.** A
+//!   record in a spine page that no link leads to, which the store's
+//!   own check does not read and the walk does not come to; and the
+//!   tree type and the mark in the row of a Merk that no element hosts
+//!   and in a drop record.
+//! - **Over a page store: the making of a store, a wipe, a checkpoint
+//!   and the drain of the drop records.** The first lineage of such a
+//!   run begins with a store that was made ("Over a page store", above).
 //! - **A recovery with faults injected.** The store's campaign recovers
 //!   one state in four once more with its faults injected into the
 //!   recovery; here every state that a crash left is opened with none. A
@@ -465,6 +665,8 @@ pub mod grove;
 pub mod model;
 pub mod observe;
 pub mod workload;
+#[cfg(feature = "planted")]
+pub mod writer_faults;
 
 /// The LigninDB engine takes the streams of the workload generators.
 impl StreamEngine for LigninEngine {

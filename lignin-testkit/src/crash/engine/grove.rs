@@ -10,7 +10,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
@@ -19,16 +19,23 @@ use grovedb_merk::store::lignin::{hash::MerkHashRules, keeps_flat_records};
 use grovedb_path::SubtreePath;
 use grovedb_version::version::GroveVersion;
 use lignin_format::PageSize;
-use lignin_io::Vfs;
+use lignin_io::{sim::SimVfs, EntryKind, OpenMode, Vfs};
 use lignin_store::{cleaner::CleanerConfig, flush::FlushConfig, wal::SyncPolicy};
 use lignindb::{
     checkpoint::{self, CheckpointOptions},
     db::OpenError,
+    writer::Unlogged,
     Db, Options,
 };
 
 use super::model::{Hash, Places, State};
-use crate::diff::state::{met_by_a_commit, stored};
+use crate::{
+    diff::{
+        engines::opened_over_a_store_with,
+        state::{met_by_a_commit, stored},
+    },
+    workload::StreamEngine,
+};
 
 /// GroveDB on the LigninDB engine.
 pub type Grove = GroveDb<LigninEngine>;
@@ -63,6 +70,67 @@ pub const BESIDE_KEY: &[u8] = b"\xfe\xfever-04 beside";
 /// written, to show that it goes on.
 pub const AGAIN_KEY: &[u8] = b"\xfe\xfever-04 again";
 
+/// The directory of the page store of an engine that writes into one,
+/// inside the directory of its database
+/// (`LigninEngine::open_over_a_store`).
+pub const STORE: &str = "pages";
+
+/// What the engine of a database writes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writes {
+    /// The store of the database.
+    Database,
+    /// The engine's writer over a page store on a file, in the
+    /// directory `pages` of the database's
+    /// (`LigninEngine::open_over_a_store`): the group of each commit
+    /// goes to that store's log, and the commits are handed over to
+    /// its pages by the thread that commits when they hold this many
+    /// bytes of groups. One byte hands every commit over, and
+    /// `usize::MAX` none: a hand-over is then a step of the workload.
+    OverAStore {
+        /// The bytes of groups at which the commits are handed over.
+        hand_over_at: usize,
+        /// The bytes at which a file of the store's log is full
+        /// (`lignin_store::v2::Options::log_file_bytes`).
+        log_file_bytes: u64,
+        /// How many writes of a write-back are in flight at once
+        /// (`lignin_store::v2::Options::writes_in_flight`).
+        writes_in_flight: usize,
+        /// The rules that the store keeps
+        /// (`lignin_store::v2::Options::rules`).
+        rules: lignin_store::v2::rules::Rules,
+    },
+}
+
+/// What a run sets of the page store that its engines write into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverAStore {
+    /// The bytes at which a file of the store's log is full, or `None`
+    /// for a size by turns: the megabyte that is the store's own, at
+    /// which no log of a lineage turns, two kilobytes and eight.
+    pub log_file_bytes: Option<u64>,
+    /// How many writes of a write-back are in flight at once.
+    pub writes_in_flight: usize,
+    /// The bytes of groups at which the commits are handed over, or
+    /// `None` for a size by turns: every commit, four kilobytes, and
+    /// never by itself (`usize::MAX`).
+    pub hand_over_at: Option<usize>,
+    /// The rules that every store of the run keeps: all of them, but in
+    /// a run that takes one out (`lignin_store::v2::rules`).
+    pub rules: lignin_store::v2::rules::Rules,
+}
+
+impl Default for OverAStore {
+    fn default() -> Self {
+        Self {
+            log_file_bytes: None,
+            writes_in_flight: 1,
+            hand_over_at: None,
+            rules: lignin_store::v2::rules::Rules::ALL,
+        }
+    }
+}
+
 /// How a database is opened: the thresholds of its background work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
@@ -80,6 +148,8 @@ pub struct Tuning {
     pub cleaner: CleanerConfig,
     /// How long the reclaimer sleeps when nobody wakes it.
     pub idle: Duration,
+    /// What the engine writes into.
+    pub writes: Writes,
 }
 
 impl Tuning {
@@ -123,6 +193,7 @@ impl Tuning {
                 idle: eager,
             },
             idle: eager,
+            writes: Writes::Database,
         }
     }
 
@@ -167,7 +238,43 @@ impl Tuning {
             flush: FlushConfig::new(page_size),
             cleaner: CleanerConfig::new(),
             idle: Options::DEFAULT_IDLE,
+            writes: Writes::Database,
         }
+    }
+
+    /// This tuning for an engine that writes into a page store with
+    /// the options that are the store's own, which hands its commits
+    /// over as `turn` says ([`Self::writing`]).
+    pub fn over_a_store(self, turn: u64) -> Self {
+        self.writing(Some(OverAStore::default()), turn)
+    }
+
+    /// This tuning for an engine that writes into its database, or,
+    /// with `store`, for one that writes into a page store. That one
+    /// hands its commits over at the size that `store` names, or by
+    /// turns: every commit, at four kilobytes of groups, and never by
+    /// itself; and the files of its log are full at the size that
+    /// `store` names, or at one by turns.
+    pub fn writing(self, store: Option<OverAStore>, turn: u64) -> Self {
+        let Some(store) = store else {
+            return self;
+        };
+        let by_turns = [1 << 20, 2 << 10, 8 << 10][((turn / 3) % 3) as usize];
+        Self {
+            writes: Writes::OverAStore {
+                hand_over_at: (store.hand_over_at)
+                    .unwrap_or([1, 4 << 10, usize::MAX][(turn % 3) as usize]),
+                log_file_bytes: store.log_file_bytes.unwrap_or(by_turns),
+                writes_in_flight: store.writes_in_flight.max(1),
+                rules: store.rules,
+            },
+            ..self
+        }
+    }
+
+    /// Whether the engine of this tuning writes into a page store.
+    pub fn is_over_a_store(&self) -> bool {
+        matches!(self.writes, Writes::OverAStore { .. })
     }
 
     /// The options of the engine for this tuning, on `vfs`, with no
@@ -218,19 +325,355 @@ pub fn open(
     tuning: &Tuning,
     create_if_missing: bool,
 ) -> Result<Grove, NotOpened> {
-    let db =
-        Db::open(dir, &tuning.options(vfs, create_if_missing)).map_err(|error| match error {
-            OpenError::NoDatabase { .. } => NotOpened::NoDatabase,
-            OpenError::Deleting { .. } => NotOpened::Deleting,
-            other => NotOpened::Failed(other.to_string()),
-        })?;
-    let engine = LigninEngine::new(db).map_err(|error| NotOpened::Failed(error.to_string()))?;
+    let options = tuning.options(vfs, create_if_missing);
+    fn failed(error: impl std::fmt::Display) -> NotOpened {
+        NotOpened::Failed(error.to_string())
+    }
+    let engine = match tuning.writes {
+        Writes::Database => {
+            let db = Db::open(dir, &options).map_err(|error| match error {
+                OpenError::NoDatabase { .. } => NotOpened::NoDatabase,
+                OpenError::Deleting { .. } => NotOpened::Deleting,
+                other => NotOpened::Failed(other.to_string()),
+            })?;
+            LigninEngine::new(db).map_err(failed)?
+        }
+        // The open of the store is its recovery: the commits that it
+        // reads from the log above its pages are made into pages
+        // before the engine answers. Every commit from here on is
+        // tried, as a hand-over and as an open would take it.
+        Writes::OverAStore {
+            hand_over_at,
+            log_file_bytes,
+            writes_in_flight,
+            rules,
+        } => {
+            let own = lignin_store::v2::Options::default();
+            let store = lignin_store::v2::Options {
+                log_file_bytes,
+                writes_in_flight,
+                rules,
+                ..own
+            };
+            // A session that sets nothing of the store opens its engine
+            // as every tool of the kit opens one over a store.
+            if store == own {
+                let at = Some(hand_over_at);
+                return opened_over_a_store_with(dir, &options, at, true).map_err(failed);
+            }
+            let engine =
+                LigninEngine::open_over_a_store_as(dir, &options, store).map_err(failed)?;
+            engine.unkept_hand_over_at(hand_over_at);
+            engine.unkept_try_every_commit();
+            engine
+        }
+    };
     Ok(GroveDb::from_engine(engine))
 }
 
-/// The version of the engine that `db` is at.
+/// The version that `db` is at: the version of the engine's database,
+/// or, where the engine writes through its writer over a page store,
+/// the version of that writer's newest commit.
 pub fn version_of(db: &Grove) -> u64 {
-    db.engine().database().version().get()
+    match db.engine().unkept_view() {
+        Some(view) => view.version(),
+        None => db.engine().database().version().get(),
+    }
+}
+
+/// Hands the commits of the engine's writer over to the pages of its
+/// store (`LigninEngine::unkept_hand_over`), and says whether there was
+/// one to hand over.
+pub fn hand_over(db: &Grove) -> Result<bool, String> {
+    match db.engine().unkept_hand_over() {
+        Some(handed) => handed.map_err(|error| error.to_string()),
+        None => Err("the engine writes into no page store".to_string()),
+    }
+}
+
+/// Sets the bytes of groups at which the engine's writer hands its
+/// commits over by itself ([`Writes::OverAStore`]).
+pub fn hand_over_at(db: &Grove, bytes: usize) {
+    db.engine().unkept_hand_over_at(bytes);
+}
+
+/// How many commits the engine's writer has refused for each reason of
+/// `lignindb::writer::Unlogged::ALL`, in that order: none of them is in
+/// the log. All are zero of an engine that writes into its database.
+pub fn unlogged(db: &Grove) -> [u64; Unlogged::ALL.len()] {
+    let mut counts = [0; Unlogged::ALL.len()];
+    if let Some(writer) = db.engine().unkept_counts() {
+        for (count, refused) in counts.iter_mut().zip(&writer.unlogged) {
+            *count = refused.load(Ordering::Relaxed);
+        }
+    }
+    counts
+}
+
+/// The names of the counts of what the engine's writer refused, a
+/// commit or the first step of a move, in the order of
+/// `lignindb::writer::Unlogged::ALL`.
+pub const UNLOGGED: [&str; Unlogged::ALL.len()] = [
+    "refused by the writer: a move or a clear of a subtree",
+    "refused by the writer: a hosted Merk that no record of the group names",
+    "refused by the writer: a record that no node links",
+    "refused by the writer: a Merk under an element that is no tree",
+    "refused by the writer: a Merk that no element hosts",
+    "refused by the writer: a node that no record of the log leads to",
+];
+
+/// The reasons for which a commit that the engine's writer refuses ends
+/// its block and not its run, each with the name that its count has:
+/// what a log does not take yet. Every other refusal of a commit is a
+/// violation.
+pub const REFUSED_FOR_NOW: [(Unlogged, &str); 4] = [
+    (
+        Unlogged::Rows,
+        "blocks that the writer refused: a move or a clear of a subtree",
+    ),
+    (
+        Unlogged::Unlinked,
+        "blocks that the writer refused: a record that no node links",
+    ),
+    (
+        Unlogged::Unhosted,
+        "blocks that the writer refused: a Merk that no element hosts",
+    ),
+    (
+        Unlogged::Host,
+        "blocks that the writer refused: a hosted Merk that no record of the group names",
+    ),
+];
+
+/// How many times the open of the engine's page store was tried behind
+/// a commit (`LigninEngine::unkept_dry_runs`): none of an engine that
+/// writes into its database.
+pub fn dry_runs(db: &Grove) -> u64 {
+    db.engine().unkept_dry_runs().unwrap_or(0)
+}
+
+/// How many commits the open of the engine's page store read from the
+/// log and made into pages: `None` of a store that the open made, and
+/// of an engine that writes into its database.
+pub fn recovered(db: &Grove) -> Option<u64> {
+    (db.engine().unkept_recovered()).map(|recovered| recovered.commits)
+}
+
+/// Opens the engine over the page store of the database in `dir` once
+/// more, which is the store's recovery, closes it, and holds the store
+/// that the close left to the store's own check
+/// (`lignin_store::v2::Store::verify`): the free map of its base is
+/// what its table and its own pages leave free, and every page is the
+/// image of its number at its place. Then the records of the store
+/// are walked from the entry of the root Merk, through every Merk that
+/// an element hosts and through the flat tree
+/// (`lignin_tree::maker::check::Walk`, as `maker::measure` walks pages
+/// that were built from a grove): no link names a record that is not
+/// there, no value lies elsewhere than its record says, no links lead
+/// in a round, every row of the flat tree is one that a reader takes,
+/// and the record of an element names each Merk that it hosts with the
+/// tree type that the element gives it. Returns the version that the engine opened at, what it
+/// held then as a walk that is told `places` lists it, and what the
+/// walk of the records did not reach ([`Unreached`]): the caller holds
+/// the store to that.
+pub fn verify_the_store(
+    vfs: Arc<dyn Vfs>,
+    dir: &Path,
+    tuning: &Tuning,
+    grove_version: &GroveVersion,
+    places: &Places,
+) -> Result<(u64, State, Unreached), String> {
+    use lignin_store::v2::{Options, Store};
+    use lignin_tree::maker::Placed;
+
+    use crate::maker::{measure::measure_at, run::base_of};
+
+    let db = open(Arc::clone(&vfs), dir, tuning, false)
+        .map_err(|error| format!("the engine over the store that was closed: {error}"))?;
+    let version = version_of(&db);
+    let (held, _) = read_committed(&db, grove_version, places)?;
+    drop(db);
+    let store = Store::open(vfs, &dir.join(STORE), Options::default())
+        .map_err(|error| format!("the store that the engine closed did not open: {error}"))?;
+    (store.verify()).map_err(|error| format!("the store's own check, after a close: {error}"))?;
+    // Pages that no write-back has made hold no flat tree, and nothing
+    // to walk.
+    let view = store.view();
+    let head = view.table().head();
+    let mut unreached = Unreached::default();
+    if head.flat_root.is_some() {
+        let walked = |error: &dyn std::fmt::Display| {
+            format!("the walk of the store's records, after a close: {error}")
+        };
+        let base = base_of(&view, head.flat_root).map_err(|error| walked(&error))?;
+        let placed = Placed {
+            root: base.root,
+            own_value_pages: base.own_value_pages,
+        };
+        let measured = measure_at(&view, placed, head.flat_root, None, None)
+            .map_err(|error| walked(&error))?;
+        if let Some(key) = &measured.other_tree_type {
+            return Err(walked(&format!(
+                "the record of the element under the key {} names a Merk that it hosts with \
+                 another tree type than the element gives it",
+                hex::encode(key)
+            )));
+        }
+        let dropped = under_drop_records(&view, head.flat_root).map_err(|error| walked(&error))?;
+        let (under_drops, pages) =
+            (measured.lost_pages.into_iter()).partition(|(page, _)| dropped.contains(page));
+        unreached = Unreached {
+            pages,
+            under_drops,
+            values: measured.unnamed_values,
+            hosted: measured.tree_types_held,
+        };
+    }
+    Ok((version, held, unreached))
+}
+
+/// The pages that the Merks under the drop records of the flat tree
+/// under `flat_root` reach: each drop record names the root of the Merk
+/// of the tree that was dropped, and that Merk is walked with every
+/// Merk below it. What such a walk comes to is held to nothing, and a
+/// walk ends where it cannot go on: the pages of a dropped tree may
+/// hold what the tree was before, until its drop record is drained.
+fn under_drop_records<P: lignin_store::v2::Pages>(
+    pages: &P,
+    flat_root: Option<lignin_format::v2::PageNumber>,
+) -> Result<std::collections::BTreeSet<u64>, lignin_tree::maker::check::CheckError> {
+    use lignin_format::v2::rows::{Dropped, Row};
+    use lignin_tree::maker::check::Walk;
+
+    let mut reached = std::collections::BTreeSet::new();
+    let Some(flat_root) = flat_root else {
+        return Ok(reached);
+    };
+    let mut roots = Vec::new();
+    Walk::new(pages).flat(flat_root, &mut |key, value| {
+        if let (Ok(Row::Drop { .. }), Ok(dropped)) = (Row::of(key), Dropped::read(value))
+            && let Some(root) = dropped.merk.root
+        {
+            roots.push((root, dropped.merk.own_value_pages));
+        }
+    })?;
+    for (root, own_value_pages) in roots {
+        let mut walk = Walk::new(pages);
+        let _ = walk.merk(root, own_value_pages, &mut |_| {});
+        reached.extend(walk.reached().keys().map(|page| u64::from(page.get())));
+    }
+    Ok(reached)
+}
+
+/// What the walk of the records of a store did not reach
+/// ([`verify_the_store`]): the pages of the store's table that it did
+/// not come to, each by its number and its kind, and how many values in
+/// the value pages it came to no record it passed names. A record of a
+/// spine page that no link leads to is in neither: the walk reads a
+/// page from the records that lead to it, and no page whole.
+///
+/// The pages are of two classes. The delete of a tree leaves a drop
+/// record in the flat tree, which names the root of the tree's Merk,
+/// and the pages that held nothing but that tree stay in the table
+/// until the drop record is drained: the walk, which follows the Merks
+/// that elements host, does not come to them, and the Merk of the drop
+/// record does. A page that neither reaches is named by nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unreached {
+    /// The pages that neither the walk nor the Merk of a drop record
+    /// reaches, in the order of their numbers.
+    pub pages: Vec<(u64, Option<lignin_format::v2::PageKind>)>,
+    /// The pages that the walk did not reach and the Merk of a drop
+    /// record reaches, in the order of their numbers.
+    pub under_drops: Vec<(u64, Option<lignin_format::v2::PageKind>)>,
+    /// The values.
+    pub values: u64,
+    /// How many Merks the walk found named by the record of their
+    /// element with the tree type that the element gives them. A Merk
+    /// that is named with another is an error of the walk.
+    pub hosted: u64,
+}
+
+impl Unreached {
+    /// How a store is not at one with itself by this, or `None`: a
+    /// page of its table that nothing names.
+    pub fn named_by_nothing(&self) -> Option<String> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let named: Vec<String> = (self.pages.iter().take(16))
+            .map(|(page, kind)| match kind {
+                Some(kind) => format!("{page} ({kind})"),
+                None => format!("{page} (of no kind that is read)"),
+            })
+            .collect();
+        Some(format!(
+            "{} of the pages that the table of the store holds are reached neither by the walk \
+             of its records nor by the Merk of a drop record: {}",
+            self.pages.len(),
+            named.join(", ")
+        ))
+    }
+}
+
+/// The newest files of one part of the page store of the database in
+/// [`db_dir`], by the order of the names, `most` of them at most and
+/// the newest first: of its log (`log`), of its journal (`journal`) or
+/// of its page files (`pages`). None where the part holds no file.
+pub fn newest_of_the_store(files: &SimVfs, part: &str, most: usize) -> Vec<PathBuf> {
+    let dir = db_dir().join(STORE).join(part);
+    let mut names: Vec<_> = (files.read_dir(&dir).unwrap_or_default().into_iter())
+        .filter(|entry| matches!(entry.kind, EntryKind::File))
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+    (names.into_iter().rev().take(most))
+        .map(|name| dir.join(name))
+        .collect()
+}
+
+/// A number that is equal for two file systems whose page stores, in
+/// the directory [`STORE`] of the database's, hold the same: the same
+/// names from that directory down, and the same bytes under each name
+/// of a file. Nothing else of the file system is in it: an engine that
+/// writes into a page store reads nothing else of what it wrote.
+pub fn store_fingerprint(files: &SimVfs) -> u64 {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn walk(files: &SimVfs, dir: &Path, hash: &mut u64) {
+        let Ok(mut entries) = files.read_dir(dir) else {
+            return mix(hash, &[0]);
+        };
+        entries.sort_by(|one, other| one.name.cmp(&other.name));
+        for entry in entries {
+            let path = dir.join(&entry.name);
+            mix(hash, entry.name.as_encoded_bytes());
+            match entry.kind {
+                EntryKind::Dir => {
+                    mix(hash, &[1]);
+                    walk(files, &path, hash);
+                    mix(hash, &[2]);
+                }
+                EntryKind::File | EntryKind::Other => {
+                    let mut content = Vec::new();
+                    if let Ok(file) = files.open(&path, OpenMode::Read) {
+                        content.resize(file.len().unwrap_or(0) as usize, 0);
+                        let read = file.read_at(&mut content, 0).unwrap_or(0);
+                        content.truncate(read);
+                    }
+                    mix(hash, &[3]);
+                    mix(hash, &(content.len() as u64).to_le_bytes());
+                    mix(hash, &content);
+                }
+            }
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    walk(files, &db_dir().join(STORE), &mut hash);
+    hash
 }
 
 /// The root hash of the grove, as `through` reads it.
@@ -317,6 +760,53 @@ pub fn read_committed(
 ) -> Result<(State, Places), String> {
     let snapshot = db.start_snapshot_read_transaction();
     read(db, &snapshot, version, places)
+}
+
+/// What the latest version of `db` holds as a caller reads it that
+/// gives no transaction: the root hash as `GroveDb::root_hash` answers
+/// it with none, and the records ([`read`]) through the transaction
+/// that the engine begins for one read that was given none
+/// (`Engine::start_read_transaction`), which has to read that root
+/// hash too.
+pub fn read_with_none(
+    db: &Grove,
+    version: &GroveVersion,
+    places: &Places,
+) -> Result<State, String> {
+    use grovedb::engine::Engine as _;
+
+    let root = db.root_hash(None, version).unwrap();
+    let root =
+        root.map_err(|error| format!("the root hash is not read with no transaction: {error}"))?;
+    let through = db.engine().start_read_transaction();
+    let (state, _) = read(db, &through, version, places)?;
+    if state.root != root {
+        return Err(format!(
+            "the root hash is {} with no transaction and {} through the transaction of one read",
+            hex::encode(root),
+            hex::encode(state.root)
+        ));
+    }
+    Ok(state)
+}
+
+/// What `db` holds, on whichever engine it runs: the root hash of the
+/// grove and every record that a walk from the root tree reaches, as a
+/// transaction that is begun now sees them ([`read`]).
+pub fn state_of<E: StreamEngine>(
+    db: &GroveDb<E>,
+    version: &GroveVersion,
+    places: &Places,
+) -> Result<State, String> {
+    let through = db.start_transaction();
+    let root = db.root_hash(Some(&through), version).unwrap();
+    let root = root.map_err(|error| format!("the root hash is not read: {error}"))?;
+    let listing = stored(db, &through, version, places)
+        .map_err(|error| format!("the stored records are not read: {error}"))?;
+    let marked = db
+        .has_incomplete_restore()
+        .map_err(|error| format!("the mark of a restore is not read: {error}"))?;
+    Ok(State::new(root, listing, marked))
 }
 
 /// Whether the delete of a tree that holds elements can leave, on
@@ -564,6 +1054,55 @@ mod tests {
         );
         assert!(delete_checkpoint(&*vfs, &target).is_err());
         assert!(verify_closed(vfs, &target, &at_rest, version).is_err());
+    }
+
+    /// The engine's writer over a page store: a grove is made and
+    /// written in blocks, flushed and closed with its commits in the
+    /// store's log, and opened again at the version of its last commit
+    /// with what it held. A hand-over changes neither the version nor
+    /// what is held.
+    #[test]
+    fn a_grove_over_a_store_is_written_closed_and_opened_again_where_it_was() {
+        let (vfs, version) = (fs(), GroveVersion::latest());
+        let tuning = Tuning::small(PageSize::MIN).over_a_store(2);
+        let never = Writes::OverAStore {
+            hand_over_at: usize::MAX,
+            log_file_bytes: 1 << 20,
+            writes_in_flight: 1,
+            rules: lignin_store::v2::rules::Rules::ALL,
+        };
+        assert_eq!(tuning.writes, never);
+        let db = open(vfs.clone(), db_dir(), &tuning, true).expect("made");
+        assert_eq!(db.engine().unkept_recovered(), None, "a store that is made");
+        let made_at = version_of(&db);
+        let (empty, places) = read_committed(&db, version, &Places::new()).expect("read");
+        put_item(&db, BESIDE_KEY, 7, None, version).expect("written");
+        assert_eq!(version_of(&db), made_at + 1);
+        let block = db.start_transaction();
+        put_item(&db, AGAIN_KEY, 8, Some(&block), version).expect("written");
+        db.commit_transaction(block).unwrap().expect("committed");
+        assert_eq!(version_of(&db), made_at + 2);
+        let (held, places) = read_committed(&db, version, &places).expect("read");
+        assert_ne!(held.digest, empty.digest);
+        db.flush().expect("flushed");
+        drop(db);
+
+        let db = open(vfs.clone(), db_dir(), &tuning, false).expect("opens");
+        let recovered = db.engine().unkept_recovered();
+        let recovered = recovered.expect("a store that is opened");
+        assert!(recovered.commits >= 2, "{recovered:?}");
+        assert_eq!(version_of(&db), made_at + 2);
+        let (again, places) = read_committed(&db, version, &places).expect("read");
+        assert_eq!(again.difference(&held), None);
+
+        put_item(&db, BESIDE_KEY, 9, None, version).expect("written");
+        let (before, places) = read_committed(&db, version, &places).expect("read");
+        let handed = db.engine().unkept_hand_over().expect("the engine's writer");
+        assert!(handed.expect("a hand-over"), "there was a commit to make");
+        assert_eq!(version_of(&db), made_at + 3);
+        let (after, _) = read_committed(&db, version, &places).expect("read");
+        assert_eq!(after.difference(&before), None);
+        assert!(db.engine().unkept_dry_runs().expect("the engine's writer") > 0);
     }
 
     /// The delete of a tree that holds elements from a provable count

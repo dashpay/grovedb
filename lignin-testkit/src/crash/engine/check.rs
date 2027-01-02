@@ -10,15 +10,22 @@ use std::{
     },
 };
 
+use grovedb::{Element, GroveDb, RocksDbEngine};
 use grovedb_version::version::GroveVersion;
 use lignin_format::PageSize;
 use lignin_io::{sim::SimVfs, Vfs};
 
 use super::{
-    grove::{self, db_dir, NotOpened, Tuning, AGAIN_KEY},
-    model::{Block, Checkpoint, Doing, Expect, History, Landing, Places, Standing, State},
+    grove::{self, db_dir, NotOpened, OverAStore, Tuning, AGAIN_KEY, BESIDE_KEY},
+    model::{
+        Block, Checkpoint, Did, Doing, Expect, History, Landing, Ledger, Places, Standing, State,
+    },
 };
-use crate::crash::check::{Kind, Violation};
+use crate::{
+    crash::check::{Kind, Violation},
+    diff::{leaves::Rule, state::Keyspace},
+    workload::{Op, Transactions},
+};
 
 /// What a checkpoint's directory holds in a state that a crash left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +53,9 @@ pub struct Recovered {
     /// What the directory of each checkpoint holds, in the order of
     /// [`Expect::checkpoints`].
     pub checkpoints: Vec<(PathBuf, Held)>,
+    /// Over a page store, what the walk of the store's records did not
+    /// reach (`grove::verify_the_store`): nothing elsewhere.
+    pub unreached: grove::Unreached,
 }
 
 /// What a check goes by, beside the state and what is expected of it.
@@ -59,6 +69,10 @@ pub struct Rules<'a> {
     pub grove_version: &'static GroveVersion,
     /// The size of the pages of the run's databases.
     pub page_size: PageSize,
+    /// What the run sets of the page store that the engine of its
+    /// databases writes into (`grove::Writes::OverAStore`), or `None`
+    /// where that engine writes into its database.
+    pub over_a_store: Option<OverAStore>,
     /// Where the checks add the value hashes that the engine's checker
     /// named as left by a delete (`grove::verify`): each check that
     /// finds the store sound adds what it named, as soon as it has, and
@@ -80,15 +94,53 @@ impl Rules<'_> {
         dir: &std::path::Path,
         tuning: &Tuning,
     ) -> Result<u64, String> {
+        (self.verified_and_held(db, state, dir, tuning)).map(|(version, ..)| version)
+    }
+
+    /// [`Self::verified`], with what the database holds when it is
+    /// opened again, where its engine writes into a page store: the
+    /// open of such an engine is the store's recovery, and a second
+    /// open has to hold what the first held.
+    fn verified_and_held(
+        &self,
+        db: grove::Grove,
+        state: &SimVfs,
+        dir: &std::path::Path,
+        tuning: &Tuning,
+    ) -> Result<(u64, Option<State>, grove::Unreached), String> {
         let beside = grove::verify(&db, self.grove_version)?;
         self.left_hashes.fetch_add(beside, Ordering::Relaxed);
         drop(db);
         let (version, closed) =
             grove::verify_closed(vfs_of(state), dir, tuning, self.grove_version)?;
         self.left_hashes.fetch_add(closed, Ordering::Relaxed);
-        Ok(version)
+        // The version of an engine that writes into a page store is its
+        // writer's, and what it wrote is in that store.
+        match self.over_a_store {
+            Some(_) => {
+                let (version, places) = (self.grove_version, self.places);
+                grove::verify_the_store(vfs_of(state), dir, tuning, version, places)
+                    .map(|(version, held, unreached)| (version, Some(held), unreached))
+            }
+            None => Ok((version, None, grove::Unreached::default())),
+        }
     }
 }
+
+/// How a database that was closed and opened a second time does not
+/// hold what it held at its first open (`first`): over a page store,
+/// where `again` is what the second open held.
+fn not_as_first(first: &State, again: Option<&State>) -> Option<String> {
+    let difference = again?.differences(first, MOST_SHOWN)?;
+    Some(format!(
+        "the database was closed, and opened a second time it does not hold what it held at \
+         its first open: {difference}"
+    ))
+}
+
+/// The most records that a difference over a page store names of each
+/// kind ([`State::differences`]).
+pub const MOST_SHOWN: usize = 16;
 
 /// What a check found wrong.
 #[derive(Clone, Debug)]
@@ -114,12 +166,15 @@ impl From<Violation> for Wrong {
     }
 }
 
-/// The tuning a state is opened with to be looked at, by turns: the pool.
-fn tuning_of(page_size: PageSize, turn: u64) -> Tuning {
-    Tuning {
+/// The tuning a state is opened with to be looked at, by turns: the
+/// pool, and, where the engine writes into a page store, when it hands
+/// over.
+fn tuning_of(rules: Rules<'_>, turn: u64) -> Tuning {
+    let tuning = Tuning {
         cache_size: [2 << 20, 128 << 10, 512 << 10][(turn % 3) as usize],
-        ..Tuning::at_rest(page_size)
-    }
+        ..Tuning::at_rest(rules.page_size)
+    };
+    tuning.writing(rules.over_a_store, turn / 3)
 }
 
 fn violation(kind: Kind, said: impl Into<String>) -> Violation {
@@ -177,13 +232,13 @@ pub fn check_state(
     expect: &Expect,
     turn: u64,
 ) -> Result<Recovered, Wrong> {
-    let tuning = tuning_of(rules.page_size, turn);
+    let tuning = tuning_of(rules, turn);
     let checkpoints_first = (turn / 3).is_multiple_of(2);
     let mut checkpoints = Vec::new();
     if checkpoints_first {
         checkpoints = check_checkpoints(state, rules, expect, &tuning)?;
     }
-    let (landing, version, found) = check_database(state, rules, expect, &tuning)?;
+    let (landing, version, found, unreached) = check_database(state, rules, expect, &tuning)?;
     if !checkpoints_first {
         checkpoints = check_checkpoints(state, rules, expect, &tuning)?;
     }
@@ -204,6 +259,7 @@ pub fn check_state(
         version,
         state: found,
         checkpoints,
+        unreached,
     })
 }
 
@@ -233,9 +289,15 @@ pub fn not_the_block(
 ) -> Option<String> {
     let history = rules.history;
     let attempt = || expect.attempt.as_ref().expect("a landing at the attempt");
+    // Over a page store the difference says what each of the two has
+    // alone.
+    let differs = |block: &State| match rules.over_a_store {
+        Some(_) => found.differences(block, MOST_SHOWN),
+        None => found.difference(block),
+    };
     let difference = match landing {
-        Landing::Point(at) => found.difference(&history.block(at).state),
-        Landing::Attempt => found.difference(&attempt().state),
+        Landing::Point(at) => differs(&history.block(at).state),
+        Landing::Attempt => differs(&attempt().state),
         Landing::Inside(at) => inside(found, history.block(at), version),
         Landing::InsideAttempt => inside(found, attempt(), version),
     }?;
@@ -278,7 +340,7 @@ fn check_database(
     rules: Rules<'_>,
     expect: &Expect,
     tuning: &Tuning,
-) -> Result<(Landing, u64, State), Wrong> {
+) -> Result<(Landing, u64, State, grove::Unreached), Wrong> {
     let history = rules.history;
     let db = grove::open(vfs_of(state), db_dir(), tuning, true)
         .map_err(|error| violation(Kind::NotRecovered, error.to_string()))?;
@@ -299,7 +361,7 @@ fn check_database(
     if let Some(said) = not_the_block(rules, expect, landing, version, &found) {
         return Err(wrong(Kind::NotCommitted, said));
     }
-    let again = (rules.verified(db, state, db_dir(), tuning))
+    let (again, held, unreached) = (rules.verified_and_held(db, state, db_dir(), tuning))
         .map_err(|error| wrong(Kind::Inconsistent, error))?;
     if again != version {
         let said = format!(
@@ -307,7 +369,13 @@ fn check_database(
         );
         return Err(wrong(Kind::NotTheSame, said));
     }
-    Ok((landing, version, found))
+    if let Some(said) = not_as_first(&found, held.as_ref()) {
+        return Err(wrong(Kind::NotTheSame, said));
+    }
+    if let Some(said) = unreached.named_by_nothing() {
+        return Err(wrong(Kind::Inconsistent, said));
+    }
+    Ok((landing, version, found, unreached))
 }
 
 fn check_checkpoints(
@@ -468,7 +536,7 @@ pub fn check_again(
     if turn.is_multiple_of(2) {
         dirs.reverse();
     }
-    let eager = Tuning::of_turn(rules.page_size, turn);
+    let eager = Tuning::of_turn(rules.page_size, turn).writing(rules.over_a_store, turn);
     let version = rules.grove_version;
     let mut left = Vec::new();
     for (place, (dir, at, held)) in dirs.iter().enumerate() {
@@ -502,12 +570,15 @@ pub fn check_again(
             .map_err(|error| wrong(format!("the commit: {error}")))?;
         db.flush()
             .map_err(|error| wrong(format!("the flush: {error}")))?;
+        if rules.over_a_store.is_some() {
+            grove::hand_over(&db).map_err(|error| wrong(format!("the hand-over: {error}")))?;
+        }
         drop(db);
         left.push((dir.clone(), before + 1, root));
     }
     // Every one of them is where its own block left it, whatever was done
     // to the others since.
-    let at_rest = tuning_of(rules.page_size, turn);
+    let at_rest = tuning_of(rules, turn);
     for (dir, expected, root) in &left {
         let wrong = |said: String| {
             let said = format!("after going on in {}: {said}", dir.display());
@@ -534,6 +605,282 @@ pub fn check_again(
         rules.verified(db, state, dir, &at_rest).map_err(wrong)?;
     }
     Ok(())
+}
+
+/// What a state that went on over a page store was held to, and what
+/// its block wrote under ([`go_on_over_a_store`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WentOn {
+    /// How many commits of the lineage the other engine took to hold
+    /// what the state held.
+    pub commits: u64,
+    /// Whether the block wrote under a tree that the pages of the store
+    /// held when the state was opened.
+    pub in_the_pages: bool,
+    /// Whether it wrote under a tree that only the store's log held
+    /// then: a commit made the tree that no hand-over had covered.
+    pub in_the_log: bool,
+    /// How many pages of the store only the Merk of a drop record
+    /// reached behind the block, its hand-over, a close and an open
+    /// (`grove::Unreached::under_drops`).
+    pub under_drops: u64,
+}
+
+/// A path of a grove.
+type GrovePath = Vec<Vec<u8>>;
+
+/// Gives the commit `did` of a lineage to `copy`, a grove on RocksDB:
+/// the operations that the lineage's database took, with the rule of
+/// what leaves with an element around each (`diff::leaves`), so that
+/// the copy stores what an engine stores that drops what was under a
+/// tree with the tree's element.
+fn replay(
+    copy: &GroveDb<RocksDbEngine>,
+    rule: &mut Rule,
+    did: &Did,
+    version: &GroveVersion,
+) -> Result<(), String> {
+    let ops = match did {
+        Did::Beside(value) => {
+            let item = Element::new_item(value.to_be_bytes().to_vec());
+            let root: &[&[u8]] = &[];
+            let written = copy.insert(root, BESIDE_KEY, item, None, None, version);
+            return written.unwrap().map_err(|error| error.to_string());
+        }
+        Did::Stream(ops) => ops,
+    };
+    let mut block = Transactions::new(copy);
+    for op in ops {
+        let before = rule.before(copy, block.block(), op, version)?;
+        let answered = block.apply(op, version).unwrap();
+        if let Err(error) = answered {
+            return Err(format!(
+                "the operation `{op:?}`, which the database took, failed: {error}"
+            ));
+        }
+        rule.after(copy, block.block(), &before, version)?;
+    }
+    let committed = block.apply(&Op::Commit, version).unwrap();
+    committed
+        .map(|_| ())
+        .map_err(|error| format!("the commit: {error}"))
+}
+
+/// Two plain trees of `db` to write under, as `through` reads them: one
+/// whose element stood in `covered`, what the pages of the store held
+/// when the state was opened, and one whose element did not. `held` is
+/// what the database holds.
+fn trees_to_write_under<'db>(
+    db: &'db grove::Grove,
+    through: &grove::Tx<'db>,
+    held: &State,
+    covered: &State,
+    version: &GroveVersion,
+) -> (Option<GrovePath>, Option<GrovePath>) {
+    let stood = |path: &[Vec<u8>]| {
+        let (key, above) = path.split_last().expect("a path below the root");
+        (covered.records.iter()).any(|record| {
+            record.keyspace == Keyspace::Nodes
+                && !record.left_behind
+                && record.secondary.is_none()
+                && record.path == above
+                && record.key == *key
+        })
+    };
+    let plain = |path: &[Vec<u8>]| {
+        let (key, above) = path.split_last().expect("a path below the root");
+        let above: Vec<&[u8]> = above.iter().map(Vec::as_slice).collect();
+        let element = db
+            .get(above.as_slice(), key, Some(through), version)
+            .unwrap();
+        matches!(element, Ok(Element::Tree(..)))
+    };
+    let (mut in_the_pages, mut in_the_log) = (None, None);
+    let mut last: Option<&GrovePath> = None;
+    for record in held.records.iter() {
+        let of_a_merk = record.keyspace == Keyspace::Nodes
+            && !record.left_behind
+            && record.secondary.is_none()
+            && !record.path.is_empty();
+        if !of_a_merk || last == Some(&record.path) {
+            continue;
+        }
+        last = Some(&record.path);
+        let found = match stood(&record.path) {
+            true => &mut in_the_pages,
+            false => &mut in_the_log,
+        };
+        if found.is_none() && plain(&record.path) {
+            *found = Some(record.path.clone());
+        }
+        if in_the_pages.is_some() && in_the_log.is_some() {
+            break;
+        }
+    }
+    (in_the_pages, in_the_log)
+}
+
+/// A state that was recovered over a page store goes on, and answers as
+/// RocksDB does.
+///
+/// A grove on RocksDB, in a directory of the machine, takes the commits
+/// of the lineage up to the version that the state was recovered at
+/// (`ledger`), and has to hold then what the state was recovered with:
+/// the same root hash and the same records. The state is opened, which
+/// is the store's recovery, and takes one block more: an item under the
+/// root tree, one under a plain tree that the pages of the store held
+/// when it was opened, and one under a plain tree that only its log
+/// held, where the grove has such trees. RocksDB takes the same block.
+/// The root hashes of the two are the same before the commit. Then the
+/// commits of the engine are handed over to the pages, it is closed and
+/// opened again, is at the version after the one it was recovered at,
+/// holds what RocksDB holds, and its store is sound.
+///
+/// `state` is changed by this: it is a copy that the caller keeps for
+/// nothing else.
+pub fn go_on_over_a_store(
+    state: &SimVfs,
+    rules: Rules<'_>,
+    recovered: &Recovered,
+    turn: u64,
+    ledger: &Ledger,
+) -> Result<WentOn, Violation> {
+    let version = rules.grove_version;
+    let wrong = |said: String| {
+        let said = format!("going on over a page store: {said}");
+        violation(Kind::NotTheSame, said)
+    };
+    let scratch = tempfile::tempdir().map_err(|error| wrong(format!("no directory: {error}")))?;
+    let copy: GroveDb<RocksDbEngine> = GroveDb::open_with_engine(scratch.path())
+        .map_err(|error| wrong(format!("RocksDB did not open: {error}")))?;
+    let mut rule = Rule::new();
+    let mut went = WentOn::default();
+    for (made, did) in ledger.range(..=recovered.version) {
+        replay(&copy, &mut rule, did, version).map_err(|said| {
+            wrong(format!(
+                "RocksDB did not take the commit of version {made}: {said}"
+            ))
+        })?;
+        went.commits += 1;
+    }
+    let theirs = grove::state_of(&copy, version, rules.places).map_err(wrong)?;
+    if let Some(difference) = recovered.state.differences(&theirs, MOST_SHOWN) {
+        return Err(wrong(format!(
+            "it was recovered at version {} and does not hold what RocksDB holds behind the {} \
+             commits up to that version: {difference}",
+            recovered.version, went.commits
+        )));
+    }
+
+    let eager = Tuning::of_turn(rules.page_size, turn).writing(rules.over_a_store, turn);
+    let db = grove::open(vfs_of(state), db_dir(), &eager, false)
+        .map_err(|error| wrong(error.to_string()))?;
+    let before = grove::version_of(&db);
+    if before != recovered.version {
+        return Err(wrong(format!(
+            "it opens at version {before}, and it was recovered at version {}",
+            recovered.version
+        )));
+    }
+    // What the pages held when the store was opened: the block of the
+    // last commit that the open did not read from the log.
+    let from_the_log = grove::recovered(&db).unwrap_or(0);
+    let history = rules.history;
+    let covered = match from_the_log {
+        0 => Some(&recovered.state),
+        _ => (0..=history.latest())
+            .map(|point| history.block(point))
+            .find(|block| block.version + from_the_log == before)
+            .map(|block| &block.state),
+    };
+    let block = db.start_transaction();
+    let other = copy.start_transaction();
+    let (in_the_pages, in_the_log) = match covered {
+        Some(covered) => trees_to_write_under(&db, &block, &recovered.state, covered, version),
+        None => (None, None),
+    };
+    went.in_the_pages = in_the_pages.is_some();
+    went.in_the_log = in_the_log.is_some();
+    let value = turn.wrapping_mul(8).wrapping_add(1);
+    let under: Vec<GrovePath> = [Some(Vec::new()), in_the_pages, in_the_log]
+        .into_iter()
+        .flatten()
+        .collect();
+    for path in &under {
+        let path: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        let item = || Element::new_item(value.to_be_bytes().to_vec());
+        let ours = db.insert(
+            path.as_slice(),
+            AGAIN_KEY,
+            item(),
+            None,
+            Some(&block),
+            version,
+        );
+        ours.unwrap()
+            .map_err(|error| wrong(format!("a write of its block: {error}")))?;
+        let theirs = copy.insert(
+            path.as_slice(),
+            AGAIN_KEY,
+            item(),
+            None,
+            Some(&other),
+            version,
+        );
+        theirs
+            .unwrap()
+            .map_err(|error| wrong(format!("the same write in RocksDB: {error}")))?;
+    }
+    let root = grove::root_of(&db, &block, version).map_err(wrong)?;
+    let theirs = copy.root_hash(Some(&other), version).unwrap();
+    let theirs = theirs.map_err(|error| wrong(format!("the root hash of RocksDB: {error}")))?;
+    if root != theirs {
+        return Err(wrong(format!(
+            "before the commit of its block its root hash is {} and that of RocksDB {}",
+            hex::encode(root),
+            hex::encode(theirs)
+        )));
+    }
+    (db.commit_transaction(block).unwrap())
+        .map_err(|error| wrong(format!("the commit: {error}")))?;
+    (copy.commit_transaction(other).unwrap())
+        .map_err(|error| wrong(format!("the commit of RocksDB: {error}")))?;
+    grove::hand_over(&db).map_err(|error| wrong(format!("the hand-over: {error}")))?;
+    drop(db);
+
+    let at_rest = tuning_of(rules, turn);
+    let wrong = |said: String| {
+        let said = format!("after going on over a page store: {said}");
+        violation(Kind::NotTheSame, said)
+    };
+    let db = grove::open(vfs_of(state), db_dir(), &at_rest, false)
+        .map_err(|error| wrong(error.to_string()))?;
+    let found = grove::version_of(&db);
+    if found != before + 1 {
+        return Err(wrong(format!(
+            "it is at version {found}, and the block it took made version {}",
+            before + 1
+        )));
+    }
+    let (held, _) = grove::read_committed(&db, version, rules.places).map_err(wrong)?;
+    let theirs = grove::state_of(&copy, version, rules.places).map_err(wrong)?;
+    if let Some(difference) = held.differences(&theirs, MOST_SHOWN) {
+        return Err(wrong(format!(
+            "behind a block, a hand-over, a close and an open it does not hold what RocksDB \
+             holds: {difference}"
+        )));
+    }
+    let (_, again, unreached) = rules
+        .verified_and_held(db, state, db_dir(), &at_rest)
+        .map_err(wrong)?;
+    if let Some(said) = unreached.named_by_nothing() {
+        return Err(wrong(said));
+    }
+    went.under_drops = unreached.under_drops.len() as u64;
+    if let Some(said) = not_as_first(&held, again.as_ref()) {
+        return Err(wrong(said));
+    }
+    Ok(went)
 }
 
 #[cfg(test)]
@@ -653,6 +1000,7 @@ mod tests {
             places: &places,
             grove_version,
             page_size,
+            over_a_store: None,
             left_hashes: &left_hashes,
         };
         let open = || grove::open(vfs_of(&fs), db_dir(), &tuning, false).expect("opens");
@@ -755,6 +1103,7 @@ mod tests {
             places: &places,
             grove_version: version,
             page_size,
+            over_a_store: None,
             left_hashes: &left_hashes,
         };
         // Where the states of the flush landed, with how many records of
@@ -861,6 +1210,7 @@ mod tests {
             places: &places,
             grove_version: version,
             page_size,
+            over_a_store: None,
             left_hashes: &left_hashes,
         };
         let expecting = |dir: &Path, point: usize, standing: Standing| Expect {

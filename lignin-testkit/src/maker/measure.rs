@@ -14,7 +14,8 @@ use grovedb_version::version::GroveVersion;
 use lignin_format::v2::{
     check_row,
     rows::{NamespaceEntry, Row},
-    spine::Hosting,
+    spine::{HostedMerk, Hosting},
+    PageKind,
 };
 use lignin_store::v2::{PageNumber, Pages};
 use lignin_tree::maker::{
@@ -53,8 +54,20 @@ pub struct Measured {
     pub rows: u64,
     /// The pages of the table that nothing names.
     pub lost: u64,
+    /// Those pages, each by its number and its kind: a page that is not
+    /// read, or whose first byte is the code of no kind, has none.
+    pub lost_pages: Vec<(u64, Option<PageKind>)>,
     /// The entries of value pages that no record names.
     pub unnamed_values: u64,
+    /// The Merks that the records of elements name as hosted with the
+    /// tree type that the element gives the Merk at that place
+    /// (`grovedb::engine::lignin::hosted_by_element`).
+    pub tree_types_held: u64,
+    /// The key of the first record that names a Merk it hosts with
+    /// another tree type than its element gives the Merk at that place,
+    /// where there is one. The measure does not fail for it: its caller
+    /// says what it is held to.
+    pub other_tree_type: Option<Vec<u8>>,
     /// The spine pages on the way to each record whose element hosts
     /// nothing: what a get of it passes.
     pub ways_of_gets: Ways,
@@ -250,6 +263,27 @@ pub fn measure<P: Pages>(
     measure_at(pages, fed.root, fed.flat_root, Some(fed.counts.nodes), db)
 }
 
+/// How many of `merks`, the Merks that the record of an element names
+/// as hosted, have the tree type that the element with the bytes
+/// `value` gives the Merk at their place, and whether one of them has
+/// another. The order of the Merks that an element hosts is the
+/// element's, whatever the prefix of its own subtree; bytes that are no
+/// element, and a place that the element has no Merk at, are held to
+/// nothing.
+fn tree_types_of(merks: impl Iterator<Item = HostedMerk>, value: &[u8]) -> (u64, bool) {
+    let Ok(hosted) = hosted_by_element(value, [0; 32]) else {
+        return (0, false);
+    };
+    let (mut held, mut other) = (0, false);
+    for (merk, hosted) in merks.zip(&hosted) {
+        match merk.tree_type == hosted.tree_type.discriminant() {
+            true => held += 1,
+            false => other = true,
+        }
+    }
+    (held, other)
+}
+
 /// As [`measure`], of pages that no feed of this process built: `base`
 /// is where the root of the root Merk lies, as the entry of the root
 /// Merk among the namespaces says
@@ -280,6 +314,13 @@ pub fn measure_at<P: Pages>(
             *measured.ways_of_all.entry(seen.pages).or_default() += 1;
             if seen.node.hosting == Hosting::Nothing {
                 *measured.ways_of_gets.entry(seen.pages).or_default() += 1;
+            }
+            if let Hosting::Merks(merks) = &seen.node.hosting {
+                let (held, other) = tree_types_of(merks.iter(), seen.value);
+                measured.tree_types_held += held;
+                if other && measured.other_tree_type.is_none() {
+                    measured.other_tree_type = Some(seen.node.key.to_vec());
+                }
             }
             let Some(source) = &mut source else {
                 return;
@@ -329,7 +370,14 @@ pub fn measure_at<P: Pages>(
     let census = walk.census();
     measured.spine_bytes = census.spine_bytes;
     measured.outside = census.outside;
-    measured.lost = walk.lost(pages.numbers()).len() as u64;
+    let lost = walk.lost(pages.numbers());
+    measured.lost = lost.len() as u64;
+    measured.lost_pages = (lost.into_iter())
+        .map(|page| {
+            let kind = (pages.page(page).ok()).and_then(|image| PageKind::from_code(image[0]).ok());
+            (u64::from(page.get()), kind)
+        })
+        .collect();
     measured.unnamed_values = walk.unnamed_values() as u64;
     for kind in walk.reached().values() {
         *measured.pages.entry(kind.to_string()).or_default() += 1;
@@ -364,4 +412,44 @@ pub fn measure_at<P: Pages>(
         measured.root_hash_held = true;
     }
     Ok(measured)
+}
+
+#[cfg(test)]
+mod tests {
+    use grovedb::Element;
+    use grovedb_merk::tree_type::TreeType;
+    use lignin_format::v2::Generation;
+
+    use super::*;
+
+    /// The record of an element names each Merk that the element hosts
+    /// with the tree type that the element gives it: a Merk of a sum
+    /// tree that a record names as the Merk of a plain tree is found,
+    /// and bytes that are no tree are held to nothing.
+    #[test]
+    fn a_hosted_merk_is_held_to_the_tree_type_of_its_element() {
+        let version = GroveVersion::latest();
+        let named = |tree_type: TreeType| HostedMerk {
+            tree_type: tree_type.discriminant(),
+            generation: Generation::MIN,
+            root: None,
+            unlinked: false,
+            own_value_pages: false,
+        };
+        let sum_tree = Element::empty_sum_tree()
+            .serialize(version)
+            .expect("an element");
+        let as_it_is = [named(TreeType::SumTree)];
+        assert_eq!(tree_types_of(as_it_is.into_iter(), &sum_tree), (1, false));
+        let as_a_plain_tree = [named(TreeType::NormalTree)];
+        assert_eq!(
+            tree_types_of(as_a_plain_tree.into_iter(), &sum_tree),
+            (0, true)
+        );
+        let item = Element::new_item(vec![1])
+            .serialize(version)
+            .expect("an element");
+        assert_eq!(tree_types_of(as_it_is.into_iter(), &item), (0, false));
+        assert_eq!(tree_types_of(as_it_is.into_iter(), &[0xff; 3]), (0, false));
+    }
 }
