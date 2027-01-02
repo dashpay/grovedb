@@ -47,7 +47,7 @@ use std::{
 };
 
 use super::{
-    case::{batch_segments, Behind, Case},
+    case::{batch_segments, Behind, Beside, Case},
     pair::{run, Divergence, Part, Side, Stored},
 };
 use crate::{
@@ -113,12 +113,15 @@ pub struct Shrunk {
 }
 
 /// The stream that is shrunk: the operations of a case, and what the
-/// case does behind each of them, which goes where its operation goes.
+/// case does behind each of them and says of the readers there, which
+/// goes where its operation goes.
 #[derive(Clone)]
 struct Stream {
     ops: Vec<Op>,
     /// One for each operation, or none at all ([`Case::behind`]).
     behind: Vec<Behind>,
+    /// One for each operation, or none at all ([`Case::beside`]).
+    beside: Vec<Beside>,
 }
 
 impl Stream {
@@ -126,6 +129,7 @@ impl Stream {
         Stream {
             ops: case.ops.clone(),
             behind: case.behind.clone(),
+            beside: case.beside.clone(),
         }
     }
 
@@ -136,17 +140,22 @@ impl Stream {
         if !shorter.behind.is_empty() {
             shorter.behind.drain(start..end);
         }
+        if !shorter.beside.is_empty() {
+            shorter.beside.drain(start..end);
+        }
         shorter
     }
 
     fn truncate(&mut self, len: usize) {
         self.ops.truncate(len);
         self.behind.truncate(len);
+        self.beside.truncate(len);
     }
 
     /// The case of `template` with this stream.
     fn case(self, template: &Case) -> Case {
-        template.with_ops(self.ops).doing(self.behind)
+        let case = template.with_ops(self.ops).doing(self.behind);
+        case.read_beside(self.beside)
     }
 }
 
@@ -213,7 +222,8 @@ impl<A: StreamEngine, B: StreamEngine> Shrinker<'_, A, B> {
             // the budget has a run left the cut stream is run again, and
             // is kept only where it shows the divergence; else the
             // stream stays as long as the run that showed it.
-            let behind = |part: &Part| matches!(part, Part::Opened | Part::HandedOver);
+            let behind =
+                |part: &Part| matches!(part, Part::Opened | Part::HandedOver | Part::Beside);
             if cut.ops.len() == kept.ops.len() || !found.parts.iter().any(behind) {
                 kept = cut;
             } else if !self.spent() {

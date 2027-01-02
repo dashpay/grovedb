@@ -293,6 +293,20 @@ pub fn stored_by_both_cursors<'db, E: StreamEngine>(
     stored_as(db, transaction, grove_version, before, true)
 }
 
+/// Every record `db` stores, as a reader sees it that gives no
+/// transaction: through the transaction that the engine begins for one
+/// read that was given none. With `both` it is listed as
+/// [`stored_by_both_cursors`] lists it, else as [`stored`] does.
+pub fn stored_with_none<E: StreamEngine>(
+    db: &Db<E>,
+    grove_version: &GroveVersion,
+    before: &BTreeSet<Place>,
+    both: bool,
+) -> Result<Listing, String> {
+    let reader = db.engine().start_read_transaction();
+    stored_as(db, &reader, grove_version, before, both)
+}
+
 /// The walk of [`stored`], with `both` that of
 /// [`stored_by_both_cursors`].
 fn stored_as<'db, E: StreamEngine>(

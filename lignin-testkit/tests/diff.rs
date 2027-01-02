@@ -1373,7 +1373,9 @@ fn the_streams_of_the_scenes_run_alike_but_for_their_families() {
         let family = match scene {
             Scene::PlainDelete => Family::BelowPlainDelete,
             Scene::RootDelete => Family::RootKeyLeftBehind,
-            Scene::IndexedBehindOpens => unreachable!("a scene of no open difference"),
+            Scene::IndexedBehindOpens | Scene::FlatBehindAnOpen => {
+                unreachable!("a scene of no open difference")
+            }
         };
         let of_the_family = Family::ALL
             .iter()

@@ -59,6 +59,7 @@ const CASE: u64 = 0x6361_7365;
 const STREAM: u64 = 0x7374_7265_616d;
 const SCOPES: u64 = 0x7363_6f70_6573;
 const BEHIND: u64 = 0x6265_6869_6e64;
+const BESIDE: u64 = 0x6265_7369_6465;
 
 /// An open that a case draws behind a commit is drawn behind a
 /// hand-over one time in this many ([`Behind::HandedOverAndOpened`]).
@@ -85,6 +86,35 @@ pub const BEHIND_A_NEW_KIND_OUT_OF: u64 = 2;
 /// where the block has one before its commit: a transaction over two
 /// hand-overs, where both make pages.
 pub const TWICE_OUT_OF: u64 = 16;
+
+/// One open in this many that a case draws is quiet
+/// ([`Beside::quiet`]), where the case has readers beside its blocks.
+/// A case that took the scene of a tree first touched behind an open
+/// says every open quiet.
+pub const QUIET_OUT_OF: u64 = 2;
+
+/// Behind one open in this many that a case draws, a transaction is
+/// begun before the block's ([`Beside::older`]), where the case has
+/// readers beside its blocks.
+pub const OLDER_OUT_OF: u64 = 3;
+
+/// An operation of a block behind an open that can draw a look of the
+/// readers ([`drawn_beside`]) draws one one time in this many, while
+/// the block has drawn none. In a case that took the scene of a tree
+/// first touched behind an open, the first such operation of a block
+/// has one whatever is drawn.
+pub const FIRST_LOOK_OUT_OF: u64 = 2;
+
+/// A rollback or an abandoning of a block behind an open that a look
+/// could have been drawn in draws one behind it one time in this many.
+pub const LOOK_BEHIND_A_ROLLBACK_OUT_OF: u64 = 2;
+
+/// In a case that took the scene of a tree first touched behind an
+/// open, the commit of a block behind an open draws a walk of what is
+/// stored one time in this many, where an operation that can draw a
+/// look stands in the block since its last rollback or abandoning:
+/// the last such operation says the walk ([`Beside::walks`]).
+pub const WALK_BEFORE_THE_COMMIT_OUT_OF: u64 = 2;
 
 /// The kinds of write behind which a hand-over inside a block is
 /// counted, by the names of their operations ([`kind_of`]).
@@ -189,6 +219,158 @@ impl Behind {
     }
 }
 
+/// What a run does with readers beside the candidate's open block,
+/// behind one operation of a case that opens the candidate's database
+/// again ([`drawn_beside`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Beside {
+    /// Behind a commit that an open follows: the run does not walk
+    /// what the engines store behind that open. The walk that was due
+    /// there is left to the commit of the block that the open begins,
+    /// to where that block is abandoned, or to the last operation of
+    /// the case, and a run that ends before makes none. So the first
+    /// that reads a tree in the database that was opened can be a
+    /// write of the block. An open behind the last operation begins
+    /// no block, and the run walks behind it where a walk is due, as
+    /// behind any other.
+    pub quiet: bool,
+    /// Behind a commit that an open follows: a transaction is begun in
+    /// the candidate's database before the block's, and is let go
+    /// before the block's commit.
+    pub older: bool,
+    /// Readers that are not the block read what is committed and are
+    /// held to the reference: one with no transaction, and the
+    /// transaction that was begun before the block's where there is
+    /// one.
+    pub looks: bool,
+    /// A run that compares what the engines store walks it behind
+    /// the operation, as the block sees it, at whatever rate it walks
+    /// otherwise, and before the readers look. A case that is
+    /// generated says so only where it took the scene of a tree first
+    /// touched behind an open, and of the last operation before a
+    /// commit that can draw a look ([`drawn_beside`]).
+    pub walks: bool,
+}
+
+impl Beside {
+    /// What is said of the readers, as lines under the operation in a
+    /// stream that is written out.
+    pub fn said(self) -> Vec<&'static str> {
+        let said = [
+            (
+                self.quiet,
+                "behind that open what is stored is not walked: the walk is left to the end of \
+                 the block",
+            ),
+            (
+                self.older,
+                "behind that open a transaction is begun before the block's",
+            ),
+            (
+                self.walks,
+                "behind it what is stored is walked as the block sees it",
+            ),
+            (
+                self.looks,
+                "behind it the readers beside the block read what is committed",
+            ),
+        ];
+        let said = said.into_iter().filter(|(is, _)| *is);
+        said.map(|(_, line)| line).collect()
+    }
+}
+
+/// What a case of `ops` that does `behind` behind them says of the
+/// readers beside its open blocks, drawn for `seed` apart from
+/// everything else of the case, `behind` too: one [`Beside`] for each
+/// operation, or none at all where `every` is 0 or the case opens
+/// nothing.
+///
+/// A case says readers from a commit behind which it draws an open
+/// to the next commit, or to its end where no commit follows: in the
+/// block that the open begins and, where that block is abandoned, in
+/// what follows it. The commit which that open follows
+/// draws whether the open is quiet, one time in
+/// [`QUIET_OUT_OF`], and whether a transaction is begun before the
+/// block's, one time in [`OLDER_OUT_OF`]. In the block, a look is
+/// drawn behind an operation that is a write or a batch ([`kind_of`])
+/// and changes the transaction of the block: one time in
+/// [`FIRST_LOOK_OUT_OF`] while the block has drawn none, then one time
+/// in `every`. Behind a rollback or an abandoning of the block, where
+/// such an operation stands in it since the last one, a look is drawn
+/// one time in [`LOOK_BEHIND_A_ROLLBACK_OUT_OF`].
+///
+/// All this is what a case says. Whether the engines took the write
+/// behind which the readers look is the run's to see. So is whether
+/// the open was made: where it was not, a snapshot being open, no
+/// transaction is begun before the block's and no walk is left to the
+/// end of the block, and the readers look all the same.
+pub fn drawn_beside(ops: &[Op], behind: &[Behind], seed: u64, every: u64) -> Vec<Beside> {
+    drawn_beside_of(ops, behind, seed, every, false)
+}
+
+/// What [`drawn_beside`] draws. With `first_touched`, for a case that
+/// took the scene of a tree that keeps flat records and is first
+/// touched behind an open ([`Scene::FlatBehindAnOpen`]), every open of
+/// the case is quiet and the first look of each of its blocks is
+/// certain: what is drawn for them is drawn all the same. For such a
+/// case alone one thing more is drawn, at the commit of a block
+/// between an open and that commit in which an operation stands since
+/// its last rollback that can draw a look: one time in
+/// [`WALK_BEFORE_THE_COMMIT_OUT_OF`] the run walks what is stored
+/// behind the last such operation, as the block sees it before its
+/// commit ([`Beside::walks`]).
+pub fn drawn_beside_of(
+    ops: &[Op],
+    behind: &[Behind],
+    seed: u64,
+    every: u64,
+    first_touched: bool,
+) -> Vec<Beside> {
+    if every == 0 || !behind.iter().any(|behind| behind.opens()) {
+        return Vec::new();
+    }
+    let mut rng = Rng::derive(seed, BESIDE, 0);
+    let mut beside = vec![Beside::default(); ops.len()];
+    // Whether an open began the open block, whether an operation that
+    // can draw a look stands in it since its last rollback, and
+    // whether the block has drawn a look.
+    let (mut opened, mut written, mut looked) = (false, false, false);
+    // The last such operation of the open block since its last
+    // rollback.
+    let mut last: Option<usize> = None;
+    for (at, op) in ops.iter().enumerate() {
+        if matches!(op, Op::Commit)
+            && let Some(last) = last.take().filter(|_| first_touched)
+        {
+            beside[last].walks = rng.chance(1, WALK_BEFORE_THE_COMMIT_OUT_OF);
+        }
+        let drawn = &mut beside[at];
+        if matches!(op, Op::Commit) {
+            opened = behind.get(at).is_some_and(|behind| behind.opens());
+            (written, looked) = (false, false);
+            if opened {
+                drawn.quiet = rng.chance(1, QUIET_OUT_OF) || first_touched;
+                drawn.older = rng.chance(1, OLDER_OUT_OF);
+            }
+        } else if !opened {
+            continue;
+        } else if op.ends_transaction() {
+            drawn.looks = written && rng.chance(1, LOOK_BEHIND_A_ROLLBACK_OUT_OF);
+            (written, last) = (false, None);
+        } else if kind_of(op).is_some() && !op.keeps_transaction() {
+            let out_of = match looked {
+                false => FIRST_LOOK_OUT_OF,
+                true => every,
+            };
+            drawn.looks = rng.chance(1, out_of) || (first_touched && !looked);
+            looked |= drawn.looks;
+            (written, last) = (true, Some(at));
+        }
+    }
+    beside
+}
+
 /// What a case of `ops` does behind each of them, drawn for `seed`
 /// apart from everything else of the case: one [`Behind`] for each
 /// operation.
@@ -221,6 +403,16 @@ impl Behind {
 /// an open is not made while a snapshot is open, is the run's to see
 /// ([`DoneBehind`](super::pair::DoneBehind)).
 pub fn drawn_behind(ops: &[Op], seed: u64, rates: Rates) -> Vec<Behind> {
+    drawn_behind_of(ops, seed, rates, false)
+}
+
+/// What [`drawn_behind`] draws. With `first_touched`, for a case that
+/// took the scene of a tree that keeps flat records and is first
+/// touched behind an open ([`Scene::FlatBehindAnOpen`]), the commit of
+/// a block that holds a write under the root key of that scene's tree
+/// ([`flat_scene::ROOT`]) gets an open as that of a block of the scene
+/// of an indexed tree does.
+pub fn drawn_behind_of(ops: &[Op], seed: u64, rates: Rates, first_touched: bool) -> Vec<Behind> {
     let mut rng = Rng::derive(seed, BEHIND, 0);
     // Whether an operation that GroveDB commits by itself stands in
     // the open block, how many hand-overs were drawn since its
@@ -229,12 +421,13 @@ pub fn drawn_behind(ops: &[Op], seed: u64, rates: Rates) -> Vec<Behind> {
     let (mut met, mut handed, mut twice) = (false, 0, false);
     // The kinds of write that a hand-over was drawn behind.
     let mut covered = [false; KINDS.len()];
-    // Whether the open block writes under the root key of the scene of
-    // an indexed tree.
+    // Whether the open block writes under the root key of a scene
+    // whose blocks get an open.
     let mut of_the_scene = false;
     let mut behind = Vec::with_capacity(ops.len());
     for op in ops {
-        of_the_scene |= writes_under(op, INDEXED_ROOT);
+        of_the_scene |=
+            writes_under(op, INDEXED_ROOT) || (first_touched && writes_under(op, flat_scene::ROOT));
         let drawn = if matches!(op, Op::Commit) {
             let opens = rates.opens > 0 && rng.chance(1, rates.opens);
             let drawn = match opens {
@@ -354,6 +547,12 @@ pub struct Shape {
     /// there ([`Case::behind`]), and is the case that the rest of its
     /// shape gives its seed.
     pub behind: Rates,
+    /// The rate at which an operation behind an open that the case
+    /// draws, before the next commit, draws a look of the readers
+    /// beside the block, once the block has drawn one
+    /// ([`drawn_beside`]). 0 for no reader: a case then says nothing of
+    /// them ([`Case::beside`]), and no open of it is quiet.
+    pub looks: u64,
 }
 
 impl Default for Shape {
@@ -377,6 +576,7 @@ impl Default for Shape {
             flat_scenes: 0,
             flat_under_record_keys: false,
             workloads: Vec::new(),
+            looks: 0,
         }
     }
 }
@@ -712,11 +912,20 @@ pub struct Case {
     /// ([`breaks_the_put_contract`](super::families::breaks_the_put_contract)),
     /// and leaves out of the case, on both engines, an operation that
     /// would break it ([`Tally::left_out`](super::pair::Tally::left_out)).
+    /// A case that took the scene of a tree first touched behind an
+    /// open is given all the same a direct insert, or a batch of puts
+    /// alone, that writes at the tree which the scene writes an item
+    /// over, or below it, and nowhere else
+    /// ([`writes_the_first_touched_tree`](super::scenes::writes_the_first_touched_tree)).
     pub keeps_the_put_contract: bool,
     /// What a run does to the candidate's database behind each
     /// operation ([`Behind`]): one for each of [`Case::ops`], or none
     /// at all for a case that does nothing there.
     pub behind: Vec<Behind>,
+    /// What the case says of the readers beside its open blocks
+    /// ([`Beside`]): one for each of [`Case::ops`], or none at all for
+    /// a case that has none.
+    pub beside: Vec<Beside>,
 }
 
 impl Case {
@@ -819,10 +1028,12 @@ impl Case {
         // Drawn apart from everything above, and of the operations as
         // they stand: a case that does nothing behind them is the case
         // its seed gave before.
+        let first_touched = scene.is_some_and(|(scene, ..)| scene == Scene::FlatBehindAnOpen);
         let behind = match shape.behind.none() {
             true => Vec::new(),
-            false => drawn_behind(&ops, seed, shape.behind),
+            false => drawn_behind_of(&ops, seed, shape.behind, first_touched),
         };
+        let beside = drawn_beside_of(&ops, &behind, seed, shape.looks, first_touched);
         Case {
             seed,
             grove_version,
@@ -836,6 +1047,7 @@ impl Case {
             scopes,
             keeps_the_put_contract: shape.keeps_the_put_contract,
             behind,
+            beside,
         }
     }
 
@@ -856,6 +1068,7 @@ impl Case {
             scopes: 0,
             keeps_the_put_contract: false,
             behind: Vec::new(),
+            beside: Vec::new(),
         }
     }
 
@@ -878,9 +1091,24 @@ impl Case {
         self.behind.get(step).copied().unwrap_or_default()
     }
 
-    /// This case with other operations, behind which it does nothing:
-    /// what a shrinking step tries, which then says what the case does
-    /// behind them ([`Case::doing`]).
+    /// This case, with `beside` said of the readers beside its open
+    /// blocks: one for each of its operations, or none at all.
+    pub fn read_beside(mut self, beside: Vec<Beside>) -> Case {
+        assert!(beside.is_empty() || beside.len() == self.ops.len());
+        self.beside = beside;
+        self
+    }
+
+    /// What the case says of the readers behind the operation at
+    /// `step`.
+    pub fn beside(&self, step: usize) -> Beside {
+        self.beside.get(step).copied().unwrap_or_default()
+    }
+
+    /// This case with other operations, behind which it does nothing
+    /// and has no reader: what a shrinking step tries, which then says
+    /// what the case does behind them ([`Case::doing`],
+    /// [`Case::read_beside`]).
     pub fn with_ops(&self, ops: Vec<Op>) -> Case {
         Case {
             seed: self.seed,
@@ -895,6 +1123,7 @@ impl Case {
             scopes: self.scopes,
             keeps_the_put_contract: self.keeps_the_put_contract,
             behind: Vec::new(),
+            beside: Vec::new(),
         }
     }
 
@@ -985,6 +1214,19 @@ impl Case {
                 at(|behind, _| behind == Behind::HandedOverAndOpened),
                 at(|behind, op| behind == Behind::HandOver && matches!(op, Op::Commit)),
                 at(|behind, op| behind == Behind::HandOver && !matches!(op, Op::Commit)),
+            ));
+        }
+        if !self.beside.is_empty() {
+            let at = |wanted: fn(&Beside) -> bool| {
+                self.beside.iter().filter(|beside| wanted(beside)).count()
+            };
+            lines.push(format!(
+                "the case says of the readers beside its blocks: {} of its opens quiet, a \
+                 transaction begun before the block's behind {} opens, and a look behind {} \
+                 operations",
+                at(|beside| beside.quiet),
+                at(|beside| beside.older),
+                at(|beside| beside.looks),
             ));
         }
         lines
@@ -2367,6 +2609,149 @@ mod contract_tests {
         }
         assert!(opens > 0 && handed_before > 0 && handed_before < opens);
         assert!(between > 0 && inside > 0 && second > 0 && second < inside);
+    }
+
+    /// What a case says of the readers beside its blocks is drawn apart
+    /// from its operations and from what it does behind them, and only
+    /// behind a commit at which it draws an open.
+    #[test]
+    fn the_readers_are_drawn_behind_the_opens_of_a_case() {
+        let shape = |looks: u64| Shape {
+            behind: Rates {
+                opens: 2,
+                hand_overs: 4,
+                inside: 0,
+            },
+            looks,
+            ..Shape::default()
+        };
+        let (mut opens, mut quiet, mut older, mut looks, mut rolled_back) = (0, 0, 0, 0, 0);
+        for seed in 0..96 {
+            let case = Case::generate(seed, &shape(4));
+            let drawn = drawn_beside(&case.ops, &case.behind, seed, 4);
+            assert_eq!(case.beside, drawn, "seed {seed}");
+            let silent = Case::generate(seed, &shape(0));
+            assert!(silent.beside.is_empty() && silent.beside(0) == Beside::default());
+            assert_eq!((&silent.ops, &silent.behind), (&case.ops, &case.behind));
+            // Whether an open began the block that is open at an
+            // operation.
+            let mut opened = false;
+            for (at, op) in case.ops.iter().enumerate() {
+                let said = case.beside(at);
+                assert!(!said.walks, "seed {seed} at {at}");
+                if matches!(op, Op::Commit) {
+                    opened = case.behind(at).opens();
+                    assert!(opened || !(said.quiet || said.older), "seed {seed} at {at}");
+                    assert!(!said.looks, "seed {seed} at {at}");
+                    opens += usize::from(opened);
+                    quiet += usize::from(said.quiet);
+                    older += usize::from(said.older);
+                    continue;
+                }
+                assert!(!said.quiet && !said.older, "seed {seed} at {at}");
+                if said.looks {
+                    assert!(opened, "seed {seed} at {at}");
+                    let writes = kind_of(op).is_some() && !op.keeps_transaction();
+                    assert!(writes || op.ends_transaction(), "seed {seed} at {at}");
+                    looks += 1;
+                    rolled_back += usize::from(op.ends_transaction());
+                }
+            }
+        }
+        assert!(opens > 0 && quiet > 0 && quiet < opens && older > 0 && older < opens);
+        assert!(looks > 0 && rolled_back > 0 && rolled_back < looks);
+        // A case that opens nothing has no reader.
+        let closed = Shape {
+            looks: 4,
+            ..Shape::default()
+        };
+        assert!(Case::generate(1, &closed).beside.is_empty());
+    }
+
+    /// The scene of a tree that keeps flat records and is first touched
+    /// behind an open: the commit of each block that writes under its
+    /// root key gets an open, which is quiet, and the first operation
+    /// of each block behind an open that can draw a look has one. A
+    /// walk of what is stored is said one time in two, behind the last
+    /// such operation of a block before its commit and nowhere else.
+    #[test]
+    fn the_scene_of_a_first_touch_has_its_opens_and_its_looks() {
+        let rates = Rates {
+            opens: 1_000_000,
+            hand_overs: 0,
+            inside: 0,
+        };
+        let mut acts = std::collections::BTreeSet::new();
+        // The walks that the cases say, and the blocks behind an open
+        // that write.
+        let (mut walks, mut blocks) = (0, 0);
+        let writes = |op: &Op| kind_of(op).is_some() && !op.keeps_transaction();
+        for version in GROVE_VERSIONS.iter() {
+            for seed in 0..48 {
+                let ops = Scene::FlatBehindAnOpen.stream_on(seed, version);
+                let behind = drawn_behind_of(&ops, seed, rates, true);
+                let beside = drawn_beside_of(&ops, &behind, seed, 4, true);
+                assert_eq!((behind.len(), beside.len()), (ops.len(), ops.len()));
+                for (at, _) in beside.iter().enumerate().filter(|(_, said)| said.walks) {
+                    assert!(writes(&ops[at]), "seed {seed} at {at}");
+                    // The commit before it is one that an open follows.
+                    let before = (0..at).rev().find(|at| matches!(ops[*at], Op::Commit));
+                    let opened = before.is_some_and(|commit| behind[commit].opens());
+                    assert!(opened, "seed {seed} at {at}");
+                    let mut later = ops[at + 1..].iter();
+                    let next = later.find(|op| writes(op) || op.ends_transaction());
+                    assert!(matches!(next, Some(Op::Commit)), "seed {seed} at {at}");
+                    walks += 1;
+                }
+                // Without the word of the scene, at this rate, a case
+                // opens next to nothing.
+                let plain = drawn_behind(&ops, seed, rates);
+                assert!(plain.iter().filter(|behind| behind.opens()).count() <= 1);
+                let (mut of_the_scene, mut opened, mut looked, mut opens) =
+                    (false, false, false, 0);
+                for (at, op) in ops.iter().enumerate() {
+                    of_the_scene |= writes_under(op, flat_scene::ROOT);
+                    if matches!(op, Op::Commit) {
+                        blocks += usize::from(opened && looked);
+                        if of_the_scene {
+                            assert!(behind[at].opens(), "seed {seed} at {at}");
+                        }
+                        opened = behind[at].opens();
+                        assert_eq!(beside[at].quiet, opened, "seed {seed} at {at}");
+                        if opened && opens == 0 {
+                            // The first operation behind the open that
+                            // follows the tree's set-up.
+                            let act = ops.get(at + 1).map(|op| format!("{op:?}"));
+                            let act = act.unwrap_or_default();
+                            acts.insert(act.chars().take(22).collect::<String>());
+                        }
+                        opens += usize::from(opened);
+                        (of_the_scene, looked) = (false, false);
+                    } else if opened && writes(op) {
+                        assert!(looked || beside[at].looks, "seed {seed} at {at}");
+                        looked = true;
+                    }
+                }
+                // The tree under the root key, the tree's set-up, and
+                // the act.
+                assert!(opens >= 2, "seed {seed}: {opens}");
+            }
+        }
+        assert!(walks > 0 && walks < blocks, "{walks} of {blocks}");
+        // A flat drop, a delete by a batch, and an item by a batch and
+        // by a direct insert are among the first operations behind the
+        // open.
+        for act in [
+            "Batch([DropFlat",
+            "Batch([Delete",
+            "Batch([InsertOrReplace",
+            "Write(Insert",
+        ] {
+            assert!(
+                acts.iter().any(|first| first.starts_with(act)),
+                "{act}: {acts:?}"
+            );
+        }
     }
 
     /// The rates say how often: every commit with 1, none with 0, and

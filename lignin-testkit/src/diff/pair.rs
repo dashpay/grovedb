@@ -29,14 +29,15 @@ use grovedb::GroveDb;
 
 use super::flat_scene::{self, Touch, Watch};
 use super::{
-    case::{kind_of, met_beside, Behind, Case, KINDS},
+    case::{kind_of, met_beside, Behind, Beside, Case, KINDS},
     close::{self, Closes},
     engines::{NOT_YET_ON_A_FILE, REFUSED_ON_A_FILE},
     families::{breaks_the_put_contract, Answer, ClearedOfRecords, Counts, Family, Known},
     leaves::{self, Left, Rule},
+    scenes::{writes_the_first_touched_tree, Scene},
     state::{
-        first_difference, pending_drop_paths, stored, stored_by_both_cursors, Listing, Place,
-        Record,
+        first_difference, pending_drop_paths, stored, stored_by_both_cursors, stored_with_none,
+        Listing, Place, Record,
     },
 };
 use crate::{
@@ -335,6 +336,11 @@ pub enum Part {
     /// The candidate's commits were to be handed over behind the
     /// operation ([`Behind`]), and the hand-over failed.
     HandedOver,
+    /// What a reader beside the candidate's open block was answered
+    /// behind an operation ([`Beside`]): one that gives no transaction,
+    /// or the transaction that was begun before the block's. It stands
+    /// with the part in which the reader's answer differs.
+    Beside,
 }
 
 impl Part {
@@ -353,6 +359,7 @@ impl Part {
             Part::Check => "close check",
             Part::Opened => "the store opened again",
             Part::HandedOver => "hand-over",
+            Part::Beside => "a reader beside the block",
         }
     }
 }
@@ -405,13 +412,15 @@ impl Divergence {
     /// Whether `other`, found on another stream, is this divergence again:
     /// it differs in no part this one does not differ in, and where an
     /// engine panicked or could not be observed, the same engine did. A
-    /// divergence behind an open or behind a hand-over
-    /// ([`Part::Opened`], [`Part::HandedOver`]) shows again only as one
-    /// behind the same: what a walk over the stored records finds before
-    /// the open is another finding.
+    /// divergence behind an open, behind a hand-over or at a reader
+    /// beside a block ([`Part::Opened`], [`Part::HandedOver`],
+    /// [`Part::Beside`]) shows again only as one of the same: what a
+    /// walk over the stored records finds before the open is another
+    /// finding.
     pub fn shows_again_as(&self, other: &Divergence) -> bool {
         let behind = |divergence: &Divergence| {
-            [Part::Opened, Part::HandedOver].map(|part| divergence.parts.contains(&part))
+            [Part::Opened, Part::HandedOver, Part::Beside]
+                .map(|part| divergence.parts.contains(&part))
         };
         other.parts.iter().all(|part| self.parts.contains(part))
             && behind(self) == behind(other)
@@ -437,7 +446,7 @@ impl Divergence {
         )];
         // A finding of the close check is of no operation's answer: its
         // step names the last operation that both engines were given.
-        let behind = |part: &Part| matches!(part, Part::Opened | Part::HandedOver);
+        let behind = |part: &Part| matches!(part, Part::Opened | Part::HandedOver | Part::Beside);
         let label = match self.parts.contains(&Part::Check) {
             true => "the last operation given to both engines",
             false if self.parts.iter().any(behind) => "behind the operation",
@@ -637,6 +646,37 @@ pub struct DoneBehind {
     /// and the writer over a store on a file refused by a name of
     /// [`REFUSED_ON_A_FILE`], in the order of that list.
     pub refused: [u64; REFUSED_ON_A_FILE.len()],
+    /// What the readers beside the candidate's open blocks did.
+    pub readers: Readers,
+}
+
+/// What the readers beside the candidate's open blocks did in a run
+/// ([`Beside`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Readers {
+    /// The opens behind which the run did not walk what the engines
+    /// store, and left that to the end of the block.
+    pub quiet_opens: u64,
+    /// The opens behind which a transaction was begun before the
+    /// block's.
+    pub older: u64,
+    /// The looks: each is of a reader that gives no transaction.
+    pub looks: u64,
+    /// Those of them behind a rollback or an abandoning of the block.
+    pub behind_a_rollback: u64,
+    /// Those of them in which the transaction that was begun before
+    /// the block's read as well.
+    pub through_older: u64,
+}
+
+impl Readers {
+    fn add(&mut self, other: &Readers) {
+        self.quiet_opens += other.quiet_opens;
+        self.older += other.older;
+        self.looks += other.looks;
+        self.behind_a_rollback += other.behind_a_rollback;
+        self.through_older += other.through_older;
+    }
 }
 
 impl DoneBehind {
@@ -660,6 +700,7 @@ impl DoneBehind {
         for (sum, more) in self.refused.iter_mut().zip(other.refused) {
             *sum += more;
         }
+        self.readers.add(&other.readers);
     }
 }
 
@@ -1027,20 +1068,35 @@ fn made_again<'c, E: StreamEngine>(
     Ok(runner)
 }
 
-/// Lists the records a database stores, as the open transaction of its
-/// runner sees them.
+/// The root hash that `db` answers a reader that gives no transaction,
+/// or the lines of a divergence that say why it answered none.
+fn root_with_none<E: StreamEngine>(
+    db: &GroveDb<E>,
+    version: &grovedb_version::version::GroveVersion,
+) -> Result<[u8; 32], Vec<String>> {
+    match catching(|| db.root_hash(None, version).unwrap()) {
+        Ok(Ok(hash)) => Ok(hash),
+        Ok(Err(error)) => Err(vec![error.to_string()]),
+        Err(panic) => Err(vec![format!("{PANICKED}{panic}")]),
+    }
+}
+
+/// Lists the records a database stores, as the transaction `through`
+/// sees them, or with none as a reader sees them that gives no
+/// transaction.
 fn walk<'db, E: StreamEngine>(
     db: &'db GroveDb<E>,
-    runner: &Runner<'db, E>,
+    through: Option<&Tx<'db, E>>,
     case: &Case,
     before: &BTreeSet<Place>,
     by_both_cursors: bool,
 ) -> Seen<Listing> {
     let listed = catching(|| {
-        let (block, version) = (runner.transactions().block(), case.grove_version);
-        match by_both_cursors {
-            true => stored_by_both_cursors(db, block, version, before),
-            false => stored(db, block, version, before),
+        let version = case.grove_version;
+        match (through, by_both_cursors) {
+            (Some(through), true) => stored_by_both_cursors(db, through, version, before),
+            (Some(through), false) => stored(db, through, version, before),
+            (None, both) => stored_with_none(db, version, before, both),
         }
     });
     match listed {
@@ -1063,7 +1119,8 @@ fn listed<'db, E: StreamEngine>(
     by_both_cursors: bool,
 ) -> (BTreeSet<Place>, Seen<Listing>) {
     let before = std::mem::take(places);
-    let listing = walk(db, runner, case, &before, by_both_cursors);
+    let block = Some(runner.transactions().block());
+    let listing = walk(db, block, case, &before, by_both_cursors);
     (before, listing)
 }
 
@@ -1451,36 +1508,46 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     // the records of a named open difference: what ends the run there,
     // if anything does. The candidate's records are given, as they
     // were listed by the places that are given with them ([`listed`]).
+    //
+    // With `reader` the candidate's records are those that a reader
+    // beside its block listed: the reference and its copy are then
+    // read with no transaction, what differs is of that reader
+    // ([`Part::Beside`]), and the places stay as the last walk left
+    // them. No walk and no record is counted for it; what it passes
+    // over of a named open difference is counted for that family as a
+    // walk's is.
     let walked = |tally: &mut Tally,
                   known: &mut Known,
                   places: &mut BTreeSet<Place>,
                   step: usize,
                   (reference_db, reference_runner): (&'db GroveDb<A>, &Runner<'db, A>),
                   (before, is): (BTreeSet<Place>, Seen<Listing>),
-                  (copy, alone, under_record_keys): OfTheCopy<'_, 'db, A>|
+                  (copy, alone, under_record_keys): OfTheCopy<'_, 'db, A>,
+                  reader: bool|
      -> Option<Result<Run, Error>> {
+        let parts = |part: Part| match reader {
+            true => vec![Part::Beside, part],
+            false => vec![part],
+        };
         // A candidate that writes through the writer that keeps nothing
         // has to show every record of a tree that keeps flat records
         // through the cursor of flat records, as the reference does: the
         // data of such a tree that holds a node is listed by both
         // cursors. So it is for a candidate that is told so.
-        let was = walk(
-            reference_db,
-            reference_runner,
-            case,
-            &before,
-            by_both_cursors,
-        );
+        let block = (!reader).then(|| reference_runner.transactions().block());
+        let was = walk(reference_db, block, case, &before, by_both_cursors);
         let listed = |listing: Listing| vec![format!("{} records", listing.records.len())];
         let (was, is) = match both(was, is, listed) {
             Both::Answered(was, is) => (was, is),
             Both::Alike(why) => return Some(cut_short(*tally, step, why)),
             Both::Differ(part, was, is) => {
-                return Some(diverged(*tally, step, vec![part], was, is, None));
+                return Some(diverged(*tally, step, parts(part), was, is, None));
             }
         };
-        tally.walks += 1;
-        tally.records += was.records.len() as u64;
+        if !reader {
+            tally.walks += 1;
+            tally.records += was.records.len() as u64;
+        }
         // The copy stands in the reference's place: what it stores is
         // what the candidate has to store, everywhere.
         if alone {
@@ -1490,9 +1557,11 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             }
             tally.families = known.counts();
             if let Some((was, is)) = found {
-                return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+                return Some(diverged(*tally, step, parts(Part::Stored), was, is, None));
             }
-            *places = was.handed_on();
+            if !reader {
+                *places = was.handed_on();
+            }
             return None;
         }
         // The records of a subtree of a named open difference are counted
@@ -1504,13 +1573,14 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 vec![record.map_or("no further record".to_string(), Record::text)]
             };
             let (was, is) = (text(was), text(is));
-            return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+            return Some(diverged(*tally, step, parts(Part::Stored), was, is, None));
         }
         // The copy runs beside the two: what it stores is compared with
         // what the candidate stores, also in the subtrees that the
         // comparison with the reference passed over.
         if let Some((copy_db, copy_runner)) = copy {
-            let held = walk(copy_db, copy_runner, case, &before, by_both_cursors);
+            let block = (!reader).then(|| copy_runner.transactions().block());
+            let held = walk(copy_db, block, case, &before, by_both_cursors);
             let Seen::Answered(held) = held else {
                 let why = format!("{COPY_NOT_KEPT}what it stores could not be listed");
                 return Some(broken(*tally, step, why));
@@ -1521,10 +1591,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 tally.families = known.counts();
             }
             if let Some((was, is)) = found {
-                return Some(diverged(*tally, step, vec![Part::Stored], was, is, None));
+                return Some(diverged(*tally, step, parts(Part::Stored), was, is, None));
             }
         }
-        *places = was.handed_on();
+        if !reader {
+            *places = was.handed_on();
+        }
         None
     };
     // The root hash of each engine after the last operation that has
@@ -1537,6 +1609,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
     // How many hand-overs the run made since the transaction of the
     // candidate's block began.
     let mut handed = 0u32;
+    // The transaction that was begun in the candidate's database before
+    // its block's, behind an open of which the case says so.
+    let mut older = None;
+    // Whether the run has left a walk of what is stored to the end of
+    // the candidate's block: the open that began the block was quiet.
+    let mut owed = false;
     for step in 0..=case.ops.len() {
         // What the case does to the candidate's database behind the
         // operation before this one, where the candidate is one that
@@ -1547,7 +1625,13 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             true => done,
             false => Behind::Nothing,
         };
-        if step == case.ops.len() && done == Behind::Nothing {
+        // What the case says of the readers beside the candidate's
+        // block behind that operation, for such a candidate.
+        let said = match (side.opens_again, before) {
+            (true, Some(before)) => case.beside(before),
+            _ => Beside::default(),
+        };
+        if step == case.ops.len() && done == Behind::Nothing && !said.looks {
             break;
         }
         tally.families = known.counts();
@@ -1561,7 +1645,60 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         if before.is_some_and(|before| begins(&case.ops[before])) {
             handed = 0;
         }
+        // The readers beside the candidate's block, where the case says
+        // that they look behind that operation: one that gives no
+        // transaction, and the transaction that was begun before the
+        // block's where there is one. Each is answered what is
+        // committed, and is held to the reference as a walk holds the
+        // block, with the reference read through no transaction.
+        if let (Some(before), true) = (before, said.looks) {
+            let readers = &mut tally.behind.readers;
+            readers.looks += 1;
+            readers.behind_a_rollback += u64::from(case.ops[before].ends_transaction());
+            readers.through_older += u64::from(older.is_some());
+            let version = case.grove_version;
+            let was = root_with_none(reference_db, version);
+            let is = root_with_none(candidate_db, version);
+            if was != is {
+                let line = |hash: Result<[u8; 32], Vec<String>>| match hash {
+                    Ok(hash) => vec![format!("root hash {}", hex::encode(hash))],
+                    Err(why) => why,
+                };
+                let parts = vec![Part::Beside, Part::RootHash];
+                return diverged(tally, before, parts, line(was), line(is), None);
+            }
+            let listings = [
+                Some(walk(candidate_db, None, case, &places, by_both_cursors)),
+                (older.as_ref())
+                    .map(|older| walk(candidate_db, Some(older), case, &places, by_both_cursors)),
+            ];
+            for listing in listings.into_iter().flatten() {
+                let reference = (reference_db, &reference_runner);
+                let beside = match (copy_runner.as_ref(), copy.get()) {
+                    (Some(runner), Some((_, db))) => Some((db, runner)),
+                    _ => None,
+                };
+                let named = names_record_keys.then_some(under_record_keys.as_slice());
+                let listed_by = places.clone();
+                let looked = walked(
+                    &mut tally,
+                    &mut known,
+                    &mut places,
+                    before,
+                    reference,
+                    (listed_by, listing),
+                    (beside, by_the_copy_alone, named),
+                    true,
+                );
+                if let Some(ended) = looked {
+                    return ended;
+                }
+            }
+        }
         if let (Some(before), true) = (before, done.hands_over()) {
+            // No transaction that was begun before the block's is open
+            // beside a hand-over.
+            older = None;
             let failed = match catching(|| handed_over(candidate_db)) {
                 // The engine of another candidate hands nothing over.
                 Ok(None) => None,
@@ -1608,7 +1745,10 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             // end is the candidate's answer to the close. The database
             // leaves its slot whatever the runner's end did, so nothing
             // of it is counted or shown a second time.
-            let ended = catching(move || drop(candidate_runner));
+            let ended = catching(move || {
+                drop(older);
+                drop(candidate_runner)
+            });
             let closed = catching(|| drop(slot.take()));
             let closed = ended.and(closed);
             let opened = closed.and_then(|()| catching(|| (side.open)(candidate_dir)));
@@ -1639,6 +1779,17 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             let made = made_by_the_open(candidate_db).unwrap_or(0);
             tally.behind.opens_with_commits += u64::from(made > 0);
             tally.behind.commits_made += made;
+            // A transaction that is begun before the block's, where the
+            // case says so: a reader beside the block reads through it.
+            let begun = catching(|| said.older.then(|| candidate_db.start_transaction()));
+            older = match begun {
+                Ok(begun) => begun,
+                Err(panic) => {
+                    let why = vec![format!("{PANICKED}{panic}")];
+                    return diverged(tally, before, vec![Part::Opened], expected(), why, None);
+                }
+            };
+            tally.behind.readers.older += u64::from(older.is_some());
             // The transaction of the block is one of the database that
             // was opened.
             let began = catching(|| {
@@ -1679,6 +1830,16 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 Stored::AtTheEnd => step == case.ops.len(),
                 Stored::Every(_) => true,
             };
+            // A quiet open: the walk that is due here is left to the
+            // commit of the block that the open begins, to where that
+            // block is abandoned, or to the last operation of the case,
+            // so that the first that reads a tree in this database can
+            // be a write of the block. A run that ends before makes
+            // none.
+            let quiet = said.quiet && step < case.ops.len();
+            tally.behind.readers.quiet_opens += u64::from(quiet);
+            owed = quiet && due;
+            let due = due && !quiet;
             if due {
                 let reference = (reference_db, &reference_runner);
                 let beside = match (copy_runner.as_ref(), copy.get()) {
@@ -1696,6 +1857,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                     reference,
                     listing,
                     (beside, by_the_copy_alone, named),
+                    false,
                 );
                 if let Some(ended) = behind_the_open {
                     return ended.map(Run::behind_an_open);
@@ -1705,25 +1867,41 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         let Some(op) = case.ops.get(step) else {
             break;
         };
+        // The transaction that was begun before the candidate's block
+        // is let go before the block's commit, and before a commit
+        // beside the block.
+        if matches!(op, Op::Commit) || op.commits_beside_the_block() {
+            older = None;
+        }
         if let Some(planted) = planted_in_the_reference {
             planted(reference_db, reference_runner.transactions().block(), step);
         }
         if let Some(planted) = planted {
             planted(candidate_db, candidate_runner.transactions().block(), step);
         }
+        // The walk that the case says behind this operation
+        // ([`Beside::walks`]), for a candidate whose readers it names.
+        let walk_said = side.opens_again && case.beside(step).walks;
         // An operation that would break the contract of a put that the
         // case keeps is left out on both engines, as the reference's
-        // block stands before it. Where it is the last, what is stored
-        // is still compared at the end.
+        // block stands before it. Where it is the last, or the case
+        // says a walk behind it, what is stored is still compared. The
+        // scene of a tree first touched behind an open is of an element
+        // over a tree that holds one: a case that took it is given a
+        // direct insert, or a batch of puts alone, that writes at that
+        // scene's tree or below it and nowhere else.
         if case.keeps_the_put_contract {
             let breaks = catching(|| {
                 let block = reference_runner.transactions().block();
                 breaks_the_put_contract(reference_db, block, op, case.grove_version)
             });
-            if breaks.unwrap_or(false) {
+            let of_the_scene = (case.scene)
+                .is_some_and(|(scene, _)| scene == Scene::FlatBehindAnOpen)
+                && writes_the_first_touched_tree(op);
+            if breaks.unwrap_or(false) && !of_the_scene {
                 tally.left_out += 1;
                 let last = step + 1 == case.ops.len();
-                if last && !matches!(stored_check, Stored::Never) {
+                if (last || walk_said) && !matches!(stored_check, Stored::Never) {
                     let reference = (reference_db, &reference_runner);
                     let beside = match (copy_runner.as_ref(), copy.get()) {
                         (Some(runner), Some((_, db))) => Some((db, runner)),
@@ -1740,6 +1918,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                         reference,
                         listing,
                         (beside, by_the_copy_alone, named),
+                        false,
                     );
                     if let Some(ended) = at_the_end {
                         return ended;
@@ -1864,6 +2043,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
                 reference,
                 listing,
                 (beside, by_the_copy_alone, named),
+                false,
             );
             if let Some(ended) = before {
                 return ended;
@@ -2029,6 +2209,12 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
         // Whether the stored records are compared after this step,
         // whatever the count of writes is.
         let mut walk_now = false;
+        // The walk that a quiet open left to the end of its block.
+        if owed && matches!(op, Op::Commit | Op::Transaction(TransactionOp::Abandon)) {
+            (walk_now, owed) = (true, false);
+        }
+        // The walk that the case says behind this operation.
+        walk_now |= walk_said;
         // Whether the reference's own database ends at this step.
         let mut reference_ends = false;
         // What the candidate's answer differs in from the answer it is
@@ -2597,6 +2783,7 @@ fn compared<'db, A: StreamEngine, B: StreamEngine>(
             reference,
             listing,
             (beside, by_the_copy_alone, named),
+            false,
         ) {
             return ended;
         }
@@ -3533,6 +3720,13 @@ mod tests {
                 dry_runs: 35,
                 unlogged: [36, 37, 38, 39, 40, 41],
                 refused: [42, 43, 44, 45],
+                readers: Readers {
+                    quiet_opens: 91,
+                    older: 92,
+                    looks: 93,
+                    behind_a_rollback: 94,
+                    through_older: 95,
+                },
             },
         };
         tally.add(&tally.clone());
@@ -3579,6 +3773,13 @@ mod tests {
                     dry_runs: 70,
                     unlogged: [72, 74, 76, 78, 80, 82],
                     refused: [84, 86, 88, 90],
+                    readers: Readers {
+                        quiet_opens: 182,
+                        older: 184,
+                        looks: 186,
+                        behind_a_rollback: 188,
+                        through_older: 190,
+                    },
                 },
             }
         );

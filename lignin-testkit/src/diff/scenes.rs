@@ -38,13 +38,27 @@
 //!   database, the commit of a block that holds a write below that key
 //!   gets one ([`drawn_behind`](super::case::drawn_behind)).
 //!   Every grove version; the flat drop where the version has one.
+//! - [`Scene::FlatBehindAnOpen`]: a tree that keeps flat records is
+//!   made with a keyed child, with records of its own or with both, is
+//!   committed, and is then touched first by a flat drop, by a delete
+//!   of a batch, by an append behind which an item is put at the key
+//!   of its child tree, by that item alone, or by an item that is
+//!   written over the tree itself, alone or with a tree of its kind
+//!   made again at the key in the same block.
+//!   Its operations are under the root key of the scene of trees that
+//!   keep flat records ([`flat_scene`](super::flat_scene)), most of
+//!   them one round of that scene, and where a case draws opens of the
+//!   candidate's database, the commit of a block that holds a write
+//!   below that key gets one.
+//!   Every grove version, with the acts that the version has.
 
 use grovedb::Element;
 use grovedb_version::version::GroveVersion;
 
+use super::flat_scene::{self, Act, Children, Standing};
 use crate::workload::{
-    zoo::TreeKind, BatchOp, Features, Fetch, IndexedTree, Op, Path, Query, QueryItem, Read, Rng,
-    Write,
+    zoo::{append_tree_kinds, TreeKind},
+    BatchOp, Features, Fetch, IndexedTree, Op, Path, Query, QueryItem, Read, Rng, Write,
 };
 
 const SCENE: u64 = 0x0073_6365_6e65;
@@ -61,6 +75,12 @@ pub enum Scene {
     /// An indexed tree, the calls on which come in blocks under
     /// [`INDEXED_ROOT`]. Not among [`Scene::ALL`]: a shape names it.
     IndexedBehindOpens,
+    /// A tree that keeps flat records and has a keyed child, which is
+    /// committed and then touched first by one act, under the root key
+    /// of the scene of trees that keep flat records
+    /// ([`flat_scene::ROOT`]). Not among [`Scene::ALL`]: a shape names
+    /// it.
+    FlatBehindAnOpen,
 }
 
 /// The root key of the scene of an indexed tree
@@ -81,6 +101,7 @@ impl Scene {
             Scene::PlainDelete => "scene-plain-delete",
             Scene::RootDelete => "scene-root-delete",
             Scene::IndexedBehindOpens => "scene-indexed-behind-opens",
+            Scene::FlatBehindAnOpen => "scene-flat-behind-an-open",
         }
     }
 
@@ -89,7 +110,7 @@ impl Scene {
         match self {
             Scene::PlainDelete => true,
             Scene::RootDelete => grove_version.protocol_version <= 3,
-            Scene::IndexedBehindOpens => true,
+            Scene::IndexedBehindOpens | Scene::FlatBehindAnOpen => true,
         }
     }
 
@@ -105,7 +126,8 @@ impl Scene {
         among: &[Scene],
     ) -> Option<(Scene, Placing, u64)> {
         let mut rng = Rng::derive(seed, SCENE, 0);
-        let every = Scene::ALL.into_iter().chain([Scene::IndexedBehindOpens]);
+        let named = [Scene::IndexedBehindOpens, Scene::FlatBehindAnOpen];
+        let every = Scene::ALL.into_iter().chain(named);
         let scenes: Vec<Scene> = every
             .filter(|scene| among.contains(scene) && scene.is_for(grove_version))
             .collect();
@@ -132,6 +154,10 @@ impl Scene {
             Scene::IndexedBehindOpens => {
                 let features = Features::for_grove_version(grove_version);
                 indexed_behind_opens(&mut rng, features.flat_drop)
+            }
+            Scene::FlatBehindAnOpen => {
+                let features = Features::for_grove_version(grove_version);
+                flat_behind_an_open(&mut rng, &features)
             }
         }
     }
@@ -324,6 +350,146 @@ fn indexed_behind_opens(rng: &mut Rng, flat_drop: bool) -> Vec<Op> {
         ops.push(entry(rng, both, 0));
         end(&mut ops);
     }
+    ops
+}
+
+/// The stream of the scene of a tree that keeps flat records and is
+/// first touched behind an open ([`Scene::FlatBehindAnOpen`]). One
+/// time in two it is one round of the scene of trees that keep flat
+/// records, alone, as that scene makes it: the set-up of a tree is
+/// committed, and then one act is the first that touches the tree.
+/// The act is a flat drop or a delete by a batch
+/// ([`flat_scene::round_of`]), of a tree that has a keyed child and,
+/// one time in two, records of its own, or, one time in four, records
+/// of its own and no child; or it is an append to a tree that has a
+/// child tree with an item below it and, one time in two, records of
+/// its own, with an item put at the key of that child tree behind the
+/// append ([`flat_scene::round_with_an_item_over_the_child_tree`]).
+/// The act is drawn, and where the grove version does not have it,
+/// the next of that list which the version has is taken. The other
+/// time the stream is written out here, with an item as the first
+/// that touches the tree ([`an_item_first`]).
+fn flat_behind_an_open(rng: &mut Rng, features: &Features) -> Vec<Op> {
+    if rng.chance(1, 2) {
+        return an_item_first(rng, features);
+    }
+    let seed = rng.next_u64();
+    let states = [
+        Children::None,
+        Children::One,
+        Children::Several,
+        Children::TreeWithAnItem,
+    ];
+    let state = states[rng.index(states.len())];
+    let with_records = rng.chance(1, 2);
+    let acts = [Act::Drop, Act::BatchDelete, Act::Append];
+    let from = rng.index(acts.len());
+    let committed = Standing::Committed;
+    (0..acts.len())
+        .map(|at| acts[(from + at) % acts.len()])
+        .find_map(|act| match act {
+            Act::Append => flat_scene::round_with_an_item_over_the_child_tree(
+                seed,
+                features,
+                (act, committed),
+                with_records,
+            ),
+            _ => {
+                let with_records = with_records || state == Children::None;
+                flat_scene::round_of(seed, features, (act, state, committed), with_records)
+            }
+        })
+        .unwrap_or_else(flat_scene::opening)
+}
+
+/// The key of the tree of [`an_item_first`], under the root key of
+/// the scene of trees that keep flat records.
+pub const FIRST_TOUCHED: &[u8] = b"first-touched";
+
+/// Whether `op` is a direct insert or a batch of puts, each at the
+/// tree of [`an_item_first`] or below it. A case that took the scene
+/// of a tree first touched behind an open is given such an operation
+/// on both engines though the case keeps the contract of a put
+/// ([`Case::keeps_the_put_contract`](super::case::Case)): an element
+/// over a tree that holds one breaks that contract, and the scene is
+/// of that write.
+pub fn writes_the_first_touched_tree(op: &Op) -> bool {
+    let at_the_tree = |path: &Path, key: &[u8]| {
+        let place = joined(path, key);
+        place.len() >= 2 && place[0] == flat_scene::ROOT && place[1] == FIRST_TOUCHED
+    };
+    match op {
+        Op::Write(Write::Insert { path, key, .. }) => at_the_tree(path, key),
+        Op::Batch(ops) => {
+            let put_there = |op: &BatchOp| match op {
+                BatchOp::InsertOrReplace { path, key, .. } => at_the_tree(path, key),
+                _ => false,
+            };
+            !ops.is_empty() && ops.iter().all(put_there)
+        }
+        _ => false,
+    }
+}
+
+/// A tree that keeps flat records, of a kind that is drawn; a commit;
+/// and then a block whose first operation is an item, one of three
+/// ways, each one time in three:
+///
+/// - at the key of a child tree of the tree, by a direct insert or by
+///   a batch;
+/// - over the tree itself, by a batch, with nothing behind it in the
+///   block;
+/// - over the tree itself, by a batch, and behind it a tree of the
+///   tree's kind at the key again and an item under that tree.
+///
+/// The tree of the first way has a child tree that holds an item, the
+/// two put by one batch, and up to two records of its own
+/// ([`flat_scene::appends`]). A tree that the item is written over has
+/// one or two records of its own, and such a child one time in two.
+/// The block is committed and everything under the root key is read.
+///
+/// An element over a tree that holds one breaks the contract of a put
+/// that a case keeps, and a case that took the scene is given such a
+/// write at this tree all the same
+/// ([`writes_the_first_touched_tree`]).
+fn an_item_first(rng: &mut Rng, features: &Features) -> Vec<Op> {
+    let kinds = append_tree_kinds(features.private_document_store);
+    let (_, element, kind) = kinds[rng.index(kinds.len())].clone();
+    let root = vec![flat_scene::ROOT.to_vec()];
+    let key = FIRST_TOUCHED;
+    let tree = joined(&root, key);
+    let (child, below) = (b"key-0", b"below");
+    let mut ops = flat_scene::opening();
+    ops.push(insert(&root, key, element.clone()));
+    let way = rng.index(3);
+    if way == 0 || rng.chance(1, 2) {
+        let held = Element::new_item(rng.bytes(6));
+        ops.push(Op::Batch(vec![
+            put(&tree, child, Element::empty_tree()),
+            put(&joined(&tree, child), below, held),
+        ]));
+    }
+    let records = match way {
+        0 => rng.index(3),
+        _ => 1 + rng.index(2),
+    };
+    flat_scene::appends(&mut ops, rng, kind, &tree, records as u64);
+    ops.push(Op::Commit);
+    let item = Element::new_item(rng.bytes(8));
+    match way {
+        0 => ops.push(match rng.chance(1, 2) {
+            true => insert(&tree, child, item),
+            false => Op::Batch(vec![put(&tree, child, item)]),
+        }),
+        1 => ops.push(Op::Batch(vec![put(&root, key, item)])),
+        _ => {
+            ops.push(Op::Batch(vec![put(&root, key, item)]));
+            ops.push(Op::Batch(vec![put(&root, key, element)]));
+            ops.push(insert(&tree, child, Element::new_item(rng.bytes(6))));
+        }
+    }
+    ops.push(Op::Commit);
+    ops.push(range(&root, true));
     ops
 }
 
@@ -614,6 +780,57 @@ mod tests {
                 .filter(|scene| scene.is_for(grove_version));
             assert_eq!(drawn.len(), 3 * scenes.count(), "grove version {number}");
             assert!((800..1200).contains(&taken), "{taken} on {number}");
+        }
+    }
+
+    /// The writes at the tree of the scene's item, and below it, are
+    /// told from every other.
+    #[test]
+    fn the_writes_at_the_first_touched_tree_are_told() {
+        let root = vec![flat_scene::ROOT.to_vec()];
+        let tree = joined(&root, FIRST_TOUCHED);
+        let item = || Element::new_item(vec![1]);
+        let over = |key: &[u8]| put(&root, key, item());
+        let told = writes_the_first_touched_tree;
+        assert!(told(&Op::Batch(vec![over(FIRST_TOUCHED)])));
+        assert!(told(&Op::Batch(vec![
+            over(FIRST_TOUCHED),
+            put(&tree, b"key-0", item())
+        ])));
+        assert!(told(&insert(&tree, b"key-0", item())));
+        assert!(told(&insert(&root, FIRST_TOUCHED, item())));
+        assert!(!told(&Op::Batch(vec![over(b"another")])));
+        assert!(!told(&Op::Batch(vec![
+            over(FIRST_TOUCHED),
+            over(b"another")
+        ])));
+        assert!(!told(&insert(&root, b"another", item())));
+        assert!(!told(&insert(&[], flat_scene::ROOT, item())));
+        assert!(!told(&Op::Batch(Vec::new())));
+        assert!(!told(&Op::Commit));
+        // Every stream of the scene that is written out here has three
+        // commits, behind the root key, behind the tree's set-up and
+        // behind the block of the item, and the first operation of
+        // that block is an item that is put so.
+        for version in GROVE_VERSIONS.iter() {
+            let features = Features::for_grove_version(version);
+            for seed in 0..24 {
+                let ops = an_item_first(&mut Rng::derive(seed, SCENE, 1), &features);
+                let commits: Vec<usize> = (0..ops.len())
+                    .filter(|at| matches!(ops[*at], Op::Commit))
+                    .collect();
+                assert_eq!(commits.len(), 3, "seed {seed}");
+                let first = &ops[commits[1] + 1];
+                let an_item = match first {
+                    Op::Write(Write::Insert { element, .. }) => element.is_any_item(),
+                    Op::Batch(puts) => match puts.as_slice() {
+                        [BatchOp::InsertOrReplace { element, .. }] => element.is_any_item(),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                assert!(an_item && told(first), "seed {seed}: {first:?}");
+            }
         }
     }
 
