@@ -311,6 +311,11 @@ pub enum Step {
     Kill,
     /// A fault is planted in the file layer, in a run that injects faults.
     Fault(Planted),
+    /// The commits of the engine's writer are handed over to the pages
+    /// of its store. No draw gives it: a lineage whose engine writes
+    /// into a page store takes it in the place of the steps that such
+    /// an engine refuses.
+    HandOver,
 }
 
 impl Step {
@@ -327,6 +332,7 @@ impl Step {
             Self::Close => "closes",
             Self::Kill => "kills",
             Self::Fault(_) => "faults planted",
+            Self::HandOver => "hand-overs asked for",
         }
     }
 }

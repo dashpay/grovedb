@@ -1,5 +1,5 @@
 //! The campaign: runs of random workloads on the engine, each crashed at
-//! every write boundary.
+//! every write boundary that has a crash image.
 //!
 //! A **run** is everything one seed gives: a grove version, streams of
 //! GroveDB operations ([`Plan`]), the faults it injects, and a tree of
@@ -13,13 +13,17 @@
 //! The steps of a session come in **bursts**. During a burst the three
 //! threads of the database work beside the workload, and the [`Watcher`]
 //! takes a crash image after every change that any of the four threads
-//! makes to the files. After a burst the watcher is paused, so the
-//! background threads wait at their next change, and the images are gone
-//! through: each gives the states its crash plans leave, each state that
-//! was not seen before is recovered and held to the model
-//! ([`check_state`]), and a few are kept. Each state that was kept begins a
-//! lineage of its own when its lineage has ended: the database that the
-//! crash left goes on, and is crashed again.
+//! makes to the files. Where the engine writes into a page store the
+//! watcher holds the images of a bounded number of changes between two
+//! looks: a change beyond them has no image, and the look that finds
+//! such changes is a violation ([`BOUNDARIES_WITH_NO_IMAGE`]). After a
+//! burst the watcher is paused, so the background threads wait at their
+//! next change, and the images are gone through: each gives the states
+//! its crash plans leave, each state that was not seen before is
+//! recovered and held to the model ([`check_state`]), and a few are kept.
+//! Each state that was kept begins a lineage of its own when its lineage
+//! has ended: the database that the crash left goes on, and is crashed
+//! again.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -37,21 +41,25 @@ use grovedb::engine::lignin::LigninEngine;
 use grovedb_version::version::GroveVersion;
 use lignin_format::PageSize;
 use lignin_io::{
-    sim::{CrashImage, CrashPlan, Fault, FaultRule, OpSet, SimConfig, SimVfs},
+    sim::{CrashImage, CrashPlan, Fault, FaultRule, FileChangeKind, OpSet, SimConfig, SimVfs},
     Create, EntryKind, OpenMode, Vfs,
 };
 use lignin_store::wal::SyncPolicy;
 
 use super::{
     check::{
-        behind_in_a_flush, check_again, check_state, not_the_block, Held, Recovered, Rules, Wrong,
+        behind_in_a_flush, check_again, check_state, go_on_over_a_store, not_the_block, Held,
+        Recovered, Rules, Wrong, MOST_SHOWN,
     },
-    grove::{self, checkpoint_dir, db_dir, Grove, NotRead, Tuning, BESIDE_KEY, CHECKPOINTS},
+    grove::{
+        self, checkpoint_dir, db_dir, Grove, NotRead, OverAStore, Tuning, Writes, BESIDE_KEY,
+        CHECKPOINTS,
+    },
     model::{
-        Block, Checkpoint, Doing, Expect, Hash, History, Landing, Made, Places, Position, Standing,
-        State,
+        Block, Checkpoint, Did, Doing, Expect, Hash, History, Landing, Ledger, Made, Places,
+        Position, Standing, State,
     },
-    observe::{engine_panics, Actor, Taken, Watcher},
+    observe::{engine_panics, Actor, Call, Made as Called, On, Taken, Watcher, MOST_KEPT},
     workload::{self, Plan, Situation, Step, Steps},
 };
 use crate::{
@@ -63,7 +71,8 @@ use crate::{
     diff::flat_scene,
     golden::run::STACK_BYTES,
     workload::{
-        apply::Outcome as Applied, scopes::writes_the_block, Op, Rng, TransactionOp, Transactions,
+        apply::Outcome as Applied, scopes::writes_the_block, Op, Prove, Read, Rng, TransactionOp,
+        Transactions,
     },
 };
 
@@ -89,6 +98,25 @@ pub enum Planted {
     /// planted where no other campaign runs beside
     /// (`tests/engine_thread_panic.rs`).
     ThreadPanic,
+    /// A reader with no transaction that reads beside a block which is
+    /// open and has written is answered by the transaction of that
+    /// block, in the database of a run whose engine writes into a page
+    /// store ([`Shape::readers_beside`]): an answer of an open
+    /// transaction that is kept for everyone.
+    OpenAnswer,
+    /// The page store of every database of a run whose engine writes
+    /// into one keeps every rule but this (`lignin_store::v2::rules`):
+    /// the store of the database, that of the one that is not crashed,
+    /// and the store of every open of a state that a crash left.
+    Store(lignin_store::v2::rules::Rule),
+    /// One rule of the engine's writer is taken out
+    /// (`lignindb::writer::Fault`), in a run whose engine writes into a
+    /// page store and in a build of the kit with the feature
+    /// `planted`. The fault is planted for the thread of the
+    /// run: in its database, in the one that is not crashed, and in
+    /// every open of a state that a crash left.
+    #[cfg(feature = "planted")]
+    Writer(lignindb::writer::Fault),
 }
 
 /// What a lineage does between its streams' operations.
@@ -170,6 +198,41 @@ pub struct Shape {
     pub scene: Scene,
     /// A defect to find.
     pub planted: Option<Planted>,
+    /// Whether the engine of the run's databases writes into a page
+    /// store in the directory of its database
+    /// (`LigninEngine::open_over_a_store`), and not into that database
+    /// ([`super`], "Over a page store").
+    pub over_a_store: bool,
+    /// Whether a lineage whose engine writes into a page store hands
+    /// over while the open block has written: by a step of its own,
+    /// and by a write beside the block that brings the commits to the
+    /// size at which they are handed over. It does unless a run is
+    /// told otherwise: without it such a step is a flush, and such a
+    /// write brings no hand-over by itself.
+    pub hand_over_in_a_block: bool,
+    /// What a run sets of the page store that its engines write into:
+    /// the size at which a file of its log is full, and how many writes
+    /// of a write-back are in flight.
+    pub store: OverAStore,
+    /// Whether a run lists the write boundaries of its lineages
+    /// ([`RunReport::calls`]).
+    pub calls: bool,
+    /// Whether the first lineage of a run whose engine writes into a
+    /// page store begins with no database, so that its first open, which
+    /// makes the database and the store, is crashed like every other.
+    /// Without it that lineage begins with a store that was made, with
+    /// every change of its making durable.
+    pub crash_in_the_create: bool,
+    /// Whether a lineage whose engine writes into a page store reads
+    /// beside its open block ([`super`], "Over a page store"). At a
+    /// drawn share of its steps while that block has written, and
+    /// behind a drawn share of the rollbacks of such a block, a reader
+    /// with no transaction reads what is committed, and so does, in a
+    /// drawn share of the blocks, a reader on a transaction that was
+    /// begun before the block's and takes no write. Each reads in the
+    /// database and in the one that is not crashed, and is held to the
+    /// block that was last published.
+    pub readers_beside: bool,
 }
 
 impl Default for Shape {
@@ -189,6 +252,12 @@ impl Default for Shape {
             script: Script::Drawn,
             scene: Scene::Never,
             planted: None,
+            over_a_store: false,
+            hand_over_in_a_block: true,
+            store: OverAStore::default(),
+            calls: false,
+            crash_in_the_create: false,
+            readers_beside: true,
         }
     }
 }
@@ -334,12 +403,30 @@ pub struct RunReport {
     /// fell. Nor need it be the same twice in a run with faults, where a
     /// fault fails whichever thread makes the next call of its kind.
     pub digest: u64,
+    /// A number that two runs of one seed have in common under the
+    /// conditions of [`Self::digest`], where the engine of the run
+    /// writes into a page store, and 0 elsewhere: the fingerprints of
+    /// the files of the store of the first lineage
+    /// (`grove::store_fingerprint`) in the images of no change that the
+    /// campaign asked its watcher for and that a look went through
+    /// (`Watcher::acknowledge`; not those of `Watcher::now`), in their
+    /// order. The caller's thread alone writes the store, so what the
+    /// three threads of the database in the directory do is not in it.
+    /// A run with a defect planted that has this number and
+    /// [`Self::digest`] in common with the run of its seed that has
+    /// none has the two digests of that run's first lineage: they say
+    /// nothing of the lineages behind the first.
+    pub store_digest: u64,
     /// Where the planted defect of the run did what it is planted to do
     /// ([`Acted`]): a lie of the file layer once in a lineage, the first;
     /// a write that was kept from the model once for each time a block
     /// was made; a wipe in two commits once for each such wipe; a thread
     /// that panicked once in the run.
     pub acts: Vec<Act>,
+    /// The write boundaries of the run's lineages in the order they were
+    /// gone through, each on a line, where the shape asks for them
+    /// ([`Shape::calls`]): the first [`MAX_CALLS`] of them.
+    pub calls: Vec<String>,
 }
 
 /// A place in a run at which its planted defect did what it is planted to
@@ -390,12 +477,35 @@ pub enum Acted {
         /// How many steps the lineage had made.
         op: usize,
     },
+    /// A reader beside this block of the lineage, which was open and
+    /// had written, was answered by the transaction of the block
+    /// ([`Found::attempt`]). A violation fits it that is of a reader
+    /// beside a block ([`BESIDE_A_BLOCK`]) while that block is open.
+    Answered {
+        /// The number of the block.
+        attempt: u64,
+    },
+    /// The writer came to a place of the rule that is taken out
+    /// (`Planted::Writer`), for the first time in the lineage, when
+    /// the lineage had made this many steps; or the stores of the
+    /// lineage keep a rule less ([`Planted::Store`]), from its first
+    /// step on. Every violation of the same run fits it: what a writer
+    /// or a store left with a rule taken out is found where it is
+    /// read, which can be in a lineage that goes on from a state of
+    /// this one.
+    Met {
+        /// How many steps the lineage had made.
+        op: usize,
+    },
 }
 
 impl Act {
     /// Whether `found` fits this act: in the same lineage, and as
     /// [`Acted`] says for it.
     pub fn shows_in(&self, found: &Found) -> bool {
+        if let Acted::Met { .. } = self.what {
+            return self.seed == found.seed;
+        }
         (self.seed, self.lineage) == (found.seed, found.lineage)
             && match self.what {
                 Acted::Lied { images } => {
@@ -414,6 +524,12 @@ impl Act {
                         && found.violation.kind == Kind::Panicked
                         && op <= found.op
                 }
+                Acted::Answered { attempt } => {
+                    found.boundary.is_none()
+                        && found.attempt == attempt
+                        && found.violation.detail.contains(BESIDE_A_BLOCK)
+                }
+                Acted::Met { .. } => true,
             }
     }
 }
@@ -439,6 +555,10 @@ struct Kept {
     next_checkpoint: u64,
     places: Places,
     depth: usize,
+    /// The commits of the lineage up to the state.
+    ledger: Ledger,
+    /// The steps of the lineage up to the crash, and the crash.
+    trail: Vec<String>,
 }
 
 /// One file system, and the database on it from session to session.
@@ -492,10 +612,49 @@ struct Lineage {
     kept: Vec<Kept>,
     ops: usize,
     sessions: u64,
+    /// The last steps of the lineage, behind those of the lineage whose
+    /// crash left the state that it began with.
     trail: Vec<String>,
+    /// How many steps the trail keeps: all of them where the run lists
+    /// its calls ([`Shape::calls`]).
+    most_steps: usize,
+    /// What the commits of the lineage did, and of the lineages before
+    /// it up to the state that it began with.
+    ledger: Ledger,
+    /// Where the changes of the call that is being gone through fall,
+    /// over a page store.
+    falling: Falling,
+    /// Where the change of the image that is being gone through falls.
+    fall: Option<Fall>,
+    /// What each commit that the lineage tried did, by the version it
+    /// was to make and the digest of what its block holds. A commit
+    /// that failed can be what a crash during it left, while a later
+    /// commit has made the same version and taken its place in the
+    /// ledger ([`Self::ledger_of`]).
+    tried: HashMap<(u64, Hash), Arc<Did>>,
+    /// What the campaign decides by chance of the readers beside the
+    /// open block of this lineage ([`Shape::readers_beside`]): which
+    /// blocks have a reader on a transaction begun before theirs, and
+    /// at which steps and behind which rollbacks the readers read.
+    readers: Rng,
 }
 
 impl Lineage {
+    /// What the commits of the lineage did up to the state `found`, for
+    /// a database of another engine that is to hold the same: the
+    /// ledger up to the version of the state, with the commit that made
+    /// what the state holds at that version, where the lineage tried
+    /// more than one commit for it.
+    fn ledger_of(&self, found: &Recovered) -> Ledger {
+        let mut ledger: Ledger = (self.ledger.range(..=found.version))
+            .map(|(version, did)| (*version, did.clone()))
+            .collect();
+        if let Some(did) = self.tried.get(&(found.version, found.state.digest)) {
+            ledger.insert(found.version, did.clone());
+        }
+        ledger
+    }
+
     /// The block `attempt` is published: it is the last block from here
     /// on, and durable if the commit that made it synced the log. What a
     /// crash leaves from this moment on is held to that.
@@ -567,14 +726,47 @@ struct Session<'s> {
     forgotten: bool,
     /// The act of the scene that has written in the block that is open.
     acted: Option<flat_scene::Act>,
+    /// The operations that the block which is open has taken, without
+    /// its reads: what another engine takes to hold the same
+    /// ([`Did::Stream`]).
+    ops: Vec<Op>,
+    /// Whether the commits of the engine's writer were handed over, or
+    /// can have been by a write beside the block, since the block that
+    /// is open wrote ([`Shape::hand_over_in_a_block`]).
+    handed: bool,
+    /// Whether the block that is open has taken an operation.
+    begun: bool,
+    /// Whether a write beside the block that is open was published
+    /// since the block first wrote ([`REFUSED_WITH_NONE_BESIDE`]).
+    beside_since_written: bool,
+    /// Whether the database answered `Ok` to the last flush, hand-over
+    /// or write beside a block that the session made.
+    answered: bool,
+    /// The transactions that were begun before the one of the block
+    /// that is open, in the database and in the one that is not
+    /// crashed, where the block's readers are to have one
+    /// ([`Shape::readers_beside`]). They take no write.
+    before: Option<(grove::Tx<'s>, grove::Tx<'s>)>,
     tuning: Tuning,
 }
 
 impl Session<'_> {
     /// Whether a commit of this session syncs the log: a block is durable
-    /// once its commit has returned `Ok`.
+    /// once its commit has returned `Ok`. No commit of an engine that
+    /// writes into a page store makes anything durable.
     fn syncs(&self) -> bool {
-        self.tuning.sync == SyncPolicy::EveryCommit
+        self.tuning.sync == SyncPolicy::EveryCommit && !self.tuning.is_over_a_store()
+    }
+
+    /// Sets the size at which the engine's writer hands its commits over
+    /// by itself, in the database and in the one that is not crashed:
+    /// `None` for the size of the session's tuning.
+    fn hands_over_at(&self, bytes: Option<usize>) {
+        if let Writes::OverAStore { hand_over_at, .. } = self.tuning.writes {
+            let bytes = bytes.unwrap_or(hand_over_at);
+            grove::hand_over_at(self.db, bytes);
+            grove::hand_over_at(self.twin, bytes);
+        }
     }
 
     /// Whether the session takes no write any more.
@@ -718,6 +910,13 @@ const MAX_VIOLATIONS: usize = 4;
 const TRAIL: usize = 24;
 
 const CHANCE: u64 = 0x7665_7230_3420_6b70;
+const READERS: u64 = 0x7665_7230_3420_7264;
+/// Of the blocks of a lineage that reads beside its open block, one in
+/// this many has a reader on a transaction begun before its own; at one
+/// in this many of the steps that such a lineage takes while its block
+/// has written, and behind one in this many of the rollbacks of such a
+/// block, the readers read ([`Shape::readers_beside`]).
+const READERS_ONE_IN: [u64; 3] = [3, 4, 2];
 const TWIN: u64 = 0x7665_7230_3420_7477;
 
 /// One run: its seed, its shape, and what it has come to so far.
@@ -737,23 +936,49 @@ struct Run {
     order: Vec<u64>,
     violations: Vec<Found>,
     digest: u64,
+    /// [`RunReport::store_digest`], as far as the first lineage has
+    /// come.
+    store_digest: u64,
     waiting: Vec<Kept>,
     lineages: u64,
     /// How many streams of the plan the lineages took operations from.
     streams: usize,
     /// Where the planted defect acted.
     acts: Vec<Act>,
+    /// How often the writer had come to a place of its rule that is
+    /// taken out when the run last looked (`Planted::Writer`).
+    #[cfg(feature = "planted")]
+    writer_met: u64,
     /// Whether a state of a crash inside an act of the scene was
     /// recovered.
     met: bool,
+    /// The write boundaries, each on a line ([`RunReport::calls`]).
+    calls: Vec<String>,
 }
 
 impl Run {
     fn new(seed: u64, shape: Shape, save: Option<PathBuf>) -> Self {
+        // A rule of the store that is taken out is out in every store
+        // that a tuning of the run opens.
+        let shape = match shape.planted {
+            Some(Planted::Store(rule)) => Shape {
+                store: OverAStore {
+                    rules: shape.store.rules.without(rule),
+                    ..shape.store
+                },
+                ..shape
+            },
+            _ => shape,
+        };
         Self {
             seed,
             shape,
-            faults: shape.faults.unwrap_or(Faults::of_seed(seed)),
+            // The faults of a run whose engine writes into a page store
+            // are those that are asked for: its seed draws none.
+            faults: shape.faults.unwrap_or(match shape.over_a_store {
+                true => Faults::None,
+                false => Faults::of_seed(seed),
+            }),
             plan: match shape.scene.is_taken_by(seed) {
                 true => Plan::of_seed(seed, shape.stream_ops).with_the_scene(),
                 false => Plan::of_seed(seed, shape.stream_ops),
@@ -771,11 +996,15 @@ impl Run {
             order: Vec::new(),
             violations: Vec::new(),
             digest: 0,
+            store_digest: 0,
             waiting: Vec::new(),
             lineages: 0,
             streams: 0,
             acts: Vec::new(),
+            #[cfg(feature = "planted")]
+            writer_met: 0,
             met: false,
+            calls: Vec::new(),
         }
     }
 
@@ -790,8 +1019,12 @@ impl Run {
             true => ", with --flat-records",
             false => "",
         };
+        let store = match self.shape.over_a_store {
+            true => ", with --over-a-store",
+            false => "",
+        };
         format!(
-            "grove version {}, pages of {} bytes, faults {}{scene}, streams {}",
+            "grove version {}, pages of {} bytes, faults {}{scene}{store}, streams {}",
             self.plan.grove_version.protocol_version,
             self.page_size.get(),
             self.faults.name(),
@@ -801,6 +1034,12 @@ impl Run {
 
     fn done(&self) -> bool {
         self.violations.len() >= MAX_VIOLATIONS
+    }
+
+    /// What the run sets of the page store that its engines write into,
+    /// where they write into one.
+    fn store(&self) -> Option<OverAStore> {
+        self.shape.over_a_store.then_some(self.shape.store)
     }
 
     fn sabotage(&self) -> Option<Sabotage> {
@@ -912,7 +1151,7 @@ impl Run {
         fs.sync_dir(Path::new("/"))
             .map_err(|error| error.to_string())?;
         let made: Arc<dyn Vfs> = Arc::new(SimVfs::new(SimConfig::new(self.seed ^ TWIN)));
-        let tuning = Tuning::at_rest(self.page_size);
+        let tuning = Tuning::at_rest(self.page_size).writing(self.store(), 2);
         let new = grove::open(made, db_dir(), &tuning, true)
             .map_err(|error| format!("a new database: {error}"))?;
         let version = grove::version_of(&new);
@@ -924,6 +1163,20 @@ impl Run {
             return Err(format!("a new database is not an empty grove: {said}"));
         }
         self.empty = Some(state.clone());
+        // The database and the page store of an engine that writes into
+        // one are made before the first crash, unless the create is to
+        // be crashed: the file system of the lineage is what a process
+        // leaves that made them and ended, with every change durable.
+        let fs = match self.shape.over_a_store && !self.shape.crash_in_the_create {
+            true => {
+                let made = grove::open(Arc::new(fs.clone()), db_dir(), &tuning, true)
+                    .map_err(|error| format!("the database of the first lineage: {error}"))?;
+                drop(made);
+                let image = fs.crash_image();
+                (image.recover(&image.keep_all())).map_err(|error| format!("{error:?}"))?
+            }
+            false => fs,
+        };
         let history = History::new(Block {
             first: version,
             version,
@@ -932,14 +1185,15 @@ impl Run {
             made: Made::Open,
             inside: Vec::new(),
         });
-        Ok(self.lineage(fs, history, places, Vec::new(), 0, 0))
+        let began = (Ledger::new(), Vec::new());
+        Ok(self.lineage(fs, (history, places), began, Vec::new(), 0, 0))
     }
 
     fn lineage(
         &mut self,
         fs: SimVfs,
-        history: History,
-        places: Places,
+        (history, places): (History, Places),
+        (ledger, trail): (Ledger, Vec<String>),
         checkpoints: Vec<Checkpoint>,
         next_checkpoint: u64,
         depth: usize,
@@ -960,7 +1214,13 @@ impl Run {
         Lineage {
             index,
             depth,
-            watcher: Watcher::new(fs, expect, self.sabotage()),
+            // A database that writes its pages over and over in one
+            // call is found by the number of its changes, and does not
+            // fill the memory of the run with their images.
+            watcher: match self.shape.over_a_store {
+                true => Watcher::new(fs, expect, self.sabotage()).holding(MOST_KEPT),
+                false => Watcher::new(fs, expect, self.sabotage()),
+            },
             history,
             places,
             steps: Steps::new(self.seed, index),
@@ -985,7 +1245,16 @@ impl Run {
             kept: Vec::new(),
             ops: 0,
             sessions: 0,
-            trail: Vec::new(),
+            trail,
+            most_steps: match self.shape.calls {
+                true => usize::MAX,
+                false => TRAIL,
+            },
+            ledger,
+            falling: Falling::default(),
+            fall: None,
+            tried: HashMap::new(),
+            readers: Rng::derive(self.seed, READERS, index),
         }
     }
 
@@ -1007,8 +1276,8 @@ impl Run {
             let fs = (kept.image.recover(&kept.plan)).expect("the plan was recovered from before");
             let lineage = self.lineage(
                 fs,
-                kept.history,
-                kept.places,
+                (kept.history, kept.places),
+                (kept.ledger, kept.trail),
                 kept.checkpoints,
                 kept.next_checkpoint,
                 kept.depth,
@@ -1030,7 +1299,9 @@ impl Run {
             fingerprints: self.order,
             violations: self.violations,
             digest: self.digest,
+            store_digest: self.store_digest,
             acts: self.acts,
+            calls: self.calls,
         }
     }
 
@@ -1043,7 +1314,7 @@ impl Run {
             // the lineage has no step left: the open is where a killed
             // process is held to have lost nothing.
             while (lineage.ops < self.shape.ops || lineage.killed) && !self.done() {
-                if !self.session(&mut lineage) {
+                if !self.session(&mut lineage) || lineage.watcher.overran() {
                     break;
                 }
             }
@@ -1081,7 +1352,37 @@ impl Run {
     /// acted in the lineage, once it has: by the images that had been
     /// taken of the lineage's file system.
     fn note_lie(&mut self, lineage: &mut Lineage) {
+        // The fault of the writer: how often the writer came to a place
+        // of the rule that is taken out, on the thread of this run.
+        #[cfg(feature = "planted")]
+        if let Some(Planted::Writer(_)) = self.shape.planted {
+            let met = lignindb::writer::met();
+            if met > self.writer_met {
+                self.tally.count(ACTED, met - self.writer_met);
+                self.writer_met = met;
+                if !lineage.acted {
+                    lineage.acted = true;
+                    self.acts.push(Act {
+                        seed: self.seed,
+                        lineage: lineage.index,
+                        what: Acted::Met { op: lineage.ops },
+                    });
+                }
+            }
+            return;
+        }
         if lineage.acted {
+            return;
+        }
+        // A rule of the store is out from the first open of a lineage.
+        if let Some(Planted::Store(_)) = self.shape.planted {
+            lineage.acted = true;
+            self.tally.count(ACTED, 1);
+            self.acts.push(Act {
+                seed: self.seed,
+                lineage: lineage.index,
+                what: Acted::Met { op: 0 },
+            });
             return;
         }
         if let Some(images) = lineage.watcher.first_lie() {
@@ -1116,7 +1417,12 @@ impl Run {
             .recover(&image.keep_all())
             .expect("a plan of the image");
         let files = Arc::new(files);
-        let at_rest = Tuning::at_rest(self.page_size);
+        // The two write into the same: over a page store they hand over
+        // at the same size, so that their logs hold the same commits.
+        let at_rest = Tuning {
+            writes: tuning.writes,
+            ..Tuning::at_rest(self.page_size)
+        };
         let twin = match grove::open(files.clone(), db_dir(), &at_rest, true) {
             Ok(twin) => twin,
             Err(error) => {
@@ -1164,6 +1470,10 @@ impl Run {
                 return None;
             }
         };
+        if let Some(commits) = grove::recovered(&db) {
+            self.tally.count(OPENS_OF_A_STORE, 1);
+            self.tally.count(COMMITS_MADE_PAGES, commits);
+        }
         let (at, beside) = (grove::version_of(&db), grove::version_of(&twin));
         let last = lineage.history.last().clone();
         let expected = watcher.expect();
@@ -1202,7 +1512,7 @@ impl Run {
             expect.attempt = None;
             expect.latest = latest;
             expect.floor = latest;
-            expect.syncs = tuning.sync == SyncPolicy::EveryCommit;
+            expect.syncs = tuning.sync == SyncPolicy::EveryCommit && !tuning.is_over_a_store();
             expect.doing = Doing::Nothing;
         });
         // The stream goes on after the last block: what a block wrote that
@@ -1243,7 +1553,7 @@ impl Run {
         let turn = (self.seed.wrapping_mul(7))
             .wrapping_add(lineage.index * 5)
             .wrapping_add(lineage.sessions * 13);
-        let tuning = Tuning::of_turn(self.page_size, turn);
+        let tuning = Tuning::of_turn(self.page_size, turn).writing(self.store(), turn);
         let Some((db, twin, twin_files)) = self.open(lineage, &tuning) else {
             return false;
         };
@@ -1261,6 +1571,12 @@ impl Run {
                 beside: false,
                 forgotten: false,
                 acted: None,
+                ops: Vec::new(),
+                handed: false,
+                begun: false,
+                beside_since_written: false,
+                answered: true,
+                before: None,
                 tuning,
             };
             self.bursts(lineage, &mut session, &watcher)
@@ -1296,7 +1612,7 @@ impl Run {
                     self.found(lineage, Violation::new(Kind::Panicked, said), None);
                     Flow::End
                 });
-                if !matches!(flow, Flow::On) {
+                if !matches!(flow, Flow::On) || watcher.overran() {
                     break;
                 }
             }
@@ -1312,6 +1628,12 @@ impl Run {
             self.check_images(lineage);
             self.check_now(lineage);
             drop(held);
+            // A database that made more write boundaries than have an
+            // image: the violation is found, and the lineage ends.
+            if watcher.overran() {
+                lineage.idle();
+                return Flow::End;
+            }
         }
     }
 
@@ -1384,7 +1706,11 @@ impl Run {
                 // durable, and one that no fault can have failed is held
                 // to have made the log durable by every crash state after
                 // it.
-                let durable = !lineage.faulted() && db.engine().database().reopen().is_none();
+                // The close of an engine that writes into a page store
+                // writes nothing there.
+                let durable = !lineage.faulted()
+                    && db.engine().database().reopen().is_none()
+                    && !self.shape.over_a_store;
                 watcher.expecting(|expect| expect.doing = Doing::Close);
                 watcher.resume();
                 let closed = catch_unwind(AssertUnwindSafe(|| drop(db)));
@@ -1483,6 +1809,10 @@ impl Run {
             "sessions that took no write any more",
             u64::from(stats.reopen.is_some()),
         );
+        tally.count(DRY_RUNS, grove::dry_runs(db));
+        for (name, refused) in grove::UNLOGGED.into_iter().zip(grove::unlogged(db)) {
+            tally.count(name, refused);
+        }
     }
 
     /// One step of a session.
@@ -1510,6 +1840,13 @@ impl Run {
                 what: Acted::Panicked { op: lineage.ops },
             });
         }
+        if self.reads_beside()
+            && session.dirty
+            && lineage.readers.below(READERS_ONE_IN[1]) == 0
+            && let Some(flow) = self.readers_beside(lineage, session, false, session.handed)
+        {
+            return flow;
+        }
         let step = match self.shape.script {
             Script::Drawn => {
                 let made = |checkpoint: &&Checkpoint| checkpoint.standing == Standing::Made;
@@ -1530,10 +1867,15 @@ impl Run {
                 step.copied().unwrap_or(Step::Stream)
             }
         };
+        let step = match self.shape.over_a_store {
+            true => self.over_a_store(step, session.dirty),
+            false => step,
+        };
         self.tally.count(step.name(), 1);
         match step {
             Step::Stream => self.stream(lineage, session),
             Step::Flush => self.flush(lineage, session),
+            Step::HandOver => self.hand_over(lineage, session),
             Step::Checkpoint => self.checkpoint(lineage, session),
             Step::DeleteCheckpoint => self.delete_checkpoint(lineage),
             Step::Wipe => self.wipe(lineage, session),
@@ -1552,6 +1894,11 @@ impl Run {
                 trail(lineage, "kill");
                 Flow::Kill
             }
+            // The faults of a run over a page store are planted in
+            // the store.
+            Step::Fault(planted) if self.shape.over_a_store => {
+                self.fault_in_the_store(lineage, session, planted)
+            }
             Step::Fault(planted) => {
                 trail(lineage, &format!("fault {planted:?}"));
                 let rule = match planted {
@@ -1566,6 +1913,432 @@ impl Run {
                 Flow::On
             }
         }
+    }
+
+    /// A fault in the page store of the database, in the place of the
+    /// fault that a step drew for the file layer ([`STORE_FAULTS`]):
+    /// the first call of the file layer on each of the two newest
+    /// files of one part of the store fails, in a call of the database
+    /// that is made here with the fault armed: a write with no
+    /// transaction, or a flush or a hand-over behind such a write,
+    /// which leaves them a commit to sync and to make into pages. A
+    /// fault of a sync is one of those in a sync, and every other
+    /// fault one of those in a write. A fault in
+    /// a hand-over is planted while the open block has written only
+    /// where the shape lets a lineage hand over then, and elsewhere
+    /// is planted in the commit or in the flush.
+    ///
+    /// Three things have to hold of a fault that was met. **The error
+    /// reaches a caller:** a call in which a sync failed answers an
+    /// error. So does a call in which the write failed that it answers
+    /// for, the append of a commit's group or of a hand-over's record.
+    /// A write of the same file can fail behind that one: the turn of
+    /// the log behind the group, or what the cut of the log writes
+    /// behind the hand-over, which the store answers for by itself.
+    /// The call then answers `Ok`, which is counted, and what it
+    /// answered for stands: the commit is published and the hand-over
+    /// made its commits durable, and every later open and crash state
+    /// is held to that. **No commit is taken after a stop:** behind a
+    /// sync that failed, a write with no transaction is refused and
+    /// makes no version, and the session is left. Behind a write that
+    /// failed the store may take the next commit or refuse it, and the
+    /// session is left where it refuses. **What the store holds when
+    /// it is opened again** is what every open of a lineage is held
+    /// to: the last block that was published, and so nothing of a
+    /// commit that was refused; and what a crash from here on leaves
+    /// is at or behind the block that was durable before the fault.
+    fn fault_in_the_store(
+        &mut self,
+        lineage: &mut Lineage,
+        session: &mut Session<'_>,
+        planted: workload::Planted,
+    ) -> Flow {
+        let sync = planted == workload::Planted::Sync;
+        let among: Vec<&StoreFault> = (STORE_FAULTS.iter())
+            .filter(|fault| fault.sync == sync)
+            .collect();
+        let mut fault = among[lineage.steps.below(among.len() as u64) as usize];
+        if fault.call == Faulted::HandOver && session.dirty && !self.shape.hand_over_in_a_block {
+            // The first of each kind is in no hand-over.
+            fault = among[0];
+        }
+        trail(lineage, &format!("fault in {}", fault.name));
+        // A flush and a hand-over do something only behind a commit that
+        // is neither synced nor handed over: one is made first, by a
+        // write with no transaction that brings no hand-over by itself.
+        if fault.call != Faulted::Commit {
+            session.hands_over_at(Some(usize::MAX));
+            let flow = self.write_beside(lineage, session);
+            session.hands_over_at(None);
+            if !matches!(flow, Flow::On) {
+                return flow;
+            }
+        }
+        // The file of a part that a call writes or syncs first is the
+        // newest or the one before it: the group of a commit goes to
+        // the file before the newest where the newest is ready for the
+        // turn. The fault is on both.
+        let on = grove::newest_of_the_store(lineage.watcher.fs(), fault.part, 2);
+        if on.is_empty() {
+            self.tally.count(STORE_FAULTS_WITH_NO_FILE, 1);
+            return Flow::On;
+        }
+        let (error, ops) = match (planted, fault.sync) {
+            (_, true) => (Fault::Eio, OpSet::SYNCS),
+            (workload::Planted::Full, false) => (Fault::Enospc, OpSet::WRITES),
+            (_, false) => (Fault::Eio, OpSet::WRITES),
+        };
+        let before = lineage.watcher.fs().stats().faults;
+        for file in &on {
+            let rule = FaultRule::new(error).on(ops).at(file);
+            lineage.watcher.fs().add_rule(rule);
+        }
+        self.tally.count(fault.planted, 1);
+        let flow = match fault.call {
+            Faulted::Commit => self.beside(lineage, session),
+            Faulted::Flush => self.flush(lineage, session),
+            Faulted::HandOver => self.hand_over(lineage, session),
+        };
+        let met = lineage.watcher.fs().stats().faults > before;
+        // A fault that the call did not meet is taken back: no later
+        // call meets it.
+        lineage.watcher.fs().clear_rules();
+        if !matches!(flow, Flow::On) || !met {
+            return flow;
+        }
+        self.tally.count(fault.met, 1);
+        match (session.answered, fault.sync) {
+            (true, true) => {
+                let said = format!(
+                    "{} failed (`{}`), and the call that it was made in answered `Ok`: the \
+                     error did not reach a caller",
+                    fault.name,
+                    on[0].display()
+                );
+                return self.fatal(lineage, said);
+            }
+            // The write that failed was not the one that the call
+            // answers for.
+            (true, false) => {
+                self.tally.count(ANSWERED_BEHIND_A_WRITE, 1);
+                return Flow::On;
+            }
+            (false, _) => {}
+        }
+        // What the store takes behind the fault.
+        let at = grove::version_of(session.db);
+        let flow = self.beside(lineage, session);
+        if !matches!(flow, Flow::On) {
+            return flow;
+        }
+        let now = grove::version_of(session.db);
+        match (fault.sync, session.answered || now != at) {
+            (true, true) => {
+                let said = format!(
+                    "{} failed, and the database took a commit behind it (version {at} to \
+                     version {now}): a session whose sync failed takes no write",
+                    fault.name
+                );
+                self.fatal(lineage, said)
+            }
+            (true, false) => {
+                self.tally.count(REFUSED_BEHIND_A_SYNC, 1);
+                trail(lineage, "kill");
+                Flow::Kill
+            }
+            (false, true) => {
+                self.tally.count(TAKEN_BEHIND_A_WRITE, 1);
+                Flow::On
+            }
+            (false, false) => {
+                self.tally.count(REFUSED_BEHIND_A_WRITE, 1);
+                trail(lineage, "kill");
+                Flow::Kill
+            }
+        }
+    }
+
+    /// Whether the lineages of the run read beside their open block
+    /// ([`Shape::readers_beside`]).
+    fn reads_beside(&self) -> bool {
+        self.shape.over_a_store && self.shape.readers_beside
+    }
+
+    /// The block that is open, which has taken no operation, is given a
+    /// reader on a transaction that is older than its own: one is begun
+    /// in the database and one in the database that is not crashed, and
+    /// then the transaction of the block is begun again in each.
+    fn begin_before(&mut self, session: &mut Session<'_>) {
+        let before = (
+            session.db.start_transaction(),
+            session.twin.start_transaction(),
+        );
+        session.live.begin_again();
+        session.shadow.begin_again();
+        session.before = Some(before);
+        self.tally.count(READERS_BEFORE, 1);
+    }
+
+    /// The readers beside the block that is open and has written, or,
+    /// with `rolled_back`, behind the rollback of a block that had
+    /// written ([`Shape::readers_beside`]). In the database and in the
+    /// one that is not crashed, a reader with no transaction and, where
+    /// the block has one, the reader on the transaction that was begun
+    /// before the block's read what the database holds, and each is
+    /// held to the block that was last published: nothing that an open
+    /// transaction wrote, or that a transaction wrote which was rolled
+    /// back, is in what another reader is answered. `handed` says
+    /// whether the commits were handed over since the block wrote. A
+    /// reader that is answered otherwise is a violation, and the
+    /// lineage ends: `Some` of how it goes on then.
+    ///
+    /// A transaction that a commit beside it has met is refused its
+    /// read by the engine's rules: such a reader is counted, and its
+    /// transaction is let go. So is every reader where a fault was
+    /// injected into the file system of the session and a read fails.
+    fn readers_beside(
+        &mut self,
+        lineage: &mut Lineage,
+        session: &mut Session<'_>,
+        rolled_back: bool,
+        handed: bool,
+    ) -> Option<Flow> {
+        let (name, count) = match rolled_back {
+            true => ("readers behind the rollback", READERS_BEHIND_A_ROLLBACK),
+            false => ("readers beside", READERS_BESIDE),
+        };
+        trail(lineage, name);
+        self.tally.count(count, 1);
+        let version = self.plan.grove_version;
+        let committed = lineage.history.last().clone();
+        // The planted defect: the reader with no transaction, in the
+        // database, is answered by the transaction of the open block.
+        let planted = self.shape.planted == Some(Planted::OpenAnswer) && !rolled_back;
+        if planted {
+            self.tally.count(ACTED, 1);
+            self.acts.push(Act {
+                seed: self.seed,
+                lineage: lineage.index,
+                what: Acted::Answered {
+                    attempt: lineage.attempt,
+                },
+            });
+        }
+        let both = [
+            ("the database", session.db, planted),
+            ("the database that is not crashed", session.twin, false),
+        ];
+        let (mut wrong, mut differs, mut met, mut failed) = (Vec::new(), [false; 2], false, false);
+        for (at, (which, db, by_the_block)) in both.into_iter().enumerate() {
+            let with_none = match by_the_block {
+                true => grove::read(db, session.live.block(), version, &lineage.places)
+                    .map(|(state, _)| state),
+                false => grove::read_with_none(db, version, &lineage.places),
+            };
+            let before = (session.before.as_ref()).map(|(live, twin)| [live, twin][at]);
+            let with_one_before = match before {
+                None => None,
+                Some(before) => {
+                    self.tally.count(READERS_ON_ONE_BEFORE, 1);
+                    match grove::read_or_met(db, before, version, &lineage.places) {
+                        Ok((state, _)) => Some(Ok(state)),
+                        Err(NotRead::Conflict(_)) => {
+                            met = true;
+                            None
+                        }
+                        Err(NotRead::Failed(said)) => Some(Err(said)),
+                    }
+                }
+            };
+            let readers = [
+                ("with no transaction", Some(with_none)),
+                ("on a transaction begun before the block's", with_one_before),
+            ];
+            for (reader, answer) in readers {
+                let said = match answer {
+                    None => continue,
+                    Some(Ok(state)) => state
+                        .differences(&committed.state, MOST_SHOWN)
+                        .map(|difference| format!("does not hold it: {difference}")),
+                    Some(Err(error)) => {
+                        failed = true;
+                        Some(format!("is not answered: {error}"))
+                    }
+                };
+                if let Some(said) = said {
+                    differs[at] = true;
+                    wrong.push(format!("{which}, read {reader}, {said}"));
+                }
+            }
+        }
+        if met {
+            self.tally.count(READERS_MET, 1);
+            session.before = None;
+        }
+        if wrong.is_empty() {
+            return None;
+        }
+        if failed && lineage.faulted() {
+            self.tally
+                .count("readers beside a block that a fault failed", 1);
+            session.before = None;
+            return None;
+        }
+        // A reader that stops behind a hand-over between the block's
+        // write and its commit says so first.
+        let apart = match handed {
+            true => BEHIND_A_HAND_OVER,
+            false => "",
+        };
+        let when = match rolled_back {
+            true => BEHIND_A_ROLLBACK,
+            false => BESIDE_A_BLOCK,
+        };
+        let said = format!(
+            "{apart}{when}the block of version {} is what is committed, and {}",
+            committed.version,
+            wrong.join("; ")
+        );
+        let wrong = Wrong::from(Violation::new(Kind::Session, said));
+        self.note(lineage, wrong, None, differs[0] != differs[1]);
+        lineage.idle();
+        Some(Flow::End)
+    }
+
+    /// The step that a lineage takes in the place of `step` where its
+    /// engine writes into a page store. That engine refuses a wipe and
+    /// a checkpoint by name: the lineage hands over in their place,
+    /// also while the open block has written (`dirty`). A run that is
+    /// told to keep a hand-over out of a block
+    /// ([`Shape::hand_over_in_a_block`]) flushes then.
+    fn over_a_store(&self, step: Step, dirty: bool) -> Step {
+        let refused = matches!(step, Step::Checkpoint | Step::DeleteCheckpoint | Step::Wipe);
+        match (refused, dirty && !self.shape.hand_over_in_a_block) {
+            (false, _) => step,
+            (true, true) => Step::Flush,
+            (true, false) => Step::HandOver,
+        }
+    }
+
+    /// The commits of the engine's writer are handed over to the pages
+    /// of its store (`LigninEngine::unkept_hand_over`): one write-back,
+    /// with the cut of the log behind it. From the moment it has
+    /// returned `Ok`, every block that was committed when it was called
+    /// is in the pages, and durable. The database that is not crashed
+    /// hands over after it, so that the logs of the two hold the same
+    /// commits.
+    fn hand_over(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) -> Flow {
+        trail(lineage, "hand over");
+        session.handed |= session.dirty;
+        let target = lineage.history.latest();
+        lineage
+            .watcher
+            .expecting(|expect| expect.doing = Doing::HandOver);
+        let handed = grove::hand_over(session.db);
+        session.answered = handed.is_ok();
+        // What a crash leaves from the moment the hand-over has answered
+        // is held to what it made durable.
+        lineage.watcher.acknowledge(|expect| {
+            if handed.is_ok() {
+                expect.floor = expect.floor.max(target);
+            }
+            expect.doing = Doing::Nothing;
+        });
+        let twin = grove::hand_over(session.twin);
+        match (handed, twin) {
+            (Ok(made), Ok(twin)) if made == twin => {
+                self.tally.count(HAND_OVERS_MADE, u64::from(made));
+                Flow::On
+            }
+            (Ok(made), twin) => {
+                let said = format!(
+                    "a hand-over answered `Ok({made})` in the database and {twin:?} in the one \
+                     that is not crashed"
+                );
+                self.differing(lineage, said)
+            }
+            (Err(error), _) => (self.failed(lineage, "a hand-over", error)).unwrap_or(Flow::On),
+        }
+    }
+
+    /// A commit of a block that an engine which writes into a page store
+    /// answered with an error, with no fault injected. The database was
+    /// at version `before` and is at version `after`, and `unlogged` is
+    /// what its writer had refused before the commit
+    /// ([`grove::unlogged`]).
+    ///
+    /// A commit that the writer refuses for one of the reasons which a
+    /// log does not take yet ([`grove::REFUSED_FOR_NOW`]) has not
+    /// happened: nothing of it is in the log, and the database is at the
+    /// version it was at. The block ends there, and the stream goes on
+    /// behind it. The database that is not crashed has to refuse its
+    /// commit for the same reason.
+    ///
+    /// Every other error is a violation. Of a commit that was published
+    /// it is what the hand-over behind the commit refused, or what the
+    /// trial of a hand-over or of an open behind it did
+    /// (`LigninEngine::unkept_try_every_commit`).
+    fn not_taken(
+        &mut self,
+        lineage: &mut Lineage,
+        session: &mut Session<'_>,
+        error: &str,
+        (before, after): (u64, u64),
+        unlogged: [u64; 6],
+        (next, handed): (Position, bool),
+    ) -> Flow {
+        // What stops behind a hand-over between the block's write and
+        // its commit says so first: such stops are one kind.
+        let apart = match handed {
+            true => BEHIND_A_HAND_OVER,
+            false => "",
+        };
+        if after != before {
+            let said = format!(
+                "{apart}the commit of a block was published (version {before} to version \
+                 {after}) and answered an error, with no fault injected: a hand-over, or the \
+                 trial of a hand-over or of an open behind the commit, refused: {error}"
+            );
+            return self.fatal(lineage, said);
+        }
+        let refused = grove::unlogged(session.db);
+        let why = grove::REFUSED_FOR_NOW.into_iter().find(|(why, _)| {
+            let at = (lignindb::writer::Unlogged::ALL.iter()).position(|other| other == why);
+            at.is_some_and(|at| refused[at] > unlogged[at])
+        });
+        let Some((why, name)) = why else {
+            let said =
+                format!("{apart}the commit of a block failed, with no fault injected: {error}");
+            return self.fatal(lineage, said);
+        };
+        lineage.idle();
+        self.tally.count(name, 1);
+        let version = self.plan.grove_version;
+        let twin_before = grove::version_of(session.twin);
+        let twin_unlogged = grove::unlogged(session.twin);
+        let twin = session.shadow.apply(&Op::Commit, version).unwrap();
+        let moved: Vec<u64> = (grove::unlogged(session.twin).iter())
+            .zip(twin_unlogged)
+            .map(|(now, before)| now - before)
+            .collect();
+        let same: Vec<u64> = (refused.iter())
+            .zip(unlogged)
+            .map(|(now, before)| now - before)
+            .collect();
+        if twin.is_ok() || grove::version_of(session.twin) != twin_before || moved != same {
+            let said = format!(
+                "the commit of a block was refused by the writer in the database ({why}), and \
+                 answered {:?} in the one that is not crashed, which went from version \
+                 {twin_before} to version {}",
+                twin.map(|_| ()).map_err(|error| error.to_string()),
+                grove::version_of(session.twin)
+            );
+            return self.differing(lineage, said);
+        }
+        lineage.position = next;
+        lineage.block_start = next;
+        lineage.refused = 0;
+        Flow::On
     }
 
     /// Ends the lineage with a violation of the session.
@@ -1614,6 +2387,11 @@ impl Run {
         session.beside = false;
         session.forgotten = false;
         session.acted = None;
+        session.ops.clear();
+        session.handed = false;
+        session.begun = false;
+        session.beside_since_written = false;
+        session.before = None;
         lineage.attempt += 1;
         lineage.position = lineage.block_start;
     }
@@ -1671,18 +2449,69 @@ impl Run {
         let Some(op) = self.plan.op(lineage.position) else {
             // The stream has ended: the next one begins in an empty grove.
             self.tally.count("streams that ended", 1);
+            if self.shape.over_a_store {
+                // An engine that writes into a page store takes no wipe:
+                // the lineage ends with its stream.
+                trail(lineage, "the stream ended");
+                lineage.ops = self.shape.ops;
+                return Flow::Close;
+            }
             return self.wipe(lineage, session);
         };
+        // The first operation that a block takes: a drawn share of the
+        // blocks of a lineage that reads beside its open block has a
+        // reader on a transaction that was begun before the block's.
+        let left_out = self.shape.over_a_store
+            && matches!(
+                op,
+                Op::FlushPendingDrops | Op::Read(Read::Prove(Prove::Chunk { .. }))
+            );
+        if !left_out && !session.begun {
+            session.begun = true;
+            if self.reads_beside() && lineage.readers.below(READERS_ONE_IN[0]) == 0 {
+                self.begin_before(session);
+            }
+        }
         match &op {
             Op::Commit => self.commit(lineage, session),
+            // The drop records of an engine that writes into a page store
+            // are not drained yet: the flush is left out of the stream.
+            Op::FlushPendingDrops if self.shape.over_a_store => {
+                trail(lineage, "no flush of drops");
+                self.tally.count(DROPS_NOT_FLUSHED, 1);
+                lineage.position.op += 1;
+                if !session.dirty {
+                    lineage.block_start = lineage.position;
+                }
+                Flow::On
+            }
             Op::FlushPendingDrops => self.flush_drops(lineage, session, &op),
+            // A chunk of a state sync names its subtree by the prefix
+            // alone. Behind an open, the writer of an engine that writes
+            // into a page store finds a Merk that an element hosts through
+            // that element, answers such a reader that nothing is entered
+            // there, and keeps the answer for the prefix: the read is left
+            // out of the stream.
+            Op::Read(Read::Prove(Prove::Chunk { .. })) if self.shape.over_a_store => {
+                trail(lineage, "no read by a prefix alone");
+                self.tally.count(PREFIX_ALONE, 1);
+                lineage.position.op += 1;
+                Flow::On
+            }
             _ => self.plain(lineage, session, &op),
         }
     }
 
     /// An operation that commits nothing by itself.
     fn plain(&mut self, lineage: &mut Lineage, session: &mut Session<'_>, op: &Op) -> Flow {
-        trail(lineage, &name_of(op));
+        match self.shape.calls {
+            // The whole operation, with its place in its stream.
+            true => {
+                let at = lineage.position;
+                trail(lineage, &format!("{}.{} {op:?}", at.stream, at.op));
+            }
+            false => trail(lineage, &name_of(op)),
+        }
         let version = self.plan.grove_version;
         let before = grove::version_of(session.db);
         let writes = !op.keeps_transaction() && !op.ends_transaction();
@@ -1718,8 +2547,15 @@ impl Run {
                 Ok(()) => "was made".to_string(),
                 Err(error) => format!("failed ({error})"),
             };
+            // An operation that stops behind a hand-over between the
+            // block's write and its commit says so first.
+            let apart = match session.handed {
+                true => BEHIND_A_HAND_OVER,
+                false => "",
+            };
             let said = format!(
-                "the operation `{}` {} in the database and {} in the one that is not crashed",
+                "{apart}the operation `{}` {} in the database and {} in the one that is not \
+                 crashed",
                 name_of(op),
                 said(live.map(|_| ()).map_err(|error| error.to_string())),
                 said(twin.map_err(|error| error.to_string())),
@@ -1748,15 +2584,49 @@ impl Run {
             self.tally.count(SCENE_ACTED, 1);
             self.tally.count(counts_of(act)[1], 1);
         }
+        // What the block holds at its commit is made by the operations
+        // that the database took, and by no read.
+        let reads = matches!(
+            op,
+            Op::Read(_)
+                | Op::Transaction(
+                    TransactionOp::OpenSnapshot
+                        | TransactionOp::CloseSnapshot
+                        | TransactionOp::SnapshotRead(_)
+                        | TransactionOp::BlockRead(_)
+                )
+        );
+        if live.is_ok() && !reads {
+            session.ops.push(op.clone());
+        }
         lineage.position.op += 1;
         if op.ends_transaction() {
+            // Behind the rollback of a block that had written, at a
+            // drawn share, the readers read again.
+            let reads = live.is_ok()
+                && session.dirty
+                && self.reads_beside()
+                && lineage.readers.below(READERS_ONE_IN[2]) == 0;
+            let handed = session.handed;
+            session.ops.clear();
+            session.handed = false;
             session.dirty = false;
             session.beside = false;
             session.forgotten = false;
             session.acted = None;
+            session.begun = false;
+            session.beside_since_written = false;
             lineage.attempt += 1;
             lineage.block_start = lineage.position;
             lineage.refused = 0;
+            let stopped = match reads {
+                true => self.readers_beside(lineage, session, true, handed),
+                false => None,
+            };
+            session.before = None;
+            if let Some(flow) = stopped {
+                return flow;
+            }
         } else if writes {
             session.dirty = true;
         }
@@ -1773,13 +2643,26 @@ impl Run {
         // commits: the number of the block goes on, by one, when the
         // commit is done with.
         let open = lineage.attempt;
+        // The block ends here: no transaction that was begun before its
+        // own is open beside its commit.
+        session.before = None;
+        session.begun = false;
         let flow = self.commit_block(lineage, session);
+        session.beside_since_written = false;
         lineage.attempt = open + 1;
         flow
     }
 
     fn commit_block(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) -> Flow {
         trail(lineage, "commit");
+        // The block ends here, whatever becomes of its commit.
+        let ops = std::mem::take(&mut session.ops);
+        let handed = std::mem::take(&mut session.handed);
+        self.tally
+            .count(BLOCKS_BEHIND_A_HAND_OVER, u64::from(handed));
+        let beside = session.beside && self.shape.over_a_store;
+        self.tally
+            .count(BLOCKS_BEHIND_A_WRITE_BESIDE, u64::from(beside));
         let version = self.plan.grove_version;
         let before = grove::version_of(session.db);
         let previewed = grove::read_or_met(
@@ -1838,14 +2721,33 @@ impl Run {
                 lineage.acts.remove(&(before + 1));
             }
         }
+        let did = Arc::new(Did::Stream(ops));
+        (lineage.tried).insert((before + 1, attempt.state.digest), did.clone());
+        (lineage.ledger).insert(before + 1, did);
         lineage.watcher.expecting(|expect| {
             expect.attempt = Some(attempt.clone());
             expect.doing = Doing::Commit;
         });
+        let unlogged = grove::unlogged(session.db);
         let wrote = lineage.watcher.boundaries_of_the_caller();
         let committed = session.live.apply(&Op::Commit, version).unwrap();
         let wrote = lineage.watcher.boundaries_of_the_caller() > wrote;
         let after = grove::version_of(session.db);
+        if let (true, Err(error), false) = (
+            self.shape.over_a_store,
+            &committed,
+            lineage.faulted()
+                || committed
+                    .as_ref()
+                    .is_err_and(grovedb::Error::is_commit_conflict),
+        ) {
+            session.dirty = false;
+            session.beside = false;
+            session.forgotten = false;
+            let error = error.to_string();
+            let versions = (before, after);
+            return self.not_taken(lineage, session, &error, versions, unlogged, (next, handed));
+        }
         // The block of a commit that failed is made again from its
         // beginning.
         let again = |lineage: &mut Lineage| {
@@ -1874,6 +2776,10 @@ impl Run {
             }
             lineage.idle();
             self.tally.count("blocks whose commit was refused", 1);
+            self.tally.count(
+                REFUSED_WITH_NONE_BESIDE,
+                u64::from(!session.beside_since_written),
+            );
             again(lineage);
             let twin_before = grove::version_of(session.twin);
             let twin = session.shadow.apply(&Op::Commit, version).unwrap();
@@ -1990,6 +2896,10 @@ impl Run {
     ) -> Flow {
         let version = self.plan.grove_version;
         self.tally.count(MET_BEFORE_A_COMMIT, 1);
+        self.tally.count(
+            REFUSED_WITH_NONE_BESIDE,
+            u64::from(!session.beside_since_written),
+        );
         let before = grove::version_of(session.db);
         let twin_before = grove::version_of(session.twin);
         // A crash during this commit may leave no block but the last.
@@ -2198,6 +3108,7 @@ impl Run {
             .watcher
             .expecting(|expect| expect.doing = Doing::Flush);
         let flushed = session.db.flush();
+        session.answered = flushed.is_ok();
         // What a crash leaves from the moment the flush has answered is
         // held to what it made durable.
         lineage.watcher.acknowledge(|expect| {
@@ -2429,7 +3340,33 @@ impl Run {
     /// of the root tree, which commits at once. The database that is not
     /// crashed makes it in a transaction of its own first, and says through
     /// it what the write publishes.
+    ///
+    /// Where the engine writes into a page store and the open block has
+    /// written, the write can bring a hand-over with it: the commits
+    /// have come to the size at which they are handed over. In a run
+    /// that is told to keep a hand-over out of a block
+    /// ([`Shape::hand_over_in_a_block`]) it brings none: the commits
+    /// stay in the log until the next commit finds them at their size.
     fn beside(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) -> Flow {
+        let held = session.dirty && !self.shape.hand_over_in_a_block;
+        if held {
+            session.hands_over_at(Some(usize::MAX));
+        }
+        // With the shape's leave, the write can bring a hand-over while
+        // the block has written.
+        let by_itself = matches!(
+            session.tuning.writes,
+            Writes::OverAStore { hand_over_at, .. } if hand_over_at != usize::MAX
+        );
+        session.handed |= session.dirty && !held && by_itself;
+        let flow = self.write_beside(lineage, session);
+        if held {
+            session.hands_over_at(None);
+        }
+        flow
+    }
+
+    fn write_beside(&mut self, lineage: &mut Lineage, session: &mut Session<'_>) -> Flow {
         trail(lineage, "write beside");
         let version = self.plan.grove_version;
         let before = grove::version_of(session.db);
@@ -2453,12 +3390,16 @@ impl Run {
             made: Made::Beside,
             inside: Vec::new(),
         });
+        let did = Arc::new(Did::Beside(value));
+        (lineage.tried).insert((before + 1, attempt.state.digest), did.clone());
+        (lineage.ledger).insert(before + 1, did);
         lineage.watcher.expecting(|expect| {
             expect.attempt = Some(attempt.clone());
             expect.doing = Doing::Beside;
         });
         let wrote = lineage.watcher.boundaries_of_the_caller();
         let written = grove::put_item(session.db, BESIDE_KEY, value, None, version);
+        session.answered = written.is_ok();
         let wrote = lineage.watcher.boundaries_of_the_caller() > wrote;
         let after = grove::version_of(session.db);
         match self.outcome(lineage, session, written.is_ok(), after - before, wrote) {
@@ -2482,6 +3423,7 @@ impl Run {
         lineage.landed(attempt.clone(), session.syncs() && written.is_ok());
         self.tally.count("writes beside a block made", 1);
         session.beside = true;
+        session.beside_since_written |= session.dirty;
         let committed = session.twin.commit_transaction(own).unwrap();
         if committed.is_err() || grove::version_of(session.twin) != after {
             let said = format!(
@@ -2496,7 +3438,48 @@ impl Run {
     /// Goes through the crash images taken since the last call: every
     /// state that their plans leave.
     fn check_images(&mut self, lineage: &mut Lineage) {
-        for taken in lineage.watcher.drain() {
+        let drained = lineage.watcher.drain();
+        let unkept = lineage.watcher.unkept();
+        let changes = drained.iter().filter(|taken| !taken.acknowledged);
+        let above = self.shape.over_a_store && changes.count() > MOST_KEPT / 4;
+        self.tally.count(LOOKS_ABOVE_A_QUARTER, u64::from(above));
+        if unkept > 0 {
+            // What was kept is gone through as ever; the lineage ends
+            // where its step does (`Self::bursts`, `Self::live`).
+            self.tally.count(BOUNDARIES_WITH_NO_IMAGE, unkept);
+            let said = format!(
+                "between two looks at its crash images the database made {unkept} write \
+                 boundaries more than the {MOST_KEPT} whose images are kept: what a crash \
+                 leaves at them was not looked at"
+            );
+            self.session_fault(lineage, said);
+        }
+        for taken in drained {
+            // Where the change falls, over a page store. An image of no
+            // change ends the call that the places are followed through.
+            lineage.fall = match (self.shape.over_a_store, taken.call) {
+                (true, Some(call)) => {
+                    let create = self.shape.crash_in_the_create
+                        && (lineage.index, lineage.sessions) == (0, 1);
+                    Some((lineage.falling).next(taken.expect.doing, call, create))
+                }
+                _ => {
+                    lineage.falling = Falling::default();
+                    None
+                }
+            };
+            if let (true, Some(call)) = (self.shape.calls, taken.call) {
+                self.call(lineage, &taken, call);
+            }
+            // The bytes of the store of the first lineage, in each image
+            // of no change ([`RunReport::store_digest`]).
+            if taken.acknowledged && self.shape.over_a_store && lineage.index == 0 {
+                let image = &taken.image;
+                let files = (image.recover(&image.keep_all())).expect("a plan of the image");
+                let mut mixed = self.store_digest ^ grove::store_fingerprint(&files);
+                mixed = mixed.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+                self.store_digest = mixed;
+            }
             let tally = &mut self.tally;
             if taken.acknowledged {
                 tally.count("images taken when a call of the workload had answered", 1);
@@ -2510,6 +3493,22 @@ impl Run {
                 tally.count("write boundaries", 1);
                 tally.count(boundaries_by(taken.actor), 1);
                 tally.count(boundaries_during(taken.expect.doing), 1);
+                if let Some(fall) = lineage.fall {
+                    tally.count(fall.boundaries(), 1);
+                    // The newest change of the image is the one that the
+                    // call of this boundary made.
+                    let wrote = matches!(
+                        taken.call,
+                        Some(Called {
+                            call: Call::Write | Call::Append,
+                            ..
+                        })
+                    );
+                    let newest = taken.image.changes().last().map(|change| change.kind);
+                    if let (true, Some(FileChangeKind::Write { len, .. })) = (wrote, newest) {
+                        tally.count(fall.bytes(), len);
+                    }
+                }
                 let inside = of_the_scene(lineage, &taken.expect);
                 let an_act = matches!(inside, Some(Inside::Act(_)));
                 tally.count(SCENE_BOUNDARIES, u64::from(an_act));
@@ -2531,7 +3530,32 @@ impl Run {
     /// is expected now. The watcher is paused, so the file system is still.
     fn check_now(&mut self, lineage: &mut Lineage) {
         let now = lineage.watcher.now();
+        lineage.fall = None;
         self.check_image(lineage, &now);
+    }
+
+    /// Adds the line of a write boundary to the list of the run
+    /// ([`RunReport::calls`]).
+    fn call(&mut self, lineage: &Lineage, taken: &Taken, call: Called) {
+        if self.calls.len() >= MAX_CALLS {
+            return;
+        }
+        let file = match call.file {
+            0 => String::new(),
+            file => format!(" {file}"),
+        };
+        let fall = lineage
+            .fall
+            .map_or(String::new(), |fall| format!(": {}", fall.name()));
+        self.calls.push(format!(
+            "lineage {} session {} boundary {} during {}: {} of {}{file}{fall}",
+            lineage.index,
+            lineage.sessions,
+            taken.boundary,
+            taken.expect.doing.name(),
+            call.call.name(),
+            call.on.name(),
+        ));
     }
 
     /// The states that the plans leave of the crash `taken`, each held to
@@ -2618,13 +3642,23 @@ impl Run {
     ) -> Option<(Landing, u64)> {
         self.tally.count("crash plans", 1);
         let state = (taken.image.recover(&plan)).expect("a plan of the image fits it");
-        let fingerprint = state.fingerprint();
+        // A state of an engine that writes into a page store is known by
+        // the files of that store: the database in the directory, which
+        // that engine opens and closes and writes nothing else into, has
+        // states of its own beside each of them. Where the create is
+        // crashed, a state is known by every file, so that each state
+        // with no store is looked at.
+        let fingerprint = match self.shape.over_a_store && !self.shape.crash_in_the_create {
+            true => grove::store_fingerprint(&state),
+            false => state.fingerprint(),
+        };
         let left_hashes = AtomicU64::new(0);
         let rules = Rules {
             history: &lineage.history,
             places: &lineage.places,
             grove_version: self.plan.grove_version,
             page_size: self.page_size,
+            over_a_store: self.store(),
             left_hashes: &left_hashes,
         };
         // A state that was recovered before is not opened again: what it
@@ -2666,6 +3700,9 @@ impl Run {
                 return None;
             }
         };
+        if let (true, Some(fall)) = (first, lineage.fall) {
+            self.tally.count(fall.states(), 1);
+        }
         if first {
             self.record(taken, expect, &recovered, killed);
             self.record_the_scene(lineage, taken, &recovered);
@@ -2691,13 +3728,30 @@ impl Run {
         if again > 0 && (fingerprint >> 11).is_multiple_of(again) {
             self.tally.count("states that went on", 1);
             let other = (taken.image.recover(&plan)).expect("a plan of the image fits it");
+            let ledger = &lineage.ledger_of(&recovered);
             let went_on = no_panic("a recovered database that goes on", || {
-                check_again(&other, rules, expect, &recovered, turn)
+                match rules.over_a_store {
+                    Some(_) => {
+                        go_on_over_a_store(&other, rules, &recovered, turn, ledger).map(Some)
+                    }
+                    None => check_again(&other, rules, expect, &recovered, turn).map(|()| None),
+                }
             });
             self.tally
                 .count(LEFT_HASHES, left_hashes.swap(0, Ordering::Relaxed));
-            if let Err(violation) = went_on {
-                self.found(lineage, violation, Some((taken, &plan)));
+            match went_on {
+                Ok(Some(went)) => {
+                    let tally = &mut self.tally;
+                    tally.count(WENT_ON, 1);
+                    tally.count(WENT_ON_COMMITS, went.commits);
+                    tally.count(WENT_ON_IN_THE_PAGES, u64::from(went.in_the_pages));
+                    tally.count(WENT_ON_IN_THE_LOG, u64::from(went.in_the_log));
+                    let before = recovered.unreached.under_drops.len() as u64;
+                    tally.count(WENT_ON_UNDER_DROPS[0], before);
+                    tally.count(WENT_ON_UNDER_DROPS[1], went.under_drops);
+                }
+                Ok(None) => {}
+                Err(violation) => self.found(lineage, violation, Some((taken, &plan))),
             }
         }
         self.keep(lineage, taken, plan, &recovered);
@@ -2710,6 +3764,15 @@ impl Run {
         tally.count(states_by(taken.actor), 1);
         tally.count("states that a killed process leaves", u64::from(killed));
         tally.count(LISTED_TWICE, recovered.state.listed_twice);
+        let unreached = &recovered.unreached;
+        tally.count(PAGES_UNDER_DROPS, unreached.under_drops.len() as u64);
+        for (_, kind) in &unreached.under_drops {
+            tally.count(under_drops_of(*kind), 1);
+        }
+        let waits = !unreached.under_drops.is_empty();
+        tally.count(STATES_WITH_PAGES_UNDER_DROPS, u64::from(waits));
+        tally.count(UNNAMED_VALUES, unreached.values);
+        tally.count(HOSTED_AS_THEIR_ELEMENT, unreached.hosted);
         match recovered.landing {
             Landing::Point(at) => {
                 tally.count(
@@ -2844,6 +3907,16 @@ impl Run {
             next_checkpoint: lineage.next_checkpoint,
             places: lineage.places.clone(),
             depth: lineage.depth + 1,
+            ledger: lineage.ledger_of(found),
+            trail: {
+                let mut trail = lineage.trail.clone();
+                trail.push(format!(
+                    "[a crash at write boundary {} of session {} of lineage {}, left at version \
+                     {}]",
+                    taken.boundary, lineage.sessions, lineage.index, found.version
+                ));
+                trail
+            },
         };
         match at < lineage.kept.len() {
             true => lineage.kept[at] = kept,
@@ -3000,7 +4073,7 @@ fn end(watcher: &Watcher, db: Grove) {
 
 fn trail(lineage: &mut Lineage, step: &str) {
     lineage.trail.push(step.to_string());
-    if lineage.trail.len() > TRAIL {
+    if lineage.trail.len() > lineage.most_steps {
         lineage.trail.remove(0);
     }
 }
@@ -3173,6 +4246,446 @@ fn counts_of(act: flat_scene::Act) -> [&'static str; 4] {
     }
 }
 
+/// The counts of a campaign whose engines write into a page store
+/// ([`Shape::over_a_store`]): the opens that were the recovery of a
+/// store, and the commits that they read from its log and made into
+/// pages; the hand-overs of a step that made pages; the times the open
+/// of the store was tried behind a commit, by the database that is
+/// crashed; and the flushes of pending drops that a stream asked for
+/// and that were left out.
+pub const OPENS_OF_A_STORE: &str = "opens that were the recovery of a page store";
+/// See [`OPENS_OF_A_STORE`].
+pub const COMMITS_MADE_PAGES: &str = "commits that the open of a page store made into pages";
+/// See [`OPENS_OF_A_STORE`].
+pub const HAND_OVERS_MADE: &str = "hand-overs of a step that made pages";
+/// See [`OPENS_OF_A_STORE`].
+pub const DRY_RUNS: &str = "trials of an open behind a commit";
+
+/// The count of the write boundaries of which a run over a page store
+/// has no crash image: between two looks at its crash images a database
+/// made more of them than the watcher of such a lineage holds images of
+/// (`observe::MOST_KEPT`). Each such look is a violation, and ends its
+/// lineage.
+pub const BOUNDARIES_WITH_NO_IMAGE: &str =
+    "write boundaries with no crash image: more than are kept between two looks";
+/// The count of the looks at crash images that went through the images
+/// of more changes than a quarter of those that the watcher of such a
+/// lineage holds at most: how near the steps of a campaign come to
+/// [`BOUNDARIES_WITH_NO_IMAGE`].
+pub const LOOKS_ABOVE_A_QUARTER: &str =
+    "looks at the crash images of more changes than a quarter of the most that are kept";
+/// See [`OPENS_OF_A_STORE`].
+pub const DROPS_NOT_FLUSHED: &str = "flushes of pending drops left out over a page store";
+/// The counts of the states of a campaign over a page store that went
+/// on (`check::go_on_over_a_store`): the states; the commits that
+/// RocksDB took to hold what they held; and the states whose block
+/// wrote under a tree that the pages of the store held when the state
+/// was opened, and under one that only its log held.
+pub const WENT_ON: &str = "states over a page store that went on and answered as RocksDB does";
+/// See [`WENT_ON`].
+pub const WENT_ON_COMMITS: &str = "commits that RocksDB took for a state that went on";
+/// See [`WENT_ON`].
+pub const WENT_ON_IN_THE_PAGES: &str =
+    "states that went on with a write under a tree that the pages held";
+/// See [`WENT_ON`].
+pub const WENT_ON_IN_THE_LOG: &str =
+    "states that went on with a write under a tree that only the log held";
+
+/// The counts of the blocks of a campaign over a page store whose
+/// commit came behind a hand-over that was made, or can have been made
+/// by a write beside the block, while the block had written
+/// ([`Shape::hand_over_in_a_block`]), and of those whose commit came
+/// behind a write beside them: a commit outside the block between its
+/// beginning and its commit.
+pub const BLOCKS_BEHIND_A_HAND_OVER: &str =
+    "blocks whose commit came behind a hand-over between their write and it";
+/// See [`BLOCKS_BEHIND_A_HAND_OVER`].
+pub const BLOCKS_BEHIND_A_WRITE_BESIDE: &str =
+    "blocks over a page store whose commit came behind a write beside them";
+
+/// How a violation begins that is of a commit behind a hand-over
+/// between the block's write and the commit
+/// ([`BLOCKS_BEHIND_A_HAND_OVER`]): a campaign that goes on past its
+/// violations counts the runs that stop so apart
+/// ([`Report::found_in`]).
+pub const BEHIND_A_HAND_OVER: &str =
+    "behind a hand-over between the block's write and its commit: ";
+
+/// The counts of the pages of recovered stores that only the Merk of a
+/// drop record reaches (`grove::Unreached::under_drops`): the pages of
+/// trees that were dropped, which stay in the table of the store until
+/// their drop records are drained. The pages summed over the states,
+/// and the states that had one. A page that neither the walk nor such
+/// a Merk reaches is a violation, and is in no count.
+pub const PAGES_UNDER_DROPS: &str =
+    "pages of recovered stores that only the Merk of a drop record reaches";
+/// See [`PAGES_UNDER_DROPS`].
+pub const STATES_WITH_PAGES_UNDER_DROPS: &str =
+    "states over a page store with a page that only the Merk of a drop record reaches";
+/// The count of the values in the value pages that the walk of the
+/// records of a recovered store came to which no record it passed
+/// names, summed over the states. No state is held to it.
+pub const UNNAMED_VALUES: &str = "values of recovered stores that no record of the walk names";
+/// The count of the Merks of recovered stores that the record of their
+/// element names with the tree type which the element gives them,
+/// summed over the states: a Merk that is named with another is a
+/// violation (`grove::verify_the_store`).
+pub const HOSTED_AS_THEIR_ELEMENT: &str =
+    "hosted Merks of recovered stores with the tree type of their element";
+/// The counts of the pages of [`PAGES_UNDER_DROPS`] in the states that
+/// went on over a page store ([`WENT_ON`]): when the states were
+/// recovered, and behind their block, its hand-over, a close and an
+/// open. No block of a state that goes on drops a tree, so the second
+/// is the first unless a hand-over frees such a page.
+pub const WENT_ON_UNDER_DROPS: [&str; 2] = [
+    "pages that only the Merk of a drop record reaches in the states that went on, when they \
+     were recovered",
+    "pages that only the Merk of a drop record reaches in the states that went on, behind \
+     their block",
+];
+
+/// The name of the count of the pages of a kind among those of
+/// [`PAGES_UNDER_DROPS`].
+fn under_drops_of(kind: Option<lignin_format::v2::PageKind>) -> &'static str {
+    use lignin_format::v2::PageKind;
+
+    match kind {
+        Some(PageKind::Spine) => "pages under a drop record: spine pages",
+        Some(PageKind::ValueOwn) => "pages under a drop record: value pages of one Merk",
+        Some(PageKind::ValueShared) => "pages under a drop record: shared value pages",
+        Some(PageKind::Long) => "pages under a drop record: pages of a long value",
+        Some(PageKind::LongIndex) => "pages under a drop record: indexes of a long value",
+        _ => "pages under a drop record: pages of another kind",
+    }
+}
+
+/// The count of the blocks whose commit both databases refused as the
+/// conflict of a commit beside the block, where no write beside the
+/// block was published since the block first wrote: a commit conflicts
+/// with one that wrote a key after the transaction first wrote it, so
+/// no write beside such a block asks for the refusal.
+pub const REFUSED_WITH_NONE_BESIDE: &str =
+    "blocks refused as a conflict with no write beside them since their first write";
+
+/// The call of a database that a fault in its page store is planted
+/// in ([`StoreFault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Faulted {
+    /// A write with no transaction: one commit.
+    Commit,
+    /// A flush.
+    Flush,
+    /// A hand-over of the commits to the pages.
+    HandOver,
+}
+
+/// A place of a page store at which the campaign fails one call of the
+/// file layer (`Run::fault_in_the_store`).
+#[derive(Clone, Copy, Debug)]
+struct StoreFault {
+    /// What fails, in words.
+    name: &'static str,
+    /// The call of the database that is made with the fault armed.
+    call: Faulted,
+    /// The part of the store whose two newest files the fault is on.
+    part: &'static str,
+    /// Whether a sync fails, and not a write: a session whose sync
+    /// failed takes no write any more.
+    sync: bool,
+    /// The count of the times the fault was planted.
+    planted: &'static str,
+    /// The count of the times the call met it.
+    met: &'static str,
+}
+
+/// The places of a page store at which the campaign plants a fault: a
+/// write to the log in a commit, the sync of a flush, and the calls of
+/// a hand-over in the order in which a write-back makes them. The
+/// first of those in a write and the first of those in a sync are in
+/// no hand-over.
+const STORE_FAULTS: [StoreFault; 7] = [
+    StoreFault {
+        name: "a write to the log in a commit",
+        call: Faulted::Commit,
+        part: "log",
+        sync: false,
+        planted: "faults planted in a write to the log in a commit",
+        met: "writes to the log in a commit that a fault failed",
+    },
+    StoreFault {
+        name: "the sync of the log in a flush",
+        call: Faulted::Flush,
+        part: "log",
+        sync: true,
+        planted: "faults planted in the sync of the log in a flush",
+        met: "syncs of the log in a flush that a fault failed",
+    },
+    StoreFault {
+        name: "the sync of the log in a hand-over",
+        call: Faulted::HandOver,
+        part: "log",
+        sync: true,
+        planted: "faults planted in the sync of the log in a hand-over",
+        met: "syncs of the log in a hand-over that a fault failed",
+    },
+    StoreFault {
+        name: "a write of a page file in a hand-over",
+        call: Faulted::HandOver,
+        part: "pages",
+        sync: false,
+        planted: "faults planted in a write of a page file in a hand-over",
+        met: "writes of a page file in a hand-over that a fault failed",
+    },
+    StoreFault {
+        name: "the sync of a page file in a hand-over",
+        call: Faulted::HandOver,
+        part: "pages",
+        sync: true,
+        planted: "faults planted in the sync of a page file in a hand-over",
+        met: "syncs of a page file in a hand-over that a fault failed",
+    },
+    StoreFault {
+        name: "a write to the journal in a hand-over",
+        call: Faulted::HandOver,
+        part: "journal",
+        sync: false,
+        planted: "faults planted in a write to the journal in a hand-over",
+        met: "writes to the journal in a hand-over that a fault failed",
+    },
+    StoreFault {
+        name: "the sync of the journal in a hand-over",
+        call: Faulted::HandOver,
+        part: "journal",
+        sync: true,
+        planted: "faults planted in the sync of the journal in a hand-over",
+        met: "syncs of the journal in a hand-over that a fault failed",
+    },
+];
+
+/// The counts of what a database over a page store did behind a fault
+/// in its store that a call met (`Run::fault_in_the_store`): the
+/// commits that it refused behind a sync that failed, those that it
+/// took and those that it refused behind a write that failed, and the
+/// faults that were not planted because the part of the store held no
+/// file.
+pub const REFUSED_BEHIND_A_SYNC: &str = "commits refused behind a sync of the store that failed";
+/// See [`REFUSED_BEHIND_A_SYNC`].
+pub const TAKEN_BEHIND_A_WRITE: &str = "commits taken behind a write of the store that failed";
+/// See [`REFUSED_BEHIND_A_SYNC`].
+pub const REFUSED_BEHIND_A_WRITE: &str = "commits refused behind a write of the store that failed";
+/// The count of the calls that answered `Ok` with a write of the store
+/// failed in them: the write was not the one that the call answers
+/// for (`Run::fault_in_the_store`).
+pub const ANSWERED_BEHIND_A_WRITE: &str =
+    "calls that answered `Ok` with a write of the store failed behind the one they answer for";
+/// See [`REFUSED_BEHIND_A_SYNC`].
+pub const STORE_FAULTS_WITH_NO_FILE: &str =
+    "faults not planted in a part of the store that held no file";
+
+/// The counts of the readers beside the open block of a lineage over
+/// a page store ([`Shape::readers_beside`]): the times they read
+/// beside a block that had written, and behind the rollback of one;
+/// the blocks that had a reader on a transaction begun before theirs,
+/// the times such a reader read, and the times a commit beside its
+/// transaction had met it.
+pub const READERS_BESIDE: &str = "looks of the readers beside a block that has written";
+/// See [`READERS_BESIDE`].
+pub const READERS_BEHIND_A_ROLLBACK: &str =
+    "looks of the readers behind the rollback of a block that had written";
+/// See [`READERS_BESIDE`].
+pub const READERS_BEFORE: &str = "blocks with a reader on a transaction begun before theirs";
+/// See [`READERS_BESIDE`].
+pub const READERS_ON_ONE_BEFORE: &str =
+    "reads of a reader on a transaction begun before the block's";
+/// See [`READERS_BESIDE`].
+pub const READERS_MET: &str =
+    "looks in which a commit beside the transaction begun before the block's had met it";
+
+/// How a violation begins that is of a reader beside a block which is
+/// open and has written ([`Shape::readers_beside`]), behind
+/// [`BEHIND_A_HAND_OVER`] where that applies.
+pub const BESIDE_A_BLOCK: &str = "a reader beside a block that is open and has written: ";
+/// How a violation begins that is of a reader behind the rollback of a
+/// block that had written, as [`BESIDE_A_BLOCK`] of one beside it.
+pub const BEHIND_A_ROLLBACK: &str = "a reader behind the rollback of a block that had written: ";
+
+/// The count of the reads of a stream that name a subtree by its prefix
+/// alone and that a lineage over a page store left out.
+pub const PREFIX_ALONE: &str = "reads by a prefix alone left out over a page store";
+
+/// The most write boundaries that a run lists ([`RunReport::calls`]).
+pub const MAX_CALLS: usize = 4000;
+
+macro_rules! falls {
+    ($($(#[$doc:meta])* $fall:ident => $name:literal,)*) => {
+        /// Where a crash of an engine that writes into a page store
+        /// falls: what the call was that made the change, by the part of
+        /// the store it was made on and by what the workload was doing
+        /// (`Falling`). Each has two counts of a campaign, of the
+        /// write boundaries and of the states that were recovered for
+        /// the first time.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Fall {
+            $($(#[$doc])* $fall,)*
+        }
+
+        impl Fall {
+            /// Every one of them.
+            pub const ALL: &'static [Self] = &[$(Self::$fall),*];
+
+            /// What it is, in a few words.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$fall => $name,)*
+                }
+            }
+
+            /// The name of the count of its write boundaries.
+            pub fn boundaries(self) -> &'static str {
+                match self {
+                    $(Self::$fall => concat!("over a page store: write boundaries at ", $name),)*
+                }
+            }
+
+            /// The name of the count of the states of a crash at it.
+            pub fn states(self) -> &'static str {
+                match self {
+                    $(Self::$fall => concat!("over a page store: states of a crash at ", $name),)*
+                }
+            }
+
+            /// The name of the count of the bytes that the writes and
+            /// the appends at it changed: the bytes of the groups under
+            /// the append of a commit, and of the pages under a write of
+            /// a hand-over.
+            pub fn bytes(self) -> &'static str {
+                match self {
+                    $(Self::$fall => concat!("over a page store: bytes written at ", $name),)*
+                }
+            }
+        }
+    };
+}
+
+falls! {
+    /// The group of a commit is appended to the store's log.
+    Append => "the append of a commit",
+    /// The log turns inside a commit: the group that fills the file
+    /// which takes groups turns the log to the next file, which is
+    /// ready, by one append to that file behind its own.
+    Turn => "a turn of the log inside a commit",
+    /// A commit finds the file that takes groups full and no file
+    /// ready: it cuts the log first, and the changes of that cut come
+    /// before the append of its group.
+    CutInACommit => "the cut of the log by a commit that finds no file ready",
+    /// A flush syncs the log: the sync behind the commits.
+    Sync => "the sync of the log by a flush",
+    /// A hand-over syncs the log, before it writes pages.
+    HandOverLog => "a hand-over: the sync of the log before its pages",
+    /// A hand-over writes pages, which are not synced yet.
+    HandOverWrite => "a hand-over: a write of pages",
+    /// A hand-over syncs a page file.
+    HandOverSync => "a hand-over: the sync of a page file",
+    /// A hand-over appends the record of its write-back to the journal,
+    /// which is not synced yet.
+    HandOverRecord => "a hand-over: the append of its record",
+    /// A hand-over syncs the journal: the write-back is in force.
+    HandOverInForce => "a hand-over: the sync of its record",
+    /// The log is cut behind a hand-over.
+    Cut => "the cut of the log behind a hand-over",
+    /// An open of a store that is there changes its log.
+    OpenLog => "an open of a store: its log",
+    /// An open of a store that is there changes its journal.
+    OpenJournal => "an open of a store: its journal",
+    /// An open of a store that is there changes a page file: the
+    /// commits that it read from the log are made into pages.
+    OpenPages => "an open of a store: its pages",
+    /// An open of a store that is there changes the store's manifest.
+    OpenManifest => "an open of a store: its manifest",
+    /// An open of a store that is there changes another name of it.
+    OpenNames => "an open of a store: another name of it",
+    /// The open that makes the database and its store changes the
+    /// store.
+    Create => "the making of a store",
+    /// A close changes the store.
+    Close => "a close",
+    /// The database in the directory is changed, which an engine that
+    /// writes into a page store opens and closes beside the store.
+    Database => "a change of the database in the directory",
+    /// The store is changed at another moment.
+    Other => "another change of the store",
+}
+
+/// Where the changes of one call of the workload fall, over a page
+/// store: the changes of a commit and of a hand-over come in an order,
+/// and what a change is follows from those before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Falling {
+    /// Whether the group of the commit is appended.
+    appended: bool,
+    /// The file of the log that the first change of a commit was made
+    /// on, where that change was no append: the log turns, and that
+    /// file is the one that is full.
+    full: Option<u64>,
+    /// Whether the record of a write-back is in force.
+    in_force: bool,
+}
+
+impl Falling {
+    /// Where the change of `call` falls, which was made while the
+    /// workload was `doing`; `create` says that the open makes the
+    /// store.
+    fn next(&mut self, doing: Doing, call: Called, create: bool) -> Fall {
+        if call.on == On::Database {
+            return Fall::Database;
+        }
+        match doing {
+            Doing::Open if create => Fall::Create,
+            Doing::Open => match call.on {
+                On::Log => Fall::OpenLog,
+                On::Journal => Fall::OpenJournal,
+                On::Pages => Fall::OpenPages,
+                On::Manifest => Fall::OpenManifest,
+                _ => Fall::OpenNames,
+            },
+            Doing::Close => Fall::Close,
+            Doing::Flush => match (call.call, call.on) {
+                (Call::Sync, On::Log) => Fall::Sync,
+                _ => Fall::Other,
+            },
+            Doing::Commit | Doing::Beside if !self.appended => {
+                // The group goes to the file that takes groups: the first
+                // change of the commit, or, where the log turns first, the
+                // first append to a file behind the one that was full.
+                let behind = self.full.is_none_or(|full| call.file > full);
+                if (call.call, call.on, behind) == (Call::Append, On::Log, true) {
+                    self.appended = true;
+                    return Fall::Append;
+                }
+                if call.on == On::Log {
+                    self.full.get_or_insert(call.file);
+                }
+                Fall::CutInACommit
+            }
+            Doing::Commit | Doing::Beside | Doing::HandOver => match (call.call, call.on) {
+                _ if self.in_force => Fall::Cut,
+                // The group filled its file: the log turns to the next.
+                (Call::Append, On::Log) if doing != Doing::HandOver => Fall::Turn,
+                (Call::Sync, On::Log) => Fall::HandOverLog,
+                (Call::Sync, On::Pages) => Fall::HandOverSync,
+                (_, On::Pages) => Fall::HandOverWrite,
+                (Call::Sync, On::Journal) => {
+                    self.in_force = true;
+                    Fall::HandOverInForce
+                }
+                (_, On::Journal) => Fall::HandOverRecord,
+                _ => Fall::Other,
+            },
+            _ => Fall::Other,
+        }
+    }
+}
+
 fn boundaries_during(doing: Doing) -> &'static str {
     match doing {
         Doing::Nothing => "write boundaries during nothing that commits",
@@ -3181,6 +4694,7 @@ fn boundaries_during(doing: Doing) -> &'static str {
         Doing::Beside => "write boundaries during a write with no transaction",
         Doing::DropsFlushed => "write boundaries during a flush of pending drops",
         Doing::Flush => "write boundaries during a flush",
+        Doing::HandOver => "write boundaries during a hand-over",
         Doing::Checkpoint => "write boundaries during the making of a checkpoint",
         Doing::DeleteCheckpoint => "write boundaries during the deletion of a checkpoint",
         Doing::Wipe => "write boundaries during a wipe",
@@ -3196,6 +4710,7 @@ fn states_during(doing: Doing) -> &'static str {
         Doing::Beside => "states of a crash during a write with no transaction",
         Doing::DropsFlushed => "states of a crash during a flush of pending drops",
         Doing::Flush => "states of a crash during a flush",
+        Doing::HandOver => "states of a crash during a hand-over",
         Doing::Checkpoint => "states of a crash during the making of a checkpoint",
         Doing::DeleteCheckpoint => "states of a crash during the deletion of a checkpoint",
         Doing::Wipe => "states of a crash during a wipe",
@@ -3328,6 +4843,19 @@ fn save(state: &SimVfs, to: &Path, text: impl FnOnce(&Path) -> String) -> std::i
 
 /// Runs the run of `seed`.
 pub fn run(seed: u64, shape: Shape, save: Option<PathBuf>) -> RunReport {
+    // A fault of the writer is planted for this thread, which makes
+    // every call of the run's engines, and taken out when the run ends.
+    #[cfg(feature = "planted")]
+    if let Some(Planted::Writer(fault)) = shape.planted {
+        lignindb::writer::plant(Some(fault));
+    }
+    let done = run_of(seed, shape, save);
+    #[cfg(feature = "planted")]
+    lignindb::writer::plant(None);
+    done
+}
+
+fn run_of(seed: u64, shape: Shape, save: Option<PathBuf>) -> RunReport {
     catch_unwind(AssertUnwindSafe(|| Run::new(seed, shape, save).run())).unwrap_or_else(|panic| {
         let said = format!("the run panicked: {}", panic_text(&*panic));
         let mut tally = Tally::default();
@@ -3362,6 +4890,10 @@ pub struct Settings {
     /// The directory of the machine that the files of a state are written
     /// to in which a violation was found.
     pub save: Option<PathBuf>,
+    /// Whether the campaign goes on past a run that finds a violation,
+    /// to the end that the other settings name: the run is counted like
+    /// any other, and its seed is listed ([`Report::found_in`]).
+    pub past_violations: bool,
 }
 
 impl Default for Settings {
@@ -3374,6 +4906,7 @@ impl Default for Settings {
             jobs: 1,
             shape: Shape::default(),
             save: None,
+            past_violations: false,
         }
     }
 }
@@ -3397,12 +4930,19 @@ pub struct Report {
     /// The digests of the runs, hashed in the order of their seeds
     /// ([`RunReport::digest`]).
     pub digest: u64,
+    /// The two digests of each run that was counted, in the order of
+    /// the seeds: the seed, [`RunReport::digest`] and
+    /// [`RunReport::store_digest`].
+    pub digests: Vec<(u64, u64, u64)>,
     /// Where the planted defect acted, in every run ([`RunReport::acts`]).
     pub acts: Vec<Act>,
     /// How many runs found a violation that were begun before the
     /// campaign reached its end and ended after it. Their violations are
     /// among [`Self::violations`], and nothing else of them is counted.
     pub beyond: u64,
+    /// The seeds of the runs that found a violation and are counted, in
+    /// the order of the seeds.
+    pub found_in: Vec<u64>,
 }
 
 impl Report {
@@ -3428,8 +4968,45 @@ impl fmt::Display for Report {
         for (name, count) in self.tally.counts() {
             writeln!(f, "  {count:>12}  {name}")?;
         }
-        for found in &self.violations {
+        for found in self.violations.iter().take(MAX_SHOWN) {
             writeln!(f, "VIOLATION: {found}")?;
+        }
+        if self.violations.len() > MAX_SHOWN {
+            let more = self.violations.len() - MAX_SHOWN;
+            writeln!(f, "and {more} violations more, which are not shown")?;
+        }
+        if self.found_in.len() > 1 {
+            let seeds: Vec<String> = self.found_in.iter().map(u64::to_string).collect();
+            writeln!(
+                f,
+                "{} runs found a violation: seeds {}",
+                seeds.len(),
+                seeds.join(" ")
+            )?;
+            // The runs by what the first violation of each says, with
+            // its numbers and its bytes left out.
+            let mut kinds: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for seed in &self.found_in {
+                let first = self.violations.iter().find(|found| found.seed == *seed);
+                if let Some(first) = first {
+                    let said = in_general(&first.violation.to_string());
+                    kinds.entry(said).or_default().push(*seed);
+                }
+            }
+            for (said, seeds) in kinds {
+                let shown: Vec<String> = seeds.iter().take(8).map(u64::to_string).collect();
+                writeln!(
+                    f,
+                    "  {:>6} runs (seeds {}{}): {said}",
+                    seeds.len(),
+                    shown.join(" "),
+                    if seeds.len() > shown.len() {
+                        " …"
+                    } else {
+                        ""
+                    }
+                )?;
+            }
         }
         if self.beyond > 0 {
             writeln!(
@@ -3440,6 +5017,38 @@ impl fmt::Display for Report {
         }
         write!(f, "digest of the blocks {:016x}", self.digest)
     }
+}
+
+/// The most violations that a report shows in full.
+pub const MAX_SHOWN: usize = 12;
+
+/// What a violation says, with every number as `#` and every run of
+/// eight hexadecimal digits or more as `…`, and cut at 600 characters:
+/// two violations of one kind, in two runs, say the same in general.
+fn in_general(said: &str) -> String {
+    let mut general = String::new();
+    let mut letters = said.chars().peekable();
+    while let Some(letter) = letters.next() {
+        if !letter.is_ascii_hexdigit() {
+            general.push(letter);
+            continue;
+        }
+        let mut run = String::from(letter);
+        while let Some(next) = letters.peek().filter(|next| next.is_ascii_hexdigit()) {
+            run.push(*next);
+            letters.next();
+        }
+        let before = general.chars().last();
+        let inside_a_word = before.is_some_and(char::is_alphabetic)
+            || letters.peek().is_some_and(|next| next.is_alphabetic());
+        match () {
+            () if inside_a_word => general.push_str(&run),
+            () if run.chars().all(|digit| digit.is_ascii_digit()) => general.push('#'),
+            () if run.len() >= 8 => general.push('…'),
+            () => general.push_str(&run),
+        }
+    }
+    general.chars().take(600).collect()
 }
 
 /// Tells the runs that are under way to be the last, when it goes.
@@ -3524,7 +5133,8 @@ pub fn campaign(settings: &Settings, progress: &mut dyn FnMut(&RunReport, u64)) 
             }
             let points = taking.report.points;
             let reached = settings.points.is_some_and(|goal| points >= goal);
-            if counted && (reached || !done.violations.is_empty()) {
+            let found = !done.violations.is_empty() && !settings.past_violations;
+            if counted && (reached || found) {
                 stop.store(true, Ordering::SeqCst);
             }
         }
@@ -3572,9 +5182,13 @@ impl Taking {
             return true;
         }
         report.runs += 1;
+        if !done.violations.is_empty() {
+            report.found_in.push(done.seed);
+        }
         report.tally.add(&done.tally);
         self.points.extend(done.fingerprints.iter().copied());
         self.digest.update(&done.digest.to_le_bytes());
+        (report.digests).push((done.seed, done.digest, done.store_digest));
         report.points = self.points.len() as u64;
         true
     }
@@ -3804,6 +5418,7 @@ mod tests {
             places: &places,
             grove_version: GroveVersion::latest(),
             page_size: PageSize::MIN,
+            over_a_store: None,
             left_hashes: &left_hashes,
         };
         // A state at version 3, which held the block of root 7.

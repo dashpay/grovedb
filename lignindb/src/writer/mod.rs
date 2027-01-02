@@ -323,6 +323,9 @@ pub use error::{Unlogged, WriterError};
 #[doc(hidden)]
 pub use fault::{met, plant, Fault, Said};
 pub use group::GroupNamed;
+/// How the page store under [`DiskPages`] is opened
+/// ([`DiskPages::make_as`], [`DiskPages::open_as`]).
+pub use lignin_store::v2::Options as StoreOptions;
 pub use lower::{Child, Hosted, Lower, LowerError, Made, Node};
 pub use mem::MemPages;
 pub use namespaces::Namespaces;

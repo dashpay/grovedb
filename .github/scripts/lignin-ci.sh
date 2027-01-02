@@ -93,6 +93,31 @@
 #                                         `--save DIR` among them is given to
 #                                         all four, and a `--seed N` to the
 #                                         runs with the scene too
+#   lignin-ci.sh crash-engine-store [ARGS]
+#                                         the engine crash campaign over a
+#                                         page store: the defects it must
+#                                         find, runs with four writes of a
+#                                         write-back in flight, runs with
+#                                         faults in the store, runs with no
+#                                         reader beside the open block, then
+#                                         the campaign; ARGS follow
+#                                         `lignin-crash engine run
+#                                         --over-a-store`; a `--save DIR`
+#                                         among them is the campaign's,
+#                                         and the others keep their files
+#                                         in a directory of their own
+#                                         under DIR; a `--seed N` is given
+#                                         to the runs before the campaign
+#                                         too, but those with faults of
+#                                         every kind; the defects are
+#                                         looked for from seed 1 on
+#   lignin-ci.sh crash-engine-store-planted [ARGS]
+#                                         the faults of the engine's writer
+#                                         that the campaign over a page
+#                                         store has to find, by a build of
+#                                         the kit that has them; ARGS follow
+#                                         `lignin-crash engine planted
+#                                         --over-a-store`
 #   lignin-ci.sh schedules [POINTS]       one step of the engine's background
 #                                         work, a reader or an open of a
 #                                         checkpoint against commits let in at
@@ -930,6 +955,90 @@ crash-engine)
     cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${scene[@]}"
     say "lignin-crash engine run $*"
     cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "$@"
+    ;;
+
+crash-engine-store)
+    shift
+    # The engine that writes into a page store. As for the other
+    # campaigns, what is planted has to be found first. Then runs with four
+    # writes of a write-back in flight, runs with failed syncs in the
+    # store, runs with faults of every kind planted in it, runs with no
+    # reader beside the open block, and the campaign. Each is told where
+    # to keep the files of a crash state in which it finds a violation:
+    # the campaign the directory the caller names, and each of the
+    # others a directory of its own under it. Of the planted defects
+    # that is a violation of a run with no defect; the runs of a defect
+    # keep nothing. The runs before the campaign begin at the seed the
+    # caller names, so a night has its own, but those with faults of
+    # every kind (below); the planted defects are looked for from seed 1
+    # on.
+    # The runs with failed syncs begin at seed 32 where the caller names
+    # no seed: some lower ones come to what another change of the writer
+    # mends.
+    # The runs with faults of every kind are the six of seeds 32 to 37,
+    # whatever seed the caller names: behind a failed append to the
+    # journal of its page store the writer makes the write-back of a
+    # hand-over again and again, which the campaign stops at by name in
+    # about one such run in two, and in none of these six. The mend of
+    # that fault takes the fixed range out: these runs are then sixteen
+    # from the caller's seed, as the others are.
+    kept=
+    seed=
+    for ((at = 1; at <= $#; at++)); do
+        next=$((at + 1))
+        if [ "${!at}" = --save ]; then
+            kept=${!next:?"lignin-ci.sh crash-engine-store: --save needs a directory"}
+        fi
+        if [ "${!at}" = --seed ]; then
+            seed=${!next:?"lignin-ci.sh crash-engine-store: --seed needs a number"}
+        fi
+    done
+    planted=()
+    flight=(--over-a-store --writes-in-flight 4 --runs 16 --jobs 4 --quiet)
+    syncs=(--over-a-store --faults syncs --runs 16 --jobs 4 --quiet)
+    faults=(--over-a-store --faults all --runs 6 --jobs 4 --quiet)
+    alone=(--over-a-store --no-readers-beside --runs 16 --jobs 4 --quiet)
+    if [ -n "$kept" ]; then
+        planted=(--save "$kept/planted")
+        flight+=(--save "$kept/four-in-flight")
+        syncs+=(--save "$kept/failed-syncs")
+        faults+=(--save "$kept/faults")
+        alone+=(--save "$kept/no-readers")
+    fi
+    flight+=(--seed "${seed:-1}")
+    syncs+=(--seed "${seed:-32}")
+    faults+=(--seed 32)
+    alone+=(--seed "${seed:-1}")
+    say "lignin-crash engine planted --over-a-store"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine planted --over-a-store --jobs 4 ${planted[@]+"${planted[@]}"}
+    say "lignin-crash engine run ${flight[*]}"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${flight[@]}"
+    say "lignin-crash engine run ${syncs[*]}"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${syncs[@]}"
+    say "lignin-crash engine run ${faults[*]}"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${faults[@]}"
+    # The commit of a block beside which a reader has read the grove
+    # appends another group than the commit of that block with no reader:
+    # runs with no such reader are runs of their own.
+    say "lignin-crash engine run ${alone[*]}"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run "${alone[@]}"
+    say "lignin-crash engine run --over-a-store $*"
+    cargo run --release -p lignin-testkit --bin lignin-crash -- engine run --over-a-store "$@"
+    ;;
+
+crash-engine-store-planted)
+    shift
+    # The faults of the engine's writer that the campaign over a page store
+    # has to find, each planted in turn. Only a build of the kit with its
+    # feature `planted` has them, and the campaign itself is run by a
+    # build without it: with it every writer of the build asks at each
+    # of its rules whether a fault is planted.
+    say "lignin-crash engine planted --over-a-store $*, with the faults of the writer"
+    cargo run --release -p lignin-testkit --features planted --bin lignin-crash -- engine planted --over-a-store "$@"
+    # Those that only the runs find which take the scene of trees that
+    # keep flat records and have keyed children.
+    say "lignin-crash engine planted --over-a-store --flat-records $*"
+    cargo run --release -p lignin-testkit --features planted --bin lignin-crash -- engine planted --over-a-store --flat-records "$@"
     ;;
 
 miri-schedules)

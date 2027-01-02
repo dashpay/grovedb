@@ -505,6 +505,15 @@ impl<'db, #[cfg(grovedb_engine_seam)] E: StreamEngine> Transactions<'db, E> {
         self.snapshot.as_ref()
     }
 
+    /// Ends the transaction of the open block with no commit and begins
+    /// it again. Of a block that has taken no operation it changes one
+    /// thing: the transaction of the block is then younger than one
+    /// that the caller began before this call.
+    pub fn begin_again(&mut self) {
+        drop(self.block.take());
+        self.block = Some(self.db.start_transaction());
+    }
+
     /// Applies one operation.
     ///
     /// The cost of an [`Op::Commit`] is the cost of the commit. A commit

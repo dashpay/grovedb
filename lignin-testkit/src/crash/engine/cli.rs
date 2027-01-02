@@ -2,7 +2,13 @@
 //! engine, run one seed again, wipe again and again, or plant a defect and
 //! require the campaign to find it.
 
-use std::{collections::BTreeMap, io::Write, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::PathBuf,
+    sync::OnceLock,
+    time::Duration,
+};
 
 use super::campaign::{
     campaign, Act, Acted, Found, Planted, Report, RunReport, Scene, Script, Settings, Shape,
@@ -17,9 +23,12 @@ usage: lignin-crash engine <command> [options]
 commands:
   run       run random workloads of GroveDB on the LigninDB engine, with the
             three threads of each database at work, take a crash image at
-            every write boundary, recover every state the crash plans leave
-            and hold each to the blocks that were committed, until a
-            violation is found or an end that the options name is reached
+            every write boundary (with --over-a-store at the first 1,024
+            between two looks at the images: a boundary behind them has no
+            image, which is a violation), recover every state the crash
+            plans leave and hold each to the blocks that were committed,
+            until a violation is found or an end that the options name is
+            reached
   seed      make the workload of one seed again
   wipe      the same campaign with lineages that wipe their database again
             and again: every state of a crash during a wipe is as the
@@ -46,7 +55,69 @@ options:
                       children, which no workload makes. Without it run
                       gives the scene to the runs whose seeds draw it, one
                       in four, and names the option with each of them, and
-                      seed makes the run of its seed without the scene
+                      seed makes the run of its seed without the scene.
+                      planted --over-a-store: the runs of a fault of the
+                      writer take the scene, and with no defect named the
+                      faults are planted that only such runs find
+  --over-a-store      run, seed, planted: the engine of every database
+                      writes into a page store in the directory of its
+                      database, and not into that database: a wipe and a
+                      checkpoint, which such an engine refuses, are
+                      hand-overs of its commits to the store's pages, and
+                      a run plants the faults that --faults names, none
+                      without it, each in one file of the store: in the
+                      append of a commit, in the sync of a flush, or in a
+                      write or a sync of a hand-over
+  --no-hand-over-in-a-block
+                      with --over-a-store: a lineage hands over only while
+                      the open block has written nothing. Without it a
+                      lineage hands over also between a block's write and
+                      its commit, by a step of its own and by a write
+                      beside the block
+  --log-file-bytes N  with --over-a-store: the bytes at which a file of the
+                      store's log is full (default: by turns the megabyte
+                      of the store's own, two kilobytes and eight)
+  --hand-over-at N    with --over-a-store: the bytes of groups at which the
+                      commits are handed over to the store's pages by the
+                      commit that brings them there, or never (default: by
+                      turns every commit, four kilobytes, and never)
+  --writes-in-flight N
+                      with --over-a-store: how many writes of a write-back
+                      are in flight at once (default: 1)
+  --past-violations   run: a run that finds a violation does not end the
+                      campaign, which goes on to the end that the options
+                      name and lists the seeds of those runs, by what the
+                      first violation of each says
+  --digests           list, behind the report of a campaign and behind the
+                      line of each defect of planted, two digests of the
+                      first lineage of every run: of its blocks, and with
+                      --over-a-store of the fingerprints of its store in
+                      the images that the campaign takes where it says
+                      what is expected of a crash from then on (not in
+                      those it takes of the file system behind a burst).
+                      Two runs of one seed with no fault and no violation
+                      have both in common
+  --report            planted: the report of the runs of each defect behind
+                      its line
+  --calls             list the write boundaries of each run that have an
+                      image behind its line, the first 4000 of them: the
+                      lineage, the session, what the workload was doing,
+                      the call and what it was made on, and, with
+                      --over-a-store, where a crash there falls
+  --crash-in-the-create
+                      with --over-a-store: the first lineage of a run begins
+                      with no database, and the open that makes the database
+                      and its page store is crashed like every other;
+                      without it that lineage begins with a store that was
+                      made
+  --no-readers-beside
+                      with --over-a-store: no reader reads beside the open
+                      block. Without it, at a share of the steps while the
+                      open block has written, and behind a share of the
+                      rollbacks of such a block, a reader with no
+                      transaction and, in a share of the blocks, one on a
+                      transaction begun before the block's read what is
+                      committed and are held to the last block
   --ops N             the steps of one lineage (default: 60)
   --stream-ops N      the most operations taken of one stream (default: 60)
   --lineages N        the most lineages of one run: the first, and those
@@ -66,7 +137,19 @@ options:
   --defect NAME       planted: log-sync, new-log-sync, segment-sync,
                       table-sync, manifest-sync, dir-sync,
                       checkpoint-dir-sync, forgotten-write or split-wipe
-                      (default: each in turn)
+                      (default: each in turn); with --over-a-store:
+                      open-answer, store:NAME for the rule NAME of the
+                      page store or for one of its syncs (log-sync,
+                      journal-sync, pages-sync, manifest-sync, dir-sync),
+                      store for each of them in turn, and in a build of
+                      the kit with the
+                      feature planted writer:NAME for the fault NAME
+                      of the engine's writer, or writer for each of them
+                      in turn, with --flat-records in runs that take the
+                      scene (default: open-answer, the defects of the
+                      store that the campaign finds at a few seeds, and
+                      in such a build the faults of the writer that it
+                      finds so)
   --quiet             print no line for a run
 
 The streams of a run are a function of its seed and of the options
@@ -124,12 +207,18 @@ impl Defect {
 
     /// Whether `what` is what this defect does when it acts.
     fn does(&self, what: Acted) -> bool {
+        #[cfg(feature = "planted")]
+        if let (Planted::Writer(_), Acted::Met { .. }) = (self.planted, what) {
+            return true;
+        }
         matches!(
             (self.planted, what),
             (Planted::File(_), Acted::Lied { .. })
+                | (Planted::Store(_), Acted::Met { .. })
                 | (Planted::ForgottenWrite, Acted::Forgot { .. })
                 | (Planted::SplitWipe, Acted::Split { .. })
                 | (Planted::ThreadPanic, Acted::Panicked { .. })
+                | (Planted::OpenAnswer, Acted::Answered { .. })
         )
     }
 }
@@ -186,6 +275,241 @@ pub const DEFECTS: [Defect; 9] = [
     },
 ];
 
+/// The defects `planted` knows of a run whose engine writes into a
+/// page store (`--over-a-store`).
+///
+/// | Name | The defect | What fits it |
+/// | --- | --- | --- |
+/// | `open-answer` | A reader with no transaction that reads beside a block which is open and has written is answered by the transaction of that block: an answer of an open transaction that is kept for everyone. | A violation of a reader beside a block, while a block is open beside which a reader was answered so. |
+pub const DEFECTS_OVER_A_STORE: [Defect; 1] = [Defect {
+    name: "open-answer",
+    planted: Planted::OpenAnswer,
+    kinds: &[Kind::Session],
+    of_a_checkpoint: false,
+}];
+
+/// The name that `--defect` takes for every fault of the engine's
+/// writer, each in turn ([`writer_defects`]).
+pub const WRITER: &str = "writer";
+
+/// The name that `--defect` takes for every defect of the page store,
+/// each in turn ([`store_defects`]).
+pub const STORE: &str = "store";
+
+/// The defects `planted` knows of the page store that the engine of a
+/// run writes into: each rule of the store that its own campaign takes
+/// out (`lignin_store::v2::rules`, by the name `store:` and the rule's
+/// name), and the syncs of the store's files that the file layer can
+/// report and not make (`store:log-sync`, `store:journal-sync`,
+/// `store:pages-sync`, `store:manifest-sync`, `store:dir-sync`). They
+/// are the defects of `lignin-crash v2 planted`, whose tables say what
+/// each is, planted here under GroveDB and the engine's writer.
+///
+/// A rule is out in every store of a run: in the database's, in that
+/// of the one that is not crashed, and in each open of a state that a
+/// crash left, so every violation of the run fits it. A sync that lies
+/// is fitted as in a run without a store. What `planted` says of them
+/// is a survey, and rests on the control.
+pub fn store_defects() -> &'static [Defect] {
+    use lignin_store::v2::rules::Rule;
+
+    /// What a violation can be found to be.
+    const ANY: [Kind; 6] = [
+        Kind::NotRecovered,
+        Kind::Inconsistent,
+        Kind::NotCommitted,
+        Kind::NotTheSame,
+        Kind::Session,
+        Kind::Panicked,
+    ];
+    static KNOWN: OnceLock<Vec<Defect>> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        // No store of a campaign has a record before the position of
+        // its base: the test of the journal shows that rule.
+        let rules = (Rule::ALL.into_iter()).filter(|rule| *rule != Rule::FromPosition);
+        let rules = rules.map(|rule| Defect {
+            // The names live as long as the process: they are made once.
+            name: Box::leak(format!("store:{rule}").into_boxed_str()),
+            planted: Planted::Store(rule),
+            kinds: &ANY,
+            of_a_checkpoint: false,
+        });
+        let syncs = [
+            file("store:log-sync", lost("/pages/log/", 1)),
+            file("store:journal-sync", lost("/pages/journal/", 1)),
+            file("store:pages-sync", lost("/pages/pages/", 0)),
+            file("store:manifest-sync", lost("/pages/MANIFEST", 0)),
+            file("store:dir-sync", Sabotage::LostDirSync("db/pages")),
+        ];
+        rules.chain(syncs).collect()
+    })
+}
+
+/// The defects of the page store that `planted --over-a-store` plants
+/// beside [`DEFECTS_OVER_A_STORE`] where no defect is named
+/// ([`store_defects`]): those that the campaign finds within a few
+/// seeds, each by its name behind `store:`. The other rules of the
+/// store are of what an engine over a page store does not make (a
+/// load, a base, a pin, a checkpoint, a hole), or of what its runs
+/// seldom come to, and the store's own campaign finds each of them
+/// (`lignin-crash v2 planted`).
+pub const REQUIRED_OF_THE_STORE: &[&str] = &[
+    "above-covered",
+    "before-first",
+    "dir-sync",
+    "file-named-first",
+    "free-places",
+    "journal-sync",
+    "log-first",
+    "log-sync",
+    "manifest-sync",
+    "pages-first",
+    "pages-sync",
+    "ready-named",
+    "reserved",
+    "start-goes-on",
+];
+
+/// The defects of [`REQUIRED_OF_THE_STORE`].
+pub fn required_of_the_store() -> Vec<Defect> {
+    (store_defects().iter().copied())
+        .filter(|defect| {
+            let name = defect.name.strip_prefix("store:").unwrap_or_default();
+            REQUIRED_OF_THE_STORE.contains(&name)
+        })
+        .collect()
+}
+
+/// The faults of the engine's writer that `planted --over-a-store`
+/// plants beside [`DEFECTS_OVER_A_STORE`] where no defect is named, in
+/// a build of the kit that has them: those that the campaign finds at
+/// a few seeds, each by the name that the writer gives it. The others
+/// are planted by `--defect writer`, which is a survey.
+pub const REQUIRED_OF_THE_WRITER: &[&str] = &[
+    "AskOfTheFirstUseUnread",
+    "CellOfAGoneHostUnread",
+    "ChangeOfTheNewestWriteAlone",
+    "CommitsNotCompared",
+    "CursorMissesWhatChanged",
+    "CursorShowsWhatWasRemoved",
+    "DropLeftOutOfTheOpen",
+    "DropRecordLeftOut",
+    "DroppedRootUnplaced",
+    "EnteredMerkUnstated",
+    "EntryLeftOut",
+    "EntryWhateverItsGeneration",
+    "MarkLeavesTheHostInPart",
+    "PlacesOfThePagesBefore",
+    "RemovedWithNoPlace",
+    "RewindForgetsWhatChanged",
+    "RewindKeepsNodes",
+    "RewindKeepsNotes",
+    "RootKeyOfThePagesAlone",
+    "RootOfPagesUnplaced",
+    "SaidOtherwiseToTheLog(ChildAggregate)",
+    "SaidOtherwiseToTheLog(ChildHash)",
+    "SaidOtherwiseToTheLog(ChildHeights)",
+    "SaidOtherwiseToTheLog(ChildKey)",
+    "SaidOtherwiseToTheLog(ChildPlace)",
+    "SaidOtherwiseToTheLog(ChildPlaceOfAnother)",
+    "SaidOtherwiseToTheLog(ChildPlaceOfNothing)",
+    "SaidOtherwiseToTheLog(ChildPlaceOfTheSibling)",
+    "SaidOtherwiseToTheLog(Counter)",
+    "SaidOtherwiseToTheLog(Feature)",
+    "SaidOtherwiseToTheLog(Key)",
+    "SaidOtherwiseToTheLog(Link)",
+    "SaidOtherwiseToTheLog(MerkMark)",
+    "SaidOtherwiseToTheLog(MerkOfNodes)",
+    "SaidOtherwiseToTheLog(Place)",
+    "SaidOtherwiseToTheLog(Removal)",
+    "SaidOtherwiseToTheLog(RootPlaceOfAnother)",
+    "SaidOtherwiseToTheLog(RootPlaceOfNothing)",
+    "SaidOtherwiseToTheLog(RowColumns)",
+    "SaidOtherwiseToTheLog(Value)",
+    "SaidOtherwiseToTheLog(ValueHash)",
+    "StandingKeptOverARewind",
+];
+
+/// The faults of the engine's writer that `planted --over-a-store
+/// --flat-records` plants where no defect is named: those that the
+/// campaign finds within a few seeds only where its runs take the scene
+/// of trees that keep flat records and have keyed children.
+pub const REQUIRED_WITH_THE_SCENE: &[&str] = &[
+    "LeftMerkGoneOver",
+    "LeftMerkHandedOver",
+    "RewindKeepsFlat",
+    "StandingKeptOverATake",
+    "TightUnderFlatRecords",
+    "UnlinkedToTheLog",
+    "UnloggedToTheLog",
+];
+
+/// The defects of the writer whose faults `names` lists.
+fn required(names: &[&str]) -> Vec<Defect> {
+    (writer_defects().iter().copied())
+        .filter(|defect| {
+            let fault = defect.name.strip_prefix("writer:").unwrap_or_default();
+            names.contains(&fault)
+        })
+        .collect()
+}
+
+/// The defects of [`REQUIRED_OF_THE_WRITER`]: none in a build of the
+/// kit without the faults of the writer.
+pub fn required_of_the_writer() -> Vec<Defect> {
+    required(REQUIRED_OF_THE_WRITER)
+}
+
+/// The defects of [`REQUIRED_WITH_THE_SCENE`]: none in a build of the
+/// kit without the faults of the writer.
+pub fn required_with_the_scene() -> Vec<Defect> {
+    required(REQUIRED_WITH_THE_SCENE)
+}
+
+/// The defects `planted` knows that take one rule of the engine's
+/// writer out (`lignindb::writer::Fault`): one for each fault, by the
+/// name `writer:` and the name that the writer gives the fault. They
+/// are of a run whose engine writes into a page store, and there are
+/// none in a build of the kit without the feature `planted`.
+///
+/// A fault is planted in every engine of a run: in the database, in
+/// the one that is not crashed, and in each open of a state that a
+/// crash left. Every violation fits such a defect that is of a run in
+/// which the writer came to a place of the rule. So what `planted` says
+/// of one is a survey, and rests on the control: the run of the same
+/// seed with no fault planted found nothing.
+pub fn writer_defects() -> &'static [Defect] {
+    static KNOWN: OnceLock<Vec<Defect>> = OnceLock::new();
+    KNOWN.get_or_init(defects_of_the_writer)
+}
+
+#[cfg(feature = "planted")]
+fn defects_of_the_writer() -> Vec<Defect> {
+    /// What a violation can be found to be.
+    const ANY: [Kind; 6] = [
+        Kind::NotRecovered,
+        Kind::Inconsistent,
+        Kind::NotCommitted,
+        Kind::NotTheSame,
+        Kind::Session,
+        Kind::Panicked,
+    ];
+    (super::writer_faults::every().into_iter())
+        .map(|fault| Defect {
+            // The names live as long as the process: they are made once.
+            name: Box::leak(format!("writer:{fault:?}").into_boxed_str()),
+            planted: Planted::Writer(fault),
+            kinds: &ANY,
+            of_a_checkpoint: false,
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "planted"))]
+fn defects_of_the_writer() -> Vec<Defect> {
+    Vec::new()
+}
+
 /// What a state that a crash left can be found to be.
 const CRASH: [Kind; 4] = [
     Kind::NotRecovered,
@@ -219,7 +543,18 @@ enum Command {
 struct Invocation {
     command: Command,
     settings: Settings,
+    /// Whether the digests of each run are listed (`--digests`).
+    digests: bool,
+    /// Whether `planted` writes the report of the runs of each defect
+    /// (`--report`).
+    reports: bool,
     defect: Option<Defect>,
+    /// Whether every fault of the writer is planted, each in turn
+    /// ([`WRITER`]).
+    every_fault: bool,
+    /// Whether every defect of the page store is planted, each in turn
+    /// ([`STORE`]).
+    every_store: bool,
     quiet: bool,
 }
 
@@ -239,6 +574,8 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     };
     let mut shape = Shape::default();
     let (mut defect, mut quiet, mut flat_records) = (None, false, false);
+    let (mut every_fault, mut digests, mut reports) = (false, false, false);
+    let mut every_store = false;
     while let Some(option) = arguments.next() {
         let mut value = || {
             arguments
@@ -266,6 +603,25 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
                 shape.faults = Some(faults.ok_or(format!("`{named}` is no kind of faults"))?);
             }
             "--flat-records" => flat_records = true,
+            "--over-a-store" => shape.over_a_store = true,
+            "--no-hand-over-in-a-block" => shape.hand_over_in_a_block = false,
+            "--crash-in-the-create" => shape.crash_in_the_create = true,
+            "--no-readers-beside" => shape.readers_beside = false,
+            "--calls" => shape.calls = true,
+            "--digests" => digests = true,
+            "--report" => reports = true,
+            "--past-violations" => settings.past_violations = true,
+            "--log-file-bytes" => shape.store.log_file_bytes = Some(number(value()?)?.max(1)),
+            "--writes-in-flight" => {
+                shape.store.writes_in_flight = number(value()?)?.max(1) as usize;
+            }
+            "--hand-over-at" => {
+                let named = value()?;
+                shape.store.hand_over_at = Some(match named.as_str() {
+                    "never" => usize::MAX,
+                    _ => number(named)?.max(1) as usize,
+                });
+            }
             "--ops" => shape.ops = number(value()?)?.max(1) as usize,
             "--stream-ops" => shape.stream_ops = number(value()?)?.max(1) as usize,
             "--lineages" => shape.lineages = number(value()?)?.max(1) as usize,
@@ -276,7 +632,25 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
             "--save" => settings.save = Some(PathBuf::from(value()?)),
             "--defect" => {
                 let named = value()?;
-                let known = DEFECTS.into_iter().find(|defect| defect.name == named);
+                if named == WRITER {
+                    if writer_defects().is_empty() {
+                        return Err(
+                            "the faults of the writer are planted by a build of the kit with \
+                             the feature `planted`"
+                                .to_string(),
+                        );
+                    }
+                    every_fault = true;
+                    continue;
+                }
+                if named == STORE {
+                    every_store = true;
+                    continue;
+                }
+                let known = (DEFECTS.into_iter().chain(DEFECTS_OVER_A_STORE))
+                    .chain(writer_defects().iter().copied())
+                    .chain(store_defects().iter().copied())
+                    .find(|defect| defect.name == named);
                 defect = Some(known.ok_or(format!("`{named}` is no defect"))?);
             }
             "--quiet" => quiet = true,
@@ -301,10 +675,52 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
         }
         _ => {}
     }
-    if defect.is_some() && command != Command::Planted {
+    if (defect.is_some() || every_fault || every_store) && command != Command::Planted {
         return Err("`--defect` is an option of planted".to_string());
     }
+    if every_store && !shape.over_a_store {
+        return Err(format!(
+            "the defect `{STORE}` is of a run with `--over-a-store`"
+        ));
+    }
+    if reports && command != Command::Planted {
+        return Err("`--report` is an option of planted".to_string());
+    }
+    if every_fault && !shape.over_a_store {
+        return Err(format!(
+            "the defect `{WRITER}` is of a run with `--over-a-store`"
+        ));
+    }
+    // A defect is of the runs that can show it.
+    if command == Command::Planted {
+        let of_a_store = |named: &Defect| {
+            (DEFECTS_OVER_A_STORE.iter().chain(writer_defects()))
+                .chain(store_defects())
+                .any(|defect| defect.name == named.name)
+        };
+        match (&defect, shape.over_a_store) {
+            (Some(defect), false) if of_a_store(defect) => {
+                return Err(format!(
+                    "the defect `{}` is of a run with `--over-a-store`",
+                    defect.name
+                ));
+            }
+            (Some(defect), true) if !of_a_store(defect) => {
+                return Err(format!(
+                    "the defect `{}` is of a run without `--over-a-store`",
+                    defect.name
+                ));
+            }
+            (_, true) if !shape.readers_beside => {
+                return Err("`--no-readers-beside` is an option of run and seed".to_string());
+            }
+            _ => {}
+        }
+    }
     if command == Command::Wipe {
+        if shape.over_a_store {
+            return Err("`--over-a-store` is an option of run, seed and planted".to_string());
+        }
         shape.script = Script::Wipes;
     }
     // A wipe is shown, and a planted defect is to be found, by a database
@@ -320,8 +736,35 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     // it is told otherwise: the run of a seed is made again by the line
     // that reported it. A wipe is shown and a planted defect is found
     // by the runs that showed and found them before there was the scene.
+    // A fault of the writer is of rules that the trees of the scene come
+    // to, so its runs can take the scene: those of the fault that is
+    // named, and with none named those of the faults that only such
+    // runs find (`REQUIRED_WITH_THE_SCENE`).
+    let of_the_writer = every_fault
+        || match &defect {
+            Some(defect) => defect.name.starts_with("writer:"),
+            None => shape.over_a_store,
+        };
+    if command == Command::Planted
+        && flat_records
+        && defect.is_none()
+        && !every_fault
+        && !every_store
+    {
+        if !shape.over_a_store {
+            return Err("`--flat-records` is an option of run and seed".to_string());
+        }
+        if required_with_the_scene().is_empty() {
+            return Err(
+                "the faults of the writer are planted by a build of the kit with the feature \
+                 `planted`"
+                    .to_string(),
+            );
+        }
+    }
     shape.scene = match (command, flat_records) {
         (Command::Run | Command::Seed, true) => Scene::Every,
+        (Command::Planted, true) if of_the_writer => Scene::Every,
         (Command::Run, false) => Scene::Drawn,
         (Command::Seed, false) => Scene::Never,
         (Command::Wipe | Command::Planted, false) => Scene::Never,
@@ -333,7 +776,11 @@ fn parse(arguments: &[String]) -> Result<Invocation, String> {
     Ok(Invocation {
         command,
         settings,
+        digests,
+        reports,
         defect,
+        every_fault,
+        every_store,
         quiet,
     })
 }
@@ -349,6 +796,9 @@ fn progress<'o>(out: &'o mut dyn Write, quiet: bool) -> impl FnMut(&RunReport, u
                 run.fingerprints.len(),
                 run.violations.len()
             );
+        }
+        for call in &run.calls {
+            let _ = writeln!(out, "  {call}");
         }
     }
 }
@@ -373,6 +823,29 @@ fn again(seed: u64, shape: &Shape) -> String {
     if shape.scene.is_taken_by(seed) {
         line += " --flat-records";
     }
+    if shape.over_a_store {
+        line += " --over-a-store";
+    }
+    if shape.over_a_store && !shape.hand_over_in_a_block {
+        line += " --no-hand-over-in-a-block";
+    }
+    if shape.crash_in_the_create {
+        line += " --crash-in-the-create";
+    }
+    if shape.over_a_store && !shape.readers_beside {
+        line += " --no-readers-beside";
+    }
+    if let Some(bytes) = shape.store.log_file_bytes {
+        line += &format!(" --log-file-bytes {bytes}");
+    }
+    if shape.store.writes_in_flight != usual.store.writes_in_flight {
+        line += &format!(" --writes-in-flight {}", shape.store.writes_in_flight);
+    }
+    match shape.store.hand_over_at {
+        None => {}
+        Some(usize::MAX) => line += " --hand-over-at never",
+        Some(bytes) => line += &format!(" --hand-over-at {bytes}"),
+    }
     for (option, value, usual) in [
         ("--ops", shape.ops as u64, usual.ops as u64),
         (
@@ -391,6 +864,17 @@ fn again(seed: u64, shape: &Shape) -> String {
         }
     }
     line
+}
+
+/// The two digests of each run of `done`, a run a line
+/// ([`Report::digests`]).
+fn list_digests(out: &mut dyn Write, done: &Report) {
+    for (seed, blocks, store) in &done.digests {
+        let _ = writeln!(
+            out,
+            "  digests of seed {seed}: blocks {blocks:016x}, store {store:016x}"
+        );
+    }
 }
 
 fn report(out: &mut dyn Write, report: &Report, shape: &Shape) {
@@ -434,7 +918,13 @@ fn wipe_verdict(done: &Report) -> (bool, String) {
 fn verdict(defect: &Defect, done: &Report, control: &mut dyn FnMut(u64) -> bool) -> (bool, String) {
     let name = defect.name;
     let Some(first) = done.violations.first() else {
-        return (false, format!("{name}: NOT FOUND in {} runs", done.runs));
+        let acted: BTreeSet<u64> = done.acts.iter().map(|act| act.seed).collect();
+        let said = format!(
+            "{name}: NOT FOUND in {} runs, in {} of which the defect acted",
+            done.runs,
+            acted.len()
+        );
+        return (false, said);
     };
     // The finding, the acts it is held to and the control are of one run:
     // the one that has a violation which fits the defect.
@@ -482,13 +972,20 @@ pub fn run_command(arguments: &[String], out: &mut dyn Write) -> u8 {
     let Invocation {
         command,
         mut settings,
+        digests,
+        reports,
         defect,
+        every_fault,
+        every_store,
         quiet,
     } = invocation;
     match command {
         Command::Run | Command::Seed => {
             let done = campaign(&settings, &mut progress(out, quiet));
             report(out, &done, &settings.shape);
+            if digests {
+                list_digests(out, &done);
+            }
             u8::from(!done.clean())
         }
         Command::Wipe => {
@@ -499,9 +996,16 @@ pub fn run_command(arguments: &[String], out: &mut dyn Write) -> u8 {
             u8::from(!shown)
         }
         Command::Planted => {
-            let defects: Vec<_> = match defect {
-                Some(defect) => vec![defect],
-                None => DEFECTS.to_vec(),
+            let defects: Vec<_> = match (defect, settings.shape.over_a_store) {
+                _ if every_fault => writer_defects().to_vec(),
+                _ if every_store => store_defects().to_vec(),
+                (Some(defect), _) => vec![defect],
+                (None, false) => DEFECTS.to_vec(),
+                (None, true) if settings.shape.scene == Scene::Every => required_with_the_scene(),
+                (None, true) => (DEFECTS_OVER_A_STORE.into_iter())
+                    .chain(required_of_the_store())
+                    .chain(required_of_the_writer())
+                    .collect(),
             };
             settings.runs = Some(settings.runs.unwrap_or(PLANTED_RUNS));
             // The states of what a planted defect makes are what is looked
@@ -535,6 +1039,12 @@ pub fn run_command(arguments: &[String], out: &mut dyn Write) -> u8 {
                 let done = campaign(&settings, &mut |_, _| {});
                 let (found, said) = verdict(&defect, &done, &mut control);
                 let _ = writeln!(out, "{said}");
+                if digests {
+                    list_digests(out, &done);
+                }
+                if reports {
+                    let _ = writeln!(out, "{done}");
+                }
                 missed += u32::from(!found);
             }
             for said in said_of_controls {
@@ -614,7 +1124,9 @@ mod tests {
             jobs,
             shape,
             save,
+            past_violations,
         } = invocation.settings;
+        assert!(!past_violations);
         assert_eq!((seed, runs, points, jobs), (16, Some(3), Some(500), 2));
         assert_eq!(duration, Some(Duration::from_secs(9)));
         assert_eq!(save, Some(PathBuf::from("/states")));
@@ -905,7 +1417,10 @@ mod tests {
         let nothing = with(Vec::new());
         let (was, said) = verdict(&log_sync, &nothing, &mut |_| true);
         assert!(!was);
-        assert_eq!(said, "log-sync: NOT FOUND in 3 runs");
+        assert_eq!(
+            said,
+            "log-sync: NOT FOUND in 3 runs, in 1 of which the defect acted"
+        );
     }
 
     /// With more than one run at a time, a campaign can hold the violations
@@ -1073,6 +1588,92 @@ mod tests {
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("0 violations"), "{text}");
         assert!(text.contains("\n0 wipes; of the crash plans"), "{text}");
+    }
+
+    /// In a build of the kit that has the faults of the writer, every
+    /// fault that `planted --over-a-store` requires is one of them, and
+    /// in a build without them none is required.
+    #[test]
+    fn the_faults_that_are_required_are_faults_of_the_writer() {
+        for (required, names) in [
+            (required_of_the_writer(), REQUIRED_OF_THE_WRITER),
+            (required_with_the_scene(), REQUIRED_WITH_THE_SCENE),
+        ] {
+            match writer_defects().is_empty() {
+                true => assert!(required.is_empty()),
+                false => {
+                    let named: Vec<&str> = (required.iter())
+                        .map(|defect| defect.name.strip_prefix("writer:").unwrap_or_default())
+                        .collect();
+                    assert_eq!(named.len(), names.len());
+                    for name in names {
+                        assert!(named.contains(name), "{name}");
+                    }
+                }
+            }
+        }
+        // A fault is required by one of the two lists.
+        for name in REQUIRED_WITH_THE_SCENE {
+            assert!(!REQUIRED_OF_THE_WRITER.contains(name), "{name}");
+        }
+        // Every defect of the store that is required is one of the store's.
+        assert_eq!(required_of_the_store().len(), REQUIRED_OF_THE_STORE.len());
+    }
+
+    #[test]
+    fn a_defect_is_planted_in_the_runs_that_can_show_it() {
+        let line = "planted --over-a-store --defect open-answer";
+        let planted = parse(&arguments(line)).expect("parsed");
+        assert_eq!(
+            planted.defect.map(|defect| defect.name),
+            Some("open-answer")
+        );
+        let shape = planted.settings.shape;
+        assert!(shape.over_a_store && shape.readers_beside, "{shape:?}");
+        for (line, said) in [
+            (
+                "planted --defect open-answer",
+                "the defect `open-answer` is of a run with `--over-a-store`",
+            ),
+            (
+                "planted --over-a-store --defect log-sync",
+                "the defect `log-sync` is of a run without `--over-a-store`",
+            ),
+            (
+                "planted --over-a-store --no-readers-beside",
+                "`--no-readers-beside` is an option of run and seed",
+            ),
+            (
+                "wipe --over-a-store",
+                "`--over-a-store` is an option of run, seed and planted",
+            ),
+        ] {
+            let refused = parse(&arguments(line)).err();
+            assert_eq!(refused.as_deref(), Some(said), "{line}");
+        }
+        // The line that makes a run again says where its readers were
+        // left out.
+        let shape = Shape {
+            over_a_store: true,
+            readers_beside: false,
+            ..Shape::default()
+        };
+        let line = again(3, &shape);
+        assert!(
+            line.ends_with("--seed 3 --over-a-store --no-readers-beside"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_the_open_block_answers_is_found() {
+        let shape = "--over-a-store --ops 30 --lineages 1 --plans 3 --again 0";
+        let (code, text) = said(&format!("planted --defect open-answer {shape}"));
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.starts_with("open-answer: found in the run of seed "),
+            "{text}"
+        );
     }
 
     #[test]

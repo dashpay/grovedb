@@ -884,7 +884,19 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// Makes a store in `dir`, which holds nothing, and its pages: they
     /// begin with none.
     pub fn make(vfs: Arc<dyn Vfs>, dir: &Path, made: M) -> Result<(Self, Begun), StoreError> {
-        let making = Store::make(vfs, dir, Options::default())?;
+        Self::make_as(vfs, dir, made, Options::default())
+    }
+
+    /// [`Self::make`], with a store of `options`: for a test that sets
+    /// the size at which a file of the log is full, or how many writes
+    /// of a write-back are in flight.
+    pub fn make_as(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        made: M,
+        options: Options,
+    ) -> Result<(Self, Begun), StoreError> {
+        let making = Store::make(vfs, dir, options)?;
         let first = First {
             covers: CommitVersion::EMPTY,
             counter: Counter::NONE,
@@ -897,7 +909,17 @@ impl<M: Made + Send + Sync + 'static> DiskPages<M> {
     /// recovery: what it read of the log above its pages is given back
     /// as [`Begun::outstanding`].
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, made: M) -> Result<(Self, Begun), StoreError> {
-        Self::begun(Store::open(vfs, dir, Options::default())?, made)
+        Self::open_as(vfs, dir, made, Options::default())
+    }
+
+    /// [`Self::open`], with a store of `options` ([`Self::make_as`]).
+    pub fn open_as(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        made: M,
+        options: Options,
+    ) -> Result<(Self, Begun), StoreError> {
+        Self::begun(Store::open(vfs, dir, options)?, made)
     }
 
     fn begun(store: Store, made: M) -> Result<(Self, Begun), StoreError> {
